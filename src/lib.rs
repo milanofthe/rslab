@@ -177,6 +177,7 @@ pub(crate) mod io;
 #[doc(hidden)]
 pub mod matgen;
 pub(crate) mod memory;
+pub(crate) mod nullspace;
 pub(crate) mod numeric;
 #[doc(hidden)]
 pub mod ordering;
@@ -188,6 +189,7 @@ pub(crate) mod scalar;
 pub(crate) mod scaling;
 pub(crate) mod sparse;
 pub(crate) mod stored;
+pub(crate) mod structure;
 #[doc(hidden)]
 pub mod symbolic;
 #[cfg(test)]
@@ -215,6 +217,7 @@ pub use io::mtx::{
     write_mtx_array, write_mtx_symmetric, MtxLoaded, MtxMatrix,
 };
 pub use memory::MemoryPlan;
+pub use nullspace::{null_space, Bounded, NullSpace};
 pub use numeric::auto::{AutoBackend, AutoSettings, AutoSolver, AutoSymbolic};
 pub use numeric::direct::SolveWork;
 pub use numeric::klu::{KluParallel, KluSettings, KluSolver, KluSymbolic};
@@ -245,6 +248,7 @@ pub use sparse::general::GeneralCsc;
 pub use sparse::layout::{CscLayout, Triplets};
 pub use sparse::rhs::SparseRhs;
 pub use stored::{single_for, Stored};
+pub use structure::Matching;
 pub use symbolic::{AmalgamationStrategy, OrderingMethod, RelaxAmalgamation};
 
 /// Ergonomic imports for embedding RSLAB as a PARDISO-style sparse solver /
