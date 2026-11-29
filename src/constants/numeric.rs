@@ -87,3 +87,31 @@ pub const RITZ_REAL_TOL: f64 = 1e-8;
 /// Why: about 4500 units of double roundoff: what is left is cancellation.
 /// Contract: results.
 pub const RECYCLE_RANK_TOL: f64 = 1e-12;
+
+/// The range of `|mu|` one band of a pencil's shift-and-invert reduction
+/// resolves (`dense::pencil_roots`): a root whose `mu` is at least this
+/// fraction of the band's largest has about `u / PENCIL_BAND_RANGE` relative
+/// error (`u` the unit roundoff), and the next band's shift is placed past
+/// the roots within it.
+pub const PENCIL_BAND_RANGE: f64 = 1e-9;
+/// The ratio of the two radii, the largest finite root and this times it,
+/// between which the slope of `ln|det(M + s N)|` in `ln s` on the positive
+/// real axis counts a pencil's finite roots: the determinant is `c prod (s -
+/// s_i)`, so a root of modulus at most a tenth of the inner radius adds
+/// between `ln(9) / ln(10)` and `ln(101 / 9) / ln(10)`, within 0.05 of one,
+/// and a root ten times past the outer radius within 0.05 of nothing. On
+/// the positive real axis because the roots of a stable pencil lie left of
+/// it.
+pub const PENCIL_COUNT_SPAN: f64 = 10.0;
+/// A matrix's balancing rescales a row and column only where it shrinks
+/// their norms below this fraction (LAPACK's `gebal` takes 0.95).
+pub const BALANCE_GAIN: f64 = 0.95;
+/// The moves, as multiples of the larger of the shift and the pencil's own
+/// rate `|M| / |N|`, a pencil's reduction makes off a shift the pencil is
+/// singular at: incommensurate, so a root at one is not at the next.
+pub const PENCIL_SHIFTS: [f64; 3] = [1.0, -std::f64::consts::SQRT_2, std::f64::consts::E];
+/// The most reductions (bands, and moves off a singular shift) a pencil's
+/// roots are found in. Each band resolves about `1 / PENCIL_BAND_RANGE`
+/// times the distance to the root nearest its shift, so a few cover every
+/// decade up to the largest finite root.
+pub const PENCIL_BANDS_MAX: usize = 12;
