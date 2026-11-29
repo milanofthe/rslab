@@ -6,6 +6,8 @@
 pub(crate) mod gemm_backend;
 #[cfg(test)]
 pub(crate) mod matrix;
+mod roots;
 mod small;
 
+pub use roots::{log_abs_det, pencil_roots, PencilRoot};
 pub use small::{eigen, lu_solve, Eigen, Schur};
