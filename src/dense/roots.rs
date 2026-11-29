@@ -153,7 +153,8 @@ fn finite_roots(m: &[C], n: &[C], d: usize, root_max: f64) -> Result<usize, Rsla
 
 fn balance(a: &mut [C], n: usize) -> Vec<f64> {
     let mut d = vec![1.0f64; n];
-    let (radix, sqrdx) = (2.0f64, 4.0f64);
+    let radix = 2.0f64;
+    let sqrdx = radix * radix;
     let mut done = false;
     while !done {
         done = true;
