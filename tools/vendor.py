@@ -195,8 +195,8 @@ Library copy of the rslab sparse direct solver
 
 - Vendored from: commit `{rev}` (rslab {version}), "{subject}"
 - Contents: `src/` (library only) plus the ordering crates
-  `crates/{{{','.join(CRATES)}}}`, the license files, and a manifest trimmed
-  to the library.{along}
+  `crates/{{{','.join(CRATES)}}}`, the test files its sources take by `#[path]`,
+  the license files, and a manifest trimmed to the library.{along}
 - Local changes: none. Do not patch this tree; fix upstream and resync.
 
 ## Resync
