@@ -23,10 +23,15 @@ dependencies of a vendored crate, each once (a second revision of one is an
 error), the vendored crates taking each other by path too. Its source is a checkout of
 it next to rslab where that holds the revision, else a clone of its
 repository.
+
+A file the vendored sources of rslab take by `#[path]` (a test module of the
+shared test code under tests/) is vendored along at REV, so that rustfmt,
+which resolves every module whatever its cfg, finds it in the consumer.
 """
 
 import argparse
 import io
+import os
 import pathlib
 import re
 import shutil
@@ -44,6 +49,7 @@ def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True).stdout
 
 
+PATH_MOD = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
 GIT_DEP = re.compile(r"^(?P<name>[\w-]+)\s*=\s*\{(?P<body>[^}\n]*\bgit\s*=[^}\n]*)\}", re.M)
 
 
@@ -114,6 +120,27 @@ def vendor_git_deps(dest, deps):
         done[name] = (url, rev, short)
         queue.extend(more)
     return [(name, url, short) for name, (url, _, short) in done.items()]
+
+
+def path_modules(dest, rev, roots):
+    """The files the sources under `roots` of `dest` take by `#[path]`, and the
+    files those take, written from rslab at `rev` where the vendoring dropped
+    them."""
+    queue = [f for r in roots for f in (dest / r).rglob("*.rs")]
+    seen = set()
+    while queue:
+        f = queue.pop()
+        # (a path in a mod.rs-like file is relative to its directory, else to the directory of its name)
+        base = f.parent if f.name in ("lib.rs", "main.rs", "mod.rs") else f.parent / f.stem
+        for rel in PATH_MOD.findall(f.read_text(encoding="utf-8")):
+            target = pathlib.Path(os.path.normpath(base / rel))
+            if target in seen:
+                continue
+            seen.add(target)
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(git("show", f"{rev}:{target.relative_to(dest).as_posix()}"))
+            queue.append(target)
 
 
 def section(manifest, name):
@@ -215,6 +242,7 @@ def main():
         t.extractall(dest, filter="data")
     for d in DROP:
         shutil.rmtree(dest / d, ignore_errors=True)
+    path_modules(dest, rev, ["src", *[f"crates/{c}" for c in CRATES]])
     for c in CRATES:
         crate = (dest / "crates" / c / "Cargo.toml").read_text(encoding="utf-8")
         crate = re.sub(r"^\[dev-dependencies\]\n.*?(?=^\[|\Z)", "", crate, flags=re.M | re.S)
