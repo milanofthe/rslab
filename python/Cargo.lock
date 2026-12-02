@@ -649,7 +649,7 @@ dependencies = [
 [[package]]
 name = "rspool"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rspool?rev=34c098c#34c098cb33fca377c971b42740badfd0e62fd58c"
+source = "git+https://github.com/milanofthe/rspool?rev=09f89ba#09f89ba5864abb56b50691634ce638ddf1dbd2f4"
 dependencies = [
  "rayon",
  "rsprobe",
@@ -658,7 +658,7 @@ dependencies = [
 [[package]]
 name = "rsprobe"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rsprobe?rev=2bff946#2bff946091947b71df042bbd4da6ea3f5b48eb7d"
+source = "git+https://github.com/milanofthe/rsprobe?rev=cd233d6#cd233d6138b69c8f244e63663a0f6cb60dd1c3a7"
 
 [[package]]
 name = "rustc-hash"
