@@ -122,6 +122,12 @@ def vendor_git_deps(dest, deps):
     return [(name, url, short) for name, (url, _, short) in done.items()]
 
 
+def path_base(f):
+    """The directory a `#[path]` in the source file `f` is relative to
+    (https://doc.rust-lang.org/reference/items/modules.html#the-path-attribute)."""
+    return f.parent if f.name in ("lib.rs", "main.rs", "mod.rs") else f.parent / f.stem
+
+
 def path_modules(dest, rev, roots):
     """The files the sources under `roots` of `dest` take by `#[path]`, and the
     files those take, written from rslab at `rev` where the vendoring dropped
@@ -130,10 +136,8 @@ def path_modules(dest, rev, roots):
     seen = set()
     while queue:
         f = queue.pop()
-        # (a path in a mod.rs-like file is relative to its directory, else to the directory of its name)
-        base = f.parent if f.name in ("lib.rs", "main.rs", "mod.rs") else f.parent / f.stem
         for rel in PATH_MOD.findall(f.read_text(encoding="utf-8")):
-            target = pathlib.Path(os.path.normpath(base / rel))
+            target = pathlib.Path(os.path.normpath(path_base(f) / rel))
             if target in seen:
                 continue
             seen.add(target)
