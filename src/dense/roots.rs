@@ -52,6 +52,19 @@ pub fn log_abs_det(a: &[C], d: usize) -> f64 {
     sum
 }
 
+fn row_scaled(a: &[C], b: &[C], d: usize) -> (Vec<C>, Vec<C>) {
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    for i in 0..d {
+        let row = i * d..(i + 1) * d;
+        let largest = a[row.clone()].iter().map(|v| v.norm()).fold(0.0, f64::max);
+        if largest > 0.0 {
+            a[row.clone()].iter_mut().for_each(|v| *v /= largest);
+            b[row].iter_mut().for_each(|v| *v /= largest);
+        }
+    }
+    (a, b)
+}
+
 /// The finite roots of the regular pencil `M + s N` (`m`, `n` both `d x d`
 /// row-major) of modulus below `root_max`, the larger taken as infinite.
 ///
@@ -84,7 +97,8 @@ pub fn pencil_roots(
     let (mut sigma, mut nudges) = (0.0f64, 0usize);
     for _ in 0..PENCIL_BANDS_MAX {
         let shifted: Vec<C> = m.iter().zip(n).map(|(a, b)| a + b * sigma).collect();
-        let Ok(mut a) = lu_solve(&shifted, d, n, d) else {
+        let (shifted, rhs) = row_scaled(&shifted, n, d);
+        let Ok(mut a) = lu_solve(&shifted, d, &rhs, d) else {
             sigma += PENCIL_SHIFTS[nudges % PENCIL_SHIFTS.len()] * sigma.abs().max(rate);
             nudges += 1;
             continue;
