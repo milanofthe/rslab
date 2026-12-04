@@ -312,3 +312,36 @@ fn ambient_work_below_the_section_threshold_enters_no_pool() {
         }
     }
 }
+
+#[test]
+fn the_bands_of_a_pencil_over_twenty_four_decades_reach_the_largest_root() {
+    use num_complex::Complex64 as C;
+    let real = |rows: [[f64; 5]; 5]| -> Vec<C> {
+        rows.iter().flatten().map(|&v| C::new(v, 0.0)).collect()
+    };
+    let m = real([
+        [2.001, -1.0, -1e-3, -1.0, 1.0],
+        [-1.0, 1.0, 0.0, 0.0, 0.0],
+        [-1e-3, 0.0, 1e-3, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0],
+    ]);
+    let mut c = [[0.0; 5]; 5];
+    (c[1][1], c[2][2], c[3][3]) = (1e12, 1e-3, 1e-12);
+    let warnings = Buffer::default();
+    let ctx = Context::builder()
+        .threshold(Level::WARN)
+        .sink(warnings.clone())
+        .build();
+    {
+        let _on = ctx.enter();
+        rslab::dense::pencil_roots(&m, &real(c), 5, 1e15, false).unwrap();
+    }
+    let mut warned = Vec::new();
+    warnings.drain(|e, _| warned.push(e.kind.to_string()));
+    assert!(
+        warned.is_empty(),
+        "the shifted pencil is regular at every shift up to 1e15, each of its rows at its own \
+         scale, though they span 24 decades: {warned:?}"
+    );
+}

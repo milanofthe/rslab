@@ -88,3 +88,35 @@ fn the_log_determinant_is_the_sum_of_the_pivot_logarithms() {
     let singular = [1.0, 2.0, 2.0, 4.0].map(|v| C::new(v, 0.0));
     assert_eq!(log_abs_det(&singular, 2), f64::NEG_INFINITY);
 }
+
+#[test]
+fn three_rc_branches_over_twenty_four_decades_each_resolve_in_a_band_of_their_own() {
+    let real = |rows: [[f64; 5]; 5]| -> Vec<C> {
+        rows.iter().flatten().map(|&v| C::new(v, 0.0)).collect()
+    };
+    let m = real([
+        [2.001, -1.0, -1e-3, -1.0, 1.0],
+        [-1.0, 1.0, 0.0, 0.0, 0.0],
+        [-1e-3, 0.0, 1e-3, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 0.0],
+    ]);
+    let mut c = [[0.0; 5]; 5];
+    (c[1][1], c[2][2], c[3][3]) = (1e12, 1e-3, 1e-12);
+    let found = pencil_roots(&m, &real(c), 5, ROOT_MAX, false).unwrap();
+    let mut roots: Vec<f64> = found.iter().map(|r| r.s.re).collect();
+    roots.sort_by(f64::total_cmp);
+    assert_eq!(
+        roots.len(),
+        3,
+        "a node held by a source and three RC branches from it"
+    );
+    let resolved = U64 / rslab::constants::PENCIL_BAND_RANGE;
+    for (got, want) in roots.iter().zip([-1e12, -1.0, -1e-12]) {
+        assert!(
+            (got - want).abs() <= resolved * want.abs(),
+            "{got} against -1 / (R C) = {want}: a band resolves the roots whose mu is within \
+             PENCIL_BAND_RANGE of its largest to about u / PENCIL_BAND_RANGE of themselves"
+        );
+    }
+}
