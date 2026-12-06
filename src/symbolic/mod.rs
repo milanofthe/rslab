@@ -8,6 +8,7 @@
 
 pub mod column_counts;
 mod ordering_graph;
+pub(crate) mod pairs;
 mod progress;
 mod race;
 pub mod supernode;
@@ -121,7 +122,7 @@ pub fn analyze_pattern(
     ordering: &OrderingSettings,
     amalgamation: &AmalgamationSettings,
 ) -> Result<SymbolicFactorization, RslabError> {
-    analyze_pattern_from(full, ordering, amalgamation, None)
+    analyze_pattern_from(full, ordering, amalgamation, None, None)
 }
 
 pub(crate) fn analyze_pattern_from(
@@ -129,15 +130,24 @@ pub(crate) fn analyze_pattern_from(
     ordering: &OrderingSettings,
     amalgamation: &AmalgamationSettings,
     amd: Option<&[usize]>,
+    mate: Option<&[Option<usize>]>,
 ) -> Result<SymbolicFactorization, RslabError> {
     let method = ordering.method;
+    let full = match mate {
+        Some(m) => pairs::united(&full, m)?,
+        None => full,
+    };
     let px = {
         let _s = rsprobe::scope!(DEBUG, "ordering");
         let graph = OrderingGraph::new(&full, ordering);
-        if method == OrderingMethod::Auto && ordering.permutation.is_none() {
+        let px = if method == OrderingMethod::Auto && ordering.permutation.is_none() {
             race::race(&graph, ordering, amd)?
         } else {
             race::alone(&graph, ordering, method)?
+        };
+        match mate {
+            Some(m) => race::paired(&full, px, m),
+            None => px,
         }
     };
     let _s = rsprobe::scope!(DEBUG, "supernodes");
@@ -247,7 +257,7 @@ mod tests {
             )
             .unwrap();
         let analyze = |amd: Option<&[usize]>| {
-            analyze_pattern_from(full.clone(), &s.ordering, &s.amalgamation, amd).unwrap()
+            analyze_pattern_from(full.clone(), &s.ordering, &s.amalgamation, amd, None).unwrap()
         };
         let (raced, given) = (analyze(None), analyze(Some(&own.perm)));
         assert_eq!(raced.perm, given.perm);

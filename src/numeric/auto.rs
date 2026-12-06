@@ -107,7 +107,12 @@ struct LdltCandidate {
 }
 
 impl LdltCandidate {
-    fn build(layout: &CscLayout, opts: &SolverSettings, amd: &[usize]) -> Option<Self> {
+    fn build<T: Scalar>(
+        layout: &CscLayout,
+        values: &[T],
+        opts: &SolverSettings,
+        amd: &[usize],
+    ) -> Option<Self> {
         let tpair = layout.transpose_slots()?;
         let (n, cp, ri) = (layout.n(), layout.col_ptr(), layout.row_idx());
         let mut col_ptr = Vec::with_capacity(n + 1);
@@ -122,13 +127,13 @@ impl LdltCandidate {
             }
             col_ptr.push(row_idx.len());
         }
-        let skeleton = CscMatrix::<f64> {
+        let lower = CscMatrix {
             n,
             col_ptr: col_ptr.clone(),
             row_idx: row_idx.clone(),
-            values: vec![1.0; row_idx.len()],
+            values: lower_from.iter().map(|&k| values[k]).collect(),
         };
-        let sym = LdltSymbolic::analyze_from(&skeleton, opts, Some(amd)).ok()?;
+        let sym = LdltSymbolic::analyze_from(&lower, opts, Some(amd)).ok()?;
         Some(Self {
             tpair,
             lower_from,
@@ -320,7 +325,7 @@ impl AutoSymbolic {
             let _ = lu.set(Box::new(LuSymbolic::analyze_from(a, opts, Some(&amd))?));
         }
         Ok(Route::Supernodal {
-            ldlt: LdltCandidate::build(&self.layout, opts, &amd).map(Box::new),
+            ldlt: LdltCandidate::build(&self.layout, &a.values, opts, &amd).map(Box::new),
             lu,
             amd,
         })

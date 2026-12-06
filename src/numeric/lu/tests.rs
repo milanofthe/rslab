@@ -1016,7 +1016,7 @@ fn analyses_match_the_recorded_fingerprints() {
         let full = crate::symbolic::full_pattern(lap.n, &lap.col_ptr, &lap.row_idx).unwrap();
         fingerprint::analysis(
             &mut h,
-            &analyze_with(full, lap.row_idx.len(), s, None).unwrap(),
+            &analyze_with(full, lap.row_idx.len(), s, None, None).unwrap(),
         );
         h.0
     };
