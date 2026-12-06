@@ -6,7 +6,7 @@
 //! everything runs in `Complex<f64>` regardless of the outer solve's scalar
 //! field.
 //!
-//! * `lu`: a partial-pivot complex LU solve (`A X = B`).
+//! * `DenseLu`: a partial-pivot complex LU and its solves with `A` and `A^T`.
 //! * `qr_iterate`: the Hessenberg QR iteration (Wilkinson shifts, LAPACK's
 //!   exceptional shifts, deflation at the bottom), optionally accumulating the
 //!   transform: the eigenvalues of `eigenvalues`, the Schur form of
@@ -29,65 +29,117 @@ use num_complex::Complex;
 type C = Complex<f64>;
 
 pub(crate) fn lu(a: &[C], d: usize, b: &[C], nrhs: usize) -> Option<Vec<C>> {
-    if d == 0 {
-        return Some(Vec::new());
-    }
-    let mut lu = a.to_vec();
-    let mut x = b.to_vec();
-    let mut anorm = 0.0f64;
-    for i in 0..d {
-        let mut s = 0.0;
-        for j in 0..d {
-            s += lu[i * d + j].norm();
-        }
-        anorm = anorm.max(s);
-    }
-    let thresh = DENSE_SINGULAR_TOL * anorm.max(1.0);
-    for col in 0..d {
-        let mut piv = col;
-        let mut best = lu[col * d + col].norm();
-        for i in (col + 1)..d {
-            let v = lu[i * d + col].norm();
-            if v > best {
-                best = v;
-                piv = i;
-            }
-        }
-        if best <= thresh {
-            return None;
-        }
-        if piv != col {
+    DenseLu::factor(a, d).map(|f| f.solve(b, nrhs))
+}
+
+pub(crate) struct DenseLu {
+    d: usize,
+    lu: Vec<C>,
+    swaps: Vec<usize>,
+}
+
+impl DenseLu {
+    pub(crate) fn factor(a: &[C], d: usize) -> Option<DenseLu> {
+        let mut lu = a.to_vec();
+        let mut anorm = 0.0f64;
+        for i in 0..d {
+            let mut s = 0.0;
             for j in 0..d {
-                lu.swap(col * d + j, piv * d + j);
+                s += lu[i * d + j].norm();
             }
-            for j in 0..nrhs {
-                x.swap(col * nrhs + j, piv * nrhs + j);
+            anorm = anorm.max(s);
+        }
+        let thresh = DENSE_SINGULAR_TOL * anorm.max(1.0);
+        let mut swaps = Vec::with_capacity(d);
+        for col in 0..d {
+            let mut piv = col;
+            let mut best = lu[col * d + col].norm();
+            for i in (col + 1)..d {
+                let v = lu[i * d + col].norm();
+                if v > best {
+                    best = v;
+                    piv = i;
+                }
+            }
+            if best <= thresh {
+                return None;
+            }
+            if piv != col {
+                for j in 0..d {
+                    lu.swap(col * d + j, piv * d + j);
+                }
+            }
+            swaps.push(piv);
+            let diag = lu[col * d + col];
+            for i in (col + 1)..d {
+                let f = lu[i * d + col] / diag;
+                lu[i * d + col] = f;
+                for j in (col + 1)..d {
+                    let v = lu[col * d + j];
+                    lu[i * d + j] -= f * v;
+                }
             }
         }
-        let diag = lu[col * d + col];
-        for i in (col + 1)..d {
-            let f = lu[i * d + col] / diag;
-            lu[i * d + col] = f;
-            for j in (col + 1)..d {
-                let v = lu[col * d + j];
-                lu[i * d + j] -= f * v;
-            }
-            for j in 0..nrhs {
-                let v = x[col * nrhs + j];
-                x[i * nrhs + j] -= f * v;
-            }
-        }
+        Some(DenseLu { d, lu, swaps })
     }
-    for j in 0..nrhs {
-        for i in (0..d).rev() {
-            let mut s = x[i * nrhs + j];
-            for kk in (i + 1)..d {
-                s -= lu[i * d + kk] * x[kk * nrhs + j];
+
+    pub(crate) fn solve(&self, b: &[C], nrhs: usize) -> Vec<C> {
+        let (d, lu) = (self.d, &self.lu);
+        let mut x = b.to_vec();
+        for (col, &piv) in self.swaps.iter().enumerate() {
+            if piv != col {
+                for j in 0..nrhs {
+                    x.swap(col * nrhs + j, piv * nrhs + j);
+                }
             }
-            x[i * nrhs + j] = s / lu[i * d + i];
         }
+        for j in 0..nrhs {
+            for i in 0..d {
+                let mut s = x[i * nrhs + j];
+                for k in 0..i {
+                    s -= lu[i * d + k] * x[k * nrhs + j];
+                }
+                x[i * nrhs + j] = s;
+            }
+            for i in (0..d).rev() {
+                let mut s = x[i * nrhs + j];
+                for k in (i + 1)..d {
+                    s -= lu[i * d + k] * x[k * nrhs + j];
+                }
+                x[i * nrhs + j] = s / lu[i * d + i];
+            }
+        }
+        x
     }
-    Some(x)
+
+    pub(crate) fn solve_transpose(&self, b: &[C], nrhs: usize) -> Vec<C> {
+        let (d, lu) = (self.d, &self.lu);
+        let mut x = b.to_vec();
+        for j in 0..nrhs {
+            for i in 0..d {
+                let mut s = x[i * nrhs + j];
+                for k in 0..i {
+                    s -= lu[k * d + i] * x[k * nrhs + j];
+                }
+                x[i * nrhs + j] = s / lu[i * d + i];
+            }
+            for i in (0..d).rev() {
+                let mut s = x[i * nrhs + j];
+                for k in (i + 1)..d {
+                    s -= lu[k * d + i] * x[k * nrhs + j];
+                }
+                x[i * nrhs + j] = s;
+            }
+        }
+        for (col, &piv) in self.swaps.iter().enumerate().rev() {
+            if piv != col {
+                for j in 0..nrhs {
+                    x.swap(col * nrhs + j, piv * nrhs + j);
+                }
+            }
+        }
+        x
+    }
 }
 
 #[allow(clippy::needless_range_loop)]
