@@ -287,8 +287,11 @@ impl LdltSymbolic {
     }
 
     /// Phase 1: analyze the sparsity pattern of `a` under the ordering and
-    /// amalgamation settings. The values are ignored, so any matrix with the
-    /// target pattern (even a zero-valued template) works.
+    /// amalgamation settings. The values only pair the rows whose diagonal
+    /// is too small for a 1x1 pivot (`|a_zz| < alpha max_j |a_zj|`, alpha of
+    /// Bunch-Kaufman) with their largest off-diagonal entry, and the
+    /// analysis keeps each pair in one supernode, where the factorization
+    /// pivots it as a 2x2 block. A zero-valued template pairs nothing.
     pub fn analyze<T: Scalar>(a: &CscMatrix<T>, opts: &SolverSettings) -> Result<Self, RslabError> {
         Self::analyze_from(a, opts, None)
     }
@@ -301,7 +304,8 @@ impl LdltSymbolic {
         a.validate()?;
         let _s = rsprobe::scope!("analyze");
         let pattern = crate::symbolic::full_pattern(a.n, &a.col_ptr, &a.row_idx)?;
-        let symbolic = analyze_pattern_with(pattern, a.row_idx.len(), opts, amd)?;
+        let mate = crate::symbolic::pairs::mates(a);
+        let symbolic = analyze_pattern_with(pattern, a.row_idx.len(), opts, amd, mate.as_deref())?;
         let sym = Self {
             symbolic,
             nnz: a.row_idx.len(),

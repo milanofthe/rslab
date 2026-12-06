@@ -101,6 +101,14 @@ fn from(s: super::ordering_graph::Structure, method: OrderingMethod) -> Prefix {
     }
 }
 
+pub(super) fn paired(pattern: &CscPattern<i32>, px: Prefix, mate: &[Option<usize>]) -> Prefix {
+    let perm = super::pairs::adjacent(&px.perm, mate);
+    match perm == px.perm {
+        true => px,
+        false => from(structure(pattern, perm, None), px.method),
+    }
+}
+
 fn checked_permutation(p: &[usize], n: usize) -> Result<Vec<usize>, RslabError> {
     let mut seen = vec![false; n];
     if p.len() != n

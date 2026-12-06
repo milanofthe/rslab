@@ -31,5 +31,6 @@ mod solver;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use bunch_kaufman::bk_alpha;
 pub(crate) use pivots::LdltPivots;
 pub use solver::{LdltSolver, LdltSymbolic};

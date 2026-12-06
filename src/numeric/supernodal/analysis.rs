@@ -150,13 +150,14 @@ pub(crate) fn analyze_with(
     nnz: usize,
     opts: &SolverSettings,
     amd: Option<&[usize]>,
+    mate: Option<&[Option<usize>]>,
 ) -> Result<SupernodalAnalysis, RslabError> {
     let n = pattern.n;
     // https://github.com/milanofthe/rslab/issues/289
     opts.threads.run(
         stack_for_depth(n),
         |cap| cap,
-        || analyze_with_inner(pattern, nnz, opts, amd),
+        || analyze_with_inner(pattern, nnz, opts, amd, mate),
     )
 }
 
@@ -165,6 +166,7 @@ fn analyze_with_inner(
     nnz: usize,
     opts: &SolverSettings,
     amd: Option<&[usize]>,
+    mate: Option<&[Option<usize>]>,
 ) -> Result<SupernodalAnalysis, RslabError> {
     let n = pattern.n;
     if n == 0 {
@@ -174,8 +176,13 @@ fn analyze_with_inner(
             nnz,
         });
     }
-    let mut sym =
-        crate::symbolic::analyze_pattern_from(pattern, &opts.ordering, &opts.amalgamation, amd)?;
+    let mut sym = crate::symbolic::analyze_pattern_from(
+        pattern,
+        &opts.ordering,
+        &opts.amalgamation,
+        amd,
+        mate,
+    )?;
     let ll_schedule = {
         let _s = rsprobe::scope!(DEBUG, "schedule");
         LlSchedule::build(&sym)

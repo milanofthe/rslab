@@ -168,7 +168,13 @@ impl LuSymbolic {
         let nnz = a.row_idx.len();
         if n == 0 {
             return Ok(LuSymbolic {
-                symb: analyze_with(crate::symbolic::full_pattern(0, &[0], &[])?, 0, opts, None)?,
+                symb: analyze_with(
+                    crate::symbolic::full_pattern(0, &[0], &[])?,
+                    0,
+                    opts,
+                    None,
+                    None,
+                )?,
                 n: 0,
                 nnz: 0,
                 matching: None,
@@ -221,7 +227,7 @@ impl LuSymbolic {
                 row_idx.len(),
             )
         };
-        let symb = analyze_with(pattern, lower_nnz, opts, amd)?;
+        let symb = analyze_with(pattern, lower_nnz, opts, amd, None)?;
         let structure = match (symb.sym_and_levels(), symb.ll_schedule()) {
             (Some((sym, levels)), Some(sched)) => {
                 let row_map = matching.as_ref().map(LuMatching::row_map);
