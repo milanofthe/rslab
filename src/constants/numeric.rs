@@ -90,9 +90,10 @@ pub const RECYCLE_RANK_TOL: f64 = 1e-12;
 
 /// The range of `|mu|` one band of a pencil's shift-and-invert reduction
 /// resolves (`dense::pencil_roots`): a root whose `mu` is at least this
-/// fraction of the band's largest has about `u / PENCIL_BAND_RANGE` relative
-/// error (`u` the unit roundoff), and the next band's shift is placed past
-/// the roots within it.
+/// fraction of the band's largest has vectors within about
+/// `u / PENCIL_BAND_RANGE` (`u` the unit roundoff), its Rayleigh quotient
+/// within about the square of that relative to the root, and the next band's
+/// shift is placed past the roots within it.
 pub const PENCIL_BAND_RANGE: f64 = 1e-9;
 /// The ratio of the two radii, the largest finite root and this times it,
 /// between which the slope of `ln|det(M + s N)|` in `ln s` on the positive

@@ -2,23 +2,22 @@
 
 use num_complex::Complex;
 
-use super::small::{lu_solve, Schur};
+use super::small::Schur;
 use crate::constants::{
     BALANCE_GAIN, PENCIL_BANDS_MAX, PENCIL_BAND_RANGE, PENCIL_COUNT_SPAN, PENCIL_SHIFTS,
 };
 use crate::error::RslabError;
+use crate::numeric::dense_eig::{normalize, DenseLu};
 
 type C = Complex<f64>;
 
-/// A finite root `s` of a pencil, found as the eigenvalue `mu` of the
-/// reduction `(M + sigma N)^-1 N` at the shift `sigma`, `s = sigma - 1 / mu`,
-/// with that eigenvalue's right and left eigenvectors where asked for (in
-/// the coordinates of the reduction, the balancing undone).
+/// A finite root `s` of a pencil `M + s N`, with its right and left vectors
+/// where asked for: `(M + s N) v = 0`, `y^T (M + s N) = 0`, scaled to
+/// `y^T N v = 1`, so that the root moves by `-y^T (dM + s dN) v` under a
+/// perturbation of the pencil.
 #[derive(Clone, Debug)]
 pub struct PencilRoot {
     pub s: C,
-    pub sigma: f64,
-    pub mu: C,
     pub vectors: Option<(Vec<C>, Vec<C>)>,
 }
 
@@ -52,17 +51,26 @@ pub fn log_abs_det(a: &[C], d: usize) -> f64 {
     sum
 }
 
-fn row_scaled(a: &[C], b: &[C], d: usize) -> (Vec<C>, Vec<C>) {
+fn row_scaled(a: &[C], b: &[C], d: usize) -> (Vec<C>, Vec<C>, Vec<f64>) {
     let (mut a, mut b) = (a.to_vec(), b.to_vec());
-    for i in 0..d {
-        let row = i * d..(i + 1) * d;
-        let largest = a[row.clone()].iter().map(|v| v.norm()).fold(0.0, f64::max);
-        if largest > 0.0 {
-            a[row.clone()].iter_mut().for_each(|v| *v /= largest);
-            b[row].iter_mut().for_each(|v| *v /= largest);
-        }
-    }
-    (a, b)
+    let scale = (a.chunks_mut(d).zip(b.chunks_mut(d)))
+        .map(|(a, b)| {
+            let largest = a.iter().map(|v| v.norm()).fold(0.0, f64::max);
+            if largest == 0.0 {
+                return 1.0;
+            }
+            a.iter_mut().for_each(|v| *v /= largest);
+            b.iter_mut().for_each(|v| *v /= largest);
+            1.0 / largest
+        })
+        .collect();
+    (a, b, scale)
+}
+
+fn bilinear(y: &[C], a: &[C], v: &[C], d: usize) -> C {
+    (0..d)
+        .map(|i| y[i] * (0..d).map(|j| a[i * d + j] * v[j]).sum::<C>())
+        .sum()
 }
 
 /// The finite roots of the regular pencil `M + s N` (`m`, `n` both `d x d`
@@ -75,9 +83,13 @@ fn row_scaled(a: &[C], b: &[C], d: usize) -> (Vec<C>, Vec<C>) {
 /// `gebal`) and reduced to Schur form: a band resolves the roots whose
 /// `mu` is within `PENCIL_BAND_RANGE` of its largest, the next shift lies
 /// past them, a shift the pencil is singular at moves by `PENCIL_SHIFTS`
-/// times the larger of the shift and `|M| / |N|`. Each root is kept from the
-/// band that resolves it best, the one whose `|sigma - s|^2 max |mu|` is
-/// least. `vectors` asks for each root's right and left eigenvectors.
+/// times the larger of the shift and `|M| / |N|`. Each root is refined to the
+/// two-sided Rayleigh quotient `-y^T M v / y^T N v` of the pencil itself, its
+/// band's right and left vectors `x`, `l` carried back through the shifted
+/// pencil, `v = (M + sigma N)^-1 N x`, `y = (M + sigma N)^-T l`, and is
+/// kept from the band that resolves it best, the one whose
+/// `|sigma - s|^2 max |mu|` is least. `vectors` asks for each root's right and
+/// left vectors.
 pub fn pencil_roots(
     m: &[C],
     n: &[C],
@@ -97,15 +109,23 @@ pub fn pencil_roots(
     let (mut sigma, mut nudges) = (0.0f64, 0usize);
     for _ in 0..PENCIL_BANDS_MAX {
         let shifted: Vec<C> = m.iter().zip(n).map(|(a, b)| a + b * sigma).collect();
-        let (shifted, rhs) = row_scaled(&shifted, n, d);
-        let Ok(mut a) = lu_solve(&shifted, d, &rhs, d) else {
+        let (shifted, rhs, rows) = row_scaled(&shifted, n, d);
+        let Some(lu) = DenseLu::factor(&shifted, d) else {
             sigma += PENCIL_SHIFTS[nudges % PENCIL_SHIFTS.len()] * sigma.abs().max(rate);
             nudges += 1;
             continue;
         };
+        let mut a = lu.solve(&rhs, d);
         let scale = balance(&mut a, d);
         let schur = Schur::new(&a, d)?;
         let mu = schur.eigenvalues();
+        let band = Band {
+            d,
+            lu: &lu,
+            rhs: &rhs,
+            rows: &rows,
+            balance: &scale,
+        };
         let mumax = mu.iter().map(|m| m.norm()).fold(0.0_f64, f64::max);
         let radius = match mumax > 0.0 {
             true => 1.0 / (2.0 * PENCIL_BAND_RANGE * mumax),
@@ -114,21 +134,13 @@ pub fn pencil_roots(
         let mut largest: Vec<usize> = (0..d).collect();
         largest.sort_by(|&a, &b| mu[b].norm().total_cmp(&mu[a].norm()));
         for &i in largest.iter().take(finite) {
-            let mui = mu[i];
-            let s = C::new(sigma, 0.0) - C::new(1.0, 0.0) / mui;
+            let s = C::new(sigma, 0.0) - C::new(1.0, 0.0) / mu[i];
             if !(s.re.is_finite() && s.im.is_finite()) || s.norm() >= root_max {
                 continue;
             }
-            let vectors = (vectors.then(|| schur.eigenvectors(i)).flatten()).map(|(v, w)| {
-                let v = v.iter().zip(&scale).map(|(&x, &k)| x * k).collect();
-                let w = w.iter().zip(&scale).map(|(&x, &k)| x / k).collect();
-                (v, w)
-            });
-            let root = PencilRoot {
-                s,
-                sigma,
-                mu: mui,
-                vectors,
+            let root = match schur.eigenvectors(i) {
+                Some((v, l)) => band.refined(m, n, s, v, l),
+                None => PencilRoot { s, vectors: None },
             };
             found.push((bands.len(), root));
         }
@@ -148,8 +160,52 @@ pub fn pencil_roots(
     };
     Ok((found.into_iter())
         .filter(|(band, root)| owner(root.s) == Some(*band))
-        .map(|(_, root)| root)
+        .map(|(_, root)| PencilRoot {
+            vectors: root.vectors.filter(|_| vectors),
+            ..root
+        })
         .collect())
+}
+
+struct Band<'a> {
+    d: usize,
+    lu: &'a DenseLu,
+    rhs: &'a [C],
+    rows: &'a [f64],
+    balance: &'a [f64],
+}
+
+impl Band<'_> {
+    fn refined(&self, m: &[C], n: &[C], s: C, v: Vec<C>, l: Vec<C>) -> PencilRoot {
+        let Band {
+            d,
+            lu,
+            rhs,
+            rows,
+            balance,
+        } = *self;
+        let v: Vec<C> = v.iter().zip(balance).map(|(&x, &k)| x * k).collect();
+        let nv: Vec<C> = (0..d)
+            .map(|i| (0..d).map(|j| rhs[i * d + j] * v[j]).sum())
+            .collect();
+        let mut v = lu.solve(&nv, 1);
+        normalize(&mut v);
+        let l: Vec<C> = l.iter().zip(balance).map(|(&x, &k)| x / k).collect();
+        let mut y = lu.solve_transpose(&l, 1);
+        y.iter_mut().zip(rows).for_each(|(x, &r)| *x *= r);
+        let norm = bilinear(&y, n, &v, d);
+        let q = -bilinear(&y, m, &v, d) / norm;
+        match q.re.is_finite() && q.im.is_finite() {
+            true => {
+                y.iter_mut().for_each(|x| *x /= norm);
+                PencilRoot {
+                    s: q,
+                    vectors: Some((v, y)),
+                }
+            }
+            false => PencilRoot { s, vectors: None },
+        }
+    }
 }
 
 fn finite_roots(m: &[C], n: &[C], d: usize, root_max: f64) -> Result<usize, RslabError> {

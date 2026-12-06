@@ -3,7 +3,7 @@
 
 pub mod common;
 
-use common::constants::{eig_backward_error, eigenvalue_error, LIBM_ULP, U64};
+use common::constants::{eig_backward_error, eigenvalue_error, gamma, LIBM_ULP, U64, UC64};
 use num_complex::Complex;
 use rslab::dense::{log_abs_det, pencil_roots};
 
@@ -32,7 +32,6 @@ fn a_diagonal_pencil_has_its_quotients_as_roots() {
     let mut roots: Vec<f64> = (pencil_roots(&m, &n, 3, ROOT_MAX, false).unwrap())
         .iter()
         .map(|r| {
-            assert_eq!(r.sigma, 0.0, "the first band resolves all three");
             assert_eq!(r.s.im, 0.0, "a real diagonal pencil has real roots");
             r.s.re
         })
@@ -89,8 +88,27 @@ fn the_log_determinant_is_the_sum_of_the_pivot_logarithms() {
     assert_eq!(log_abs_det(&singular, 2), f64::NEG_INFINITY);
 }
 
+fn quotient_error(m: &[C], n: &[C], d: usize, s: C, v: &[C], y: &[C]) -> f64 {
+    let weighted = |a: &[C]| -> f64 {
+        (0..d)
+            .map(|i| {
+                y[i].norm()
+                    * (0..d)
+                        .map(|j| a[i * d + j].norm() * v[j].norm())
+                        .sum::<f64>()
+            })
+            .sum()
+    };
+    let yn: C = (0..d)
+        .map(|i| y[i] * (0..d).map(|j| n[i * d + j] * v[j]).sum::<C>())
+        .sum();
+    let band = U64 / rslab::constants::PENCIL_BAND_RANGE;
+    gamma(2 * d + 1, UC64) * (weighted(m) + s.norm() * weighted(n)) / yn.norm()
+        + (UC64 + band * band) * s.norm()
+}
+
 #[test]
-fn three_rc_branches_over_twenty_four_decades_each_resolve_in_a_band_of_their_own() {
+fn three_rc_branches_over_twenty_four_decades_each_resolve_to_their_own_rounding() {
     let real = |rows: [[f64; 5]; 5]| -> Vec<C> {
         rows.iter().flatten().map(|&v| C::new(v, 0.0)).collect()
     };
@@ -103,20 +121,28 @@ fn three_rc_branches_over_twenty_four_decades_each_resolve_in_a_band_of_their_ow
     ]);
     let mut c = [[0.0; 5]; 5];
     (c[1][1], c[2][2], c[3][3]) = (1e12, 1e-3, 1e-12);
-    let found = pencil_roots(&m, &real(c), 5, ROOT_MAX, false).unwrap();
-    let mut roots: Vec<f64> = found.iter().map(|r| r.s.re).collect();
-    roots.sort_by(f64::total_cmp);
+    let n = real(c);
+    let found = pencil_roots(&m, &n, 5, ROOT_MAX, true).unwrap();
     assert_eq!(
-        roots.len(),
+        found.len(),
         3,
         "a node held by a source and three RC branches from it"
     );
-    let resolved = U64 / rslab::constants::PENCIL_BAND_RANGE;
-    for (got, want) in roots.iter().zip([-1e12, -1.0, -1e-12]) {
+    for want in [-1e12, -1.0, -1e-12] {
+        let root = (found.iter())
+            .min_by(|a, b| (a.s.re - want).abs().total_cmp(&(b.s.re - want).abs()))
+            .unwrap();
+        let (v, y) = root
+            .vectors
+            .as_ref()
+            .expect("a simple root has its vectors");
+        let bound = quotient_error(&m, &n, 5, root.s, v, y);
         assert!(
-            (got - want).abs() <= resolved * want.abs(),
-            "{got} against -1 / (R C) = {want}: a band resolves the roots whose mu is within \
-             PENCIL_BAND_RANGE of its largest to about u / PENCIL_BAND_RANGE of themselves"
+            (root.s - C::new(want, 0.0)).norm() <= bound,
+            "{} against -1 / (R C) = {want} within {bound:e}: the quotient -y^T M v / y^T N v \
+             rounds within gamma_(2d+1) |y|^T (|M| + |s| |N|) |v| / |y^T N v|, and its \
+             vectors' errors of about u / PENCIL_BAND_RANGE enter squared",
+            root.s
         );
     }
 }
