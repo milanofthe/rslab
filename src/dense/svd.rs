@@ -96,15 +96,7 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
             });
         }
     }
-    let norms: Vec<f64> = (0..n)
-        .map(|j| {
-            g.col(j)
-                .iter()
-                .map(|x| x.magnitude_sq())
-                .sum::<f64>()
-                .sqrt()
-        })
-        .collect();
+    let norms: Vec<f64> = (0..n).map(|j| norm(g.col(j))).collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&p, &q| norms[q].total_cmp(&norms[p]));
     let s: Vec<f64> = order.iter().map(|&j| norms[j]).collect();
