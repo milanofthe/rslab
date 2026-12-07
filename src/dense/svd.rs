@@ -28,12 +28,14 @@ fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], c: f64, s: f64, turn: T) {
 }
 
 /// The SVD of `a` by the one-sided Jacobi method of Hestenes: the columns of
-/// a copy of `a` are rotated in pairs until all are orthogonal to the
-/// rounding of `T`, which leaves `U diag(s)`, and `V` is the product of the
-/// rotations. Its singular values are accurate relative to their own size
-/// (Demmel and Veselic 1992), which a truncation at a relative tolerance
-/// relies on. A matrix with fewer rows than columns is decomposed through
-/// its conjugate transpose.
+/// a copy of `a` are rotated in pairs until all are orthogonal, which leaves
+/// `U diag(s)`, and `V` is the product of the rotations. Two columns count
+/// as orthogonal once their product is within the rounding of an inner
+/// product of `m` terms, `m eps |x| |y|` (Higham 2002, Eq. 3.5): a sharper
+/// bound is below what the product can be computed to, and the columns of a
+/// rank-deficient matrix that hold only rounding then never meet it. A
+/// matrix with fewer rows than columns is decomposed through its conjugate
+/// transpose.
 ///
 /// Fails with [`RslabError::NotConverged`] after
 /// [`JACOBI_SWEEPS`](crate::constants::JACOBI_SWEEPS) sweeps.
@@ -59,7 +61,7 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
                     xy = xy + x.conj() * y;
                 }
                 let off = xy.magnitude();
-                if off <= T::EPSILON * (xx * yy).sqrt() {
+                if off <= m as f64 * T::EPSILON * (xx * yy).sqrt() {
                     continue;
                 }
                 rotated = true;
