@@ -1,49 +1,36 @@
 //! The singular value decomposition of a small dense matrix by one-sided
-//! Jacobi rotations.
+//! Jacobi rotations: [`jacobi_svd`] gives `A = U diag(s) V^H` ([`Svd`]) with
+//! the singular values `s` descending, `U` of `m x r` and `V` of `n x r`,
+//! `r = min(m, n)`. The columns of `V` are orthonormal, and so are the
+//! columns of `U` to nonzero singular values. A singular value at the
+//! rounding of the matrix is zero, with a zero column in `U`. A matrix with
+//! entries that are not finite ends in [`RslabError::NotConverged`].
+//! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::constants::JACOBI_SWEEPS;
 use crate::dense::mat::{Mat, MatRef};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 
-/// `A = U diag(s) V^H` with the singular values `s` descending: `U` is `m x
-/// r` and `V` is `n x r`, `r = min(m, n)`. The columns of `V` are
-/// orthonormal, and so are the columns of `U` to nonzero singular values; a
-/// column of `U` to a zero singular value is zero.
 pub(crate) struct Svd<T> {
     pub(crate) u: Mat<T>,
     pub(crate) s: Vec<f64>,
     pub(crate) v: Mat<T>,
 }
 
-/// `(x, y) <- (c x - s y', s x + c y')` with `y' = turn y`: the rotation of
-/// two columns whose product `x^H y` has the phase `conj(turn)`.
-fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], c: f64, s: f64, turn: T) {
-    let (c, s) = (T::from_real(c), T::from_real(s));
+fn norm<T: Scalar>(x: &[T]) -> f64 {
+    x.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt()
+}
+
+fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], cos: f64, sin: f64, turn: T) {
+    let (cos, sin) = (T::from_real(cos), T::from_real(sin));
     for (x, y) in x.iter_mut().zip(y.iter_mut()) {
         let (a, b) = (*x, *y * turn);
-        *x = c * a - s * b;
-        *y = s * a + c * b;
+        *x = cos * a - sin * b;
+        *y = sin * a + cos * b;
     }
 }
 
-/// The SVD of `a` by the one-sided Jacobi method of Hestenes: the columns of
-/// a copy of `a` are rotated in pairs until all are orthogonal, which leaves
-/// `U diag(s)`, and `V` is the product of the rotations. Two columns count
-/// as orthogonal once their product is within the rounding of an inner
-/// product of `m` terms, `m eps |x| |y|` (Higham 2002, Eq. 3.5): a sharper
-/// bound is below what the product can be computed to. A matrix with fewer
-/// rows than columns is decomposed through its conjugate transpose.
-///
-/// A column whose norm falls to `eps |A|_F` is set to zero. A singular
-/// value of that size is zero within the backward error of the
-/// decomposition, and in a rank-deficient matrix such a column holds only
-/// rounding: every rotation against a column it depends on leaves the
-/// rounding of the last one, smaller by `eps` each time, down to the
-/// subnormal numbers, where the columns no longer become orthogonal.
-///
-/// Fails with [`RslabError::NotConverged`] after
-/// [`JACOBI_SWEEPS`](crate::constants::JACOBI_SWEEPS) sweeps.
 pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabError> {
     let (m, n) = (a.rows(), a.cols());
     if m < n {
@@ -53,12 +40,12 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
     }
     let mut g = a.to_mat();
     let mut v = Mat::<T>::identity(n);
-    let norm = |x: &[T]| x.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt();
-    let floor = T::EPSILON * norm(g.col_major());
+    let rounding_of_the_matrix = T::EPSILON * norm(g.col_major());
+    let rounding_of_a_product = m as f64 * T::EPSILON;
     let mut sweeps = 0;
     loop {
         for j in 0..n {
-            if norm(g.col(j)) <= floor {
+            if norm(g.col(j)) <= rounding_of_the_matrix {
                 g.col_mut(j).fill(T::zero());
             }
         }
@@ -73,17 +60,17 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
                     xy = xy + x.conj() * y;
                 }
                 let off = xy.magnitude();
-                if off <= m as f64 * T::EPSILON * (xx * yy).sqrt() {
+                if off <= rounding_of_a_product * (xx * yy).sqrt() {
                     continue;
                 }
                 rotated = true;
                 let turn = xy.conj() * T::from_real(1.0 / off);
                 let zeta = (yy - xx) / (2.0 * off);
-                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                rotate(x, y, c, c * t, turn);
+                let tan = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let cos = 1.0 / (1.0 + tan * tan).sqrt();
+                rotate(x, y, cos, cos * tan, turn);
                 let (vi, vj) = v.two_cols_mut(i, j);
-                rotate(vi, vj, c, c * t, turn);
+                rotate(vi, vj, cos, cos * tan, turn);
             }
         }
         if !rotated {

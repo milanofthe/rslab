@@ -1,18 +1,21 @@
 //! Dense matrices for the kernels that work on general blocks: an owned
 //! column-major matrix ([`Mat`]) and strided views of one ([`MatRef`],
-//! [`MatMut`]), with the product of views through the one GEMM entry
-//! ([`gemm`]).
+//! [`MatMut`]), with the product of views through the one GEMM entry:
+//! [`gemm`] is `dst <- dst + beta a b`, or `dst <- beta a b` unless `keep`,
+//! on the calling thread.
 //!
 //! A view addresses entry `(i, j)` at `i * rs + j * cs` from its first
-//! entry, so a transpose swaps the strides without a copy.
+//! entry, so its transpose [`MatRef::t`] swaps the strides without a copy
+//! (and without conjugation).
+//! <https://github.com/milanofthe/rslab/issues/311>
 
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 
 use crate::dense::gemm_backend::{gemm as gemm_raw, GemmMode};
+use crate::numeric::settings::KernelSettings;
 use crate::scalar::Scalar;
 
-/// A dense matrix, column-major.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Mat<T> {
     rows: usize,
@@ -33,7 +36,6 @@ impl<T: Scalar> Mat<T> {
         Self::from_fn(n, n, |i, j| if i == j { T::one() } else { T::zero() })
     }
 
-    /// The matrix of `f(i, j)`, called column by column.
     pub(crate) fn from_fn(rows: usize, cols: usize, mut f: impl FnMut(usize, usize) -> T) -> Self {
         let mut data = Vec::with_capacity(rows * cols);
         for j in 0..cols {
@@ -42,8 +44,6 @@ impl<T: Scalar> Mat<T> {
         Mat { rows, cols, data }
     }
 
-    /// The matrix of the column-major `data`, which holds `rows * cols`
-    /// entries.
     pub(crate) fn from_col_major(rows: usize, cols: usize, data: Vec<T>) -> Self {
         assert_eq!(
             data.len(),
@@ -69,7 +69,6 @@ impl<T: Scalar> Mat<T> {
         &mut self.data[j * self.rows..(j + 1) * self.rows]
     }
 
-    /// The columns `i < j`, both to write.
     pub(crate) fn two_cols_mut(&mut self, i: usize, j: usize) -> (&mut [T], &mut [T]) {
         assert!(i < j && j < self.cols, "columns {i} < {j} of {}", self.cols);
         let (head, tail) = self.data.split_at_mut(j * self.rows);
@@ -79,7 +78,6 @@ impl<T: Scalar> Mat<T> {
         )
     }
 
-    /// The entries, column-major.
     pub(crate) fn col_major(&self) -> &[T] {
         &self.data
     }
@@ -110,7 +108,6 @@ impl<T> IndexMut<(usize, usize)> for Mat<T> {
     }
 }
 
-/// A shared view of a dense matrix.
 pub(crate) struct MatRef<'a, T> {
     ptr: *const T,
     rows: usize,
@@ -131,7 +128,6 @@ impl<T> Copy for MatRef<'_, T> {}
 unsafe impl<T: Sync> Send for MatRef<'_, T> {}
 unsafe impl<T: Sync> Sync for MatRef<'_, T> {}
 
-/// A unique view of a dense matrix.
 pub(crate) struct MatMut<'a, T> {
     ptr: *mut T,
     rows: usize,
@@ -145,15 +141,12 @@ pub(crate) struct MatMut<'a, T> {
 unsafe impl<T: Send> Send for MatMut<'_, T> {}
 unsafe impl<T: Sync> Sync for MatMut<'_, T> {}
 
-/// The offset of entry `(i, j)` at the strides `(rs, cs)`.
 #[inline]
 fn offset(i: usize, j: usize, rs: isize, cs: isize) -> isize {
     i as isize * rs + j as isize * cs
 }
 
 impl<'a, T: Scalar> MatRef<'a, T> {
-    /// The view of the column-major `data`, which holds `rows * cols`
-    /// entries.
     pub(crate) fn from_col_major(data: &'a [T], rows: usize, cols: usize) -> Self {
         assert_eq!(
             data.len(),
@@ -190,7 +183,6 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         unsafe { *self.ptr.offset(offset(i, j, self.rs, self.cs)) }
     }
 
-    /// The transpose (no conjugation).
     pub(crate) fn t(self) -> Self {
         MatRef {
             rows: self.cols,
@@ -207,8 +199,6 @@ impl<'a, T: Scalar> MatRef<'a, T> {
 }
 
 impl<'a, T: Scalar> MatMut<'a, T> {
-    /// The view of the column-major `data`, which holds `rows * cols`
-    /// entries.
     pub(crate) fn from_col_major(data: &'a mut [T], rows: usize, cols: usize) -> Self {
         assert_eq!(
             data.len(),
@@ -235,14 +225,12 @@ impl<'a, T: Scalar> MatMut<'a, T> {
     }
 }
 
-/// `dst <- dst + beta a b`, or `dst <- beta a b` unless `keep`.
 pub(crate) fn gemm<T: Scalar>(
     mut dst: MatMut<'_, T>,
     keep: bool,
     a: MatRef<'_, T>,
     b: MatRef<'_, T>,
     beta: T,
-    mode: GemmMode,
 ) {
     assert!(
         a.rows == dst.rows && b.cols == dst.cols && a.cols == b.rows,
@@ -263,6 +251,7 @@ pub(crate) fn gemm<T: Scalar>(
         }
         return;
     }
+    let mode = GemmMode::new(gemm::Parallelism::None, &KernelSettings::default());
     // SAFETY: the views describe valid matrices of these sizes and strides;
     // `dst` holds its entries uniquely, so neither factor overlaps it.
     unsafe {

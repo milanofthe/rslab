@@ -1,21 +1,27 @@
 //! A block of low rank in factored form, with its truncation.
+//! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::dense::gemm_backend::GemmMode;
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::dense::qr::thin_qr;
 use crate::dense::svd::jacobi_svd;
 use crate::error::RslabError;
-use crate::numeric::settings::KernelSettings;
 use crate::scalar::Scalar;
 
-/// The products of the factors run on the calling thread.
-fn sequential() -> GemmMode {
-    GemmMode::new(gemm::Parallelism::None, &KernelSettings::default())
-}
-
 /// An `m x n` block of rank `k` at most as the product `U V^T` of an `m x k`
-/// and an `n x k` factor. The transpose is plain, without conjugation, so
-/// a complex symmetric block has `U = V` up to a diagonal.
+/// and an `n x k` factor. The transpose is plain, without conjugation, as
+/// in the complex symmetric factorizations of this crate.
+///
+/// ```
+/// # fn main() -> Result<(), rslab::RslabError> {
+/// use rslab::hmatrix::LowRank;
+/// let mut block = LowRank::new(2, 3, 1, vec![1.0, 2.0], vec![1.0, 1.0, 1.0])?;
+/// let same = block.clone();
+/// block.add(1.0, &same)?;
+/// assert_eq!(block.rank(), 2);
+/// block.truncate(f64::EPSILON)?;
+/// assert_eq!(block.rank(), 1);
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct LowRank<T> {
     u: Mat<T>,
@@ -75,7 +81,7 @@ impl<T: Scalar> LowRank<T> {
 
     /// `Y <- Y + alpha U V^T X` for the `s` columns of `x` (`n x s`) and `y`
     /// (`m x s`), both column-major.
-    pub fn apply(&self, alpha: T, x: &[T], y: &mut [T], s: usize) -> Result<(), RslabError> {
+    pub fn apply_add(&self, alpha: T, x: &[T], y: &mut [T], s: usize) -> Result<(), RslabError> {
         for (len, rows) in [(x.len(), self.cols()), (y.len(), self.rows())] {
             if len != rows * s {
                 return Err(RslabError::DimensionMismatch {
@@ -86,23 +92,9 @@ impl<T: Scalar> LowRank<T> {
         }
         let mut inner = Mat::zeros(self.rank(), s);
         let x = MatRef::from_col_major(x, self.cols(), s);
-        gemm(
-            inner.as_mut(),
-            false,
-            self.v.as_ref().t(),
-            x,
-            T::one(),
-            sequential(),
-        );
+        gemm(inner.as_mut(), false, self.v.as_ref().t(), x, T::one());
         let y = MatMut::from_col_major(y, self.rows(), s);
-        gemm(
-            y,
-            true,
-            self.u.as_ref(),
-            inner.as_ref(),
-            alpha,
-            sequential(),
-        );
+        gemm(y, true, self.u.as_ref(), inner.as_ref(), alpha);
         Ok(())
     }
 
@@ -142,42 +134,20 @@ impl<T: Scalar> LowRank<T> {
         }
         let ((qu, ru), (qv, rv)) = (thin_qr(self.u.as_ref()), thin_qr(self.v.as_ref()));
         let mut core = Mat::zeros(ru.rows(), rv.rows());
-        gemm(
-            core.as_mut(),
-            false,
-            ru.as_ref(),
-            rv.as_ref().t(),
-            T::one(),
-            sequential(),
-        );
+        gemm(core.as_mut(), false, ru.as_ref(), rv.as_ref().t(), T::one());
         let svd = jacobi_svd(core.as_ref())?;
         let bound = tol * svd.s.first().copied().unwrap_or(0.0);
         let keep = svd.s.iter().take_while(|&&s| s > bound).count();
         if keep >= self.rank() {
             return Ok(());
         }
-        // U V^T = Qu (X S Y^H) Qv^T = (Qu X S) (Qv conj(Y))^T
         let left = Mat::from_fn(ru.rows(), keep, |i, c| {
             svd.u[(i, c)] * T::from_real(svd.s[c])
         });
         let right = Mat::from_fn(rv.rows(), keep, |i, c| svd.v[(i, c)].conj());
         let (mut u, mut v) = (Mat::zeros(self.rows(), keep), Mat::zeros(self.cols(), keep));
-        gemm(
-            u.as_mut(),
-            false,
-            qu.as_ref(),
-            left.as_ref(),
-            T::one(),
-            sequential(),
-        );
-        gemm(
-            v.as_mut(),
-            false,
-            qv.as_ref(),
-            right.as_ref(),
-            T::one(),
-            sequential(),
-        );
+        gemm(u.as_mut(), false, qu.as_ref(), left.as_ref(), T::one());
+        gemm(v.as_mut(), false, qv.as_ref(), right.as_ref(), T::one());
         (self.u, self.v) = (u, v);
         Ok(())
     }

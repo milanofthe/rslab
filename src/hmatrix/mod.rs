@@ -1,11 +1,11 @@
-//! Hierarchical matrices: a dense operator as blocks that are dense or of
-//! low rank, with their arithmetic at a truncation tolerance
-//! (<https://github.com/milanofthe/rslab/issues/310>).
+//! The building blocks of hierarchical matrices: a dense operator whose
+//! far interactions are of low rank, held as blocks that are dense or
+//! factored (<https://github.com/milanofthe/rslab/issues/310>).
 //!
-//! The building block is [`LowRank`], a block `U V^T` in factored form: the
-//! caller compresses an admissible block of its operator into the factors
-//! (by a cross approximation or an interpolation), and the sums of such
-//! blocks are truncated back to the rank their singular values call for.
+//! [`LowRank`] is a block `U V^T` in factored form. The caller compresses
+//! an admissible block of its operator into the factors (by a cross
+//! approximation or an interpolation), and a sum of such blocks is
+//! truncated back to the rank its singular values call for.
 
 mod low_rank;
 #[cfg(test)]
