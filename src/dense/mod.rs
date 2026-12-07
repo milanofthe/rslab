@@ -4,10 +4,15 @@
 //! are internal.
 
 pub(crate) mod gemm_backend;
+pub(crate) mod mat;
 #[cfg(test)]
 pub(crate) mod matrix;
+pub(crate) mod qr;
 mod roots;
 mod small;
+pub(crate) mod svd;
+#[cfg(test)]
+pub(crate) mod tests;
 
 pub use roots::{log_abs_det, pencil_roots, PencilRoot};
 pub use small::{eigen, lu_solve, Eigen, Schur};

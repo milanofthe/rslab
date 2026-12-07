@@ -171,6 +171,7 @@ pub mod constants;
 pub mod dense;
 pub(crate) mod diagnostics;
 pub(crate) mod error;
+pub mod hmatrix;
 pub(crate) mod inertia;
 pub(crate) mod io;
 #[cfg(feature = "matgen")]
