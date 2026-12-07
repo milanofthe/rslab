@@ -32,10 +32,15 @@ fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], c: f64, s: f64, turn: T) {
 /// `U diag(s)`, and `V` is the product of the rotations. Two columns count
 /// as orthogonal once their product is within the rounding of an inner
 /// product of `m` terms, `m eps |x| |y|` (Higham 2002, Eq. 3.5): a sharper
-/// bound is below what the product can be computed to, and the columns of a
-/// rank-deficient matrix that hold only rounding then never meet it. A
-/// matrix with fewer rows than columns is decomposed through its conjugate
-/// transpose.
+/// bound is below what the product can be computed to. A matrix with fewer
+/// rows than columns is decomposed through its conjugate transpose.
+///
+/// A column whose norm falls to `eps |A|_F` is set to zero. A singular
+/// value of that size is zero within the backward error of the
+/// decomposition, and in a rank-deficient matrix such a column holds only
+/// rounding: every rotation against a column it depends on leaves the
+/// rounding of the last one, smaller by `eps` each time, down to the
+/// subnormal numbers, where the columns no longer become orthogonal.
 ///
 /// Fails with [`RslabError::NotConverged`] after
 /// [`JACOBI_SWEEPS`](crate::constants::JACOBI_SWEEPS) sweeps.
@@ -48,8 +53,15 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
     }
     let mut g = a.to_mat();
     let mut v = Mat::<T>::identity(n);
+    let norm = |x: &[T]| x.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt();
+    let floor = T::EPSILON * norm(g.col_major());
     let mut sweeps = 0;
     loop {
+        for j in 0..n {
+            if norm(g.col(j)) <= floor {
+                g.col_mut(j).fill(T::zero());
+            }
+        }
         let mut rotated = false;
         for i in 0..n {
             for j in i + 1..n {
