@@ -6,8 +6,8 @@ use super::small::Schur;
 use crate::constants::{
     BALANCE_GAIN, PENCIL_BANDS_MAX, PENCIL_BAND_RANGE, PENCIL_COUNT_SPAN, PENCIL_SHIFTS,
 };
+use crate::dense::eig::{normalize, DenseLu};
 use crate::error::RslabError;
-use crate::numeric::dense_eig::{normalize, DenseLu};
 
 type C = Complex<f64>;
 

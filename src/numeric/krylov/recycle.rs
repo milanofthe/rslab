@@ -17,7 +17,7 @@ mod recycle_sealed {
 }
 
 /// Scalar fields that support GCRO-DR recycling. The harmonic-Ritz small
-/// eigenproblem is always solved in `Complex<f64>` (see the `dense_eig`
+/// eigenproblem is always solved in `Complex<f64>` (see the `dense::eig`
 /// internals); this trait provides the two field-specific
 /// bridges: promoting a scalar to `Complex<f64>` for the small matrices, and
 /// reconstructing the recycle vectors from complex coefficient vectors - which
@@ -359,7 +359,7 @@ fn recompute_recycle<T: RecycleScalar>(
             m2[a * d + b] = s2;
         }
     }
-    let pairs = crate::numeric::dense_eig::harmonic_ritz_smallest(&m1, &m2, d, k);
+    let pairs = crate::dense::eig::harmonic_ritz_smallest(&m1, &m2, d, k);
     if pairs.is_empty() {
         return None;
     }
