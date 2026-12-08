@@ -13,8 +13,8 @@ use crate::scalar::Scalar;
 use super::low_rank::LowRank;
 use super::tree::ClusterTree;
 
-/// What the caller knows of its operator: which blocks are of low rank, and
-/// the entries or the factors of a block. The unknowns are numbered as the
+/// What the caller knows of its operator: which blocks are of low rank, its
+/// entries, and the factors of a block. The unknowns are numbered as the
 /// caller numbers them (the `order` of the tree maps positions to them), and
 /// the clusters are indices into [`ClusterTree::clusters`].
 pub trait BlockSource<T: Scalar>: Sync {
@@ -23,30 +23,25 @@ pub trait BlockSource<T: Scalar>: Sync {
     /// clusters lie apart.
     fn admissible(&self, rows: usize, cols: usize) -> bool;
 
+    /// The entry of the operator in the row of the unknown `i` and the
+    /// column of the unknown `j`.
+    fn entry(&self, i: usize, j: usize) -> T;
+
     /// Writes the entries of the block of the unknowns `rows x cols` to
-    /// `out`, column-major.
-    fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]);
+    /// `out`, column-major: entry by entry, unless the source fills a block
+    /// in a faster way of its own.
+    fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
+        for (c, &j) in cols.iter().enumerate() {
+            for (r, &i) in rows.iter().enumerate() {
+                out[c * rows.len() + r] = self.entry(i, j);
+            }
+        }
+    }
 
     /// The factors of the admissible block of the unknowns `rows x cols`,
     /// or `None` where the block does not compress and is to be stored
     /// dense.
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
-}
-
-/// Writes the entries `entry(i, j)` of the block of the unknowns
-/// `rows x cols` to `out`, column-major: the [`BlockSource::dense`] of a
-/// source that knows its operator entry by entry.
-pub fn dense_block<T>(
-    rows: &[usize],
-    cols: &[usize],
-    out: &mut [T],
-    entry: impl Fn(usize, usize) -> T,
-) {
-    for (c, &j) in cols.iter().enumerate() {
-        for (r, &i) in rows.iter().enumerate() {
-            out[c * rows.len() + r] = entry(i, j);
-        }
-    }
 }
 
 static APPLY_RATE: ScalarRates = ScalarRates::new(GEMM_NS_PER_FLOP);
