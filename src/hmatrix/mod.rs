@@ -15,15 +15,16 @@
 //! ([`HMatrix::lu`]), a [`Preconditioner`](crate::Preconditioner) that holds
 //! the far interactions of the operator as well as the near ones.
 
-mod arith;
 mod low_rank;
 mod lu;
 mod matrix;
+mod plan;
+mod sum;
 #[cfg(test)]
 mod tests;
 mod tree;
 
 pub use low_rank::LowRank;
 pub use lu::HLu;
-pub use matrix::{BlockSource, HMatrix};
+pub use matrix::{dense_block, BlockSource, HMatrix};
 pub use tree::{Cluster, ClusterTree};

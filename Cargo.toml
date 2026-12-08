@@ -145,6 +145,9 @@ name = "ordering_bakeoff"
 name = "klu_refactor"
 
 [[example]]
+name = "hmatrix_bench"
+
+[[example]]
 name = "analysis_memory"
 required-features = ["matgen"]
 

@@ -17,3 +17,15 @@ pub const JACOBI_SWEEPS: usize = 60;
 /// this size cubed.
 /// Contract: rounding (scalar multiply-add against the FMA of the GEMM).
 pub const DENSE_LU_BLOCK: usize = 16;
+
+/// Scalars of the entries of a block over those of the factors of its sum
+/// of updates below which the sum is held dense (1).
+/// Used by: `hmatrix::sum`.
+/// Why: a term enters a dense sum by one GEMM, and a factored sum by a
+/// truncation every time its columns have doubled, which costs several
+/// times the GEMM on a small block. An LU of 18496 unknowns in leaves of 64
+/// on one thread took 50.6 s at 1 (a dense sum only where it is the
+/// smaller one), 37.8 s at 4, 43.8 s at 8, 47.1 s at 16 and 51.8 s at 32,
+/// at a peak memory of 1.9, 2.3, 2.9, 4.3 and 5.2 GB.
+/// Contract: rounding (the truncations a sum goes through).
+pub const SUM_DENSE_GAIN: usize = 4;

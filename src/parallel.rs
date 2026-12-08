@@ -14,6 +14,14 @@
 //! so ([`Work::go`] at [`Here`]). Every result is the same however a section
 //! runs: no section's arithmetic depends on how its pieces are scheduled or on
 //! how many threads run them.
+//!
+//! Tasks that wait for each other run as a `Graph`: each task once all
+//! the tasks before it have run, in the order of their numbers on one
+//! thread. The chain of tasks that takes longest at given costs bounds the
+//! time of the graph on any number of threads. Items that the tasks of a
+//! graph read and write in the order of its edges are held as `Ordered`:
+//! read without a lock, and written by the one task that holds no other
+//! use of the item beside it.
 
 pub use rspool::{
     as_piece, chunks_mut, current, dispatch, enter, install, install_lent, is_lent, join, kept,
@@ -103,6 +111,120 @@ pub(crate) fn any(n: usize, work: Work<'_>, f: impl Fn(usize) -> bool + Sync + S
     found.into_inner()
 }
 
+pub(crate) struct Ordered<T>(Vec<std::cell::UnsafeCell<T>>);
+
+// SAFETY: an item is written only through `Ordered::write`, whose caller
+// keeps every other use of the item away for as long as it writes.
+unsafe impl<T: Send + Sync> Sync for Ordered<T> {}
+
+impl<T> Ordered<T> {
+    pub(crate) fn new(items: Vec<T>) -> Self {
+        Ordered(items.into_iter().map(std::cell::UnsafeCell::new).collect())
+    }
+
+    pub(crate) fn read(&self, at: usize) -> &T {
+        // SAFETY: a mutable borrow of the item lives only under the
+        // contract of `write`, which excludes this one.
+        unsafe { &*self.0[at].get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn write(&self, at: usize) -> &mut T {
+        // SAFETY: the caller holds the only use of the item.
+        unsafe { &mut *self.0[at].get() }
+    }
+
+    pub(crate) fn into_inner(self) -> Vec<T> {
+        self.0.into_iter().map(|item| item.into_inner()).collect()
+    }
+}
+
+pub(crate) struct Graph {
+    before: Vec<u32>,
+    starts: Vec<usize>,
+    after: Vec<u32>,
+}
+
+impl Graph {
+    pub(crate) fn new(tasks: usize, edges: &[(u32, u32)]) -> Self {
+        let mut before = vec![0u32; tasks];
+        let mut starts = vec![0usize; tasks + 1];
+        for &(first, then) in edges {
+            assert!(first < then, "task {then} waits for the earlier {first}");
+            before[then as usize] += 1;
+            starts[first as usize + 1] += 1;
+        }
+        for task in 0..tasks {
+            starts[task + 1] += starts[task];
+        }
+        let mut free = starts.clone();
+        let mut after = vec![0u32; edges.len()];
+        for &(first, then) in edges {
+            after[free[first as usize]] = then;
+            free[first as usize] += 1;
+        }
+        Graph {
+            before,
+            starts,
+            after,
+        }
+    }
+
+    pub(crate) fn longest(&self, cost: &[u64]) -> Vec<usize> {
+        let tasks = self.before.len();
+        let mut start = vec![0u64; tasks];
+        let mut from = vec![usize::MAX; tasks];
+        for at in 0..tasks {
+            let end = start[at] + cost[at];
+            for &next in &self.after[self.starts[at]..self.starts[at + 1]] {
+                if end > start[next as usize] {
+                    start[next as usize] = end;
+                    from[next as usize] = at;
+                }
+            }
+        }
+        let last = (0..tasks).max_by_key(|&at| start[at] + cost[at]);
+        let mut chain: Vec<usize> =
+            std::iter::successors(last, |&at| (from[at] != usize::MAX).then_some(from[at]))
+                .collect();
+        chain.reverse();
+        chain
+    }
+
+    pub(crate) fn run(&self, task: &(dyn Fn(usize) + Sync)) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        fn go<'s>(
+            scope: &dyn Spawn<'s>,
+            graph: &'s Graph,
+            open: &'s [AtomicU32],
+            task: &'s (dyn Fn(usize) + Sync),
+            at: usize,
+        ) {
+            task(at);
+            for &next in &graph.after[graph.starts[at]..graph.starts[at + 1]] {
+                if open[next as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    scope.spawn(Box::new(move |sc: &dyn Spawn<'_>| {
+                        go(sc, graph, open, task, next as usize)
+                    }));
+                }
+            }
+        }
+        let tasks = self.before.len();
+        if threads() == 1 {
+            return (0..tasks).for_each(task);
+        }
+        let open: Vec<AtomicU32> = self.before.iter().map(|&n| AtomicU32::new(n)).collect();
+        let open = &open[..];
+        scope(Work::ns(f64::INFINITY), |sc| {
+            for at in (0..tasks).filter(|&at| self.before[at] == 0) {
+                sc.spawn(Box::new(move |sc: &dyn Spawn<'_>| {
+                    go(sc, self, open, task, at)
+                }));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct FreeTestPool {
     threads: usize,
@@ -152,6 +274,30 @@ impl Pool for FreeTestPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graph_runs_each_task_once_after_those_before_it() {
+        let edges = [(0, 2), (1, 2), (2, 3), (2, 4), (3, 5), (4, 5), (1, 6)];
+        let graph = Graph::new(7, &edges);
+        for threads in [1, 4] {
+            let pool = std::sync::Arc::new(FreeTestPool::new(threads));
+            let ran = std::sync::Mutex::new(Vec::new());
+            install(pool, || {
+                graph.run(&|task| ran.lock().unwrap().push(task as u32))
+            });
+            let ran = ran.into_inner().unwrap();
+            let at = |task: u32| ran.iter().position(|&t| t == task).unwrap();
+            let mut sorted = ran.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..7).collect::<Vec<u32>>(), "{threads} threads");
+            for (first, then) in edges {
+                assert!(at(first) < at(then), "{threads} threads: {ran:?}");
+            }
+        }
+        let cost = [5, 1, 1, 7, 2, 1, 20];
+        assert_eq!(graph.longest(&cost), [1, 6]);
+        assert_eq!(graph.longest(&[5, 1, 1, 7, 2, 1, 1]), [0, 2, 3, 5]);
+    }
 
     #[test]
     fn scalar_rates_price_complex_work_higher() {
