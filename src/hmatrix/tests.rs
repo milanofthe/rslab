@@ -5,7 +5,7 @@ use num_complex::Complex;
 
 use super::plan::{Op, Plan};
 use super::sum::Sum;
-use super::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
+use super::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
@@ -280,13 +280,6 @@ impl<T: Sample> Points<T> {
         self.at.len()
     }
 
-    fn entry(&self, i: usize, j: usize) -> T {
-        match &self.matched {
-            Some(by) => self.unmatched(by.row_of(i), j) * T::from_real(by.scale(i, j)),
-            None => self.unmatched(i, j),
-        }
-    }
-
     fn unmatched(&self, i: usize, j: usize) -> T {
         if let Some(from) = &self.rows_from_far_away {
             let scale = 2f64.powi(2 * (i % 3) as i32 - (j % 2) as i32);
@@ -323,8 +316,11 @@ impl<T: Sample> BlockSource<T> for Points<T> {
         apart > 0.0 && across(a0, a1).min(across(b0, b1)) <= apart
     }
 
-    fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
-        dense_block(rows, cols, out, |i, j| self.entry(i, j));
+    fn entry(&self, i: usize, j: usize) -> T {
+        match &self.matched {
+            Some(by) => self.unmatched(by.row_of(i), j) * T::from_real(by.scale(i, j)),
+            None => self.unmatched(i, j),
+        }
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
@@ -460,8 +456,8 @@ impl BlockSource<f64> for Constant {
     fn admissible(&self, rows: usize, cols: usize) -> bool {
         self.every_block_admissible || rows != cols
     }
-    fn dense(&self, _: &[usize], _: &[usize], out: &mut [f64]) {
-        out.fill(self.entry);
+    fn entry(&self, _: usize, _: usize) -> f64 {
+        self.entry
     }
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<f64>> {
         Some(LowRank::zero(

@@ -17,7 +17,7 @@
 //! diameter is at most the distance, and its factors come from a cross
 //! approximation with partial pivoting.
 use num_complex::Complex;
-use rslab::hmatrix::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
+use rslab::hmatrix::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use std::sync::Arc;
@@ -34,19 +34,6 @@ struct Planes {
     spacing: f64,
     boxes: Vec<([f64; 3], [f64; 3])>,
     tol: f64,
-}
-
-impl Planes {
-    fn entry(&self, i: usize, j: usize) -> C {
-        if i == j {
-            return C::new(DIAGONAL / self.spacing, 0.0);
-        }
-        let r = (0..3)
-            .map(|k| (self.at[i][k] - self.at[j][k]).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        C::from_polar(1.0 / (r + self.spacing), -WAVE_NUMBER * r)
-    }
 }
 
 type Tree = (Vec<Cluster>, Vec<([f64; 3], [f64; 3])>);
@@ -93,8 +80,15 @@ impl BlockSource<C> for Planes {
         gap > 0.0 && diameter(amin, amax).min(diameter(bmin, bmax)) <= gap
     }
 
-    fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [C]) {
-        dense_block(rows, cols, out, |i, j| self.entry(i, j));
+    fn entry(&self, i: usize, j: usize) -> C {
+        if i == j {
+            return C::new(DIAGONAL / self.spacing, 0.0);
+        }
+        let r = (0..3)
+            .map(|k| (self.at[i][k] - self.at[j][k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        C::from_polar(1.0 / (r + self.spacing), -WAVE_NUMBER * r)
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {

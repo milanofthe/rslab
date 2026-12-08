@@ -27,8 +27,3 @@ test-bound = [
     '^tests/mixed_precision\.rs: .*assert!\(\(a - b\)\.norm\(\) <= 1e-5 \* scale\)',
     '^tests/sparse_rhs\.rs: .*assert!\(d <= 1e-4, "near-singular port matrix differs by \{d:e\}"\)',
 ]
-
-[[reported]]
-check = "duplicate"
-match = '^src/hmatrix/tests\.rs: .*fn dense\(&self, rows: &\[usize\], cols: &\[usize\], out: &mut \[T\]\)'
-reason = "The function is the one-line `dense` of a test source that fills its block through `hmatrix::dense_block`, as the source of the benchmark example does, and a test and an example cannot share a trait implementation."
