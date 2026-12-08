@@ -118,7 +118,7 @@ pub const KLU_FACTOR_NS_PER_ENTRY: f32 = 25.0;
 /// while `|a_jj| >= KLU_PIVOT_THRESHOLD * max_i |a_ij|`. Not the LU path's
 /// [`LU_PIVOT_THRESHOLD`](super::LU_PIVOT_THRESHOLD): KLU keeps the
 /// BTF/AMD-chosen diagonal unless it is numerically tiny.
-/// Used by: `KluSettings::pivot_threshold`.
+/// Used by: `Pivoting::threshold` on KLU.
 /// Why: SuiteSparse KLU's default.
 /// Contract: results.
 pub const KLU_PIVOT_THRESHOLD: f64 = 1e-3;

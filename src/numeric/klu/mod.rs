@@ -27,7 +27,7 @@
 //!    re-[`factor`](KluSymbolic::factor) with pivoting.
 //!
 //! Each block factors sequentially, and independent blocks may factor in
-//! parallel ([`KluParallel`]); the results are bit-identical across runs and
+//! parallel on the workers the caller lends; the results are bit-identical across runs and
 //! thread counts.
 
 use crate::constants::{IDX32_BYTES, KLU_L_RESERVE, KLU_U_RESERVE, VEC_MIN_CAP, WORD_BYTES};
@@ -39,15 +39,14 @@ use crate::sparse::general::GeneralCsc;
 
 mod factor;
 mod refactor;
-mod settings;
 mod solver;
 mod supernode;
 mod symbolic;
 #[cfg(test)]
 mod tests;
 
+use crate::numeric::settings::{FactorPath, KluParallel, Settings};
 use factor::{factor_csc, factor_impl, row_scale_inv_into};
-pub use settings::{KluParallel, KluSettings};
 
 const UNSET: usize = usize::MAX;
 

@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use rslab::{
     BackwardError, CscMatrix, Factorization, GeneralCsc, KluSolver, LdltSolver, LdltSymbolic,
     LinearOperator, LuSolver, LuSymbolic, MixedPrecision, Recycle, RecycleScalar, RefineOperator,
-    RefinePolicy, RefineSystem, Scalar, SolverSettings,
+    RefinePolicy, RefineSystem, Scalar, Settings,
 };
 
 use crate::common::{
@@ -117,7 +117,7 @@ pub trait Field: Scalar + Element + RecycleScalar + Default + Send + Sync + 'sta
         py: Python<'_>,
         sym: &LdltSymbolic,
         a: CscMatrix<Self>,
-        opts: &SolverSettings,
+        opts: &Settings,
         factor_dtype: Option<&str>,
     ) -> PyResult<LdltAny>;
     /// [`ldlt_factor`](Self::ldlt_factor) for the LU path.
@@ -125,7 +125,7 @@ pub trait Field: Scalar + Element + RecycleScalar + Default + Send + Sync + 'sta
         py: Python<'_>,
         sym: &LuSymbolic,
         a: GeneralCsc<Self>,
-        opts: &SolverSettings,
+        opts: &Settings,
         factor_dtype: Option<&str>,
     ) -> PyResult<LuAny>;
 }
@@ -169,7 +169,7 @@ macro_rules! field {
                 py: Python<'_>,
                 sym: &LdltSymbolic,
                 a: CscMatrix<Self>,
-                opts: &SolverSettings,
+                opts: &Settings,
                 factor_dtype: Option<&str>,
             ) -> PyResult<LdltAny> {
                 match factor_dtype {
@@ -188,7 +188,7 @@ macro_rules! field {
                 py: Python<'_>,
                 sym: &LuSymbolic,
                 a: GeneralCsc<Self>,
-                opts: &SolverSettings,
+                opts: &Settings,
                 factor_dtype: Option<&str>,
             ) -> PyResult<LuAny> {
                 match factor_dtype {
@@ -526,7 +526,7 @@ impl<T: Field> Pair<T, AutoFactor<T>> {
         &mut self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
-        settings: &rslab::AutoSettings,
+        settings: &rslab::Settings,
     ) -> PyResult<()> {
         let a = &self.a;
         let d = Values::of(py, data, &a.col_ptr, &a.row_idx, false)?.read::<T>()?;
@@ -1068,7 +1068,7 @@ handle! {
     /// ``L D L^T`` for symmetric values or ``L U`` for dense work, as the
     /// analysis predicts it. :meth:`refactor` factors new values of the same
     /// pattern in place on the path they take.
-    Auto { settings: rslab::AutoSettings }, AutoAny, AutoFactor, [];
+    Auto { settings: rslab::Settings }, AutoAny, AutoFactor, [];
 
     /// The path of the last factorization: ``'klu'``, ``'ldlt'`` or ``'lu'``.
     #[getter]

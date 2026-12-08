@@ -45,8 +45,8 @@ The API has four layers, each a thin step below the previous one:
 4. :func:`gmres` / :func:`gmres_block` / :func:`cocg` / :func:`cocr` -
    Krylov solvers, optionally preconditioned by any factor handle.
 
-Configuration is a :class:`Settings` (LDL^T / LU) or :class:`KluSettings`
-object, or the same keywords given to the factor functions directly.
+Configuration is a :class:`Settings` object of every path, or the same
+keywords given to the factor functions directly.
 
 Example
 -------
@@ -97,7 +97,6 @@ from ._rslab import (
     AutoSymbolic,
     Interrupt,
     Klu,
-    KluSettings,
     KluSymbolic,
     KrylovResult,
     Ldlt,
@@ -129,7 +128,6 @@ __all__ = [
     "LuSymbolic",
     "KluSymbolic",
     "Settings",
-    "KluSettings",
     "Interrupt",
     "gmres",
     "gmres_block",
@@ -227,8 +225,7 @@ def ldlt(A, *, settings: Settings | None = None, **kwargs) -> Ldlt:
         A prepared :class:`Settings` object.
     **kwargs
         Any :class:`Settings` keyword (``preconditioner``,
-        ``force_accept``, ``ordering``, ``scaling``, ``nemin``,
-        ``relax``, ``panel_nb``, ``interrupt`` ...),
+        ``force_accept``, ``ordering``, ``scaling``, ``interrupt`` ...),
         overriding ``settings``.
 
     Returns
@@ -307,7 +304,7 @@ def lu(A, *, settings: Settings | None = None, **kwargs) -> Lu:
     return _rslab.lu_factor(*_csc_parts(A, "lu"), settings=settings, **kwargs)
 
 
-def klu(A, *, settings: KluSettings | None = None, **kwargs) -> Klu:
+def klu(A, *, settings: Settings | None = None, **kwargs) -> Klu:
     """Factor a general matrix through the **KLU** path (circuit-shaped systems).
 
     Block triangular form (BTF) plus a per-block AMD-ordered Gilbert-Peierls
@@ -321,11 +318,11 @@ def klu(A, *, settings: KluSettings | None = None, **kwargs) -> Klu:
     ----------
     A : scipy.sparse matrix or array-like
         The ``n x n`` system matrix (full, CSC after conversion).
-    settings : KluSettings, optional
-        A prepared :class:`KluSettings` object.
+    settings : Settings, optional
+        A prepared :class:`Settings` object.
     **kwargs
-        Any :class:`KluSettings` keyword (``pivot_threshold``, ``row_scaling``,
-        ``btf``, ``parallel``, ``interrupt``), overriding ``settings``.
+        Any :class:`Settings` keyword (``pivot_threshold``, ``scaling``,
+        ``matching``, ``interrupt``), overriding ``settings``.
 
     Returns
     -------
@@ -354,16 +351,14 @@ def klu(A, *, settings: KluSettings | None = None, **kwargs) -> Klu:
     return _rslab.klu_factor(*_csc_parts(A, "klu"), settings=settings, **kwargs)
 
 
-def auto(A, *, settings: Settings | None = None, klu_settings: KluSettings | None = None,
-         supernodal_flops_per_entry: float | None = None, symmetry_tol: float | None = None,
-         **kwargs) -> Auto:
+def auto(A, *, settings: Settings | None = None, **kwargs) -> Auto:
     """Factor a matrix on the **automatic** path: the path its work calls for.
 
     KLU's analysis predicts the factorization's flops per factor entry. Below
-    ``supernodal_flops_per_entry`` the matrix is sparse work and KLU factors
-    it; above it (large fronts: meshes, power grids) the supernodal paths do,
-    ``L D L^T`` when the matrix is structurally symmetric and its values are
-    symmetric (within ``symmetry_tol``), ``L U`` otherwise.
+    25 the matrix is sparse work and KLU factors it; above it (large fronts:
+    meshes, power grids) the supernodal paths do, ``L D L^T`` when the matrix
+    is structurally symmetric and its values are symmetric (within the
+    setting ``symmetry_tol``), ``L U`` otherwise.
     :meth:`Auto.refactor` factors new values of the same pattern in place, on
     the path they take.
 
@@ -372,15 +367,7 @@ def auto(A, *, settings: Settings | None = None, klu_settings: KluSettings | Non
     A : scipy.sparse matrix or array-like
         The ``n x n`` system matrix (full, CSC after conversion).
     settings : Settings, optional
-        The supernodal paths' settings.
-    klu_settings : KluSettings, optional
-        The KLU path's settings.
-    supernodal_flops_per_entry : float, optional
-        The routing threshold (default 25).
-    symmetry_tol : float, optional
-        Relative tolerance of the value-symmetry test for ``L D L^T``
-        (default 0, exact). Above zero, ``L D L^T`` factors the lower triangle
-        of a matrix symmetric only within the tolerance.
+        The settings of every path.
     **kwargs
         Any :class:`Settings` keyword, overriding ``settings``.
 
@@ -404,10 +391,7 @@ def auto(A, *, settings: Settings | None = None, klu_settings: KluSettings | Non
         x = f.solve(b)
         f.refactor(A2.data)                     # same pattern, new values
     """
-    return _rslab.auto_factor(*_csc_parts(A, "auto"), settings=settings,
-                              klu_settings=klu_settings,
-                              supernodal_flops_per_entry=supernodal_flops_per_entry,
-                              symmetry_tol=symmetry_tol, **kwargs)
+    return _rslab.auto_factor(*_csc_parts(A, "auto"), settings=settings, **kwargs)
 
 
 def analyze(A, path: str = "auto", *, settings=None, **kwargs):
@@ -430,14 +414,12 @@ def analyze(A, path: str = "auto", *, settings=None, **kwargs):
         circuit-shaped ones. ``'auto'`` is the automatic path (see
         :func:`auto`): the analysis routes the pattern by its predicted work,
         and each factorization takes ``L D L^T`` or ``L U`` by its values.
-    settings : Settings or KluSettings, optional
-        Analysis-time settings (``ordering``, ``nemin``, ``relax`` for
-        LDL^T / LU and the supernodal side of ``'auto'``; ``btf`` for KLU).
-        Numeric settings given here become the defaults of ``factor``.
+    settings : Settings, optional
+        The settings of the analysis (``ordering``, ``nd_ensemble``,
+        ``matching``). Numeric settings given here become the defaults of
+        ``factor``.
     **kwargs
-        The same keywords, overriding ``settings``; for ``'auto'`` also
-        ``klu_settings``, ``supernodal_flops_per_entry`` and
-        ``symmetry_tol`` (see :func:`auto`).
+        The same keywords, overriding ``settings``.
 
     Returns
     -------
@@ -627,8 +609,8 @@ def spsolve(A, b, *, symmetric: bool | None = None, refine: int = 0, **kwargs):
 
     Factors on the automatic path (:func:`auto`): KLU for sparse work, the
     supernodal ``L D L^T`` (values symmetric within ``1e-12`` relative) or
-    ``L U`` for dense work. Given :class:`Settings` keywords configure the
-    supernodal paths, so they take the matrix whatever its work. For repeated
+    ``L U`` for dense work and under ``preconditioner`` or ``force_accept``.
+    Given :class:`Settings` keywords configure the path taken. For repeated
     solves against one matrix keep the handle instead (:func:`auto` /
     :func:`ldlt` / :func:`lu` / :func:`klu`).
 
@@ -648,7 +630,7 @@ def spsolve(A, b, *, symmetric: bool | None = None, refine: int = 0, **kwargs):
         right-hand side. Meaningful with ``preconditioner=...``, where the
         factor is inexact.
     **kwargs
-        Any :class:`Settings` keyword, for the supernodal paths.
+        Any :class:`Settings` keyword.
 
     Returns
     -------
@@ -676,8 +658,8 @@ def spsolve(A, b, *, symmetric: bool | None = None, refine: int = 0, **kwargs):
     elif symmetric is False:
         f = lu(A, **kwargs)
     else:
-        route = {"supernodal_flops_per_entry": 0.0} if kwargs else {}
-        f = auto(A, symmetry_tol=1e-12, **route, **kwargs)
+        kwargs.setdefault("symmetry_tol", 1e-12)
+        f = auto(A, **kwargs)
     rhs = _match_dtype(b, f.dtype)
     if rhs.ndim == 1:
         return f.solve(rhs, refine)

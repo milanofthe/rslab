@@ -39,15 +39,14 @@ pip install rslab
 use rslab::prelude::*;
 
 // Analyze the pattern once (symmetric: lower triangle), factor values many times.
-let s = SolverSettings::default();
+let s = Settings::default();
 let sym = LdltSymbolic::analyze(&a, &s)?;
 let f = sym.factor(&a, &s)?;
 let x = f.solve(&b)?;
 let f2 = sym.factor(&a_next, &s)?;                           // same pattern
 
 // Unsymmetric: GeneralCsc with LuSymbolic, or KluSymbolic for circuits.
-let ks = KluSettings::default();
-let mut k = KluSymbolic::analyze(&g, &ks)?.factor(&g, &ks)?;
+let mut k = KluSymbolic::analyze(&g, &s)?.factor(&g, &s)?;
 k.refactor(&g_next)?;                                        // no pivot search
 
 // A Newton loop: work lent once, then no allocation per solve.
@@ -59,11 +58,11 @@ k.solve_into(&rhs, &mut dx, &mut work)?;
 let sym = AutoSymbolic::new(CscLayout::new(n, &rows, &cols)?)?;
 let mut f = sym.factorizer::<f64>();
 f.assemble(&entries);
-f.refactor(&AutoSettings::default())?;
+f.refactor(&s)?;
 f.solve_into(&rhs, &mut dx, &mut work)?;
 
 // A never-failing factor as a preconditioner.
-let m = LdltSolver::factor(&a, &SolverSettings::preconditioner(1e-8))?;
+let m = LdltSolver::factor(&a, &Settings::preconditioner(1e-8))?;
 let res = cocg(&a, &b, &m, 1e-10, 100)?;
 ```
 

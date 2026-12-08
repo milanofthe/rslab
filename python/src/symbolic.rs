@@ -6,8 +6,8 @@ use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rslab::{
-    CscMatrix, GeneralCsc, KluSettings, KluSymbolic, LdltSymbolic, LuSymbolic, MemoryEstimate,
-    MemoryPlan, RslabError, SolverSettings,
+    CscMatrix, GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic, MemoryEstimate, MemoryPlan,
+    RslabError, Settings,
 };
 
 use crate::common::{
@@ -15,69 +15,41 @@ use crate::common::{
     with_dtype_name, Pattern, Values,
 };
 use crate::factor::{Auto, Field, Klu, Ldlt, Lu, Pair};
-use crate::settings::{klu_settings_from, settings_from, PyKluSettings, PySettings};
+use crate::settings::{settings_from, PySettings};
 
 pub trait Analysis: Sized + Send + Sync {
-    type Settings: Clone;
-    type Options: Sync;
     type Matrix<T: Field>: Sync;
     type Factor;
     const LOWER: bool;
-    fn settings(
-        settings: Option<Self::Settings>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Self::Settings>;
-    fn options(st: &Self::Settings) -> Self::Options;
-    fn adopted(st: &Self::Settings, opts: Self::Options) -> Self::Settings;
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<Self::Matrix<T>>;
-    fn analyze_matrix<T: Field>(
-        a: &Self::Matrix<T>,
-        opts: &Self::Options,
-    ) -> Result<Self, RslabError>;
+    fn analyze_matrix<T: Field>(a: &Self::Matrix<T>, opts: &Settings) -> Result<Self, RslabError>;
     fn factor_matrix<T: Field>(
         &self,
         py: Python<'_>,
         a: Self::Matrix<T>,
-        opts: &Self::Options,
-        st: &Self::Settings,
+        opts: &Settings,
+        st: &PySettings,
     ) -> PyResult<Self::Factor>;
     fn estimate<T: Field>(&self) -> MemoryEstimate;
-    fn plan<T: Field>(&self, opts: &Self::Options, nrhs: usize) -> MemoryPlan;
+    fn plan<T: Field>(&self, opts: &Settings, nrhs: usize) -> MemoryPlan;
     fn bytes(&self) -> u64;
 }
 
 impl Analysis for LdltSymbolic {
-    type Settings = PySettings;
-    type Options = SolverSettings;
     type Matrix<T: Field> = CscMatrix<T>;
     type Factor = Ldlt;
     const LOWER: bool = true;
-    fn settings(
-        settings: Option<PySettings>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<PySettings> {
-        settings_from(settings, kwargs)
-    }
-    fn options(st: &PySettings) -> SolverSettings {
-        st.resolved()
-    }
-    fn adopted(st: &PySettings, opts: SolverSettings) -> PySettings {
-        adopt(st, opts)
-    }
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<CscMatrix<T>> {
         p.csc(values)
     }
-    fn analyze_matrix<T: Field>(
-        a: &CscMatrix<T>,
-        opts: &SolverSettings,
-    ) -> Result<Self, RslabError> {
+    fn analyze_matrix<T: Field>(a: &CscMatrix<T>, opts: &Settings) -> Result<Self, RslabError> {
         LdltSymbolic::analyze(a, opts)
     }
     fn factor_matrix<T: Field>(
         &self,
         py: Python<'_>,
         a: CscMatrix<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         st: &PySettings,
     ) -> PyResult<Ldlt> {
         T::ldlt_factor(py, self, a, opts, st.factor_dtype.as_deref()).map(|inner| Ldlt { inner })
@@ -85,7 +57,7 @@ impl Analysis for LdltSymbolic {
     fn estimate<T: Field>(&self) -> MemoryEstimate {
         self.estimate_memory::<T>()
     }
-    fn plan<T: Field>(&self, opts: &SolverSettings, nrhs: usize) -> MemoryPlan {
+    fn plan<T: Field>(&self, opts: &Settings, nrhs: usize) -> MemoryPlan {
         self.memory_plan::<T>(opts, nrhs)
     }
     fn bytes(&self) -> u64 {
@@ -94,37 +66,20 @@ impl Analysis for LdltSymbolic {
 }
 
 impl Analysis for LuSymbolic {
-    type Settings = PySettings;
-    type Options = SolverSettings;
     type Matrix<T: Field> = GeneralCsc<T>;
     type Factor = Lu;
     const LOWER: bool = false;
-    fn settings(
-        settings: Option<PySettings>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<PySettings> {
-        settings_from(settings, kwargs)
-    }
-    fn options(st: &PySettings) -> SolverSettings {
-        st.resolved()
-    }
-    fn adopted(st: &PySettings, opts: SolverSettings) -> PySettings {
-        adopt(st, opts)
-    }
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<GeneralCsc<T>> {
         p.general(values)
     }
-    fn analyze_matrix<T: Field>(
-        a: &GeneralCsc<T>,
-        opts: &SolverSettings,
-    ) -> Result<Self, RslabError> {
+    fn analyze_matrix<T: Field>(a: &GeneralCsc<T>, opts: &Settings) -> Result<Self, RslabError> {
         LuSymbolic::analyze(a, opts)
     }
     fn factor_matrix<T: Field>(
         &self,
         py: Python<'_>,
         a: GeneralCsc<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         st: &PySettings,
     ) -> PyResult<Lu> {
         T::lu_factor(py, self, a, opts, st.factor_dtype.as_deref()).map(|inner| Lu { inner })
@@ -132,7 +87,7 @@ impl Analysis for LuSymbolic {
     fn estimate<T: Field>(&self) -> MemoryEstimate {
         self.estimate_memory::<T>()
     }
-    fn plan<T: Field>(&self, opts: &SolverSettings, nrhs: usize) -> MemoryPlan {
+    fn plan<T: Field>(&self, opts: &Settings, nrhs: usize) -> MemoryPlan {
         self.memory_plan::<T>(opts, nrhs)
     }
     fn bytes(&self) -> u64 {
@@ -141,35 +96,21 @@ impl Analysis for LuSymbolic {
 }
 
 impl Analysis for KluSymbolic {
-    type Settings = PyKluSettings;
-    type Options = KluSettings;
     type Matrix<T: Field> = GeneralCsc<T>;
     type Factor = Klu;
     const LOWER: bool = false;
-    fn settings(
-        settings: Option<PyKluSettings>,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<PyKluSettings> {
-        klu_settings_from(settings, kwargs)
-    }
-    fn options(st: &PyKluSettings) -> KluSettings {
-        st.inner.clone()
-    }
-    fn adopted(st: &PyKluSettings, _opts: KluSettings) -> PyKluSettings {
-        st.clone()
-    }
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<GeneralCsc<T>> {
         p.general(values)
     }
-    fn analyze_matrix<T: Field>(a: &GeneralCsc<T>, opts: &KluSettings) -> Result<Self, RslabError> {
+    fn analyze_matrix<T: Field>(a: &GeneralCsc<T>, opts: &Settings) -> Result<Self, RslabError> {
         KluSymbolic::analyze(a, opts)
     }
     fn factor_matrix<T: Field>(
         &self,
         py: Python<'_>,
         a: GeneralCsc<T>,
-        opts: &KluSettings,
-        _st: &PyKluSettings,
+        opts: &Settings,
+        _st: &PySettings,
     ) -> PyResult<Klu> {
         let s = heavy(py, || self.factor(&a, opts)).map_err(map_err)?;
         Ok(Klu {
@@ -179,7 +120,7 @@ impl Analysis for KluSymbolic {
     fn estimate<T: Field>(&self) -> MemoryEstimate {
         self.estimate_memory::<T>()
     }
-    fn plan<T: Field>(&self, opts: &KluSettings, nrhs: usize) -> MemoryPlan {
+    fn plan<T: Field>(&self, opts: &Settings, nrhs: usize) -> MemoryPlan {
         self.memory_plan::<T>(opts, nrhs)
     }
     fn bytes(&self) -> u64 {
@@ -187,16 +128,10 @@ impl Analysis for KluSymbolic {
     }
 }
 
-fn adopt(st: &PySettings, opts: SolverSettings) -> PySettings {
-    let mut s = st.clone();
-    s.inner = opts;
-    s
-}
-
 pub struct Analyzed<S: Analysis> {
     sym: S,
     pattern: Pattern,
-    settings: S::Settings,
+    settings: PySettings,
 }
 
 impl<S: Analysis> Analyzed<S> {
@@ -206,19 +141,19 @@ impl<S: Analysis> Analyzed<S> {
         indptr: PyReadonlyArray1<i64>,
         indices: PyReadonlyArray1<i64>,
         data: &Bound<'_, PyAny>,
-        settings: Option<S::Settings>,
+        settings: Option<PySettings>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let st = S::settings(settings, kwargs)?;
+        let st = settings_from(settings, kwargs)?;
         let pattern = Pattern::from_py(n, &indptr, &indices)?;
         with_dtype!(data, |T| {
             let a = S::matrix::<T>(&pattern, vector(data, "data")?)?;
-            let opts = S::options(&st);
+            let opts = st.resolved();
             let sym = heavy(py, || S::analyze_matrix(&a, &opts)).map_err(map_err)?;
             Ok(Self {
                 sym,
                 pattern,
-                settings: S::adopted(&st, opts),
+                settings: st,
             })
         })
     }
@@ -227,14 +162,14 @@ impl<S: Analysis> Analyzed<S> {
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
-        settings: Option<S::Settings>,
+        settings: Option<PySettings>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<S::Factor> {
-        let st = S::settings(
+        let st = settings_from(
             Some(settings.unwrap_or_else(|| self.settings.clone())),
             kwargs,
         )?;
-        let opts = S::options(&st);
+        let opts = st.resolved();
         let p = &self.pattern;
         let values = Values::of(py, data, &p.col_ptr, &p.row_idx, S::LOWER)?;
         with_dtype!(values.data(), |T| {
@@ -253,14 +188,14 @@ impl<S: Analysis> Analyzed<S> {
         py: Python<'_>,
         dtype: &str,
         nrhs: usize,
-        settings: Option<S::Settings>,
+        settings: Option<PySettings>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
-        let st = S::settings(
+        let st = settings_from(
             Some(settings.unwrap_or_else(|| self.settings.clone())),
             kwargs,
         )?;
-        let (sym, opts) = (&self.sym, S::options(&st));
+        let (sym, opts) = (&self.sym, st.resolved());
         let (plan, vb) = with_dtype_name!(dtype, |T| (
             heavy(py, || sym.plan::<T>(&opts, nrhs)),
             std::mem::size_of::<T>()
@@ -720,7 +655,7 @@ impl PyKluSymbolic {
 
     /// The settings the analysis adopted; the defaults for :meth:`factor`.
     #[getter]
-    fn settings(&self) -> PyKluSettings {
+    fn settings(&self) -> PySettings {
         self.inner.settings.clone()
     }
 
@@ -753,7 +688,7 @@ impl PyKluSymbolic {
     ///     The value type the factor will use.
     /// nrhs : int, default 1
     ///     Right-hand sides per solve.
-    /// settings : KluSettings, optional
+    /// settings : Settings, optional
     ///     The settings :meth:`factor` will run with (``parallel`` decides the block buffers); the
     ///     analysis settings by default.
     /// **kwargs
@@ -780,7 +715,7 @@ impl PyKluSymbolic {
         py: Python<'_>,
         dtype: &str,
         nrhs: usize,
-        settings: Option<PyKluSettings>,
+        settings: Option<PySettings>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
         self.inner.memory_plan(py, dtype, nrhs, settings, kwargs)
@@ -820,7 +755,7 @@ impl PyKluSymbolic {
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
-        settings: Option<PyKluSettings>,
+        settings: Option<PySettings>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Klu> {
         self.inner.factor(py, data, settings, kwargs)
@@ -845,7 +780,7 @@ pub fn analyze_klu(
     indptr: PyReadonlyArray1<i64>,
     indices: PyReadonlyArray1<i64>,
     data: &Bound<'_, PyAny>,
-    settings: Option<PyKluSettings>,
+    settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyKluSymbolic> {
     Analyzed::analyze(py, n, indptr, indices, data, settings, kwargs)
@@ -861,34 +796,11 @@ pub fn klu_factor(
     indptr: PyReadonlyArray1<i64>,
     indices: PyReadonlyArray1<i64>,
     data: &Bound<'_, PyAny>,
-    settings: Option<PyKluSettings>,
+    settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Klu> {
     Analyzed::<KluSymbolic>::analyze(py, n, indptr, indices, data, settings, kwargs)?
         .factor(py, data, None, None)
-}
-
-/// The automatic path's settings: the supernodal paths' (``settings`` and
-/// the keywords, also returned as given), KLU's, and the routing between
-/// them.
-pub fn auto_settings(
-    settings: Option<PySettings>,
-    klu_settings: Option<PyKluSettings>,
-    supernodal_flops_per_entry: Option<f64>,
-    symmetry_tol: Option<f64>,
-    kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<(rslab::AutoSettings, PySettings)> {
-    let supernodal = settings_from(settings, kwargs)?;
-    let mut s = rslab::AutoSettings::default()
-        .with_supernodal(supernodal.inner.clone())
-        .with_klu(klu_settings_from(klu_settings, None)?.inner);
-    if let Some(f) = supernodal_flops_per_entry {
-        s = s.with_supernodal_flops_per_entry(f);
-    }
-    if let Some(t) = symmetry_tol {
-        s = s.with_symmetry_tol(t);
-    }
-    Ok((s, supernodal))
 }
 
 /// A pattern analyzed for the automatic path, from :func:`rslab.analyze`
@@ -899,8 +811,7 @@ pub fn auto_settings(
 pub struct PyAutoSymbolic {
     sym: std::sync::Arc<rslab::AutoSymbolic>,
     pattern: Pattern,
-    settings: rslab::AutoSettings,
-    supernodal: PySettings,
+    settings: PySettings,
 }
 
 #[pymethods]
@@ -942,8 +853,8 @@ impl PyAutoSymbolic {
     /// nrhs : int, default 1
     ///     Right-hand sides per solve.
     /// settings : Settings, optional
-    ///     The supernodal settings the factorization will run with; the
-    ///     analysis settings by default.
+    ///     The settings the factorization will run with; the analysis
+    ///     settings by default.
     /// **kwargs
     ///     Any settings keyword, overriding ``settings``.
     #[pyo3(signature = (dtype = "float64", nrhs = 1, settings = None, **kwargs))]
@@ -956,10 +867,10 @@ impl PyAutoSymbolic {
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyObject> {
         let st = settings_from(
-            Some(settings.unwrap_or_else(|| self.supernodal.clone())),
+            Some(settings.unwrap_or_else(|| self.settings.clone())),
             kwargs,
         )?;
-        let opts = self.settings.clone().with_supernodal(st.inner);
+        let opts = st.resolved();
         let (plan, vb) = with_dtype_name!(dtype, |T| (
             heavy(py, || self.sym.memory_plan::<T>(&opts, nrhs)),
             std::mem::size_of::<T>()
@@ -996,10 +907,11 @@ impl PyAutoSymbolic {
             let a = p.general::<T>(values.read()?)?;
             let mut s = rslab::AutoSolver::<T>::new(self.sym.clone());
             s.values_mut().copy_from_slice(&a.values);
-            heavy(py, || s.refactor(&self.settings)).map_err(map_err)?;
+            let opts = self.settings.resolved();
+            heavy(py, || s.refactor(&opts)).map_err(map_err)?;
             Ok(Auto {
                 inner: T::auto(Pair::new(s, a)),
-                settings: self.settings.clone(),
+                settings: opts,
             })
         })
     }
@@ -1012,9 +924,7 @@ impl PyAutoSymbolic {
 /// Analyze the CSC pattern ``(n, indptr, indices, data)`` for the automatic
 /// path, on the values ``data``.
 #[pyfunction]
-#[pyo3(signature = (n, indptr, indices, data, settings = None, klu_settings = None,
-                    supernodal_flops_per_entry = None, symmetry_tol = None, **kwargs))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (n, indptr, indices, data, settings = None, **kwargs))]
 pub fn analyze_auto(
     py: Python<'_>,
     n: usize,
@@ -1022,18 +932,10 @@ pub fn analyze_auto(
     indices: PyReadonlyArray1<i64>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
-    klu_settings: Option<PyKluSettings>,
-    supernodal_flops_per_entry: Option<f64>,
-    symmetry_tol: Option<f64>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyAutoSymbolic> {
-    let (st, supernodal) = auto_settings(
-        settings,
-        klu_settings,
-        supernodal_flops_per_entry,
-        symmetry_tol,
-        kwargs,
-    )?;
+    let settings = settings_from(settings, kwargs)?;
+    let st = settings.resolved();
     let pattern = Pattern::from_py(n, &indptr, &indices)?;
     with_dtype!(data, |T| {
         let a = pattern.general::<T>(vector(data, "data")?)?;
@@ -1044,8 +946,7 @@ pub fn analyze_auto(
         Ok(PyAutoSymbolic {
             sym: std::sync::Arc::new(sym),
             pattern: pattern.clone(),
-            settings: st.clone(),
-            supernodal: supernodal.clone(),
+            settings: settings.clone(),
         })
     })
 }
@@ -1053,9 +954,7 @@ pub fn analyze_auto(
 /// One-shot factorization of ``(n, indptr, indices, data)`` on the automatic
 /// path.
 #[pyfunction]
-#[pyo3(signature = (n, indptr, indices, data, settings = None, klu_settings = None,
-                    supernodal_flops_per_entry = None, symmetry_tol = None, **kwargs))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (n, indptr, indices, data, settings = None, **kwargs))]
 pub fn auto_factor(
     py: Python<'_>,
     n: usize,
@@ -1063,18 +962,9 @@ pub fn auto_factor(
     indices: PyReadonlyArray1<i64>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
-    klu_settings: Option<PyKluSettings>,
-    supernodal_flops_per_entry: Option<f64>,
-    symmetry_tol: Option<f64>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Auto> {
-    let (st, _) = auto_settings(
-        settings,
-        klu_settings,
-        supernodal_flops_per_entry,
-        symmetry_tol,
-        kwargs,
-    )?;
+    let st = settings_from(settings, kwargs)?.resolved();
     let pattern = Pattern::from_py(n, &indptr, &indices)?;
     with_dtype!(data, |T| {
         let a = pattern.general::<T>(vector(data, "data")?)?;

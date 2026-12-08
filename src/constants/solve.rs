@@ -8,7 +8,7 @@ pub const TILE_ROWS: usize = 4;
 
 /// Independent leaf subtrees the tree is cut into for the parallel sweeps
 /// (subtrees).
-/// Used by: `SolveSettings::leaf_subtrees`.
+/// Used by: `Sweeps::leaf_subtrees`.
 /// Why: many more than workers, for balance of the subtrees' phase. Fewer,
 /// larger leaf subtrees shrink the accumulators the subtrees fill and the
 /// ancestors take (tia130a near-field LU: 319 k slots at 128, 160 k at 32).
@@ -54,7 +54,7 @@ pub const SOLVE_RHS_TILE: usize = 4;
 /// Work of a row chunk of a node's products in the sweeps, in panel entries
 /// times right-hand sides: a product of more is cut into row chunks, which
 /// an ancestor runs on the pool.
-/// Used by: `SolveSettings::gemm_task` (`supernodal::solve::SolvePlan::node_chunks`).
+/// Used by: `Sweeps::gemm_task` (`supernodal::solve::SolvePlan::node_chunks`).
 /// Why: the ancestors' chain to the root is the critical path of the sweeps,
 /// and its nodes are mostly narrow and deep (tia130a near-field LU, 15.8 k
 /// unknowns, 16 right-hand sides: of the forward chain's 5.0 M entries 0.9 M

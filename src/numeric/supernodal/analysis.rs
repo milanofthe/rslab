@@ -4,7 +4,7 @@
 //! left-looking schedule every factorization of the pattern reuses.
 
 use crate::error::RslabError;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::LlSchedule;
 use crate::sparse::csc::CscPattern;
 use crate::symbolic::SymbolicFactorization;
@@ -144,7 +144,7 @@ impl SupernodalAnalysis {
 pub(crate) fn analyze_with(
     pattern: CscPattern<i32>,
     nnz: usize,
-    opts: &SolverSettings,
+    opts: &Settings,
     amd: Option<&[usize]>,
     mate: Option<&[Option<usize>]>,
 ) -> Result<SupernodalAnalysis, RslabError> {
@@ -156,13 +156,7 @@ pub(crate) fn analyze_with(
             nnz,
         });
     }
-    let mut sym = crate::symbolic::analyze_pattern_from(
-        pattern,
-        &opts.ordering,
-        &opts.amalgamation,
-        amd,
-        mate,
-    )?;
+    let mut sym = crate::symbolic::analyze_pattern_from(pattern, opts, amd, mate)?;
     let ll_schedule = {
         let _s = rsprobe::scope!(DEBUG, "schedule");
         LlSchedule::build(&sym)

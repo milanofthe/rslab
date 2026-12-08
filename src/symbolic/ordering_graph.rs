@@ -11,7 +11,7 @@ use super::progress::Reports;
 use super::supervariables::Supervariables;
 use super::OrderingMethod;
 use crate::error::RslabError;
-use crate::numeric::settings::OrderingSettings;
+use crate::numeric::settings::Settings;
 use crate::ordering::elimination_tree::EliminationTree;
 use crate::sparse::csc::CscPattern;
 use rslab_ordering_core::{Counter, Progress};
@@ -34,7 +34,7 @@ pub(super) struct OrderingGraph<'a> {
     /// The full symmetric pattern (both triangles, sorted rows), the graph
     /// the ordering crates order where it is not compressed.
     pub pattern: &'a CscPattern<i32>,
-    settings: &'a OrderingSettings,
+    settings: &'a Settings,
     compressed: OnceLock<Option<Compressed>>,
 }
 
@@ -45,7 +45,7 @@ struct Compressed {
 }
 
 impl<'a> OrderingGraph<'a> {
-    pub fn new(pattern: &'a CscPattern<i32>, settings: &'a OrderingSettings) -> Self {
+    pub fn new(pattern: &'a CscPattern<i32>, settings: &'a Settings) -> Self {
         OrderingGraph {
             pattern,
             settings,
@@ -60,7 +60,7 @@ impl<'a> OrderingGraph<'a> {
     }
 
     fn compressed(&self) -> Option<&Compressed> {
-        let (pattern, ratio) = (self.pattern, self.settings.compress_max_ratio);
+        let (pattern, ratio) = (self.pattern, self.settings.tuning.compress_max_ratio);
         self.compressed
             .get_or_init(|| {
                 let _s = rsprobe::scope!(DEBUG, "graph");
@@ -103,7 +103,7 @@ impl<'a> OrderingGraph<'a> {
 
 pub(super) fn minimum_degree(
     pattern: &CscPattern<i32>,
-    settings: &OrderingSettings,
+    settings: &Settings,
 ) -> Result<Structure, RslabError> {
     let reports = Reports::default();
     let order = ordered(
@@ -111,7 +111,7 @@ pub(super) fn minimum_degree(
         None,
         settings,
         OrderingMethod::Amd,
-        settings.nd.seed,
+        settings.tuning.nd.seed,
         None,
         &reports,
     )?;
@@ -122,7 +122,7 @@ pub(super) fn minimum_degree(
 fn ordered(
     g: &CscPattern<i32>,
     weights: Option<&[i32]>,
-    settings: &OrderingSettings,
+    settings: &Settings,
     method: OrderingMethod,
     nd_seed: u64,
     stop: Option<&Arc<AtomicBool>>,
@@ -137,8 +137,10 @@ fn ordered(
             let _s = rsprobe::scope!(DEBUG, "amd");
             rsprobe::add!(DEBUG, "entries", entries);
             let opts = rslab_amd::AmdOptions {
-                progress: progress.clone().or_else(|| settings.amd.progress.clone()),
-                ..settings.amd.clone()
+                progress: progress
+                    .clone()
+                    .or_else(|| settings.tuning.amd.progress.clone()),
+                ..settings.tuning.amd.clone()
             };
             rslab_amd::amd_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
@@ -146,8 +148,10 @@ fn ordered(
             let _s = rsprobe::scope!(DEBUG, "amf");
             rsprobe::add!(DEBUG, "entries", entries);
             let opts = rslab_amf::AmfOptions {
-                progress: progress.clone().or_else(|| settings.amf.progress.clone()),
-                ..settings.amf.clone()
+                progress: progress
+                    .clone()
+                    .or_else(|| settings.tuning.amf.progress.clone()),
+                ..settings.tuning.amf.clone()
             };
             rslab_amf::amf_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
@@ -157,8 +161,10 @@ fn ordered(
             let mut opts = rslab_metis::MetisOptions {
                 seed: nd_seed,
                 stop: stop.cloned(),
-                progress: progress.clone().or_else(|| settings.nd.progress.clone()),
-                ..settings.nd.clone()
+                progress: progress
+                    .clone()
+                    .or_else(|| settings.tuning.nd.progress.clone()),
+                ..settings.tuning.nd.clone()
             };
             let d = crate::parallel::dispatch();
             let blocks = crate::constants::FINE_PIECES_PER_WORKER * d.threads();

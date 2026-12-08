@@ -29,71 +29,16 @@ class Settings:
     def __init__(
         self,
         *,
-        preconditioner: float | None = ...,
-        force_accept: bool = ...,
         ordering: str | None = ...,
-        race_candidates: Sequence[str] | None = ...,
-        scaling: str | NDArray[Any] | None = ...,
-        relax: bool | tuple[int, int] | None = ...,
-        amalgamation: str | None = ...,
+        nd_ensemble: bool | None = ...,
         pivot_threshold: float | None = ...,
         delayed_pivots: bool | None = ...,
-        matching_negligible_diagonal: float | None = ...,
-        compress_max_ratio: float | None = ...,
-        nd_two_hop_ratio: float | None = ...,
-        nd_max_imbalance: float | None = ...,
-        nd_max_overshoot: float | None = ...,
-        amd_dense_alpha: float | None = ...,
-        amf_dense_alpha: float | None = ...,
-        path_like_fraction: float | None = ...,
-        root_cap_fraction: float | None = ...,
+        scaling: str | NDArray[Any] | None = ...,
         matching: bool | None = ...,
-        nd_ensemble: bool | None = ...,
-        amd_aggressive: bool | None = ...,
-        use_gemm_schur: bool | None = ...,
-        race_nd_min_n: int | None = ...,
-        race_nd_min_work: int | None = ...,
-        race_assumed_workers: int | None = ...,
-        race_ensemble_size: int | None = ...,
-        race_ensemble_min_flops: int | None = ...,
-        nd_seed: int | None = ...,
-        nd_init_trials: int | None = ...,
-        nd_coarsen_floor: int | None = ...,
-        nd_leaf_size: int | None = ...,
-        nd_fm_passes: int | None = ...,
-        nd_move_limit: int | None = ...,
-        nd_parallel_min_vertices: int | None = ...,
-        nd_parallel_min_edges: int | None = ...,
-        nemin: int | None = ...,
-        relax_min_n: int | None = ...,
-        root_cap_min_n: int | None = ...,
-        root_cap_max: int | None = ...,
-        panel_nb: int | None = ...,
-        scalar_gate: int | None = ...,
-        par_gemm: int | None = ...,
-        par_cdiv: int | None = ...,
-        fork_min_flops: int | None = ...,
-        schur_tile: int | None = ...,
-        trailing_block: int | None = ...,
-        complex_split_min_ratio: int | None = ...,
-        complex_split_tile: int | None = ...,
-        solve_leaf_subtrees: int | None = ...,
-        interrupt: Interrupt | None = ...,
-    ) -> None: ...
-    def to_dict(self) -> dict[str, Any]: ...
-
-class KluSettings:
-    def __init__(
-        self,
-        *,
-        pivot_threshold: float | None = ...,
-        row_scaling: bool | None = ...,
-        btf: bool | None = ...,
-        parallel: bool | None = ...,
-        matching: bool | None = ...,
-        par_min_nnz: int | None = ...,
-        par_min_work: int | None = ...,
-        par_min_ratio: float | None = ...,
+        symmetry_tol: float | None = ...,
+        preconditioner: float | None = ...,
+        force_accept: bool = ...,
+        factor_dtype: str | Any | None = ...,
         interrupt: Interrupt | None = ...,
     ) -> None: ...
     def to_dict(self) -> dict[str, Any]: ...
@@ -243,10 +188,10 @@ class KluSymbolic(_Symbolic):
     @property
     def block_ptr(self) -> list[int]: ...
     @property
-    def settings(self) -> KluSettings: ...
-    def factor(self, data: NDArray[Any] | Any, settings: KluSettings | None = ..., **kwargs: Any) -> Klu: ...
+    def settings(self) -> Settings: ...
+    def factor(self, data: NDArray[Any] | Any, settings: Settings | None = ..., **kwargs: Any) -> Klu: ...
     def memory_plan(
-        self, dtype: str = ..., nrhs: int = ..., settings: KluSettings | None = ..., **kwargs: Any
+        self, dtype: str = ..., nrhs: int = ..., settings: Settings | None = ..., **kwargs: Any
     ) -> dict[str, int]: ...
 
 class AutoSymbolic:
@@ -271,19 +216,15 @@ def lu_factor(
 ) -> Lu: ...
 def klu_factor(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
-    settings: KluSettings | None = ..., **kwargs: Any,
+    settings: Settings | None = ..., **kwargs: Any,
 ) -> Klu: ...
 def auto_factor(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
-    settings: Settings | None = ..., klu_settings: KluSettings | None = ...,
-    supernodal_flops_per_entry: float | None = ..., symmetry_tol: float | None = ...,
-    **kwargs: Any,
+    settings: Settings | None = ..., **kwargs: Any,
 ) -> Auto: ...
 def analyze_auto(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
-    settings: Settings | None = ..., klu_settings: KluSettings | None = ...,
-    supernodal_flops_per_entry: float | None = ..., symmetry_tol: float | None = ...,
-    **kwargs: Any,
+    settings: Settings | None = ..., **kwargs: Any,
 ) -> AutoSymbolic: ...
 def analyze_ldlt(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
@@ -295,7 +236,7 @@ def analyze_lu(
 ) -> LuSymbolic: ...
 def analyze_klu(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
-    settings: KluSettings | None = ..., **kwargs: Any,
+    settings: Settings | None = ..., **kwargs: Any,
 ) -> KluSymbolic: ...
 def gmres_plain(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],

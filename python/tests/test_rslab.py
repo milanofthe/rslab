@@ -453,13 +453,16 @@ def test_klu_parallel_bit_identical():
     A1, A2 = _circuit(200, seed=21), _circuit(200, seed=22)
     A = sp.block_diag([A1, A2], format="csc")
     b = np.linspace(-1, 1, 400)
-    f_off = rslab.klu(A, parallel=False)
-    f_on = rslab.klu(A, parallel=True)
-    f_auto = rslab.klu(A)
-    assert f_off.factor_nnz == f_on.factor_nnz == f_auto.factor_nnz
-    x_off, x_on, x_auto = f_off.solve(b), f_on.solve(b), f_auto.solve(b)
-    assert np.array_equal(x_off, x_on)
-    assert np.array_equal(x_off, x_auto)
+    threads = rslab.threads()
+    try:
+        rslab.set_threads(1)
+        f_off = rslab.klu(A)
+        rslab.set_threads(4)
+        f_on = rslab.klu(A)
+    finally:
+        rslab.set_threads(threads)
+    assert f_off.factor_nnz == f_on.factor_nnz
+    assert np.array_equal(f_off.solve(b), f_on.solve(b))
     Ax = A.copy()
     Ax.data *= 1.3
     f_off.refactor(Ax.data)
@@ -479,14 +482,14 @@ def test_klu_gmres_composes():
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32, np.complex128, np.complex64])
-@pytest.mark.parametrize("row_scaling", [True, False])
-def test_klu_factors_reproduce_the_matrix(dtype, row_scaling):
+@pytest.mark.parametrize("scaling", ["row_max", "identity"])
+def test_klu_factors_reproduce_the_matrix(dtype, scaling):
     rng = np.random.default_rng(42)
     A1, A2 = _circuit(20, seed=1), _circuit(20, seed=2)
     cross = sp.random(20, 20, density=0.2, format="csc", random_state=rng)
     A = sp.bmat([[A1, cross], [None, A2]], format="csc").astype(dtype)
     n = A.shape[0]
-    f = rslab.klu(A, row_scaling=row_scaling)
+    f = rslab.klu(A, scaling=scaling)
     L, U, F = f.L, f.U, f.F
     assert all(isinstance(M, sp.csc_matrix) and M.dtype == dtype for M in (L, U, F))
     assert f.perm_r.dtype == f.perm_c.dtype == f.block_ptr.dtype == np.int64

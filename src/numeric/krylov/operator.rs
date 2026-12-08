@@ -3,7 +3,7 @@
 
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltSolver;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
@@ -141,8 +141,8 @@ impl<T: Scalar> Preconditioner<T> for NoPreconditioner {
 ///     2, &[0, 1, 0], &[0, 1, 1],
 ///     &[Complex64::new(4.0, 1.0), Complex64::new(3.0, 0.0), Complex64::new(1.0, 0.0)],
 /// )?;
-/// let sym = LuSymbolic::analyze(&a, &SolverSettings::default())?;
-/// let m = MixedPrecision::new(sym.factor(&a.demoted(), &SolverSettings::default())?);
+/// let sym = LuSymbolic::analyze(&a, &Settings::default())?;
+/// let m = MixedPrecision::new(sym.factor(&a.demoted(), &Settings::default())?);
 /// let z = Factorization::<Complex64>::solve(&m, &[Complex64::new(1.0, 0.0); 2])?;
 /// # let _ = z; Ok(()) }
 /// ```
@@ -251,7 +251,7 @@ pub type LowPrecisionLu = MixedPrecision<crate::numeric::lu::LuSolver<Complex<f3
 impl LowPrecisionPreconditioner {
     /// Demote `A` to `Complex<f32>` and factor it (static pivoting honoured
     /// via `opts`, e.g. `ZeroPivotAction::PerturbToEps`).
-    pub fn factor(a: &CscMatrix<Complex<f64>>, opts: &SolverSettings) -> Result<Self, RslabError> {
+    pub fn factor(a: &CscMatrix<Complex<f64>>, opts: &Settings) -> Result<Self, RslabError> {
         Ok(Self::new(LdltSolver::factor(&a.demoted(), opts)?))
     }
 
@@ -269,7 +269,7 @@ impl LowPrecisionPreconditioner {
 impl LowPrecisionLu {
     /// Demote `A` to `Complex<f32>` and LU-factor it (options honoured:
     /// static pivoting for a preconditioner).
-    pub fn factor(a: &GeneralCsc<Complex<f64>>, opts: &SolverSettings) -> Result<Self, RslabError> {
+    pub fn factor(a: &GeneralCsc<Complex<f64>>, opts: &Settings) -> Result<Self, RslabError> {
         Ok(Self::new(crate::numeric::lu::LuSolver::factor(
             &a.demoted(),
             opts,

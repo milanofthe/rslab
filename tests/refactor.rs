@@ -36,7 +36,7 @@ fn grid(m: usize, shift: f64) -> GeneralCsc<f64> {
 
 #[test]
 fn a_refactored_lu_solves_as_a_fresh_one() {
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     for m in [5, 30] {
         let (a, next) = (grid(m, 0.0), grid(m, 0.7));
         let n = a.n;
@@ -56,7 +56,7 @@ fn a_refactored_lu_solves_as_a_fresh_one() {
 
 #[test]
 fn a_failed_refactor_refuses_to_solve_until_the_next_succeeds() {
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     let a = grid(6, 0.0);
     let n = a.n;
     let sym = LuSymbolic::analyze(&a, &opts).unwrap();
@@ -80,7 +80,7 @@ fn sym_grid(m: usize, shift: f64) -> CscMatrix<f64> {
 
 #[test]
 fn a_refactored_ldlt_solves_as_a_fresh_one() {
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     for m in [5, 30] {
         let (a, next) = (sym_grid(m, 0.0), sym_grid(m, 0.7));
         let n = a.n;
@@ -100,7 +100,7 @@ fn a_refactored_ldlt_solves_as_a_fresh_one() {
 
 #[test]
 fn a_failed_ldlt_refactor_refuses_to_solve_until_the_next_succeeds() {
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     let a = sym_grid(6, 0.0);
     let n = a.n;
     let sym = LdltSymbolic::analyze(&a, &opts).unwrap();

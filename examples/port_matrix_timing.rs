@@ -18,7 +18,7 @@ use num_complex::Complex;
 use rslab::matgen::fem::curl_curl;
 use rslab::matgen::stencil::{helmholtz, StencilOpts};
 use rslab::matgen::Rng;
-use rslab::{LdltSolver, SolverSettings, SparseRhs};
+use rslab::{LdltSolver, Settings, SparseRhs};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -94,7 +94,7 @@ fn main() {
             }
         };
         let n = a.n;
-        let s = SolverSettings::default();
+        let s = Settings::default();
         let t = Instant::now();
         let f = LdltSolver::factor(&a, &s).unwrap();
         println!(

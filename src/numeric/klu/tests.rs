@@ -37,7 +37,7 @@ fn klu_matching_keeps_fill_at_the_symbolic_estimate() {
         values,
     };
     let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
-    let with = KluSettings::default();
+    let with = Settings::default();
     let sym = KluSymbolic::analyze(&a, &with).unwrap();
     let s = sym.factor(&a, &with).unwrap();
     assert_eq!(
@@ -51,7 +51,7 @@ fn klu_matching_keeps_fill_at_the_symbolic_estimate() {
         omega <= solve_backward_error(n, U64),
         "backward error {omega}"
     );
-    let without = KluSettings::default().with_matching(false);
+    let without = Settings::default().with_matching(false);
     let s0 = KluSolver::factor(&a, &without).unwrap();
     assert!(
         s0.factor_nnz() > s.factor_nnz(),
@@ -60,7 +60,7 @@ fn klu_matching_keeps_fill_at_the_symbolic_estimate() {
 }
 use super::*;
 use crate::numeric::lu::LuSolver;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::refine::RefineOperator;
 use crate::test_constants::{
     factor_product, fixed_refinement, forward_error, recomputed_residual, solve_backward_error,
@@ -168,8 +168,8 @@ fn klu_offdiagonal_pivot_reassigns_diagonal() {
         }
     }
     let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
-    let f = sym.factor(&a, &KluSettings::default()).unwrap();
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+    let f = sym.factor(&a, &Settings::default()).unwrap();
     assert!(
         (f.factor_nnz() as f64) < 1.5 * sym.symbolic_factor_nnz() as f64,
         "off-diagonal pivots cascaded: fill {} vs symbolic {}",
@@ -189,7 +189,7 @@ fn klu_offdiagonal_pivot_reassigns_diagonal() {
 fn klu_solves_circuit_like_and_matches_lu() {
     let a = circuit_like(200, 42);
     let b: Vec<f64> = (0..200).map(|i| (i % 11) as f64 - 5.0).collect();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert!(s.n_blocks() >= 2, "bridge structure must be reducible");
     let x = s.solve(&b).unwrap();
     assert!(
@@ -197,7 +197,7 @@ fn klu_solves_circuit_like_and_matches_lu() {
         "residual {}",
         resid(&a, &x, &b)
     );
-    let f = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LuSolver::factor(&a, &Settings::default()).unwrap();
     let xr = f.solve(&b).unwrap();
     let diff = x
         .iter()
@@ -242,7 +242,7 @@ fn klu_complex_small_diagonal_pivots() {
     }
     let a = GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vv).unwrap();
     let b: Vec<Complex<f64>> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     let x = s.solve(&b).unwrap();
     assert!(
         resid(&a, &x, &b) <= solve_backward_error(n, UC64),
@@ -266,7 +266,7 @@ fn klu_lower_triangular_needs_no_fill() {
         }
     }
     let a = GeneralCsc::<f64>::from_triplets(n, &r, &c, &v).unwrap();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert_eq!(s.n_blocks(), n);
     assert_eq!(s.factor_nnz(), 2 * n - 1);
     let b: Vec<f64> = (0..n).map(|i| i as f64 - 7.0).collect();
@@ -277,7 +277,7 @@ fn klu_lower_triangular_needs_no_fill() {
 #[test]
 fn klu_structurally_singular_detected() {
     let a = GeneralCsc::<f64>::from_triplets(3, &[0, 1, 0], &[0, 1, 2], &[1.0, 1.0, 5.0]).unwrap();
-    match KluSymbolic::analyze(&a, &KluSettings::default()) {
+    match KluSymbolic::analyze(&a, &Settings::default()) {
         Err(RslabError::StructurallySingular) => {}
         other => panic!("expected StructurallySingular, got {other:?}"),
     }
@@ -288,7 +288,7 @@ fn klu_numerically_singular_detected() {
     let a =
         GeneralCsc::<f64>::from_triplets(2, &[0, 1, 0, 1], &[0, 0, 1, 1], &[1.0, 2.0, 2.0, 4.0])
             .unwrap();
-    match KluSolver::factor(&a, &KluSettings::default()) {
+    match KluSolver::factor(&a, &Settings::default()) {
         Err(RslabError::SingularBasis { .. }) => {}
         other => panic!("expected SingularBasis, got {other:?}"),
     }
@@ -297,8 +297,8 @@ fn klu_numerically_singular_detected() {
 #[test]
 fn klu_factor_is_bit_deterministic() {
     let a = circuit_like(150, 7);
-    let s1 = KluSolver::factor(&a, &KluSettings::default()).unwrap();
-    let s2 = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s1 = KluSolver::factor(&a, &Settings::default()).unwrap();
+    let s2 = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert_eq!(s1.factors.l_val, s2.factors.l_val);
     assert_eq!(s1.factors.u_val, s2.factors.u_val);
     assert_eq!(s1.factors.udiag, s2.factors.udiag);
@@ -310,7 +310,7 @@ fn klu_factor_is_bit_deterministic() {
 #[test]
 fn klu_refactor_replays_and_matches_fresh_factor() {
     let a = circuit_like(150, 99);
-    let mut s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
 
     s.refactor(&a).unwrap();
     let b0: Vec<f64> = (0..a.n).map(|i| (i % 7) as f64 - 3.0).collect();
@@ -394,7 +394,7 @@ fn grid_cd(m: usize) -> (GeneralCsc<f64>, Vec<f64>) {
 
 #[test]
 fn klu_estimate_bounds_the_symbolic_fill() {
-    let settings = KluSettings::default();
+    let settings = Settings::default();
     let (grid, _) = grid_cd(30);
     let g = KluSymbolic::analyze(&grid, &settings).unwrap();
     assert_eq!(g.estimated_factor_nnz(), g.symbolic_factor_nnz());
@@ -422,8 +422,8 @@ fn klu_estimate_bounds_the_symbolic_fill() {
 #[test]
 fn klu_parallel_replays_are_bit_identical_to_sequential() {
     let (a, b) = grid_cd(32);
-    let seq = KluSettings::default().with_parallel(KluParallel::Off);
-    let par = (KluSettings::default()).with_parallel(KluParallel::On);
+    let seq = Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off);
+    let par = (Settings::default()).tuned(|t| t.klu.parallel = KluParallel::On);
 
     let mut s_seq = KluSolver::factor(&a, &seq).unwrap();
     let mut s_par = KluSolver::factor(&a, &par).unwrap();
@@ -483,7 +483,7 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
 #[test]
 fn klu_refactor_rejects_changed_pattern() {
     let a = circuit_like(60, 5);
-    let mut s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
     let (mut rows, mut cols, vals): (Vec<usize>, Vec<usize>, Vec<f64>) = {
         let mut rr = Vec::new();
         let mut cc = Vec::new();
@@ -515,7 +515,7 @@ fn resid_t<T: Scalar>(a: &GeneralCsc<T>, x: &[T], b: &[T]) -> f64 {
 fn klu_solve_transpose_matches_factored_transpose() {
     let a = circuit_like(200, 42);
     let b: Vec<f64> = (0..200).map(|i| ((i * 3) % 13) as f64 - 6.0).collect();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert!(s.n_blocks() >= 2, "bridge structure must be reducible");
     let x = s.solve_transpose(&b).unwrap();
     assert!(
@@ -523,7 +523,7 @@ fn klu_solve_transpose_matches_factored_transpose() {
         "residual {}",
         resid_t(&a, &x, &b)
     );
-    let st = KluSolver::factor(&a.transpose(), &KluSettings::default()).unwrap();
+    let st = KluSolver::factor(&a.transpose(), &Settings::default()).unwrap();
     let xr = st.solve(&b).unwrap();
     let diff = x
         .iter()
@@ -573,7 +573,7 @@ fn klu_solve_transpose_complex_plain_not_conjugate() {
     let b: Vec<Complex<f64>> = (0..n)
         .map(|i| c((i % 5) as f64 - 2.0, (i % 3) as f64))
         .collect();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     let x = s.solve_transpose(&b).unwrap();
     assert!(
         resid_t(&a, &x, &b) <= solve_backward_error(n, UC64),
@@ -614,7 +614,7 @@ fn klu_solve_transpose_singleton_blocks_and_options() {
         }
     }
     let tri = GeneralCsc::<f64>::from_triplets(n, &r, &c, &v).unwrap();
-    let s = KluSolver::factor(&tri, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&tri, &Settings::default()).unwrap();
     assert_eq!(s.n_blocks(), n);
     let b: Vec<f64> = (0..n).map(|i| i as f64 - 7.0).collect();
     let x = s.solve_transpose(&b).unwrap();
@@ -623,11 +623,8 @@ fn klu_solve_transpose_singleton_blocks_and_options() {
     let a = circuit_like(100, 21);
     let b: Vec<f64> = (0..a.n).map(|i| (i % 5) as f64 - 2.0).collect();
     for settings in [
-        KluSettings::default().with_btf(false),
-        KluSettings::default().with_row_scaling(false),
-        KluSettings::default()
-            .with_btf(false)
-            .with_row_scaling(false),
+        Settings::default(),
+        Settings::default().with_scaling(crate::scaling::ScalingStrategy::Identity),
     ] {
         let s = KluSolver::factor(&a, &settings).unwrap();
         let x = s.solve_transpose(&b).unwrap();
@@ -641,7 +638,7 @@ fn klu_solve_transpose_singleton_blocks_and_options() {
 #[test]
 fn klu_solve_transpose_after_refactor() {
     let a = circuit_like(150, 99);
-    let mut s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
     let a2 = {
         let (mut rows, mut cols) = (Vec::new(), Vec::new());
         for j in 0..a.n {
@@ -671,17 +668,17 @@ fn klu_solve_transpose_after_refactor() {
 #[test]
 fn klu_solve_transpose_empty_and_dimension_check() {
     let a = GeneralCsc::<f64>::from_triplets(0, &[], &[], &[]).unwrap();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert_eq!(s.solve_transpose(&[]).unwrap(), Vec::<f64>::new());
     let a = circuit_like(20, 1);
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert!(s.solve_transpose(&[0.0; 19]).is_err());
 }
 
 #[test]
 fn klu_solve_many_matches_single() {
     let a = circuit_like(80, 3);
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     let nrhs = 4;
     let b: Vec<f64> = (0..a.n * nrhs).map(|k| (k % 7) as f64 - 3.0).collect();
     let x = s.solve_many(&b, nrhs).unwrap();
@@ -697,7 +694,7 @@ fn klu_solve_many_matches_single() {
 #[test]
 fn klu_solve_refined_tightens_residual() {
     let a = circuit_like(120, 11);
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     let b: Vec<f64> = (0..a.n).map(|i| ((i * i) % 23) as f64 - 11.0).collect();
     let (x, refined) = s
         .solve_refined(&a, &b, &crate::RefinePolicy::steps(2))
@@ -711,35 +708,18 @@ fn klu_solve_refined_tightens_residual() {
 }
 
 #[test]
-fn klu_without_btf_still_solves() {
-    let a = circuit_like(100, 21);
-    let s = KluSolver::factor(
-        &a,
-        &KluSettings {
-            btf: false,
-            ..KluSettings::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(s.n_blocks(), 1);
-    let b: Vec<f64> = (0..a.n).map(|i| (i % 5) as f64).collect();
-    let x = s.solve(&b).unwrap();
-    assert!(resid(&a, &x, &b) <= solve_backward_error(a.n, U64));
-}
-
-#[test]
 fn klu_empty_matrix() {
     let a = GeneralCsc::<f64>::from_triplets(0, &[], &[], &[]).unwrap();
-    let s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let s = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert_eq!(s.solve(&[]).unwrap(), Vec::<f64>::new());
 }
 
 #[test]
 fn klu_estimate_matches_actual_fill_on_dominant_matrix() {
     let a = circuit_like(150, 33);
-    let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
     let est = sym.estimate_memory::<f64>();
-    let s = sym.factor(&a, &KluSettings::default()).unwrap();
+    let s = sym.factor(&a, &Settings::default()).unwrap();
     assert_eq!(est.factor_nnz as usize, s.factor_nnz());
     assert_eq!(sym.symbolic_factor_nnz(), s.factor_nnz());
     assert!(est.factor_flops > 0);
@@ -750,18 +730,18 @@ fn klu_estimate_matches_actual_fill_on_dominant_matrix() {
 #[test]
 fn klu_diagnostics_phased_vs_oneshot() {
     let a = circuit_like(100, 4);
-    let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
-    let s0 = sym.factor(&a, &KluSettings::default()).unwrap();
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+    let s0 = sym.factor(&a, &Settings::default()).unwrap();
     assert!(s0.diagnostics().estimate.is_none());
     let _ = sym.estimate_memory::<f64>();
-    let s = sym.factor(&a, &KluSettings::default()).unwrap();
+    let s = sym.factor(&a, &Settings::default()).unwrap();
     let d = s.diagnostics();
     assert_eq!(d.threads, 1);
     assert_eq!(d.factor_nnz as usize, s.factor_nnz());
     assert!(d.estimate.is_some());
     assert_eq!(d.factor_bytes, s0.diagnostics().factor_bytes);
 
-    let mut s2 = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let mut s2 = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert_eq!(s2.diagnostics().factor_nnz, d.factor_nnz);
     s2.refactor(&a).unwrap();
     assert_eq!(s2.diagnostics().factor_nnz, d.factor_nnz);
@@ -817,36 +797,30 @@ fn klu_parallel_auto_gate_decides_on_the_pool() {
         std::sync::Arc::new(Costed(4, d))
     };
     let a = cascaded(4000, 6, 9);
-    let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
-    let wide = |s: &KluSettings| sym.parallel_blocks::<f64>(s);
-    let free = install(on(Dispatch::free(4)), || wide(&KluSettings::default()));
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+    let wide = |s: &Settings| sym.parallel_blocks::<f64>(s);
+    let free = install(on(Dispatch::free(4)), || wide(&Settings::default()));
     assert!(sym.block_ptr().len() > 4);
     assert!(free, "free sections: the blocks go wide");
-    let never = install(on(Dispatch::never()), || wide(&KluSettings::default()));
+    let never = install(on(Dispatch::never()), || wide(&Settings::default()));
     assert!(!never, "no pool to go wide on");
     let costly = install(on(Dispatch::new(vec![1e12; 5])), || {
-        wide(&KluSettings::default())
+        wide(&Settings::default())
     });
     assert!(!costly, "sections costing more than the work");
     let off = install(on(Dispatch::free(4)), || {
-        wide(&KluSettings::default().with_parallel(KluParallel::Off))
+        wide(&Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off))
     });
     assert!(!off);
-    let floor = KluSettings {
-        par_min_nnz: Some(usize::MAX),
-        ..KluSettings::default()
-    };
+    let floor = Settings::default().tuned(|t| t.klu.par_min_nnz = Some(usize::MAX));
     let s = install(on(Dispatch::free(4)), || wide(&floor));
     assert!(!s, "a floor above the matrix keeps it serial");
-    let floor = KluSettings {
-        par_min_nnz: Some(0),
-        ..KluSettings::default()
-    };
+    let floor = Settings::default().tuned(|t| t.klu.par_min_nnz = Some(0));
     let s = install(on(Dispatch::never()), || wide(&floor));
     assert!(s, "a floor below it goes wide whatever the cost");
 
     let (a, _) = grid_cd(32);
-    let mut s = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
     install(on(Dispatch::new(vec![1e12; 5])), || s.refactor(&a)).unwrap();
     assert_eq!(
         s.factors.modes[..],
@@ -870,12 +844,18 @@ fn klu_parallel_auto_gate_decides_on_the_pool() {
 #[test]
 fn klu_parallel_factor_bit_identical() {
     let a = circuit_like(600, 7);
-    let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
     let s1 = sym
-        .factor(&a, &KluSettings::default().with_parallel(KluParallel::Off))
+        .factor(
+            &a,
+            &Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off),
+        )
         .unwrap();
     let s2 = sym
-        .factor(&a, &KluSettings::default().with_parallel(KluParallel::On))
+        .factor(
+            &a,
+            &Settings::default().tuned(|t| t.klu.parallel = KluParallel::On),
+        )
         .unwrap();
     assert!(s2.factors.block_ptr.len() > 2, "needs a multi-block case");
     assert_eq!(s1.factors.l_rowidx, s2.factors.l_rowidx);
@@ -914,7 +894,7 @@ fn klu_parallel_factor_bit_identical() {
 fn klu_composes_as_gmres_preconditioner() {
     use crate::numeric::krylov::gmres;
     let a = circuit_like(120, 55);
-    let m = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let m = KluSolver::factor(&a, &Settings::default()).unwrap();
     let b: Vec<f64> = (0..a.n).map(|i| (i % 7) as f64 - 3.0).collect();
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-12)
@@ -936,13 +916,11 @@ fn klu_composes_as_gmres_preconditioner() {
 
 #[test]
 fn klu_settings_compose() {
-    let s = KluSettings::default()
+    let s = Settings::default()
         .with_pivot_threshold(1.0)
-        .with_row_scaling(false)
-        .with_btf(false);
-    assert_eq!(s.pivot_threshold, 1.0);
-    assert!(!s.row_scaling);
-    assert!(!s.btf);
+        .with_scaling(crate::scaling::ScalingStrategy::Identity);
+    assert_eq!(s.pivoting.threshold, Some(1.0));
+    assert!(!s.row_scaled());
     let a = circuit_like(80, 9);
     let solver = KluSolver::factor(&a, &s).unwrap();
     let b: Vec<f64> = (0..a.n).map(|i| (i % 3) as f64).collect();
@@ -952,11 +930,12 @@ fn klu_settings_compose() {
 
 #[test]
 fn exported_factors_reproduce_the_matrix() {
-    for (seed, scaling, btf) in [(10, true, true), (20, false, true), (30, true, false)] {
+    for (seed, scaling) in [
+        (10, crate::scaling::ScalingStrategy::RowMax),
+        (20, crate::scaling::ScalingStrategy::Identity),
+    ] {
         let a = cascaded(60, 4, seed);
-        let s = KluSettings::default()
-            .with_row_scaling(scaling)
-            .with_btf(btf);
+        let s = Settings::default().with_scaling(scaling);
         let solver = KluSolver::factor(&a, &s).unwrap();
         let (l, u, f) = (solver.l_matrix(), solver.u_matrix(), solver.f_matrix());
         let bp = solver.block_ptr();
@@ -1021,7 +1000,7 @@ fn exported_complex_factors_reproduce_the_matrix() {
             .map(|(k, &v)| C::new(v, 0.3 * v * ((k % 3) as f64 - 1.0)))
             .collect(),
     };
-    let solver = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let solver = KluSolver::factor(&a, &Settings::default()).unwrap();
     let (l, u, f) = (solver.l_matrix(), solver.u_matrix(), solver.f_matrix());
     let n = a.n;
     let x: Vec<C> = (0..n)

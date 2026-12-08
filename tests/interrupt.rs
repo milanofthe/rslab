@@ -31,7 +31,7 @@ fn armed_flag_interrupts_every_path() {
     let flag = Arc::new(AtomicBool::new(true));
 
     let a = helmholtz(12);
-    let s = SolverSettings::default().with_interrupt(flag.clone());
+    let s = Settings::default().with_interrupt(flag.clone());
     let sym = LdltSymbolic::analyze(&a, &s).unwrap();
     assert!(
         matches!(sym.factor(&a, &s), Err(RslabError::Interrupted)),
@@ -45,8 +45,8 @@ fn armed_flag_interrupts_every_path() {
         "the LU factor runs past an armed flag"
     );
 
-    let ks = KluSettings::default().with_interrupt(flag.clone());
-    let sym = KluSymbolic::analyze(&b, &KluSettings::default()).unwrap();
+    let ks = Settings::default().with_interrupt(flag.clone());
+    let sym = KluSymbolic::analyze(&b, &Settings::default()).unwrap();
     assert!(
         matches!(sym.factor(&b, &ks), Err(RslabError::Interrupted)),
         "the KLU factor runs past an armed flag"
@@ -57,7 +57,7 @@ fn armed_flag_interrupts_every_path() {
 fn cleared_flag_factors_cleanly() {
     let flag = Arc::new(AtomicBool::new(true));
     let a = helmholtz(12);
-    let s = SolverSettings::default().with_interrupt(flag.clone());
+    let s = Settings::default().with_interrupt(flag.clone());
     let sym = LdltSymbolic::analyze(&a, &s).unwrap();
     assert!(sym.factor(&a, &s).is_err());
 
@@ -67,7 +67,7 @@ fn cleared_flag_factors_cleanly() {
         .expect("re-factor after clearing the flag");
     let rhs = vec![C::new(1.0, 0.0); a.n];
     let x = f.solve(&rhs).unwrap();
-    let clean = sym.factor(&a, &SolverSettings::default()).unwrap();
+    let clean = sym.factor(&a, &Settings::default()).unwrap();
     assert_eq!(
         x,
         clean.solve(&rhs).unwrap(),
@@ -80,7 +80,7 @@ fn flag_set_during_the_factor_stops_it() {
     let a = helmholtz(34);
     let watchdog_delay = std::time::Duration::from_millis(20);
     let flag = Arc::new(AtomicBool::new(false));
-    let s = SolverSettings::default().with_interrupt(flag.clone());
+    let s = Settings::default().with_interrupt(flag.clone());
     let sym = LdltSymbolic::analyze(&a, &s).unwrap();
 
     let watchdog = {
@@ -103,8 +103,8 @@ fn flag_set_during_the_factor_stops_it() {
 fn unarmed_flag_is_bit_identical() {
     let a = helmholtz(14);
     let rhs = vec![C::new(1.0, 0.0); a.n];
-    let plain = SolverSettings::default();
-    let armed = SolverSettings::default().with_interrupt(Arc::new(AtomicBool::new(false)));
+    let plain = Settings::default();
+    let armed = Settings::default().with_interrupt(Arc::new(AtomicBool::new(false)));
 
     let x0 = LdltSymbolic::analyze(&a, &plain)
         .unwrap()
@@ -136,8 +136,8 @@ fn unarmed_flag_is_bit_identical() {
 fn klu_refactor_observes_the_stored_flag() {
     let b = convdiff(40);
     let flag = Arc::new(AtomicBool::new(false));
-    let ks = KluSettings::default().with_interrupt(flag.clone());
-    let sym = KluSymbolic::analyze(&b, &KluSettings::default()).unwrap();
+    let ks = Settings::default().with_interrupt(flag.clone());
+    let sym = KluSymbolic::analyze(&b, &Settings::default()).unwrap();
     let mut f = sym.factor(&b, &ks).expect("clean factor while unarmed");
 
     flag.store(true, Ordering::Relaxed);

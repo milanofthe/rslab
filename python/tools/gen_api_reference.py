@@ -25,7 +25,7 @@ SECTIONS = [
     ("One-shot solve", ["spsolve"]),
     ("Factor handles", ["auto", "ldlt", "lu", "klu", "Auto", "Ldlt", "Lu", "Klu"]),
     ("Symbolic analysis", ["analyze", "AutoSymbolic", "LdltSymbolic", "LuSymbolic", "KluSymbolic"]),
-    ("Configuration", ["Settings", "KluSettings", "Interrupt"]),
+    ("Configuration", ["Settings", "Interrupt"]),
     ("Krylov solvers", ["gmres", "gmres_block", "cocg", "cocr", "KrylovResult", "Recycle"]),
     ("Threads and logging", ["set_threads", "threads", "set_log_level", "log_level", "set_log_sink"]),
 ]

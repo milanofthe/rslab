@@ -30,7 +30,7 @@
 //! // Symmetric matrices pass the lower triangle (i >= j).
 //! let a = CscMatrix::<f64>::from_triplets(3, &[0, 1, 2, 1], &[0, 1, 2, 0],
 //!                                         &[2.0, 2.0, 2.0, -1.0])?;
-//! let s = SolverSettings::default();
+//! let s = Settings::default();
 //! let sym = LdltSymbolic::analyze(&a, &s)?;
 //! let f = sym.factor(&a, &s)?;
 //! let x = f.solve(&[1.0, 2.0, 3.0])?;
@@ -56,8 +56,8 @@
 //! use rslab::prelude::*;
 //! let a = GeneralCsc::<f64>::from_triplets(3, &[0, 1, 2, 0], &[0, 1, 2, 2],
 //!                                          &[4.0, 3.0, 2.0, 1.0])?;
-//! let sym = KluSymbolic::analyze(&a, &KluSettings::default())?;
-//! let mut f = sym.factor(&a, &KluSettings::default())?;
+//! let sym = KluSymbolic::analyze(&a, &Settings::default())?;
+//! let mut f = sym.factor(&a, &Settings::default())?;
 //! let x = f.solve(&[1.0, 1.0, 1.0])?;
 //! let xt = f.solve_transpose(&[1.0, 1.0, 1.0])?; // A^T x = b
 //! f.refactor(&a)?; // new values on the same pattern, no pivot search
@@ -80,7 +80,7 @@
 //! // Entries in assembly order; (0, 0) is stamped twice.
 //! let layout = CscLayout::new(2, &[0, 0, 1, 0], &[0, 1, 1, 0])?;
 //! let sym = AutoSymbolic::new(layout)?;
-//! let settings = AutoSettings::default();
+//! let settings = Settings::default();
 //! let mut f = sym.factorizer::<f64>();
 //! for g in [1.0, 2.0, 3.0] {
 //!     f.assemble(&[g, 1.0, 3.0, 1.0]);
@@ -93,7 +93,7 @@
 //!
 //! ## Preconditioners
 //!
-//! Static pivoting ([`SolverSettings::preconditioner`]) never fails.
+//! Static pivoting ([`Settings::preconditioner`]) never fails.
 //! [`gmres`], [`gmres_block`],
 //! [`cocg`] (complex symmetric) and [`cocr`] take any [`LinearOperator`] and
 //! [`Preconditioner`] with their [`KrylovSettings`]; a factor of the
@@ -108,7 +108,7 @@
 //! let a = CscMatrix::<Complex<f64>>::from_triplets(
 //!     3, &[0, 1, 2, 1], &[0, 1, 2, 0],
 //!     &[c(4.0, 1.0), c(4.0, 1.0), c(4.0, 1.0), c(-1.0, 0.2)])?;
-//! let m = LdltSolver::factor(&a, &SolverSettings::preconditioner(1e-8))?;
+//! let m = LdltSolver::factor(&a, &Settings::preconditioner(1e-8))?;
 //! let res = cocg(&a, &vec![c(1.0, 0.0); 3], &m, &KrylovSettings::default().with_tol(1e-10))?;
 //! assert!(res.converged);
 //! # Ok(()) }
@@ -120,16 +120,16 @@
 //! [`parallel::install`] (a pool of `rspool`, which other libraries of the
 //! host share), as wide as its work is worth there; where nothing is lent,
 //! everything runs on the calling thread. The result does not depend on the
-//! thread count. A caller-owned flag ([`SolverSettings::with_interrupt`])
+//! thread count. A caller-owned flag ([`Settings::with_interrupt`])
 //! cancels a running factorization at the next supernode or panel boundary.
 //!
-//! ## Tuning
+//! ## Settings
 //!
-//! Every constant of the analysis, the kernels and the solves is a field of
-//! [`SolverSettings`] (grouped as [`OrderingSettings`], [`RaceSettings`],
-//! [`MetisOptions`], [`AmalgamationSettings`], [`KernelSettings`],
-//! [`SolveSettings`]) or [`KluSettings`], with the tuned value as its
-//! default.
+//! Every analysis and factorization takes one [`Settings`]: the ordering,
+//! the pivoting, the scaling, the row matching and a cancellation flag. An
+//! option that means the same on two paths is one field, and a path reports
+//! an option it ignores in its diagnostics. The tuned values of the analysis,
+//! the kernels and the solves are [`constants`].
 //!
 //! ## Diagnostics and estimates
 //!
@@ -215,9 +215,9 @@ pub use io::mtx::{
 };
 pub use memory::MemoryPlan;
 pub use nullspace::{null_space, Bounded, NullSpace};
-pub use numeric::auto::{AutoBackend, AutoSettings, AutoSolver, AutoSymbolic};
+pub use numeric::auto::{AutoBackend, AutoSolver, AutoSymbolic};
 pub use numeric::direct::SolveWork;
-pub use numeric::klu::{KluParallel, KluSettings, KluSolver, KluSymbolic};
+pub use numeric::klu::{KluSolver, KluSymbolic};
 pub use numeric::krylov::{
     cocg, cocr, gmres, gmres_block, gmres_recycled, BasisSwitch, BlockArnoldi, BlockBasis,
     BlockGmres, BlockKrylovResult, BlockProgress, BlockRecycle, Factorization, FnOperator,
@@ -227,10 +227,12 @@ pub use numeric::krylov::{
 };
 pub use numeric::ldlt::{LdltSolver, LdltSymbolic};
 pub use numeric::lu::{LuSolver, LuSymbolic};
+#[doc(hidden)]
 pub use numeric::settings::{
-    AmalgamationSettings, AmdOptions, AmfOptions, KernelSettings, MatchingSettings, MetisOptions,
-    OrderingSettings, PivotSettings, RaceSettings, SolveSettings, SolverSettings, ZeroPivotAction,
+    Amalgamation, AmdOptions, AmfOptions, Kernels, KluGates, KluParallel, MetisOptions, Race,
+    Sweeps, Tuning,
 };
+pub use numeric::settings::{Ordering, Pivoting, Settings, ZeroPivotAction};
 pub use numeric::supernodal::solve::SparseReach;
 pub use pencil::{EntryRows, Pencil};
 pub use refine::{
@@ -254,10 +256,10 @@ pub use symbolic::{AmalgamationStrategy, OrderingMethod, RelaxAmalgamation};
 pub mod prelude {
     pub use crate::{
         cocg, cocr, gmres, parse_mtx, parse_mtx_complex, parse_mtx_complex_general, read_mtx,
-        read_mtx_complex, AutoSettings, AutoSymbolic, CscLayout, CscMatrix, Factorization,
-        GeneralCsc, KluSettings, KluSolver, KluSymbolic, KrylovResult, KrylovSettings, LdltSolver,
-        LdltSymbolic, LinearOperator, LowPrecisionLu, LowPrecisionPreconditioner, LuSolver,
-        LuSymbolic, MixedPrecision, MtxMatrix, NoPreconditioner, Preconditioner, RslabError,
-        Scalar, SolveWork, SolverSettings, Triplets, ZeroPivotAction,
+        read_mtx_complex, AutoSymbolic, CscLayout, CscMatrix, Factorization, GeneralCsc, KluSolver,
+        KluSymbolic, KrylovResult, KrylovSettings, LdltSolver, LdltSymbolic, LinearOperator,
+        LowPrecisionLu, LowPrecisionPreconditioner, LuSolver, LuSymbolic, MixedPrecision,
+        MtxMatrix, NoPreconditioner, Preconditioner, RslabError, Scalar, Settings, SolveWork,
+        Triplets, ZeroPivotAction,
     };
 }

@@ -1,8 +1,8 @@
-use crate::numeric::settings::AmalgamationSettings;
+use crate::numeric::settings::Amalgamation;
 use crate::ordering::elimination_tree::EliminationTree;
 
 /// Relaxed (fill-tolerant) amalgamation thresholds. See
-/// [`AmalgamationSettings::relax`].
+/// [`Amalgamation::relax`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelaxAmalgamation {
     /// Cap on the merged supernode width (eliminated columns).
@@ -115,7 +115,7 @@ pub fn pick_amalgamation_strategy(
 pub fn find_supernodes(
     etree: &EliminationTree,
     col_counts: &[usize],
-    params: &AmalgamationSettings,
+    params: &Amalgamation,
 ) -> Vec<Supernode> {
     let n = etree.n;
     if n == 0 {
@@ -321,7 +321,7 @@ pub(crate) fn find_fundamental_supernodes(
 pub(crate) fn predict_merges(
     etree: &EliminationTree,
     col_counts: &[usize],
-    params: &AmalgamationSettings,
+    params: &Amalgamation,
 ) -> Vec<bool> {
     let n = etree.n;
     let mut bias = vec![false; n];
@@ -408,7 +408,7 @@ mod tests {
         let etree = EliminationTree::from_pattern(&pat);
         let counts = column_counts(&pat, &etree);
 
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 1,
             ..Default::default()
         };
@@ -428,7 +428,7 @@ mod tests {
         let etree = EliminationTree::from_pattern(&pat);
         let counts = column_counts(&pat, &etree);
 
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 32,
             ..Default::default()
         };
@@ -447,7 +447,7 @@ mod tests {
         let etree = EliminationTree::from_pattern(&pat);
         let counts = column_counts(&pat, &etree);
 
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 1,
             ..Default::default()
         };
@@ -467,7 +467,7 @@ mod tests {
         let etree = EliminationTree::from_pattern(&pat);
         let counts = column_counts(&pat, &etree);
 
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 1,
             ..Default::default()
         };
@@ -485,7 +485,7 @@ mod tests {
         let etree = EliminationTree::from_pattern(&pat);
         let counts = column_counts(&pat, &etree);
 
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 1,
             ..Default::default()
         };
@@ -508,7 +508,7 @@ mod tests {
         let counts = column_counts(&pat, &etree);
 
         for nemin in [1, 5, 32] {
-            let params = AmalgamationSettings {
+            let params = Amalgamation {
                 nemin,
                 ..Default::default()
             };
@@ -531,7 +531,7 @@ mod tests {
         let etree = EliminationTree::from_pattern(&pat);
         let counts = column_counts(&pat, &etree);
 
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 1,
             ..Default::default()
         };

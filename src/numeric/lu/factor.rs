@@ -11,7 +11,7 @@ use crate::numeric::supernodal::{Input, InputProgram};
 
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::KernelTuning;
-use crate::numeric::settings::{SolverSettings, ZeroPivotAction};
+use crate::numeric::settings::{Settings, ZeroPivotAction};
 use crate::numeric::supernodal::panel::{
     PanelArena, PanelFactor, PanelOut, PanelScratch, PanelStorage,
 };
@@ -135,7 +135,7 @@ pub(super) fn lu_slots(sym: &SymbolicFactorization, st: &LuStructure) -> (Vec<Sl
     )
 }
 
-pub(super) fn delay_growth(opts: &SolverSettings) -> f64 {
+pub(super) fn delay_growth(opts: &Settings) -> f64 {
     if opts.pivoting.delayed {
         crate::constants::LU_DELAY_ALLOWANCE
     } else {
@@ -313,7 +313,7 @@ fn factor_lu_left_looking<T: Scalar>(
 pub(crate) fn factor_general_lu_numeric<T: Scalar>(
     lusym: &LuSymbolic,
     a: &GeneralCsc<T>,
-    opts: &SolverSettings,
+    opts: &Settings,
     delay_growth: f64,
     storage: Option<(PanelStorage<T>, PanelStorage<T>)>,
     pools: &LuPools<T>,
@@ -364,8 +364,11 @@ pub(crate) fn factor_general_lu_numeric<T: Scalar>(
         None => {
             let _s = rsprobe::scope!("scale");
             // https://github.com/milanofthe/rslab/issues/288
-            let (r, c, steps) =
-                crate::scaling::equilibrate_general(a, &opts.scaling, opts.pivoting.threshold);
+            let (r, c, steps) = crate::scaling::equilibrate_general(
+                a,
+                &opts.equilibration(crate::numeric::settings::FactorPath::Lu),
+                opts.threshold(crate::numeric::settings::FactorPath::Lu),
+            );
             rsprobe::add!("steps", steps);
             (r, c)
         }

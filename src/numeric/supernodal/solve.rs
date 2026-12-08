@@ -17,7 +17,7 @@
 //! LU about 4e-10 relative), not to the bit.
 //!
 //! Parallelism comes from the supernodal elimination tree. The tree is cut
-//! into a fixed number of independent leaf subtrees (`SolveSettings::leaf_subtrees`, not a
+//! into a fixed number of independent leaf subtrees (`Sweeps::leaf_subtrees`, not a
 //! function of the thread count) plus the ancestors above the cut. In the
 //! forward sweep the subtrees run in parallel; updates that leave a subtree
 //! (into ancestor rows) go to a per-subtree accumulator. The ancestors then
@@ -83,7 +83,7 @@ pub(crate) struct SolvePlan<T> {
     pull: Vec<(u32, u32, u32)>,
     chain: bool,
     subtree_work: usize,
-    cfg: crate::SolveSettings,
+    cfg: crate::Sweeps,
 }
 
 // https://github.com/milanofthe/rslab/issues/289
@@ -211,7 +211,7 @@ pub(crate) fn layout_size<'r>(
     parent: &[usize],
     w: &[usize],
     off_rows: &dyn Fn(usize) -> &'r [u32],
-    cfg: &crate::SolveSettings,
+    cfg: &crate::Sweeps,
     threads: usize,
 ) -> LayoutSize {
     use crate::memory::pushed;
@@ -377,7 +377,7 @@ impl<T: Scalar> SolvePlan<T> {
         factor: PanelFactor<T>,
         supernode_parent: &[usize],
         unit: bool,
-        cfg: crate::SolveSettings,
+        cfg: crate::Sweeps,
     ) -> Self {
         let n = factor.n;
         let ns = factor.n_supernodes();
@@ -694,7 +694,7 @@ impl<T: Scalar> SolvePlan<T> {
         factor: PanelFactor<T>,
         supernode_parent: &[usize],
         unit: bool,
-        cfg: crate::SolveSettings,
+        cfg: crate::Sweeps,
     ) {
         let cfg_now = cfg;
         let ns = factor.n_supernodes();
@@ -1369,10 +1369,7 @@ fn run_chunks(count: usize, f: impl Fn(usize) + Sync + Send) {
 }
 
 fn node_mode() -> crate::dense::gemm_backend::GemmMode {
-    crate::dense::gemm_backend::GemmMode::new(
-        gemm::Parallelism::None,
-        &crate::KernelSettings::default(),
-    )
+    crate::dense::gemm_backend::GemmMode::new(gemm::Parallelism::None, &crate::Kernels::default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1558,7 +1555,7 @@ fn solve_diagonal<T: Scalar>(
 #[cfg(test)]
 mod tests {
     use crate::test_constants::{solve_backward_error, U64};
-    use crate::{CscMatrix, LdltSolver, SolverSettings};
+    use crate::{CscMatrix, LdltSolver, Settings};
 
     fn grid(m: usize, shift: f64) -> CscMatrix<f64> {
         let n = m * m;
@@ -1653,7 +1650,7 @@ mod tests {
                     dominant_solve_bound(n)
                 );
             };
-            let opts = SolverSettings::default().with_ordering(crate::OrderingMethod::MetisND);
+            let opts = Settings::default().with_ordering(crate::OrderingMethod::MetisND);
             let s = LdltSolver::factor(a, &opts).unwrap();
             let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
             let x1 = s.solve(&b).unwrap();
@@ -1688,7 +1685,7 @@ mod tests {
     #[test]
     fn plan_cuts_the_tree() {
         let a = grid(60, 0.0);
-        let s = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let s = LdltSolver::factor(&a, &Settings::default()).unwrap();
         assert!(s.plan.subtrees.len() > 1);
         assert!(!s.plan.top_levels.is_empty());
     }
@@ -1705,12 +1702,8 @@ mod tests {
             val_off: vec![0, 3, 5],
             vals: vec![1.0, 0.5, 0.25, 1.0, -2.0, 1.0],
         };
-        let plan = SolvePlan::from_panels(
-            factor,
-            &[2, 2, usize::MAX],
-            true,
-            crate::SolveSettings::default(),
-        );
+        let plan =
+            SolvePlan::from_panels(factor, &[2, 2, usize::MAX], true, crate::Sweeps::default());
         assert!(plan.subtrees.is_empty(), "solved as one sequential chain");
         let mut work = PlanWork::default();
         let mut y = vec![1.0, 2.5, -0.75];
@@ -1770,15 +1763,15 @@ mod tests {
     #[test]
     fn ancestor_tasks_solve_as_the_levels_do() {
         use crate::{LuSolver, OrderingMethod};
-        let opts = SolverSettings {
-            solve: crate::SolveSettings {
-                leaf_subtrees: 4,
-                par_min_work: Some(0),
-                gemm_task: 1,
-            },
-            ..SolverSettings::default()
-        }
-        .with_ordering(OrderingMethod::MetisND);
+        let opts = Settings::default()
+            .tuned(|t| {
+                t.solve = crate::Sweeps {
+                    leaf_subtrees: 4,
+                    par_min_work: Some(0),
+                    gemm_task: 1,
+                }
+            })
+            .with_ordering(OrderingMethod::MetisND);
         let on = |t: usize| {
             std::sync::Arc::new(crate::parallel::Workers::new(t).expect("the workers start"))
         };
@@ -1853,7 +1846,7 @@ mod tests {
         for m in [30usize, 60] {
             let a = convdiff(m);
             let n = a.n;
-            let opts = SolverSettings::default().with_ordering(OrderingMethod::MetisND);
+            let opts = Settings::default().with_ordering(OrderingMethod::MetisND);
             let s = LuSolver::factor(&a, &opts).unwrap();
             let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
             let x1 = s.solve(&b).unwrap();

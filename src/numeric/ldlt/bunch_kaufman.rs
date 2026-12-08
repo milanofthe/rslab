@@ -549,7 +549,7 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
 pub(super) fn ll_cdiv_scratch<T: Scalar>(
     ncol: usize,
     nrow: usize,
-    k: &crate::KernelSettings,
+    k: &crate::Kernels,
     workers: usize,
 ) -> (u64, usize, usize) {
     use super::gemm::schur_tile_planes;

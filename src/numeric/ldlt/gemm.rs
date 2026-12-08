@@ -8,7 +8,7 @@ pub(super) fn lower_tile_planes(
     ncols: usize,
     k: usize,
     par_cdiv: usize,
-    ks: &crate::KernelSettings,
+    ks: &crate::Kernels,
 ) -> usize {
     let mut worst = 0;
     let mut c0 = 0;
@@ -36,7 +36,7 @@ pub(super) unsafe fn lower_tile_gemm<T: Scalar>(
     rhs: *const T,
     rhs_rs: isize,
     par_cdiv: usize,
-    ks: &crate::KernelSettings,
+    ks: &crate::Kernels,
 ) {
     debug_assert!(ncols <= m);
     debug_assert!(tmp.len() >= m * ncols);
@@ -79,7 +79,7 @@ pub(super) fn schur_tile_planes(
     (c0, c1): (usize, usize),
     pw: usize,
     (tw, rb): (usize, usize),
-    ks: &crate::KernelSettings,
+    ks: &crate::Kernels,
 ) -> (usize, usize) {
     use crate::dense::gemm_backend::split_plane_entries;
     let (tw, rb) = (tw.max(1), rb.max(1));

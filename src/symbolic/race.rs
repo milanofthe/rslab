@@ -16,7 +16,7 @@ use super::supernode::{
 };
 use super::{OrderingMethod, SymbolicFactorization};
 use crate::error::RslabError;
-use crate::numeric::settings::{AmalgamationSettings, OrderingSettings};
+use crate::numeric::settings::{Amalgamation, Settings};
 use crate::ordering::elimination_tree::EliminationTree;
 use crate::ordering::postorder::{biased_postorder, postorder};
 use crate::sparse::csc::CscPattern;
@@ -52,29 +52,36 @@ fn prefix_work(px: &Prefix, workers: usize) -> u64 {
 
 pub(super) fn alone(
     graph: &OrderingGraph,
-    ordering: &OrderingSettings,
+    settings: &Settings,
     method: OrderingMethod,
 ) -> Result<Prefix, RslabError> {
-    let ordered = ordering.permutation.is_none();
+    let ordered = settings.ordering.permutation.is_none();
     let parts = Parts::new(usize::from(ordered), 1, false, 0);
     let reports = match ordered {
         true => parts.stage(0),
         false => parts.known(),
     };
-    let px = prefix(graph, ordering, method, ordering.nd.seed, None, &reports);
+    let px = prefix(
+        graph,
+        settings,
+        method,
+        settings.tuning.nd.seed,
+        None,
+        &reports,
+    );
     parts.finish();
     px
 }
 
 fn prefix(
     graph: &OrderingGraph,
-    ordering: &OrderingSettings,
+    settings: &Settings,
     method: OrderingMethod,
     nd_seed: u64,
     stop: Option<&Arc<AtomicBool>>,
     reports: &Reports,
 ) -> Result<Prefix, RslabError> {
-    match &ordering.permutation {
+    match &settings.ordering.permutation {
         Some(p) => given(graph, p, method, reports),
         None => Ok(from(graph.order(method, nd_seed, stop, reports)?, method)),
     }
@@ -125,12 +132,12 @@ fn checked_permutation(p: &[usize], n: usize) -> Result<Vec<usize>, RslabError> 
 
 pub(super) fn race(
     graph: &OrderingGraph,
-    ordering: &OrderingSettings,
+    settings: &Settings,
     amd: Option<&[usize]>,
 ) -> Result<Prefix, RslabError> {
     use std::sync::atomic::Ordering;
     use std::sync::OnceLock;
-    let r = &ordering.race;
+    let r = &settings.tuning.race;
     if r.candidates.is_empty() {
         return Err(RslabError::InvalidInput(
             "ordering race without candidates".to_string(),
@@ -145,7 +152,7 @@ pub(super) fn race(
             "{bad:?} is not a race candidate (nested dissection joins by its own gates)"
         )));
     }
-    let seed = ordering.nd.seed;
+    let seed = settings.tuning.nd.seed;
     let n = graph.pattern.n;
     let makes_nd_count =
         |px: &Prefix| n > r.nd_min_n && prefix_work(px, r.assumed_workers) >= r.nd_min_work;
@@ -195,7 +202,7 @@ pub(super) fn race(
                 sc.spawn(Box::new(move |_: &dyn crate::parallel::Spawn<'_>| {
                     let px = prefix(
                         graph,
-                        ordering,
+                        settings,
                         OrderingMethod::MetisND,
                         seed + i as u64,
                         Some(stop),
@@ -212,11 +219,11 @@ pub(super) fn race(
             Some((&first, rest)) => {
                 let (head, tail) = crate::parallel::join(
                     all,
-                    || prefix(graph, ordering, first, seed, None, &parts.stage(0)),
+                    || prefix(graph, settings, first, seed, None, &parts.stage(0)),
                     || {
                         let work = crate::parallel::Work::ns(ordering_ns * rest.len() as f64);
                         crate::parallel::map::<crate::parallel::Here, _>(rest.len(), work, |i| {
-                            prefix(graph, ordering, rest[i], seed, None, &parts.stage(1 + i))
+                            prefix(graph, settings, rest[i], seed, None, &parts.stage(1 + i))
                         })
                     },
                 );
@@ -249,7 +256,7 @@ pub(super) fn race(
         }
         let seeds = match &best {
             Some(champ) if makes_nd_count(champ) => {
-                if r.ensemble && prefix_flops(champ) >= r.ensemble_min_flops {
+                if settings.ordering.ensemble && prefix_flops(champ) >= r.ensemble_min_flops {
                     ensemble
                 } else {
                     1
@@ -287,7 +294,7 @@ pub(super) fn race(
 pub(super) fn finish(
     px: Prefix,
     full: CscPattern<i32>,
-    params: &AmalgamationSettings,
+    params: &Amalgamation,
 ) -> Result<SymbolicFactorization, RslabError> {
     let n = full.n;
     let (post, post_inv) = postorder(&px.etree);
@@ -299,7 +306,7 @@ pub(super) fn finish(
         AmalgamationStrategy::Auto => pick_amalgamation_strategy(&etree, params.path_like_fraction),
         concrete => concrete,
     };
-    let params = AmalgamationSettings {
+    let params = Amalgamation {
         strategy,
         ..params.clone()
     };

@@ -113,15 +113,15 @@ fn log_det_cases<T: Field>() {
             let want = reference_log_det(n, &a);
             if symmetric {
                 let m = CscMatrix::from_dense_row_major(n, &a).unwrap();
-                let f = LdltSolver::factor(&m, &SolverSettings::default()).unwrap();
+                let f = LdltSolver::factor(&m, &Settings::default()).unwrap();
                 check_log_det(&format!("ldlt n={n}"), n, f.log_det().unwrap(), want);
             }
             let g = GeneralCsc::from_dense_row_major(n, &a).unwrap();
-            let lu = LuSolver::factor(&g, &SolverSettings::default()).unwrap();
+            let lu = LuSolver::factor(&g, &Settings::default()).unwrap();
             let what = if symmetric { "lu sym" } else { "lu" };
             check_log_det(&format!("{what} n={n}"), n, lu.log_det().unwrap(), want);
             if !symmetric {
-                let klu = KluSolver::factor(&g, &KluSettings::default()).unwrap();
+                let klu = KluSolver::factor(&g, &Settings::default()).unwrap();
                 check_log_det(&format!("klu n={n}"), n, klu.log_det().unwrap(), want);
             }
         }
@@ -145,7 +145,7 @@ fn log_det_survives_where_det_under_and_overflows() {
         let a = dense::<f64>(n, 7, scale, false);
         let want = reference_log_det(n, &a);
         let g = GeneralCsc::from_dense_row_major(n, &a).unwrap();
-        let lu = LuSolver::factor(&g, &SolverSettings::default()).unwrap();
+        let lu = LuSolver::factor(&g, &Settings::default()).unwrap();
         check_log_det(&format!("lu scale={scale}"), n, lu.log_det().unwrap(), want);
         let det = lu.det().unwrap();
         assert!(
@@ -159,7 +159,7 @@ fn log_det_survives_where_det_under_and_overflows() {
         let s = dense::<f64>(n, 8, scale, true);
         let f = LdltSolver::factor(
             &CscMatrix::from_dense_row_major(n, &s).unwrap(),
-            &SolverSettings::default(),
+            &Settings::default(),
         )
         .unwrap();
         check_log_det(
@@ -177,7 +177,7 @@ fn det_sign_of_a_real_symmetric_matrix_is_its_inertia() {
         let a = dense::<f64>(n, 51 + s as u64, 1.0, true);
         let f = LdltSolver::factor(
             &CscMatrix::from_dense_row_major(n, &a).unwrap(),
-            &SolverSettings::default(),
+            &Settings::default(),
         )
         .unwrap();
         let (phase, _) = f.log_det().unwrap();
@@ -202,7 +202,7 @@ fn small_determinants_are_exact_in_form() {
         err <= det.abs() * (log_err + exp_of_logs(det.abs().ln()) + u)
     };
     let g = GeneralCsc::<f64>::from_dense_row_major(2, &[2.0, 1.0, 1.0, 3.0]).unwrap();
-    let d = LuSolver::factor(&g, &SolverSettings::default())
+    let d = LuSolver::factor(&g, &Settings::default())
         .unwrap()
         .det()
         .unwrap();
@@ -211,7 +211,7 @@ fn small_determinants_are_exact_in_form() {
         "det [[2, 1], [1, 3]] is {d}, not 5"
     );
     let p = GeneralCsc::<f64>::from_dense_row_major(2, &[0.0, 1.0, 1.0, 0.0]).unwrap();
-    let d = KluSolver::factor(&p, &KluSettings::default())
+    let d = KluSolver::factor(&p, &Settings::default())
         .unwrap()
         .det()
         .unwrap();
@@ -221,7 +221,7 @@ fn small_determinants_are_exact_in_form() {
     );
     let z = C::new(-3.0, 4.0);
     let g = GeneralCsc::from_dense_row_major(1, &[z]).unwrap();
-    let d = LuSolver::factor(&g, &SolverSettings::default())
+    let d = LuSolver::factor(&g, &Settings::default())
         .unwrap()
         .det()
         .unwrap();
@@ -242,7 +242,7 @@ fn small_determinants_are_exact_in_form() {
 fn a_perturbed_factor_refuses_its_determinant() {
     let singular = [1.0, 2.0, 2.0, 4.0];
     let m = CscMatrix::<f64>::from_dense_row_major(2, &singular).unwrap();
-    let f = LdltSolver::factor(&m, &SolverSettings::preconditioner(1e-8)).unwrap();
+    let f = LdltSolver::factor(&m, &Settings::preconditioner(1e-8)).unwrap();
     assert!(
         f.n_perturbed() > 0,
         "the floor lifts no pivot of the singular matrix"
@@ -278,14 +278,14 @@ fn inverse_cases<T: Field>() {
         for (name, x) in [
             (
                 "lu",
-                LuSolver::factor(&g, &SolverSettings::default())
+                LuSolver::factor(&g, &Settings::default())
                     .unwrap()
                     .inverse()
                     .unwrap(),
             ),
             (
                 "klu",
-                KluSolver::factor(&g, &KluSettings::default())
+                KluSolver::factor(&g, &Settings::default())
                     .unwrap()
                     .inverse()
                     .unwrap(),
@@ -299,7 +299,7 @@ fn inverse_cases<T: Field>() {
         }
         let a = dense::<T>(n, 91 + s as u64, 1.0, true);
         let m = CscMatrix::from_dense_row_major(n, &a).unwrap();
-        let x = LdltSolver::factor(&m, &SolverSettings::default())
+        let x = LdltSolver::factor(&m, &Settings::default())
             .unwrap()
             .inverse()
             .unwrap();
@@ -358,7 +358,7 @@ fn dense_constructors_give_the_sparse_factor() {
         "the dense constructor keeps an exact zero in the pattern"
     );
     let b: Vec<C> = (0..n).map(|i| C::new(i as f64, 1.0)).collect();
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     assert_eq!(
         LuSolver::factor(&gd, &opts).unwrap().solve(&b).unwrap(),
         LuSolver::factor(&gt, &opts).unwrap().solve(&b).unwrap(),

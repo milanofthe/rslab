@@ -966,7 +966,7 @@ pub(super) fn lu_node_scratch<T: Scalar>(
     sym: &SymbolicFactorization,
     sched: &LlSchedule,
     st: &LuStructure,
-    k: &crate::KernelSettings,
+    k: &crate::Kernels,
     workers: usize,
 ) -> (u64, usize, usize) {
     use crate::dense::gemm_backend::split_plane_entries;

@@ -101,7 +101,7 @@ pub const FINE_PIECES_PER_WORKER: usize = 8;
 pub const TWO_HOP_MIN_VERTICES: i32 = 4;
 
 /// Coarsening stops when a level keeps more than this share of the previous
-/// level's vertices (1). Not `OrderingSettings::compress_max_ratio`.
+/// level's vertices (1). Not `rslab::Tuning::compress_max_ratio`.
 /// Used by: `coarsen::coarsen`.
 /// Why: a level that removes under 5 % of the vertices has stalled.
 /// Contract: results.

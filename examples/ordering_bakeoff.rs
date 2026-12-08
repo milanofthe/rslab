@@ -4,7 +4,7 @@
 //! File format (little endian): u64 n, u64 nnz, u32 rows[nnz], u32 cols[nnz], (f64 re, f64 im)[nnz].
 //! Duplicates are summed. Run: `cargo run --release --example ordering_bakeoff -- <file> [nrhs]`.
 use num_complex::Complex;
-use rslab::{GeneralCsc, LuSolver, OrderingMethod, SolverSettings, ZeroPivotAction};
+use rslab::{GeneralCsc, LuSolver, OrderingMethod, Settings, ZeroPivotAction};
 use std::io::Read;
 use std::time::Instant;
 
@@ -48,7 +48,7 @@ fn main() {
         ("MetisND", OrderingMethod::MetisND),
         ("Rcm", OrderingMethod::Rcm),
     ] {
-        let opts = SolverSettings::exact()
+        let opts = Settings::exact()
             .with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-6 })
             .with_ordering(ord);
         let t0 = Instant::now();

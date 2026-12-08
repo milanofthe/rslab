@@ -8,7 +8,7 @@ use crate::numeric::supernodal::analysis::SupernodalAnalysis;
 
 use crate::error::RslabError;
 use crate::inertia::Inertia;
-use crate::numeric::settings::{SolverSettings, ZeroPivotAction};
+use crate::numeric::settings::{Settings, ZeroPivotAction};
 use crate::numeric::supernodal::panel::{PanelArena, PanelFactor, PanelOut, PanelStorage};
 use crate::numeric::supernodal::{emit_refcount_offsets, Cells, Input, InputProgram, LlSchedule};
 use crate::refine::PivotFloor;
@@ -31,7 +31,7 @@ pub(crate) fn factor_numeric<T: Scalar>(
     symb: &SupernodalAnalysis,
     a: &CscMatrix<T>,
     scale: Option<&[f64]>,
-    opts: &SolverSettings,
+    opts: &Settings,
     storage: Option<PanelStorage<T>>,
     pools: &BkPools<T>,
 ) -> Result<LdltNumeric<T>, RslabError> {
@@ -168,10 +168,7 @@ fn ldlt_emit_and_free<T: Scalar>(
     unsafe { emit.panels.set(k, out) };
 }
 
-fn static_pivot_floor<T: Scalar>(
-    values: impl Iterator<Item = T>,
-    opts: &SolverSettings,
-) -> Option<f64> {
+fn static_pivot_floor<T: Scalar>(values: impl Iterator<Item = T>, opts: &Settings) -> Option<f64> {
     match opts.pivoting.on_zero_pivot {
         ZeroPivotAction::Fail => None,
         ZeroPivotAction::PerturbToEps { abs_floor } => Some(abs_floor.max(0.0)),
@@ -187,7 +184,7 @@ fn factor_left_looking<T: Scalar>(
     sched: &LlSchedule,
     inp: Input<T>,
     scale: Option<&[f64]>,
-    opts: &SolverSettings,
+    opts: &Settings,
     storage: Option<PanelStorage<T>>,
     pools: &BkPools<T>,
 ) -> Result<LdltNumeric<T>, RslabError> {

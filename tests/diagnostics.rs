@@ -3,8 +3,8 @@
 //! reported instead of silently ignored.
 
 use rslab::{
-    CscMatrix, GeneralCsc, KluSettings, KluSolver, LdltSolver, LuSolver, OrderingMethod,
-    ScalingStrategy, SolverSettings,
+    CscMatrix, GeneralCsc, KluSolver, LdltSolver, LuSolver, OrderingMethod, ScalingStrategy,
+    Settings,
 };
 
 fn grid_lower(k: usize) -> CscMatrix<f64> {
@@ -55,7 +55,7 @@ fn grid_full(k: usize) -> GeneralCsc<f64> {
 #[test]
 fn ldlt_diagnostics_are_filled() {
     let a = grid_lower(30);
-    let f = LdltSolver::factor(&a, &SolverSettings::exact()).unwrap();
+    let f = LdltSolver::factor(&a, &Settings::exact()).unwrap();
     let b = vec![1.0; a.n];
     let _ = f.solve(&b).unwrap();
     let _ = f.solve_many(&vec![1.0; 2 * a.n], 2).unwrap();
@@ -79,7 +79,7 @@ fn ldlt_diagnostics_are_filled() {
 #[test]
 fn lu_diagnostics_are_filled_on_both_entry_points() {
     let a = grid_full(30);
-    let opts = SolverSettings::exact().with_ordering(OrderingMethod::Amd);
+    let opts = Settings::exact().with_ordering(OrderingMethod::Amd);
     let direct = LuSolver::factor(&a, &opts).unwrap();
     let d = direct.diagnostics();
     assert_eq!(d.n, a.n);
@@ -95,7 +95,7 @@ fn lu_diagnostics_are_filled_on_both_entry_points() {
 #[test]
 fn klu_diagnostics_are_filled() {
     let a = grid_full(20);
-    let f = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let f = KluSolver::factor(&a, &Settings::default()).unwrap();
     let _ = f.solve(&vec![1.0; a.n]).unwrap();
     let d = f.diagnostics();
     assert_eq!(d.n, a.n);
@@ -108,7 +108,7 @@ fn klu_diagnostics_are_filled() {
 #[test]
 fn min_pivot_is_the_floor_a_singular_pivot_was_lifted_to() {
     let floor = 1e-8;
-    let s = SolverSettings::preconditioner(floor);
+    let s = Settings::preconditioner(floor);
     let lower = CscMatrix::from_triplets(2, &[0, 1, 1], &[0, 0, 1], &[1.0, 2.0, 4.0]).unwrap();
     let f = LdltSolver::factor(&lower, &s).unwrap();
     assert_eq!(f.n_perturbed(), 1);
@@ -128,7 +128,7 @@ fn min_pivot_is_the_floor_a_singular_pivot_was_lifted_to() {
 #[test]
 fn settings_ignored_by_a_path_are_reported() {
     let (sym, full) = (grid_lower(12), grid_full(12));
-    let ldlt = SolverSettings::exact().with_pivot_threshold(0.5);
+    let ldlt = Settings::exact().with_pivot_threshold(0.5);
     let w = LdltSolver::factor(&sym, &ldlt)
         .unwrap()
         .diagnostics()
@@ -146,7 +146,7 @@ fn settings_ignored_by_a_path_are_reported() {
             .is_empty(),
         "the LU path reports its own pivot threshold"
     );
-    let lu = SolverSettings::exact().with_scaling(ScalingStrategy::Mc64Symmetric);
+    let lu = Settings::exact().with_scaling(ScalingStrategy::Mc64Symmetric);
     let w = LuSolver::factor(&full, &lu).unwrap().diagnostics().warnings;
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(
@@ -161,7 +161,7 @@ fn settings_ignored_by_a_path_are_reported() {
             .is_empty(),
         "the LDL^T path reports the symmetric scaling it reads"
     );
-    let d = SolverSettings::default();
+    let d = Settings::default();
     assert!(
         LuSolver::factor(&full, &d)
             .unwrap()

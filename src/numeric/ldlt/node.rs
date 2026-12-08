@@ -375,7 +375,7 @@ pub(super) fn ll_node_scratch<T: Scalar>(
     s: usize,
     sym: &SymbolicFactorization,
     sched: &LlSchedule,
-    k: &crate::KernelSettings,
+    k: &crate::Kernels,
     workers: usize,
 ) -> (u64, usize, usize) {
     use super::gemm::lower_tile_planes;

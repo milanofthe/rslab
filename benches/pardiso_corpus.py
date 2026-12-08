@@ -98,7 +98,7 @@ class Rslab:
     def __init__(self, path, settings, threads):
         import rslab
         self.rslab, self.path, self.factor = rslab, path, None
-        kind = rslab.KluSettings if path == 'klu' else rslab.Settings
+        kind = rslab.Settings
         self.dropped = []
         for key, value in settings.items():
             try:

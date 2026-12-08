@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::constants::{solve_backward_error, U64};
-use rslab::{AutoBackend, AutoSettings, AutoSolver, GeneralCsc, SolveWork};
+use rslab::{AutoBackend, AutoSolver, GeneralCsc, Settings, SolveWork};
 
 const SIDE: usize = 10;
 const SOURCES: usize = 32;
@@ -49,7 +49,7 @@ fn backward_error(a: &GeneralCsc<f64>, x: &[f64], b: &[f64]) -> f64 {
 #[test]
 fn zero_diagonal_source_rows_factor_by_ldlt_in_their_pairs() {
     let a = sourced_grid();
-    let s = AutoSolver::factor(&a, &AutoSettings::default()).unwrap();
+    let s = AutoSolver::factor(&a, &Settings::default()).unwrap();
     assert_eq!(
         s.backend(),
         Some(AutoBackend::Ldlt),

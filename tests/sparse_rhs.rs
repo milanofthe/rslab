@@ -10,7 +10,7 @@ use common::constants::{bilinear_error, gamma, solve_backward_error, UC64};
 use num_complex::Complex;
 use rslab::matgen::stencil::{self, StencilOpts};
 use rslab::matgen::Rng;
-use rslab::{CscMatrix, LdltSolver, Scalar, SolverSettings, SparseRhs};
+use rslab::{CscMatrix, LdltSolver, Scalar, Settings, SparseRhs};
 
 type C = Complex<f64>;
 
@@ -124,8 +124,8 @@ fn ports<T: Draw>(n: usize, p: usize, k: usize, seed: u64) -> SparseRhs<T> {
     SparseRhs::from_columns(n, &cols).unwrap()
 }
 
-fn settings() -> SolverSettings {
-    SolverSettings::default()
+fn settings() -> Settings {
+    Settings::default()
 }
 
 fn reference<T: Scalar>(f: &LdltSolver<T>, b: &SparseRhs<T>) -> Vec<T> {
@@ -331,7 +331,7 @@ fn same_bits_for_every_thread_count() {
         let every_section_on_the_pool = Some(0);
         for par in [None, every_section_on_the_pool] {
             let mut s = settings();
-            s.solve.par_min_work = par;
+            s.tuning.solve.par_min_work = par;
             let z = common::on(threads, || {
                 sym.factor(&a, &s).unwrap().port_matrix(&b).unwrap()
             });

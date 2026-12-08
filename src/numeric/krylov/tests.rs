@@ -1,7 +1,7 @@
 use super::*;
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltSolver;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
@@ -143,7 +143,7 @@ fn cocr_solves_complex_symmetric_pre_and_unpre() {
     let res = (0..n).map(|i| (ax[i] - b[i]).norm()).fold(0.0, f64::max);
     assert!(res < 1e-7, "COCR residual {}", res);
 
-    let m = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let m = LdltSolver::factor(&a, &Settings::default()).unwrap();
     let pre = cocr(
         &a,
         &b,
@@ -207,7 +207,7 @@ fn gmres_solves_unsymmetric_with_lu_preconditioner() {
     .unwrap();
     assert!(un.converged, "GMRES res={}", un.final_res);
 
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-10)
         .with_max_iter(200)
@@ -332,7 +332,7 @@ fn fgmres_saves_one_precond_apply_per_restart_cycle() {
     let a = unsym_grid(10);
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let lu = LuSolver::factor(&diagonal_part(&a), &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&diagonal_part(&a), &Settings::default()).unwrap();
     let restart = 5;
     let counting = CountingPc {
         inner: &lu,
@@ -432,7 +432,7 @@ fn gmres_block_single_rhs_matches_scalar_gmres() {
     let a = unsym_grid(8);
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-10)
         .with_max_iter(200)
@@ -470,7 +470,7 @@ fn gmres_block_multi_rhs_solves_each_column() {
             bblk[k * n + i] = c(((i + k) % 7) as f64 - 3.0, ((i + 2 * k) % 5) as f64 - 2.0);
         }
     }
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-10)
         .with_max_iter(200)
@@ -589,7 +589,7 @@ fn gmres_block_dcgs2_bit_identical_across_thread_counts() {
             bblk[k * n + i] = c(((i + k) % 7) as f64 - 3.0, ((i + 2 * k) % 5) as f64 - 2.0);
         }
     }
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let solve = || {
         gmres_block(
             &a,
@@ -651,7 +651,7 @@ fn f32_lu_preconditioner_keeps_f64_accuracy_in_gmres() {
     }
     let a = GeneralCsc::<C>::from_triplets(n, &rr, &cc, &vv).unwrap();
     let b: Vec<C> = (0..n).map(|i| c((i % 7) as f64 - 3.0, 0.5)).collect();
-    let pc = LowPrecisionLu::factor(&a, &SolverSettings::default()).unwrap();
+    let pc = LowPrecisionLu::factor(&a, &Settings::default()).unwrap();
     assert!(pc.factor_nnz() > 0);
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-6)
@@ -670,7 +670,7 @@ fn cocr_handles_indefinite_helmholtz() {
     let a = grid(10, c(-1.0, 0.3), c(1.0, 0.05));
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c(1.0, (i % 3) as f64 - 1.0)).collect();
-    let opts = SolverSettings::preconditioner(1e-10);
+    let opts = Settings::preconditioner(1e-10);
     let m = LdltSolver::factor(&a, &opts).unwrap();
     let pre = cocr(
         &a,
@@ -699,7 +699,7 @@ fn f32_preconditioner_keeps_f64_accuracy() {
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c((i % 7) as f64 - 3.0, 0.5)).collect();
 
-    let m = LowPrecisionPreconditioner::factor(&a, &SolverSettings::default()).unwrap();
+    let m = LowPrecisionPreconditioner::factor(&a, &Settings::default()).unwrap();
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-10)
         .with_max_iter(500);
@@ -728,7 +728,7 @@ fn rla_preconditioner_collapses_iteration_count() {
             .with_max_iter(5000),
     )
     .unwrap();
-    let m = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let m = LdltSolver::factor(&a, &Settings::default()).unwrap();
     let pre = cocg(
         &a,
         &b,
@@ -908,7 +908,7 @@ fn gmres_block_nearby_factor_multirate_deflation() {
         pv.push(c(1.0 + i as f64, 0.1));
     }
     let pmat = GeneralCsc::<C>::from_triplets(n, &pr, &pc_, &pv).unwrap();
-    let lu = LuSolver::factor(&pmat, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&pmat, &Settings::default()).unwrap();
 
     let mut bblk = vec![C::default(); n * s];
     for k in 0..s {
@@ -992,7 +992,7 @@ fn gmres_recycled_matches_plain_on_hard_matrix() {
     let a = unsym_grid(12);
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let lu = LuSolver::factor(&diagonal_part(&a), &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&diagonal_part(&a), &Settings::default()).unwrap();
     let (tol, maxit, restart) = (1e-10, 4000, 12);
     let plain = gmres(
         &a,
@@ -1527,7 +1527,7 @@ fn block_gmres_fixed_preconditioner_keeps_one_basis() {
     let n = a.n;
     let s = 4;
     let b = ladder_rhs(n, s);
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let set = crate::KrylovSettings::default()
         .with_max_iter(400)
         .with_restart(12);
@@ -1802,8 +1802,8 @@ fn block_gmres_single_basis_reaches_the_tolerance() {
     let c = |re, im| Complex::new(re, im);
     let u = unsym_grid(20);
     let h = grid(14, c(1.2, 0.05), c(-1.0, 0.0));
-    let diag = LuSolver::factor(&diagonal_part(&u), &SolverSettings::default()).unwrap();
-    let low = LowPrecisionLu::factor(&u, &SolverSettings::default()).unwrap();
+    let diag = LuSolver::factor(&diagonal_part(&u), &Settings::default()).unwrap();
+    let low = LowPrecisionLu::factor(&u, &Settings::default()).unwrap();
     let s = 4;
     type Case<'a> = (
         &'a str,
@@ -1938,7 +1938,7 @@ fn block_gmres_lowers_its_bases_before_waves() {
     let n = u.n;
     let s = 4;
     let b = ladder_rhs(n, s);
-    let pc = LuSolver::factor(&diagonal_part(&u), &SolverSettings::default()).unwrap();
+    let pc = LuSolver::factor(&diagonal_part(&u), &Settings::default()).unwrap();
     let m = 10;
     let deep = m + 1;
     let set = crate::KrylovSettings::default()
@@ -2029,7 +2029,7 @@ fn block_gmres_restarts_on_a_changed_preconditioner() {
     let n = a.n;
     let s = 3;
     let b = ladder_rhs(n, s);
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let base = crate::KrylovSettings::default()
         .with_max_iter(4000)
         .with_restart(200);
