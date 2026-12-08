@@ -141,6 +141,20 @@ pub struct HMatrix<T> {
     root: Block<T>,
 }
 
+impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
+    fn n(&self) -> usize {
+        self.order.len()
+    }
+
+    fn apply(&self, x: &[T], y: &mut [T]) {
+        self.multiplied(x, y, 1);
+    }
+
+    fn apply_block(&self, x: &[T], y: &mut [T], s: usize) {
+        self.multiplied(x, y, s);
+    }
+}
+
 impl<T: Scalar> HMatrix<T> {
     /// The matrix of `source` on `tree`. The blocks are filled on the
     /// current workers ([`crate::parallel`]), the four blocks of a split
@@ -198,19 +212,5 @@ impl<T: Scalar> HMatrix<T> {
                 y[c * n + unknown] = product[(p, c)];
             }
         }
-    }
-}
-
-impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
-    fn n(&self) -> usize {
-        self.order.len()
-    }
-
-    fn apply(&self, x: &[T], y: &mut [T]) {
-        self.multiplied(x, y, 1);
-    }
-
-    fn apply_block(&self, x: &[T], y: &mut [T], s: usize) {
-        self.multiplied(x, y, s);
     }
 }
