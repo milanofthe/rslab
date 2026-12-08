@@ -39,7 +39,6 @@ mod pivoting;
 mod precision;
 mod scaling;
 mod solve;
-mod tuning;
 
 pub use dense::*;
 pub use format::*;
@@ -54,7 +53,6 @@ pub use pivoting::*;
 pub use precision::*;
 pub use scaling::*;
 pub use solve::*;
-pub use tuning::*;
 
 /// The steps every progress is reported in, the ordering crates' and this
 /// crate's alike.

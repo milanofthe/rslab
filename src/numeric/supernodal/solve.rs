@@ -40,7 +40,6 @@ use crate::constants::{
 use crate::error::RslabError;
 use crate::memory::grow;
 use crate::numeric::ldlt::LdltPivots;
-use crate::numeric::settings::Threads;
 use crate::numeric::supernodal::panel::{Layout, PanelFactor, PanelStorage};
 use crate::scalar::Scalar;
 
@@ -817,15 +816,10 @@ impl<T: Scalar> SolvePlan<T> {
         (c0, w, r0, m, w + m, panel)
     }
 
-    // https://github.com/milanofthe/rslab/issues/289
-    fn in_pool<R: Send>(par: bool, threads: Threads, f: impl FnOnce() -> R + Send) -> R {
-        if !par {
-            return threads.here(f);
-        }
-        match threads {
-            _ if crate::parallel::is_lent() => crate::parallel::enter(f64::INFINITY, f),
-            Threads::Ambient => crate::parallel::enter(f64::INFINITY, f),
-            budget => budget.run(0, |cap| cap, f),
+    fn in_pool<R: Send>(par: bool, f: impl FnOnce() -> R + Send) -> R {
+        match par {
+            true => crate::parallel::enter(f64::INFINITY, f),
+            false => f(),
         }
     }
 
@@ -850,15 +844,10 @@ impl<T: Scalar> SolvePlan<T> {
             .sum()
     }
 
-    fn fit<'w>(
-        &self,
-        work: &'w mut PlanWork<T>,
-        nr: usize,
-        threads: Threads,
-    ) -> &'w mut PlanWork<T> {
+    fn fit<'w>(&self, work: &'w mut PlanWork<T>, nr: usize) -> &'w mut PlanWork<T> {
         let widest = self.top_levels.iter().map(Vec::len).max().unwrap_or(0);
         work.fit(self.subtrees.len(), widest);
-        let budget = threads.resolve(|cap| cap);
+        let budget = crate::parallel::threads();
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
         work.parallel =
             budget > 1 && ops >= self.cfg.par_min_work.unwrap_or(SOLVE_PAR_MIN_ENTRY_RHS);
@@ -873,11 +862,10 @@ impl<T: Scalar> SolvePlan<T> {
         &self,
         work: &mut PlanWork<T>,
         nr: usize,
-        threads: Threads,
         sweep: impl FnOnce(&mut PlanWork<T>) -> R + Send,
     ) -> R {
-        let work = self.fit(work, nr, threads);
-        Self::in_pool(work.parallel, threads, || sweep(work))
+        let work = self.fit(work, nr);
+        Self::in_pool(work.parallel, || sweep(work))
     }
 
     fn flows(&self, work: &PlanWork<T>) -> bool {
@@ -1665,9 +1653,7 @@ mod tests {
                     dominant_solve_bound(n)
                 );
             };
-            let opts = SolverSettings::default()
-                .with_threads(1)
-                .with_ordering(crate::OrderingMethod::MetisND);
+            let opts = SolverSettings::default().with_ordering(crate::OrderingMethod::MetisND);
             let s = LdltSolver::factor(a, &opts).unwrap();
             let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
             let x1 = s.solve(&b).unwrap();
@@ -1687,24 +1673,14 @@ mod tests {
                     "{name} column {c}: backward error {omega:e}"
                 );
             }
-            let ambient = opts.clone().with_threads(crate::Threads::Ambient);
-            let one = rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .unwrap();
-            let sa = one.install(|| LdltSolver::factor(a, &ambient).unwrap());
             for threads in [1usize, 2, 5] {
-                let st = LdltSolver::factor(a, &opts.clone().with_threads(threads)).unwrap();
+                let st = crate::test_pool::on(threads, || LdltSolver::factor(a, &opts).unwrap());
                 let xs = st.solve(&b).unwrap();
                 within(&xs, &b, &format!("{threads} threads"));
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap();
-                let xt = pool.install(|| sa.solve(&b).unwrap());
-                assert_eq!(xt, x1, "ambient threads={threads}");
-                let xbt = pool.install(|| sa.solve_many(&bb, nrhs).unwrap());
-                assert_eq!(xbt, xb, "ambient block threads={threads}");
+                let xt = crate::test_pool::on(threads, || s.solve(&b).unwrap());
+                assert_eq!(xt, x1, "solve on {threads} threads");
+                let xbt = crate::test_pool::on(threads, || s.solve_many(&bb, nrhs).unwrap());
+                assert_eq!(xbt, xb, "block solve on {threads} threads");
             }
         }
     }
@@ -1712,7 +1688,7 @@ mod tests {
     #[test]
     fn plan_cuts_the_tree() {
         let a = grid(60, 0.0);
-        let s = LdltSolver::factor(&a, &SolverSettings::default().with_threads(1)).unwrap();
+        let s = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
         assert!(s.plan.subtrees.len() > 1);
         assert!(!s.plan.top_levels.is_empty());
     }
@@ -1738,11 +1714,10 @@ mod tests {
         assert!(plan.subtrees.is_empty(), "solved as one sequential chain");
         let mut work = PlanWork::default();
         let mut y = vec![1.0, 2.5, -0.75];
-        let one = crate::Threads::Fixed(1);
-        plan.sweep(&mut work, 1, one, |w| plan.forward_block(1, &mut y, w));
+        plan.sweep(&mut work, 1, |w| plan.forward_block(1, &mut y, w));
         assert_eq!(y, [1.0, 2.0, 3.0]);
         let mut y = vec![2.75, -4.0, 3.0];
-        plan.sweep(&mut work, 1, one, |w| plan.backward_block(1, &mut y, w));
+        plan.sweep(&mut work, 1, |w| plan.backward_block(1, &mut y, w));
         assert_eq!(y, [1.0, 2.0, 3.0]);
     }
 
@@ -1803,13 +1778,9 @@ mod tests {
             },
             ..SolverSettings::default()
         }
-        .with_ordering(OrderingMethod::MetisND)
-        .with_threads(crate::Threads::Ambient);
+        .with_ordering(OrderingMethod::MetisND);
         let on = |t: usize| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(t)
-                .build()
-                .unwrap()
+            std::sync::Arc::new(crate::parallel::Workers::new(t).expect("the workers start"))
         };
         let nrhs = 64;
         let a = convdiff(80);
@@ -1825,20 +1796,21 @@ mod tests {
                 p.node_chunks(true, m, w, 1) > 1
             })
         };
-        let lu = on(1).install(|| LuSolver::factor(&a, &opts).unwrap());
+        let lu = crate::parallel::install(on(1), || LuSolver::factor(&a, &opts).unwrap());
         assert!(
             !lu.plan_l.top.is_empty() && !lu.plan_l.chain,
             "a tree above the cut"
         );
         assert!(chunked(&lu.plan_l), "LU products in chunks");
-        let (x1, xb1) =
-            on(1).install(|| (lu.solve(&b).unwrap(), lu.solve_many(&bb, nrhs).unwrap()));
+        let (x1, xb1) = crate::parallel::install(on(1), || {
+            (lu.solve(&b).unwrap(), lu.solve_many(&bb, nrhs).unwrap())
+        });
         let g = grid3d(14);
         let gb: Vec<f64> = (0..g.n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
         let gbb: Vec<f64> = (0..g.n * nrhs)
             .map(|k| ((k * 5) % 9) as f64 - 4.0)
             .collect();
-        let ld = on(1).install(|| LdltSolver::factor(&g, &opts).unwrap());
+        let ld = crate::parallel::install(on(1), || LdltSolver::factor(&g, &opts).unwrap());
         assert!(
             !ld.plan.top.is_empty() && !ld.plan.chain,
             "a tree above the cut"
@@ -1847,23 +1819,28 @@ mod tests {
         let tiled =
             (ld.plan.top.iter()).any(|&s| ld.plan.node(s).1 > 2 * crate::constants::PANEL_BLOCK);
         assert!(tiled, "an ancestor of three tiles or more");
-        let (g1, gb1) =
-            on(1).install(|| (ld.solve(&gb).unwrap(), ld.solve_many(&gbb, nrhs).unwrap()));
+        let (g1, gb1) = crate::parallel::install(on(1), || {
+            (ld.solve(&gb).unwrap(), ld.solve_many(&gbb, nrhs).unwrap())
+        });
         for t in [2usize, 5, 8] {
             let pool = on(t);
-            assert_eq!(pool.install(|| lu.solve(&b).unwrap()), x1, "LU threads={t}");
             assert_eq!(
-                pool.install(|| lu.solve_many(&bb, nrhs).unwrap()),
+                crate::parallel::install(pool.clone(), || lu.solve(&b).unwrap()),
+                x1,
+                "LU threads={t}"
+            );
+            assert_eq!(
+                crate::parallel::install(pool.clone(), || lu.solve_many(&bb, nrhs).unwrap()),
                 xb1,
                 "LU block threads={t}"
             );
             assert_eq!(
-                pool.install(|| ld.solve(&gb).unwrap()),
+                crate::parallel::install(pool.clone(), || ld.solve(&gb).unwrap()),
                 g1,
                 "LDLT threads={t}"
             );
             assert_eq!(
-                pool.install(|| ld.solve_many(&gbb, nrhs).unwrap()),
+                crate::parallel::install(pool.clone(), || ld.solve_many(&gbb, nrhs).unwrap()),
                 gb1,
                 "LDLT block threads={t}"
             );
@@ -1876,9 +1853,7 @@ mod tests {
         for m in [30usize, 60] {
             let a = convdiff(m);
             let n = a.n;
-            let opts = SolverSettings::default()
-                .with_threads(1)
-                .with_ordering(OrderingMethod::MetisND);
+            let opts = SolverSettings::default().with_ordering(OrderingMethod::MetisND);
             let s = LuSolver::factor(&a, &opts).unwrap();
             let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
             let x1 = s.solve(&b).unwrap();
@@ -1907,23 +1882,18 @@ mod tests {
             assert!(out.steps <= 2);
             assert!(general_backward_error(&a, &xr, &b) <= solve_backward_error(n, U64));
             for threads in [1usize, 2, 5] {
-                let st = LuSolver::factor(&a, &opts.clone().with_threads(threads)).unwrap();
+                let st = LuSolver::factor(&a, &opts.clone()).unwrap();
                 assert_eq!(st.solve(&b).unwrap(), x1, "threads={threads}");
                 assert_eq!(
                     st.solve_many(&bb, nrhs).unwrap(),
                     xb,
                     "block threads={threads}"
                 );
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .unwrap();
-                let ambient = opts.clone().with_threads(crate::Threads::Ambient);
-                let sa = pool.install(|| LuSolver::factor(&a, &ambient).unwrap());
-                let xt = pool.install(|| sa.solve(&b).unwrap());
-                assert_eq!(xt, x1, "ambient threads={threads}");
-                let xbt = pool.install(|| sa.solve_many(&bb, nrhs).unwrap());
-                assert_eq!(xbt, xb, "ambient block threads={threads}");
+                let sa = crate::test_pool::on(threads, || LuSolver::factor(&a, &opts).unwrap());
+                let xt = crate::test_pool::on(threads, || sa.solve(&b).unwrap());
+                assert_eq!(xt, x1, "solve on {threads} threads");
+                let xbt = crate::test_pool::on(threads, || sa.solve_many(&bb, nrhs).unwrap());
+                assert_eq!(xbt, xb, "block solve on {threads} threads");
             }
         }
     }

@@ -48,8 +48,8 @@ fn name(level: Option<Level>) -> &'static str {
     }
 }
 
-/// `f` without the GIL in the module's context, then its events to the sink
-/// (or to stderr without one).
+/// `f` without the GIL, on the module's workers, in the module's context, then
+/// its events to the sink (or to stderr without one).
 pub fn run<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
     let (ctx, buffer) = state(|s| {
         if s.ctx.is_none() {
@@ -63,9 +63,12 @@ pub fn run<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
         }
         (s.ctx.clone(), s.buffer.clone())
     });
+    let pool = crate::threads::held();
     let out = py.allow_threads(|| {
-        let _on = ctx.as_ref().map(|c| c.enter());
-        f()
+        rslab::parallel::install(pool, || {
+            let _on = ctx.as_ref().map(|c| c.enter());
+            f()
+        })
     });
     let sink = state(|s| s.sink.as_ref().map(|f| f.clone_ref(py)));
     buffer.drain(|event, path| match &sink {

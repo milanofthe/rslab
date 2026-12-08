@@ -250,13 +250,13 @@ mod integration {
     #[test]
     fn diagnostics_and_estimate_wired_on_both_paths() {
         let a = structured::banded::<C>(500, 8, 1.0, 1);
-        let opts = SolverSettings::default().with_threads(3);
-        let f = LdltSymbolic::analyze(&a, &SolverSettings::default())
-            .unwrap()
-            .factor(&a, &opts)
-            .unwrap();
+        let opts = SolverSettings::default();
+        let f = crate::test_pool::on(3, || {
+            let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
+            sym.factor(&a, &opts).unwrap()
+        });
         let d = f.diagnostics();
-        assert_eq!(d.threads, 3, "thread budget recorded");
+        assert_eq!(d.threads, 3, "the lent pool's threads recorded");
         assert!(d.factor_bytes > 0, "factor bytes");
         assert!(d.factor_nnz > 0);
         let est = d.estimate.expect("a-priori estimate attached");
@@ -267,7 +267,7 @@ mod integration {
         );
 
         let g = bem::kernel(600, &bem::BemOpts::default());
-        let o2 = SolverSettings::default().with_threads(0);
+        let o2 = SolverSettings::default();
         let lf = LuSymbolic::analyze(&g, &SolverSettings::default())
             .unwrap()
             .factor(&g, &o2)

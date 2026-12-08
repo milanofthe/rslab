@@ -3,7 +3,7 @@
 
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltSolver;
-use crate::numeric::settings::{SolverSettings, Threads};
+use crate::numeric::settings::SolverSettings;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
@@ -107,17 +107,6 @@ pub trait Preconditioner<T: Scalar> {
         }
         Ok(())
     }
-    /// Thread policy the **solve phase** should honour. A factored
-    /// preconditioner returns the resolved [`Threads`] budget it was built with, so
-    /// [`gmres_block`](super::gmres_block)'s parallel orthogonalization runs in a pool of the **same**
-    /// width - factor and solve share one concurrency budget instead of the solve
-    /// silently fanning out over the global pool (the embedded / solver-in-the-loop
-    /// design point). The default [`Threads::Ambient`] means "use the caller's
-    /// current pool" - the behaviour for [`NoPreconditioner`] and any preconditioner
-    /// that carries no factorization budget.
-    fn solve_threads(&self) -> Threads {
-        Threads::Ambient
-    }
 }
 
 /// The identity preconditioner `M = I` (`z = r`): unpreconditioned iteration,
@@ -192,9 +181,6 @@ impl<H: Scalar, F: Factorization<H::Low>> Preconditioner<H> for MixedPrecision<F
     fn apply_block(&self, r: &[H], z: &mut [H], s: usize, n: usize) -> Result<(), RslabError> {
         z[..n * s].copy_from_slice(&through_low(&r[..n * s], |r| self.factor.solve_many(r, s))?);
         Ok(())
-    }
-    fn solve_threads(&self) -> Threads {
-        self.factor.solve_threads()
     }
 }
 

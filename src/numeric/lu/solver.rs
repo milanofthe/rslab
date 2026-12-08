@@ -58,7 +58,7 @@ fn symmetrized_lower_pattern<T: Scalar>(
     }
     let sorts = crate::parallel::Work::of(start[n] as f64, &SYMMETRIZE_RATE);
     let kept: Vec<usize> =
-        crate::parallel::map_owned::<crate::parallel::Rayon, _, _>(buckets, sorts, |seg| {
+        crate::parallel::map_owned::<crate::parallel::Here, _, _>(buckets, sorts, |seg| {
             seg.sort_unstable();
             let mut len = 0;
             for p in 0..seg.len() {
@@ -191,11 +191,7 @@ impl LuSymbolic {
         {
             let cache = {
                 let _s = rsprobe::scope!(DEBUG, "matching");
-                opts.threads.run(
-                    0,
-                    |cap| cap,
-                    || crate::scaling::mc64::compute_matching_general(a),
-                )?
+                crate::scaling::mc64::compute_matching_general(a)?
             };
             if cache.n_matched == n {
                 let (r, c) = crate::scaling::mc64::unsymmetric_scaling(&cache);
@@ -217,11 +213,7 @@ impl LuSymbolic {
         let (pattern, lower_nnz) = {
             let _s = rsprobe::scope!(DEBUG, "symmetrize");
             let row_map = matching.as_ref().map(LuMatching::row_map);
-            let (col_ptr, row_idx) = opts.threads.run(
-                0,
-                |cap| cap,
-                || symmetrized_lower_pattern(a, row_map.as_deref()),
-            );
+            let (col_ptr, row_idx) = symmetrized_lower_pattern(a, row_map.as_deref());
             (
                 crate::symbolic::full_pattern(n, &col_ptr, &row_idx)?,
                 row_idx.len(),
@@ -232,20 +224,16 @@ impl LuSymbolic {
             (Some((sym, levels)), Some(sched)) => {
                 let row_map = matching.as_ref().map(LuMatching::row_map);
                 let _s = rsprobe::scope!(DEBUG, "structure");
-                opts.threads.run(
-                    0,
-                    |cap| cap,
-                    || {
-                        LuStructure::build(
-                            &a.col_ptr,
-                            &a.row_idx,
-                            row_map.as_deref(),
-                            sym,
-                            levels,
-                            sched,
-                        )
-                    },
-                )
+                {
+                    LuStructure::build(
+                        &a.col_ptr,
+                        &a.row_idx,
+                        row_map.as_deref(),
+                        sym,
+                        levels,
+                        sched,
+                    )
+                }
             }
             _ => LuStructure::empty(),
         };
@@ -289,7 +277,6 @@ impl LuSymbolic {
             )
         };
         Ok(LuSolver {
-            solve_threads: opts.threads,
             factors,
             plan_l,
             plan_u,
@@ -329,7 +316,6 @@ impl LuSymbolic {
         lu.factors = factors;
         lu.nnz = nnz;
         lu.diagnostics = diagnostics;
-        lu.solve_threads = opts.threads;
         lu.factored = true;
         Ok(())
     }
@@ -354,13 +340,10 @@ impl LuSymbolic {
         RslabError,
     > {
         let estimate = self.estimate_memory::<T>();
-        let resolved_threads = opts.threads.resolve(|cap| {
-            crate::numeric::supernodal::analysis::auto_threads(&self.symb, &estimate, cap)
-        });
-        let opts = opts.pinned(resolved_threads);
+        let resolved_threads = crate::parallel::threads();
         let mut warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Lu);
-        let growth = super::factor::delay_growth(&opts);
-        let numeric = factor_general_lu_numeric(self, a, &opts, growth, storage, pools)?;
+        let growth = super::factor::delay_growth(opts);
+        let numeric = factor_general_lu_numeric(self, a, opts, growth, storage, pools)?;
         let nnz = numeric.factor_nnz() as u64;
         let factor_bytes = numeric.bytes() as u64;
         let (delayed, forced) = (numeric.delayed, numeric.forced);
@@ -400,7 +383,7 @@ impl LuSymbolic {
             ..Default::default()
         };
         diagnostics.probe();
-        Ok((l, ut, factors, nnz as usize, diagnostics, opts))
+        Ok((l, ut, factors, nnz as usize, diagnostics, opts.clone()))
     }
 
     /// The analyzed dimension.
@@ -471,10 +454,7 @@ impl LuSymbolic {
         let panels: u64 = (0..nsuper)
             .map(|s| ((st.rows_l(s).len() + st.cols_u(s).len()) * sym.supernodes[s].ncol) as u64)
             .sum();
-        let settings = SolverSettings {
-            threads: crate::numeric::settings::Threads::Fixed(0),
-            ..SolverSettings::default()
-        };
+        let settings = SolverSettings::default();
         let plan = self.memory_plan::<T>(&settings, 1);
         crate::diagnostics::MemoryEstimate {
             value_bytes,
@@ -502,7 +482,7 @@ impl LuSymbolic {
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &SolverSettings, nrhs: usize) -> crate::MemoryPlan {
-        let threads = opts.resolved_threads();
+        let threads = crate::parallel::threads();
         let mut plan = crate::MemoryPlan {
             threads,
             nrhs,
@@ -539,7 +519,7 @@ impl LuSymbolic {
         let kept: Vec<bool> = sym.supernodes.iter().map(|sn| sn.ncol > 0).collect();
         let parent = crate::symbolic::supernode_parents(&sym.supernodes, &kept);
         use crate::numeric::supernodal::solve::layout_size;
-        let cores = crate::numeric::settings::all_cores();
+        let cores = threads;
         let layout_l = layout_size(
             &parent,
             &widths,
@@ -612,7 +592,6 @@ pub struct LuSolver<T> {
     diagnostics: crate::diagnostics::Diagnostics,
     solves: crate::diagnostics::SolveCounter,
     works: crate::numeric::direct::WorkPool<T>,
-    solve_threads: crate::numeric::settings::Threads,
     factored: bool,
     pools: super::node::LuPools<T>,
 }
@@ -717,13 +696,12 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for LuSolver<T> {
         } else {
             (&self.plan_l, &self.plan_u)
         };
-        let threads = self.solve_threads;
-        first.sweep(&mut work.plan, nrhs, threads, |pw| {
+        first.sweep(&mut work.plan, nrhs, |pw| {
             let pool = pw.on_pool();
             crate::numeric::direct::gather_scaled(b, nrhs, gather, g_scale, y, pool);
             first.forward_block(nrhs, y, pw);
         });
-        last.sweep(&mut work.plan, nrhs, threads, |pw| {
+        last.sweep(&mut work.plan, nrhs, |pw| {
             last.backward_block(nrhs, y, pw);
             let pool = pw.on_pool();
             crate::numeric::direct::scatter_scaled(y, nrhs, scatter, s_scale, x, pool);

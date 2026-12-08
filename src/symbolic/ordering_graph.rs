@@ -129,7 +129,7 @@ impl<'a> OrderingGraph<'a> {
                             .or_else(|| self.settings.nd.progress.clone()),
                         ..self.settings.nd.clone()
                     };
-                    let d = crate::parallel::rayon_dispatch();
+                    let d = crate::parallel::dispatch();
                     let blocks = crate::constants::FINE_PIECES_PER_WORKER * d.threads();
                     opts.parallel_min_vertices.get_or_insert_with(|| {
                         units(d.least(2), crate::constants::ND_NS_PER_VERTEX)

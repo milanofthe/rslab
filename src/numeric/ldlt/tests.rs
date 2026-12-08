@@ -21,11 +21,10 @@ fn deep_chain_tree_does_not_overflow_stack() {
         }
     }
     let a = CscMatrix::<f64>::from_triplets(n, &rows, &cols, &vals).unwrap();
-    for threads in [0, 1] {
-        let s = SolverSettings::default()
-            .with_nemin(1)
-            .with_threads(threads);
-        let f = LdltSolver::factor(&a, &s).expect("deep chain factors without overflow");
+    for threads in [1, 4] {
+        let s = SolverSettings::default().with_nemin(1);
+        let f = crate::test_pool::on(threads, || LdltSolver::factor(&a, &s))
+            .expect("deep chain factors without overflow");
         assert_eq!(f.n(), n);
     }
 }

@@ -287,7 +287,7 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
     };
     let total = pieces.len();
     if par && total > 1 {
-        crate::parallel::ranges::<crate::parallel::Rayon>(
+        crate::parallel::ranges::<crate::parallel::Here>(
             total,
             crate::parallel::Work::ns(f64::INFINITY),
             |r| r.for_each(&piece),

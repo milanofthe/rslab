@@ -16,6 +16,8 @@ use rslab::prelude::*;
 use rslab::{GeneralCsc, KluParallel, KluSettings, KluSolver, LdltSymbolic, LuSymbolic, SolveWork};
 use rsprobe::{Context, Level};
 
+pub mod common;
+
 #[global_allocator]
 static ALLOC: rsprobe::Alloc = rsprobe::Alloc::new();
 
@@ -145,11 +147,7 @@ fn a_warm_newton_loop_allocates_nothing() {
             .unwrap()
             .factor(&s, &par)
             .unwrap();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
-        pool.install(|| {
+        common::on(4, || {
             check_solves!(
                 format!("LU n={n}, pool"),
                 lu_par,
@@ -184,10 +182,7 @@ fn a_warm_newton_loop_allocates_nothing() {
 // https://github.com/milanofthe/rslab/issues/294
 #[test]
 fn a_warm_supernodal_refactor_allocates_the_same_at_every_size() {
-    let opts = SolverSettings {
-        threads: rslab::Threads::Fixed(1),
-        ..SolverSettings::default()
-    };
+    let opts = SolverSettings::default();
     let count = |m: usize| {
         let (n, r, c, v) = five_point_grid(m, false);
         let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();

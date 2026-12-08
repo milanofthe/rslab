@@ -9,16 +9,14 @@
 //!
 //! ```
 //! use rslab::{KernelSettings, SolverSettings};
-//! let mut s = SolverSettings::default().with_threads(8);
+//! let mut s = SolverSettings::default();
 //! s.ordering.nd.fm_passes = 4;
 //! s.kernels = KernelSettings { panel_nb: 32, ..Default::default() };
 //! ```
 
 use crate::constants::*;
 use crate::scaling::ScalingStrategy;
-use crate::symbolic::{
-    AmalgamationStrategy, OrderingMethod, RelaxAmalgamation, SymbolicFactorization,
-};
+use crate::symbolic::{AmalgamationStrategy, OrderingMethod, RelaxAmalgamation};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -90,9 +88,6 @@ pub struct SolverSettings {
     pub kernels: KernelSettings,
     /// Scheduling of the triangular solves.
     pub solve: SolveSettings,
-    /// Worker-thread policy. The factorization runs in a scoped rayon pool
-    /// of this width; the numeric result does not depend on it.
-    pub threads: Threads,
     /// Caller-owned cancellation flag for the numeric factorization. The solver
     /// only ever *reads* it, at supernode and dense-panel boundaries; on the
     /// first observation of `true` the factorization stops and returns
@@ -442,7 +437,6 @@ impl Default for SolverSettings {
             amalgamation: AmalgamationSettings::default(),
             kernels: KernelSettings::default(),
             solve: SolveSettings::default(),
-            threads: Threads::default(),
             interrupt: None,
         }
     }
@@ -478,13 +472,6 @@ impl SolverSettings {
     /// [`PivotSettings::delayed`]).
     pub fn with_delayed_pivots(mut self, on: bool) -> Self {
         self.pivoting.delayed = on;
-        self
-    }
-
-    /// Set the worker-thread policy; a number is a fixed count (`0` = all
-    /// logical cores).
-    pub fn with_threads(mut self, threads: impl Into<Threads>) -> Self {
-        self.threads = threads.into();
         self
     }
 
@@ -539,16 +526,6 @@ impl SolverSettings {
         self
     }
 
-    pub(crate) fn pinned(&self, threads: usize) -> Self {
-        Self {
-            threads: match self.threads {
-                Threads::Ambient => Threads::Ambient,
-                _ => Threads::Fixed(threads),
-            },
-            ..self.clone()
-        }
-    }
-
     pub(crate) fn kernel(&self) -> crate::numeric::gemm_tuning::KernelTuning<'_> {
         crate::numeric::gemm_tuning::KernelTuning {
             k: KernelSettings {
@@ -559,28 +536,7 @@ impl SolverSettings {
             },
             pivot_threshold: self.pivoting.threshold.clamp(0.0, 1.0),
             interrupt: self.interrupt.as_deref(),
-            workers: match self.threads {
-                _ if crate::parallel::is_lent() => {
-                    <crate::parallel::Rayon as rspool::Place>::threads()
-                }
-                Threads::Ambient => rayon::current_num_threads(),
-                _ => self.resolved_threads(),
-            }
-            .max(1),
-        }
-    }
-
-    /// A static upper bound on the worker count for *reporting*, without the
-    /// structural predictor: a fixed count resolves exactly; an
-    /// [`Auto`](Threads::Auto) policy reports its cap (all cores for `0`). The
-    /// concrete count actually used is resolved at factor time and recorded in
-    /// the [`Diagnostics`](crate::Diagnostics).
-    pub fn resolved_threads(&self) -> usize {
-        match self.threads {
-            _ if crate::parallel::is_lent() => crate::parallel::threads(),
-            Threads::Fixed(0) | Threads::Auto { max: 0 } => all_cores(),
-            Threads::Fixed(n) | Threads::Auto { max: n } => n,
-            Threads::Ambient => rayon::current_num_threads().max(1),
+            workers: crate::parallel::threads(),
         }
     }
 
@@ -646,335 +602,4 @@ impl SolverSettings {
         }
         out
     }
-}
-
-/// Worker-thread policy for a factorization. The numeric result is bit-identical
-/// regardless of which is chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Threads {
-    /// Exactly this many workers. `0` = all logical cores. Use a small fixed
-    /// budget for **solver-in-the-loop** (many concurrent solves coexisting on
-    /// the machine without oversubscription).
-    Fixed(usize),
-    /// Predict the worker count per-matrix from the structural fingerprint (the
-    /// validated policy: thin / tiny systems stay low where they would only regress, big
-    /// BLAS-3-rich systems use the cores), **capped at `max`** (`0` = all logical
-    /// cores). The single-solve default: best throughput without oversubscribing
-    /// the matrices that do not scale.
-    Auto {
-        /// Upper bound on the predicted worker count (`0` = all logical cores).
-        max: usize,
-    },
-    /// Use the **current** rayon pool as-is, without building a scoped pool. The
-    /// solver-in-the-loop path: build **one** bounded rayon pool (e.g. 4 workers)
-    /// and run the factorization *and* every
-    /// iterative solve inside it, so both phases share the same capped pool with no
-    /// per-call thread spawn. The numeric factor is unchanged.
-    ///
-    /// Called from the tasks of a parallel sweep on that pool, the sections
-    /// share the sweep's workers, and a worker waiting in one takes the
-    /// sweep's other tasks meanwhile, as rayon's nested parallelism does. The
-    /// other policies run in pools of their own, entered from such a worker
-    /// through a thread that waits for it, so a sweep's tasks never nest.
-    Ambient,
-}
-
-impl Default for Threads {
-    fn default() -> Self {
-        Threads::Auto {
-            max: DEFAULT_MAX_THREADS,
-        }
-    }
-}
-
-/// A fixed worker count (`0` = all logical cores).
-impl From<usize> for Threads {
-    fn from(n: usize) -> Self {
-        Threads::Fixed(n)
-    }
-}
-
-pub(crate) fn all_cores() -> usize {
-    std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(1)
-}
-
-impl Threads {
-    pub(crate) fn resolve(self, recommend: impl FnOnce(usize) -> usize) -> usize {
-        match self {
-            _ if crate::parallel::is_lent() => crate::parallel::threads(),
-            Threads::Fixed(0) => all_cores(),
-            Threads::Fixed(n) => n,
-            Threads::Auto { max } => recommend(if max == 0 { all_cores() } else { max }),
-            Threads::Ambient => rayon::current_num_threads().max(1),
-        }
-    }
-
-    pub(crate) fn run<R: Send>(
-        self,
-        stack_bytes: usize,
-        recommend: impl FnOnce(usize) -> usize,
-        f: impl FnOnce() -> R + Send,
-    ) -> R {
-        match self {
-            _ if crate::parallel::is_lent() => f(),
-            Threads::Ambient => f(),
-            policy => in_scoped_pool(policy.resolve(recommend), stack_bytes, f),
-        }
-    }
-
-    pub(crate) fn here<R>(self, f: impl FnOnce() -> R) -> R {
-        match self {
-            _ if crate::parallel::is_lent() => f(),
-            Threads::Ambient => f(),
-            policy if policy.resolve(|cap| cap) == 1 => serial(f),
-            _ => f(),
-        }
-    }
-}
-
-fn serial<R>(f: impl FnOnce() -> R) -> R {
-    static SERIAL: std::sync::LazyLock<crate::parallel::Lent> =
-        std::sync::LazyLock::new(|| crate::parallel::Lent::new(Arc::new(crate::parallel::Serial)));
-    crate::parallel::install_lent(SERIAL.clone(), f)
-}
-
-pub(crate) fn in_scoped_pool<R: Send>(
-    threads: usize,
-    stack_bytes: usize,
-    f: impl FnOnce() -> R + Send,
-) -> R {
-    // https://github.com/milanofthe/rslab/issues/290
-    if crate::parallel::is_lent() || (stack_bytes == 0 && on_own_worker()) {
-        return f();
-    }
-    let n = if threads == 0 {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-    } else {
-        threads
-    };
-    if n == 1 {
-        return serial(f);
-    }
-    match scoped_pool(n, stack_bytes) {
-        Some(pool) => enter(&pool, || {
-            // https://github.com/milanofthe/rslab/issues/290
-            crate::parallel::prepare();
-            f()
-        }),
-        None => f(),
-    }
-}
-
-thread_local! {
-    static OWN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn on_own_worker() -> bool {
-    OWN_WORKER.with(std::cell::Cell::get)
-}
-
-// https://github.com/milanofthe/rslab/issues/290
-pub(crate) fn enter<R: Send>(pool: &rayon::ThreadPool, f: impl FnOnce() -> R + Send) -> R {
-    let f = crate::parallel::carried(f);
-    if rayon::current_thread_index().is_none() || pool.current_thread_index().is_some() {
-        return pool.install(f);
-    }
-    let (mut f, mut r) = (Some(f), None);
-    let entered = HOP.with(|h| {
-        h.run(&mut || {
-            if let Some(f) = f.take() {
-                r = Some(pool.install(f));
-            }
-        })
-    });
-    match (entered, r, f) {
-        (true, Some(r), _) => r,
-        (false, _, Some(f)) => pool.install(f),
-        _ => unreachable!("a hop runs the job it takes, or panics"),
-    }
-}
-
-thread_local! {
-    static HOP: Hop = const { Hop { shared: std::cell::OnceCell::new() } };
-}
-
-struct Hop {
-    shared: std::cell::OnceCell<Option<Arc<HopShared>>>,
-}
-
-struct HopShared {
-    slot: std::sync::Mutex<HopSlot>,
-    signal: std::sync::Condvar,
-}
-
-struct HopJob(*mut (dyn FnMut() + Send + 'static));
-// SAFETY: the closure is `Send`; the worker blocks while the hop runs it.
-unsafe impl Send for HopJob {}
-
-enum HopSlot {
-    Empty,
-    Job(HopJob),
-    Done(std::thread::Result<()>),
-    Quit,
-}
-
-impl Hop {
-    fn run(&self, job: &mut (dyn FnMut() + Send)) -> bool {
-        let Some(shared) = self.shared.get_or_init(HopShared::start) else {
-            return false;
-        };
-        // SAFETY: only the lifetime is erased. This thread blocks below
-        // until the hop reports the job done, so the closure outlives every
-        // use the hop makes of it.
-        let job: *mut (dyn FnMut() + Send + 'static) = unsafe { std::mem::transmute(job) };
-        let mut slot = crate::parallel::lock(&shared.slot);
-        *slot = HopSlot::Job(HopJob(job));
-        shared.signal.notify_all();
-        loop {
-            match std::mem::replace(&mut *slot, HopSlot::Empty) {
-                HopSlot::Done(Ok(())) => return true,
-                HopSlot::Done(Err(panic)) => {
-                    drop(slot);
-                    std::panic::resume_unwind(panic)
-                }
-                other => *slot = other,
-            }
-            slot = shared.signal.wait(slot).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-impl Drop for Hop {
-    fn drop(&mut self) {
-        if let Some(Some(shared)) = self.shared.get() {
-            *crate::parallel::lock(&shared.slot) = HopSlot::Quit;
-            shared.signal.notify_all();
-        }
-    }
-}
-
-impl HopShared {
-    fn start() -> Option<Arc<HopShared>> {
-        let shared = Arc::new(HopShared {
-            slot: std::sync::Mutex::new(HopSlot::Empty),
-            signal: std::sync::Condvar::new(),
-        });
-        let hop = shared.clone();
-        std::thread::Builder::new()
-            .name("rslab-hop".into())
-            .stack_size(HOP_STACK)
-            .spawn(move || hop.serve())
-            .ok()?;
-        Some(shared)
-    }
-
-    fn serve(&self) {
-        let mut slot = crate::parallel::lock(&self.slot);
-        loop {
-            match std::mem::replace(&mut *slot, HopSlot::Empty) {
-                HopSlot::Job(HopJob(job)) => {
-                    drop(slot);
-                    // SAFETY: see `Hop::run`; the worker waits for `Done`.
-                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                        (*job)()
-                    }));
-                    slot = crate::parallel::lock(&self.slot);
-                    *slot = HopSlot::Done(done);
-                    self.signal.notify_all();
-                }
-                HopSlot::Quit => return,
-                other => *slot = other,
-            }
-            slot = self.signal.wait(slot).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-thread_local! {
-    static POOLS: std::cell::RefCell<Vec<(usize, usize, std::sync::Arc<rayon::ThreadPool>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-// https://github.com/milanofthe/rslab/issues/290
-pub(crate) fn scoped_pool(
-    n: usize,
-    stack_bytes: usize,
-) -> Option<std::sync::Arc<rayon::ThreadPool>> {
-    let stack = if stack_bytes == 0 {
-        0
-    } else {
-        stack_bytes
-            .checked_next_power_of_two()
-            .unwrap_or(stack_bytes)
-    };
-    POOLS.with(|pools| {
-        let mut pools = pools.borrow_mut();
-        let fits =
-            |&(w, s, _): &(usize, usize, _)| w == n && (s >= stack) && (s == 0) == (stack == 0);
-        if let Some(i) = pools.iter().position(fits) {
-            let entry = pools.remove(i);
-            let pool = entry.2.clone();
-            pools.push(entry);
-            return Some(pool);
-        }
-        let mut builder = rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .start_handler(|_| OWN_WORKER.with(|w| w.set(true)));
-        if stack > 0 {
-            builder = builder.stack_size(stack);
-        }
-        let pool = std::sync::Arc::new(builder.build().ok()?);
-        if pools.len() == POOLS_KEPT {
-            pools.remove(0);
-        }
-        pools.push((n, stack, pool.clone()));
-        Some(pool)
-    })
-}
-
-pub(crate) fn supernode_tree_depth(sym: &SymbolicFactorization) -> usize {
-    let nsuper = sym.supernodes.len();
-    let mut height = vec![0usize; nsuper];
-    let mut is_child = vec![false; nsuper];
-    for sn in &sym.supernodes {
-        for &c in &sn.children {
-            is_child[c] = true;
-        }
-    }
-    let mut max_h = 0;
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for (r, &child) in is_child.iter().enumerate() {
-        if child {
-            continue;
-        }
-        stack.push((r, 0));
-        while let Some(&(node, next_child)) = stack.last() {
-            let children = &sym.supernodes[node].children;
-            if next_child < children.len() {
-                if let Some(top) = stack.last_mut() {
-                    top.1 += 1;
-                }
-                stack.push((children[next_child], 0));
-            } else {
-                let mut h = 1;
-                for &c in children {
-                    h = h.max(height[c] + 1);
-                }
-                height[node] = h;
-                max_h = max_h.max(h);
-                stack.pop();
-            }
-        }
-    }
-    max_h
-}
-
-pub(crate) fn stack_for_depth(depth: usize) -> usize {
-    depth
-        .saturating_mul(STACK_PER_LEVEL)
-        .clamp(STACK_MIN, STACK_MAX)
 }

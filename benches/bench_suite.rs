@@ -802,7 +802,7 @@ fn run_matrix(
 
     if has("klu") {
         if let Mat::Unsym(a) = mat {
-            let ks = KluSettings::default().with_threads(opts.threads);
+            let ks = KluSettings::default();
             let outcome = (|| -> Result<_, rslab::RslabError> {
                 let t = Instant::now();
                 let sym = KluSymbolic::analyze(a, &ks)?;
@@ -963,7 +963,7 @@ fn run_matrix(
         let floor = envf("RLA_BENCH_PC_FLOOR", 1e-4);
         let maxit = envf("RLA_BENCH_PC_MAXIT", 200.0) as usize;
         let restart = envf("RLA_BENCH_PC_RESTART", 100.0) as usize;
-        let pc_opts = SolverSettings::preconditioner(floor).with_threads(threads.max(1) as usize);
+        let pc_opts = SolverSettings::preconditioner(floor);
         let outcome = match mat {
             Mat::Sym(a) => LdltSymbolic::analyze(a, &SolverSettings::default()).and_then(|sym| {
                 let t = Instant::now();
@@ -1232,60 +1232,66 @@ fn main() {
         COUNTING_ON.store(true, Ordering::Relaxed);
     }
     faer::set_global_parallelism(faer::Par::rayon(threads.max(1) as usize));
-    let mut out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&out_path)
-        .expect("open RLA_BENCH_OUT");
-    let mut opts = SolverSettings::default().with_threads(threads.max(1) as usize);
-    if let Ok(nb) = std::env::var("RLA_BENCH_NB") {
-        if let Ok(nb) = nb.parse::<usize>() {
-            opts.kernels.panel_nb = nb;
+    let lent: std::sync::Arc<dyn rslab::parallel::Pool> = match threads.max(1) as usize {
+        1 => std::sync::Arc::new(rslab::parallel::Serial),
+        t => std::sync::Arc::new(rslab::parallel::Workers::new(t).expect("the workers start")),
+    };
+    rslab::parallel::install(lent, || {
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&out_path)
+            .expect("open RLA_BENCH_OUT");
+        let mut opts = SolverSettings::default();
+        if let Ok(nb) = std::env::var("RLA_BENCH_NB") {
+            if let Ok(nb) = nb.parse::<usize>() {
+                opts.kernels.panel_nb = nb;
+            }
         }
-    }
-    if let Ok(g) = std::env::var("RLA_BENCH_GATES") {
-        let v: Vec<usize> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        if v.len() == 3 {
-            opts.kernels.scalar_gate = v[0];
-            opts.kernels.par_gemm = v[1];
-            opts.kernels.par_cdiv = v[2];
+        if let Ok(g) = std::env::var("RLA_BENCH_GATES") {
+            let v: Vec<usize> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if v.len() == 3 {
+                opts.kernels.scalar_gate = v[0];
+                opts.kernels.par_gemm = v[1];
+                opts.kernels.par_cdiv = v[2];
+            }
         }
-    }
 
-    let estimate_only = std::env::var("RLA_BENCH_ESTIMATE")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+        let estimate_only = std::env::var("RLA_BENCH_ESTIMATE")
+            .map(|v| v == "1")
+            .unwrap_or(false);
 
-    for (name, mat) in build_family(&family, &sizes) {
-        if estimate_only {
-            let e = match &mat {
-                Mat::Sym(a) => LdltSymbolic::analyze(a, &SolverSettings::default())
-                    .ok()
-                    .map(|s| s.estimate_memory::<C>()),
-                Mat::Unsym(a) => LuSymbolic::analyze(a, &SolverSettings::default())
-                    .ok()
-                    .map(|s| s.estimate_memory::<C>()),
-            };
-            if let Some(e) = e {
-                let mb = |b: u64| b as f64 / 1e6;
-                let scratch =
-                    mb(e.transient_peak_bytes) - mb(e.panels_all_bytes) - mb(e.factor_bytes);
-                let _ = writeln!(
+        for (name, mat) in build_family(&family, &sizes) {
+            if estimate_only {
+                let e = match &mat {
+                    Mat::Sym(a) => LdltSymbolic::analyze(a, &SolverSettings::default())
+                        .ok()
+                        .map(|s| s.estimate_memory::<C>()),
+                    Mat::Unsym(a) => LuSymbolic::analyze(a, &SolverSettings::default())
+                        .ok()
+                        .map(|s| s.estimate_memory::<C>()),
+                };
+                if let Some(e) = e {
+                    let mb = |b: u64| b as f64 / 1e6;
+                    let scratch =
+                        mb(e.transient_peak_bytes) - mb(e.panels_all_bytes) - mb(e.factor_bytes);
+                    let _ = writeln!(
                     out,
                     "{{\"name\":\"{name}\",\"n\":{},\"panels_mb\":{:.1},\"factor_mb\":{:.1},\"scratch_mb\":{:.1},\"transient_mb\":{:.1},\"freed_floor_mb\":{:.1}}}",
                     mat.n(), mb(e.panels_all_bytes), mb(e.factor_bytes), scratch.max(0.0),
                     mb(e.transient_peak_bytes), mb(e.panel_live_peak_bytes),
                 );
+                }
+                continue;
             }
-            continue;
+            eprintln!(
+                "[bench] family={family} name={name} n={} threads={threads} metric={}",
+                mat.n(),
+                if mem { "mem" } else { "time" }
+            );
+            run_matrix(
+                &mut out, &family, &name, &mat, threads, mem, &solvers, &opts,
+            );
         }
-        eprintln!(
-            "[bench] family={family} name={name} n={} threads={threads} metric={}",
-            mat.n(),
-            if mem { "mem" } else { "time" }
-        );
-        run_matrix(
-            &mut out, &family, &name, &mat, threads, mem, &solvers, &opts,
-        );
-    }
+    })
 }

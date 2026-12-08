@@ -357,7 +357,7 @@ impl PyLdltSymbolic {
     /// nrhs : int, default 1
     ///     Right-hand sides per solve.
     /// settings : Settings, optional
-    ///     The settings :meth:`factor` will run with (the threads matter: the kernels' scratch grows with them); the
+    ///     The settings :meth:`factor` will run with; the
     ///     analysis settings by default.
     /// **kwargs
     ///     Any settings keyword, overriding ``settings``.
@@ -372,7 +372,8 @@ impl PyLdltSymbolic {
     ///     ``factor_bytes``, ``factor_peak_bytes`` (above what was live when
     ///     the factorization began), ``solve_bytes`` and ``kept_bytes``
     ///     (what the worker threads, and a refactorized factor's scratch,
-    ///     keep for the next factorization), with ``threads``
+    ///     keep for the next factorization), with ``threads`` (those of
+    ///     :func:`rslab.set_threads`, which the kernels' scratch grows with)
     ///     and ``nrhs``. The copies this binding keeps (the pattern, the
     ///     matrix in the factor, a solve's right-hand sides) are included;
     ///     NumPy's own arrays are not.
@@ -390,7 +391,7 @@ impl PyLdltSymbolic {
 
     /// Numeric factorization of ``data`` (the CSC value array of the lower
     /// triangle, in the analyzed pattern's order, in any supported dtype).
-    /// Numeric settings (``threads``, ``preconditioner``,
+    /// Numeric settings (``preconditioner``,
     /// ``pivot_threshold``, ``scaling`` ...) may be overridden per call.
     #[pyo3(signature = (data, settings = None, **kwargs))]
 
@@ -556,7 +557,7 @@ impl PyLuSymbolic {
     /// nrhs : int, default 1
     ///     Right-hand sides per solve.
     /// settings : Settings, optional
-    ///     The settings :meth:`factor` will run with (the threads matter: the kernels' scratch grows with them); the
+    ///     The settings :meth:`factor` will run with; the
     ///     analysis settings by default.
     /// **kwargs
     ///     Any settings keyword, overriding ``settings``.
@@ -571,7 +572,8 @@ impl PyLuSymbolic {
     ///     ``factor_bytes``, ``factor_peak_bytes`` (above what was live when
     ///     the factorization began), ``solve_bytes`` and ``kept_bytes``
     ///     (what the worker threads, and a refactorized factor's scratch,
-    ///     keep for the next factorization), with ``threads``
+    ///     keep for the next factorization), with ``threads`` (those of
+    ///     :func:`rslab.set_threads`, which the kernels' scratch grows with)
     ///     and ``nrhs``. The copies this binding keeps (the pattern, the
     ///     matrix in the factor, a solve's right-hand sides) are included;
     ///     NumPy's own arrays are not.
@@ -767,7 +769,8 @@ impl PyKluSymbolic {
     ///     ``factor_bytes``, ``factor_peak_bytes`` (above what was live when
     ///     the factorization began), ``solve_bytes`` and ``kept_bytes``
     ///     (what the worker threads, and a refactorized factor's scratch,
-    ///     keep for the next factorization), with ``threads``
+    ///     keep for the next factorization), with ``threads`` (those of
+    ///     :func:`rslab.set_threads`, which the kernels' scratch grows with)
     ///     and ``nrhs``. The copies this binding keeps (the pattern, the
     ///     matrix in the factor, a solve's right-hand sides) are included;
     ///     NumPy's own arrays are not.

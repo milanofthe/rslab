@@ -11,7 +11,7 @@
 use num_complex::Complex;
 use rslab::{
     CscMatrix, GeneralCsc, KluParallel, KluSettings, KluSolver, LdltSolver, LdltSymbolic, LuSolver,
-    OrderingMethod, Scalar, SolverSettings, Threads,
+    OrderingMethod, Scalar, SolverSettings,
 };
 
 pub mod common;
@@ -63,11 +63,11 @@ fn check<T: Scalar>(
     what: &str,
     entries: &[(usize, usize, T)],
     b: &[T],
-    solve: impl Fn(usize) -> Vec<T>,
+    solve: impl Fn() -> Vec<T>,
 ) {
     let n = b.len();
     for t in THREADS {
-        let x = solve(t);
+        let x = common::on(t, &solve);
         let eta = backward_error(n, entries, &x, b);
         assert!(
             eta <= bound::<T>(n),
@@ -76,10 +76,10 @@ fn check<T: Scalar>(
         );
     }
     let last = THREADS[THREADS.len() - 1];
-    let x = solve(last);
+    let x = common::on(last, &solve);
     for _ in 0..2 {
         assert!(
-            solve(last) == x,
+            common::on(last, &solve) == x,
             "{what}: other bits run to run at {last} threads"
         );
     }
@@ -160,8 +160,8 @@ const K_LU: usize = if cfg!(debug_assertions) { 14 } else { 22 };
 fn ldlt_meets_the_bound_at_every_thread_count() {
     let a = grid3d(K_LDLT);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    check("LDL^T", &symmetric(&a), &b, |t| {
-        let s = SolverSettings::default().with_threads(t);
+    check("LDL^T", &symmetric(&a), &b, || {
+        let s = SolverSettings::default();
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
 }
@@ -180,42 +180,19 @@ fn complex_ldlt_meets_the_bound_at_every_thread_count() {
     let b: Vec<Complex<f64>> = (0..a.n)
         .map(|i| Complex::new(((i % 11) as f64) - 5.0, 1.0))
         .collect();
-    check("complex LDL^T", &symmetric(&a), &b, |t| {
-        let s = SolverSettings::default().with_threads(t);
+    check("complex LDL^T", &symmetric(&a), &b, || {
+        let s = SolverSettings::default();
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
 }
 
 // https://github.com/milanofthe/rslab/issues/294
-#[cfg(feature = "matgen")]
-#[test]
-fn complex_factor_on_a_one_thread_budget_matches_a_pool_of_one() {
-    let a = rslab::matgen::fem::curl_curl(&[12, 12, 12], 1.0, 0.1);
-    let b: Vec<Complex<f64>> = (0..a.n)
-        .map(|i| Complex::new(((i % 11) as f64) - 5.0, 1.0))
-        .collect();
-    let solve = |threads: Threads| -> Vec<Complex<f64>> {
-        let mut s = SolverSettings::default().with_threads(threads);
-        let gate = 1_000_000;
-        (
-            s.kernels.par_gemm,
-            s.kernels.par_cdiv,
-            s.kernels.fork_min_flops,
-        ) = (gate, gate, gate);
-        LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
-    };
-    assert!(
-        solve(Threads::Fixed(1)) == in_pool(1, || solve(Threads::Ambient)),
-        "complex factor differs between a one-thread budget and a pool of one"
-    );
-}
-
 #[test]
 fn lu_meets_the_bound_at_every_thread_count() {
     let a = grid3d_conv(K_LU);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    check("LU", &general(&a), &b, |t| {
-        let s = SolverSettings::default().with_threads(t);
+    check("LU", &general(&a), &b, || {
+        let s = SolverSettings::default();
         LuSolver::<f64>::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
 }
@@ -234,8 +211,8 @@ fn complex_lu_meets_the_bound_at_every_thread_count() {
     let b: Vec<Complex<f64>> = (0..a.n)
         .map(|i| Complex::new(((i % 11) as f64) - 5.0, (i % 3) as f64))
         .collect();
-    check("complex LU", &general(&a), &b, |t| {
-        let s = SolverSettings::default().with_threads(t);
+    check("complex LU", &general(&a), &b, || {
+        let s = SolverSettings::default();
         LuSolver::<Complex<f64>>::factor(&a, &s)
             .unwrap()
             .solve(&b)
@@ -274,14 +251,6 @@ fn unsymmetric(n: usize, holes: bool) -> GeneralCsc<f64> {
     GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
 }
 
-fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .unwrap()
-        .install(f)
-}
-
 #[test]
 fn the_race_is_thread_count_invariant() {
     let a = grid3d(16);
@@ -290,11 +259,11 @@ fn the_race_is_thread_count_invariant() {
     let race = &mut open.ordering.race;
     (race.nd_min_n, race.nd_min_work, race.ensemble_min_flops) = (0, 0, 0);
     let solve = |t: usize| -> Vec<f64> {
-        let sym = LdltSymbolic::analyze(&a, &open.clone().with_threads(t)).unwrap();
-        sym.factor(&a, &SolverSettings::default().with_threads(4))
-            .unwrap()
-            .solve(&b)
-            .unwrap()
+        let sym = common::on(t, || LdltSymbolic::analyze(&a, &open).unwrap());
+        common::on(4, || {
+            let f = sym.factor(&a, &SolverSettings::default()).unwrap();
+            f.solve(&b).unwrap()
+        })
     };
     assert!(
         solve(1) == solve(8),
@@ -306,10 +275,8 @@ fn the_race_is_thread_count_invariant() {
 fn lu_with_matching_and_klu_across_threads() {
     let a = unsymmetric(if cfg!(debug_assertions) { 2000 } else { 20_000 }, true);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    check("LU with matching", &general(&a), &b, |t| {
-        let s = SolverSettings::default()
-            .with_threads(t)
-            .with_ordering(OrderingMethod::Amd);
+    check("LU with matching", &general(&a), &b, || {
+        let s = SolverSettings::default().with_ordering(OrderingMethod::Amd);
         let f = LuSolver::factor(&a, &s).unwrap();
         assert!(
             f.diagnostics().decisions.scaling.contains("Mc64"),
@@ -318,10 +285,8 @@ fn lu_with_matching_and_klu_across_threads() {
         f.solve(&b).unwrap()
     });
     let klu = |t: usize| {
-        let s = (KluSettings::default())
-            .with_parallel(KluParallel::On)
-            .with_threads(Threads::Ambient);
-        in_pool(t, || KluSolver::factor(&a, &s).unwrap().solve(&b).unwrap())
+        let s = (KluSettings::default()).with_parallel(KluParallel::On);
+        common::on(t, || KluSolver::factor(&a, &s).unwrap().solve(&b).unwrap())
     };
     assert!(
         klu(1) == klu(8),

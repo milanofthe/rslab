@@ -114,14 +114,13 @@ pub(crate) fn nd_order(
         }
         drop(graph);
     }
-    let results: Vec<Result<(), OrderingError>> = {
-        use rayon::prelude::*;
-        work.into_par_iter()
-            .map(|(sub, vtx_map, offset, seed)| {
-                nd_subproblem(sub, vtx_map, offset, seed, opts, &writer, &acc)
-            })
-            .collect()
-    };
+    let results: Vec<Result<(), OrderingError>> = rspool::map_owned::<rspool::Here, _, _>(
+        work,
+        rspool::Work::ns(f64::INFINITY),
+        |(sub, vtx_map, offset, seed)| {
+            nd_subproblem(sub, vtx_map, offset, seed, opts, &writer, &acc)
+        },
+    );
     for r in results {
         r?;
     }
@@ -231,8 +230,9 @@ fn nd_subproblem(
     let min_vertices = opts
         .parallel_min_vertices
         .unwrap_or(crate::constants::PAR_MIN_VERTICES);
-    if n >= min_vertices && rayon::current_num_threads() > 1 {
-        let (ra, rb) = rayon::join(
+    if n >= min_vertices && rspool::threads() > 1 {
+        let (ra, rb) = rspool::join(
+            rspool::Work::ns(f64::INFINITY),
             || nd_subproblem(sub_a, map_a, offset, seed_a, opts, writer, acc),
             || nd_subproblem(sub_b, map_b, offset + na, seed_b, opts, writer, acc),
         );

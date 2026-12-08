@@ -55,7 +55,7 @@ pub fn permute_pattern(pattern: &CscPattern, perm: &[usize]) -> CscPattern {
         }
     };
     let work = crate::parallel::Work::of(nnz as f64, &PERMUTE_RATE);
-    let go = work.go::<crate::parallel::Rayon>(n);
+    let go = work.go::<crate::parallel::Here>(n);
     if let crate::parallel::Go::Wide(k) = go {
         let pieces = crate::parallel::dispatch().ranges(work.time(), n, k);
         let target = nnz.div_ceil(pieces.max(1));

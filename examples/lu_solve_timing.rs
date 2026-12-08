@@ -5,7 +5,7 @@
 //!
 //! The solves are applies of the factor as a block preconditioner
 //! (`Preconditioner::apply_block` into a held block), on the pool the process runs
-//! (`RAYON_NUM_THREADS`, `Threads::Ambient`), after one warm-up apply; the median and the
+//! (a lent pool of `THREADS` workers), after one warm-up apply; the median and the
 //! fastest of `reps` are printed. Environment:
 //! - `RSLAB_DELAYED=1`: delayed pivots with the row matching (the near-field LU of a MoM
 //!   preconditioner), else pivots stay in their front without matching;
@@ -14,13 +14,13 @@
 //!   and products), its record written to `dir/nrhs<k>.json` for `python -m rsprobe
 //!   report`; needs `--features rsprobe/on`;
 //! - `RSLAB_COPIES=k`: `k` threads at once, each applying its own copy of the factor on
-//!   its thread (run with `RAYON_NUM_THREADS=1`), against the factor's memory bandwidth;
+//!   its thread (run with `THREADS=1`), against the factor's memory bandwidth;
 //! - `RSLAB_RELAX=width,rows`: a relaxed amalgamation, `RSLAB_NEMIN` the amalgamation's
 //!   width;
 //! - `RSLAB_LEAF=k`: `SolveSettings::leaf_subtrees`, `RSLAB_GEMM_TASK=k`:
 //!   `SolveSettings::gemm_task`.
 use num_complex::Complex;
-use rslab::{LuSolver, OrderingMethod, Preconditioner, SolverSettings, Threads, ZeroPivotAction};
+use rslab::{LuSolver, OrderingMethod, Preconditioner, SolverSettings, ZeroPivotAction};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -57,7 +57,7 @@ fn trace(s: &LuSolver<C>, b: &[C], x: &mut [C], nr: usize, reps: usize, dir: &st
         .build();
     ctx.param("n", n);
     ctx.param("nrhs", nr);
-    ctx.param("threads", rayon::current_num_threads());
+    ctx.param("threads", rslab::parallel::threads());
     {
         let _on = ctx.enter();
         for _ in 0..reps {
@@ -68,7 +68,14 @@ fn trace(s: &LuSolver<C>, b: &[C], x: &mut [C], nr: usize, reps: usize, dir: &st
     std::fs::write(path, ctx.record().to_string()).expect("writing the record");
 }
 
+#[path = "lent.rs"]
+mod lent;
+
 fn main() {
+    rslab::parallel::install(lent::lend(None), run)
+}
+
+fn run() {
     let path = std::env::args().nth(1).expect("matrix path");
     let reps: usize = std::env::args()
         .nth(2)
@@ -88,8 +95,7 @@ fn main() {
         .with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-6 })
         .with_delayed_pivots(delayed)
         .with_matching(delayed)
-        .with_ordering(OrderingMethod::MetisND)
-        .with_threads(Threads::Ambient);
+        .with_ordering(OrderingMethod::MetisND);
     if let Ok(r) = std::env::var("RSLAB_RELAX") {
         let v: Vec<usize> = r.split(',').map(|x| x.parse().unwrap()).collect();
         opts = opts.with_relax(Some(rslab::RelaxAmalgamation {
@@ -114,7 +120,7 @@ fn main() {
     println!(
         "n={n} fill={} factor {factor_s:.2} s threads={} delayed={delayed} leaf_subtrees={} gemm_task={}",
         s.factor_nnz(),
-        rayon::current_num_threads(),
+        rslab::parallel::threads(),
         opts.solve.leaf_subtrees,
         opts.solve.gemm_task
     );

@@ -51,7 +51,6 @@ pub struct LdltSolver<T> {
     diagnostics: crate::diagnostics::Diagnostics,
     solves: crate::diagnostics::SolveCounter,
     works: crate::numeric::direct::WorkPool<T>,
-    solve_threads: crate::numeric::settings::Threads,
     pub(crate) plan: crate::numeric::supernodal::solve::SolvePlan<T>,
     factored: bool,
     pools: super::bunch_kaufman::BkPools<T>,
@@ -188,14 +187,13 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for LdltSolver<T> {
         let n = self.factors.n;
         let y = &mut work.y;
         let (perm, scale) = (&self.factors.perm[..], &self.scale[..]);
-        self.plan
-            .sweep(&mut work.plan, nrhs, self.solve_threads, |pw| {
-                let pool = pw.on_pool();
-                crate::numeric::direct::gather_scaled(b, nrhs, perm, scale, y, pool);
-                self.plan.solve_block_inner(&self.factors, y, nrhs, pw)?;
-                crate::numeric::direct::scatter_scaled(y, nrhs, perm, scale, x, pool);
-                Ok::<(), RslabError>(())
-            })?;
+        self.plan.sweep(&mut work.plan, nrhs, |pw| {
+            let pool = pw.on_pool();
+            crate::numeric::direct::gather_scaled(b, nrhs, perm, scale, y, pool);
+            self.plan.solve_block_inner(&self.factors, y, nrhs, pw)?;
+            crate::numeric::direct::scatter_scaled(y, nrhs, perm, scale, x, pool);
+            Ok::<(), RslabError>(())
+        })?;
         debug_assert_eq!(perm.len(), n);
         Ok(())
     }
@@ -378,10 +376,7 @@ impl LdltSymbolic {
                 nr * nc
             })
             .sum();
-        let settings = SolverSettings {
-            threads: crate::numeric::settings::Threads::Fixed(0),
-            ..SolverSettings::default()
-        };
+        let settings = SolverSettings::default();
         let plan = self.memory_plan::<T>(&settings, 1);
         let mut crit = vec![0u64; nsuper];
         let mut cp = 0u64;
@@ -421,7 +416,7 @@ impl LdltSymbolic {
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &SolverSettings, nrhs: usize) -> crate::MemoryPlan {
-        let threads = opts.resolved_threads();
+        let threads = crate::parallel::threads();
         let mut plan = crate::MemoryPlan {
             threads,
             nrhs,
@@ -453,7 +448,7 @@ impl LdltSymbolic {
             &widths,
             &|s| &sched.rows(s)[w(s)..],
             &opts.solve,
-            crate::numeric::settings::all_cores(),
+            threads,
         );
         let (growth, growth_build) = if inner.input.get().is_some() {
             (0, 0)
@@ -523,7 +518,6 @@ impl LdltSymbolic {
             diagnostics,
             solves: Default::default(),
             works: Default::default(),
-            solve_threads: opts.threads,
             plan,
             factored: true,
             pools: super::bunch_kaufman::BkPools::new(),
@@ -555,7 +549,6 @@ impl LdltSymbolic {
         ldlt.factors = factors;
         ldlt.scale = scale;
         ldlt.diagnostics = diagnostics;
-        ldlt.solve_threads = opts.threads;
         ldlt.factored = true;
         Ok(())
     }
@@ -579,16 +572,13 @@ impl LdltSymbolic {
     > {
         a.validate()?;
         let estimate = self.estimate_memory::<T>();
-        let resolved_threads = opts.threads.resolve(|cap| {
-            crate::numeric::supernodal::analysis::auto_threads(&self.symbolic, &estimate, cap)
-        });
-        let opts = opts.pinned(resolved_threads);
+        let resolved_threads = crate::parallel::threads();
         let warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Ldlt);
         let scale = {
             let _s = rsprobe::scope!("scale");
             equilibration(a, &opts.scaling)?
         };
-        let numeric = factor_numeric(&self.symbolic, a, scale.as_deref(), &opts, storage, pools)?;
+        let numeric = factor_numeric(&self.symbolic, a, scale.as_deref(), opts, storage, pools)?;
         let scale = scale.unwrap_or_else(|| vec![1.0; a.n]);
         let factor_nnz = (numeric.factor.nnz() - numeric.n_zeros) as u64;
         let factor_bytes = numeric.factor.bytes() as u64;
@@ -624,7 +614,7 @@ impl LdltSymbolic {
             ..Default::default()
         };
         diagnostics.probe();
-        Ok((factor, factors, scale, diagnostics, opts))
+        Ok((factor, factors, scale, diagnostics, opts.clone()))
     }
 }
 
@@ -949,48 +939,6 @@ mod tests {
             assert_eq!(x_phased, x_one);
             assert!(backward_error(&a, &x_phased, &b) <= solve_backward_error(n, UC64));
         }
-    }
-
-    #[test]
-    fn auto_threads_wiring() {
-        let n = 3000;
-        let (mut r, mut cc, mut v) = (Vec::new(), Vec::new(), Vec::new());
-        for j in 0..n {
-            r.push(j);
-            cc.push(j);
-            v.push(4.0_f64);
-            if j + 1 < n {
-                r.push(j + 1);
-                cc.push(j);
-                v.push(-1.0);
-            }
-        }
-        let a = CscMatrix::<f64>::from_triplets(n, &r, &cc, &v).unwrap();
-        let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
-        let auto = sym
-            .factor(
-                &a,
-                &SolverSettings::default().with_threads(crate::Threads::Auto { max: 8 }),
-            )
-            .unwrap();
-        assert_eq!(
-            auto.diagnostics().threads,
-            2,
-            "thin matrix auto-capped to 2"
-        );
-        let fixed = sym
-            .factor(&a, &SolverSettings::default().with_threads(5))
-            .unwrap();
-        assert_eq!(fixed.diagnostics().threads, 5);
-        let cap1 = sym
-            .factor(
-                &a,
-                &SolverSettings::default().with_threads(crate::Threads::Auto { max: 1 }),
-            )
-            .unwrap();
-        assert_eq!(cap1.diagnostics().threads, 1);
-        let b = vec![1.0_f64; n];
-        assert!(auto.solve(&b).is_ok() && fixed.solve(&b).is_ok());
     }
 
     #[test]

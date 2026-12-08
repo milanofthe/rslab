@@ -23,6 +23,7 @@ use std::cell::RefCell;
 
 use num_complex::Complex;
 
+use crate::constants::GEMM_PIECE_MIN_COLS;
 use crate::scalar::Scalar;
 
 /// See the module docs; the arguments are those of `gemm::gemm`.
@@ -54,27 +55,20 @@ pub unsafe fn gemm<T: Scalar>(
     mode: GemmMode,
 ) {
     let parallel = !matches!(mode.parallelism, gemm::Parallelism::None);
-    let on_lent_pool = parallel && crate::parallel::is_lent();
-    let on_one_thread_pool = on_lent_pool && crate::parallel::threads() < 2;
-    // https://github.com/milanofthe/rslab/issues/289
-    if on_one_thread_pool {
-        let one = GemmMode {
-            parallelism: gemm::Parallelism::Rayon(1),
-            ..mode
-        };
+    let one = GemmMode {
+        parallelism: gemm::Parallelism::Rayon(1),
+        ..mode
+    };
+    if parallel && n < 2 {
         return T::gemm(
             m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
             alpha, beta, conj_dst, conj_lhs, conj_rhs, one,
         );
     }
-    if on_lent_pool && n >= 2 {
-        let per = crate::constants::GEMM_PIECE_MIN_COLS;
-        let one = GemmMode {
-            parallelism: gemm::Parallelism::Rayon(1),
-            ..mode
-        };
+    if parallel {
+        let per = GEMM_PIECE_MIN_COLS;
         let (dst, lhs, rhs) = (Ptr(dst), Ptr(lhs as *mut T), Ptr(rhs as *mut T));
-        crate::parallel::ranges::<crate::parallel::Rayon>(
+        crate::parallel::ranges::<crate::parallel::Here>(
             n.div_ceil(per),
             crate::parallel::Work::ns(f64::INFINITY),
             |r| {

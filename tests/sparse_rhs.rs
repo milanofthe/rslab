@@ -10,7 +10,7 @@ use common::constants::{bilinear_error, gamma, solve_backward_error, UC64};
 use num_complex::Complex;
 use rslab::matgen::stencil::{self, StencilOpts};
 use rslab::matgen::Rng;
-use rslab::{CscMatrix, LdltSolver, Scalar, SolverSettings, SparseRhs, Threads};
+use rslab::{CscMatrix, LdltSolver, Scalar, SolverSettings, SparseRhs};
 
 type C = Complex<f64>;
 
@@ -124,8 +124,8 @@ fn ports<T: Draw>(n: usize, p: usize, k: usize, seed: u64) -> SparseRhs<T> {
     SparseRhs::from_columns(n, &cols).unwrap()
 }
 
-fn settings(threads: usize) -> SolverSettings {
-    SolverSettings::default().with_threads(Threads::Fixed(threads))
+fn settings() -> SolverSettings {
+    SolverSettings::default()
 }
 
 fn reference<T: Scalar>(f: &LdltSolver<T>, b: &SparseRhs<T>) -> Vec<T> {
@@ -200,7 +200,7 @@ fn assert_symmetric<T: Scalar>(z: &[T], p: usize) {
 }
 
 fn check<T: Scalar>(a: &CscMatrix<T>, b: &SparseRhs<T>, tol: f64) -> LdltSolver<T> {
-    let f = LdltSolver::factor(a, &settings(1)).unwrap();
+    let f = LdltSolver::factor(a, &settings()).unwrap();
     let z = f.port_matrix(b).unwrap();
     let p = b.ncols();
     assert_eq!(z.len(), p * p);
@@ -270,7 +270,7 @@ fn near_singular_helmholtz() {
     let s = (std::f64::consts::PI / (2.0 * (m as f64 + 1.0))).sin();
     let first_dirichlet_eigenvalue = 8.0 * s * s;
     let a = helmholtz(m, C::new(first_dirichlet_eigenvalue * (1.0 + 1e-9), 0.0));
-    let f = LdltSolver::factor(&a, &settings(1)).unwrap();
+    let f = LdltSolver::factor(&a, &settings()).unwrap();
     let b = ports::<C>(m * m, 20, 4, 4);
     let z = f.port_matrix(&b).unwrap();
     assert_symmetric(&z, 20);
@@ -324,16 +324,18 @@ fn empty_and_duplicate_columns() {
 fn same_bits_for_every_thread_count() {
     let a = helmholtz(60, C::new(1.3, 0.05));
     let b = ports::<C>(3600, 70, 6, 12);
-    let sym = rslab::LdltSymbolic::analyze(&a, &settings(1)).unwrap();
-    let base = sym.factor(&a, &settings(1)).unwrap();
+    let sym = rslab::LdltSymbolic::analyze(&a, &settings()).unwrap();
+    let base = sym.factor(&a, &settings()).unwrap();
     let z1 = base.port_matrix(&b).unwrap();
     for threads in [2, 4, 8] {
         let every_section_on_the_pool = Some(0);
         for par in [None, every_section_on_the_pool] {
-            let mut s = settings(threads);
+            let mut s = settings();
             s.solve.par_min_work = par;
-            let f = sym.factor(&a, &s).unwrap();
-            assert!(f.port_matrix(&b).unwrap() == z1, "Z at {threads} threads");
+            let z = common::on(threads, || {
+                sym.factor(&a, &s).unwrap().port_matrix(&b).unwrap()
+            });
+            assert!(z == z1, "Z at {threads} threads");
         }
     }
 }
@@ -342,18 +344,17 @@ fn same_bits_for_every_thread_count() {
 fn refactor_with_new_values() {
     let per_port = 6;
     let b = ports::<C>(1600, 30, per_port, 11);
-    let sym =
-        rslab::LdltSymbolic::analyze(&helmholtz(40, C::new(0.7, 0.02)), &settings(2)).unwrap();
+    let sym = rslab::LdltSymbolic::analyze(&helmholtz(40, C::new(0.7, 0.02)), &settings()).unwrap();
     let mut f = sym
-        .factor(&helmholtz(40, C::new(0.7, 0.02)), &settings(2))
+        .factor(&helmholtz(40, C::new(0.7, 0.02)), &settings())
         .unwrap();
     let before = f.port_matrix(&b).unwrap();
     let a = helmholtz(40, C::new(2.9, 0.05));
-    sym.refactor(&a, &settings(2), &mut f).unwrap();
+    sym.refactor(&a, &settings(), &mut f).unwrap();
     let z = f.port_matrix(&b).unwrap();
     assert!(z != before, "the refactor changed Z");
     assert_symmetric(&z, 30);
-    let fresh = sym.factor(&a, &settings(2)).unwrap();
+    let fresh = sym.factor(&a, &settings()).unwrap();
     assert!(
         z == fresh.port_matrix(&b).unwrap(),
         "refactor and fresh factor differ"
@@ -378,7 +379,7 @@ fn single_precision_fields() {
 #[test]
 fn reach_is_bounded_by_the_factor() {
     let a = helmholtz(50, C::new(0.4, 0.01));
-    let f = LdltSolver::factor(&a, &settings(1)).unwrap();
+    let f = LdltSolver::factor(&a, &settings()).unwrap();
     let r = f.sparse_reach(&[0]).unwrap();
     assert!(r.supernodes >= 1 && r.supernodes <= r.total_supernodes);
     assert!(r.panel_entries <= r.total_panel_entries);
@@ -401,7 +402,7 @@ fn inputs_are_checked() {
     assert!(SparseRhs::<f64>::new(3, vec![0, 2, 1], vec![0, 1], vec![1.0, 1.0]).is_err());
     assert!(SparseRhs::<f64>::new(3, vec![0, 2], vec![0, 1], vec![1.0]).is_err());
     let a = random_sym::<f64>(50, 2, 6.0, 1);
-    let f = LdltSolver::factor(&a, &settings(1)).unwrap();
+    let f = LdltSolver::factor(&a, &settings()).unwrap();
     let wrong = SparseRhs::<f64>::from_columns(49, &[vec![(0, 1.0)]]).unwrap();
     assert!(f.port_matrix(&wrong).is_err());
 }

@@ -238,7 +238,7 @@ pub(crate) fn gather_scaled<T: Scalar>(
     let out = &mut y.spare_capacity_mut()[..n * nrhs];
     if pool {
         let work = crate::parallel::Work::of((n * nrhs) as f64, &PERMUTE_RATE);
-        crate::parallel::chunks_mut::<crate::parallel::Rayon, _>(out, nrhs, work, |e0, rows| {
+        crate::parallel::chunks_mut::<crate::parallel::Here, _>(out, nrhs, work, |e0, rows| {
             for (e, row) in (e0..).zip(rows.chunks_mut(nrhs)) {
                 fill(e, row);
             }
@@ -277,7 +277,7 @@ pub(crate) fn scatter_scaled<T: Scalar>(
     };
     if pool {
         let work = crate::parallel::Work::of((n * nrhs) as f64, &PERMUTE_RATE);
-        crate::parallel::ranges::<crate::parallel::Rayon>(n, work, |r| r.for_each(&put));
+        crate::parallel::ranges::<crate::parallel::Here>(n, work, |r| r.for_each(&put));
     } else {
         (0..n).for_each(put);
     }
@@ -538,9 +538,6 @@ macro_rules! direct_solver {
                     false,
                     &mut z[..n * s],
                 )
-            }
-            fn solve_threads(&self) -> $crate::Threads {
-                self.solve_threads
             }
         }
 

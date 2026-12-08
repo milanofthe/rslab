@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::constants::SCAN_NS_PER_ENTRY;
 use crate::error::RslabError;
-use crate::parallel::{chunks_mut, Rayon, ScalarRates, Work};
+use crate::parallel::{chunks_mut, Here, ScalarRates, Work};
 use crate::scalar::Scalar;
 use crate::sparse::layout::CscLayout;
 
@@ -176,7 +176,7 @@ impl Pencil {
         );
         let ops = (self.base.len() + self.a1_slot.len() + self.extra_slot.len()) as f64;
         let work = Work::of(ops, PASS_RATE.of::<T>());
-        chunks_mut::<Rayon, _>(out, 1, work, |s0, part| {
+        chunks_mut::<Here, _>(out, 1, work, |s0, part| {
             let s1 = s0 + part.len();
             for (o, &b) in part.iter_mut().zip(&self.base[s0..s1]) {
                 *o = T::from_real(b);
@@ -253,7 +253,7 @@ impl EntryRows {
     fn rows_into<T: Scalar>(&self, y: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
         let ops = (self.entry.len() + self.n()) as f64;
         let work = Work::of(ops, PASS_RATE.of::<T>());
-        chunks_mut::<Rayon, _>(y, 1, work, |r0, part| {
+        chunks_mut::<Here, _>(y, 1, work, |r0, part| {
             for (r, o) in (r0..).zip(part) {
                 f(r, o);
             }

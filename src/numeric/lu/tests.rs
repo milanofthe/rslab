@@ -62,7 +62,7 @@ fn lu_matching_bounds_pivot_growth() {
             .map(|(ri, di)| if *di > 0.0 { ri.abs() / di } else { 0.0 })
             .fold(0.0, f64::max)
     };
-    let opts = SolverSettings::default().with_threads(1);
+    let opts = SolverSettings::default();
     let s = LuSolver::factor(&a, &opts).unwrap();
     assert_eq!(s.diagnostics().decisions.scaling, "Mc64RowMatching");
     let x = s.solve(&b).unwrap();
@@ -123,9 +123,7 @@ fn iterated_equilibration_lifts_the_floored_pivots() {
             .map(|(ri, di)| if *di > 0.0 { ri.abs() / di } else { 0.0 })
             .fold(0.0, f64::max)
     };
-    let opts = SolverSettings::preconditioner(1e-6)
-        .with_threads(1)
-        .with_matching(false);
+    let opts = SolverSettings::preconditioner(1e-6).with_matching(false);
     assert!(matches!(
         opts.pivoting.on_zero_pivot,
         ZeroPivotAction::PerturbToEps { .. }
@@ -1113,12 +1111,11 @@ fn delayed_pivots_keep_the_factor_stable() {
 
 #[test]
 fn delayed_pivots_are_deterministic_and_refactor_bitwise() {
-    use crate::numeric::settings::Threads;
     let a = off_diagonal_pivots(30, 1e-9, 5);
     let b: Vec<f64> = (0..a.n).map(|i| (i % 5) as f64 - 2.0).collect();
     let solve = |threads: usize| {
-        let s = delays_settings(true).with_threads(Threads::Fixed(threads));
-        let f = LuSolver::factor(&a, &s).unwrap();
+        let s = delays_settings(true);
+        let f = crate::test_pool::on(threads, || LuSolver::factor(&a, &s).unwrap());
         (f.solve(&b).unwrap(), f.diagnostics().numeric.delayed)
     };
     let (x1, d1) = solve(1);
@@ -1126,7 +1123,7 @@ fn delayed_pivots_are_deterministic_and_refactor_bitwise() {
     assert!(d1.unwrap() > 0);
     assert_eq!(d1, d4);
     assert!(x1.iter().zip(&x4).all(|(p, q)| p.to_bits() == q.to_bits()));
-    let s = delays_settings(true).with_threads(Threads::Fixed(4));
+    let s = delays_settings(true);
     let sym = LuSymbolic::analyze(&a, &s).unwrap();
     let mut f = sym.factor(&a, &s).unwrap();
     sym.refactor(&a, &s, &mut f).unwrap();
@@ -1136,9 +1133,8 @@ fn delayed_pivots_are_deterministic_and_refactor_bitwise() {
 
 #[test]
 fn delayed_pivots_fit_the_memory_plan() {
-    use crate::numeric::settings::Threads;
     let a = off_diagonal_pivots(30, 1e-9, 7);
-    let s = delays_settings(true).with_threads(Threads::Fixed(4));
+    let s = delays_settings(true);
     let sym = LuSymbolic::analyze(&a, &s).unwrap();
     let plan = sym.memory_plan::<f64>(&s, 1);
     let f = sym.factor(&a, &s).unwrap();
@@ -1233,7 +1229,7 @@ fn delayed_pivots_carry_rows_beyond_the_structure() {
 
 #[test]
 fn forked_update_on_unsymmetric_structures() {
-    use crate::numeric::settings::{KernelSettings, Threads};
+    use crate::numeric::settings::KernelSettings;
     let forked = |s: &SolverSettings| SolverSettings {
         kernels: KernelSettings {
             fork_min_flops: 0,
@@ -1257,7 +1253,7 @@ fn forked_update_on_unsymmetric_structures() {
         ),
     ];
     for (c, (a, s)) in cases.iter().enumerate() {
-        let s = s.clone().with_threads(Threads::Fixed(4));
+        let s = s.clone();
         let b: Vec<f64> = (0..a.n).map(|i| ((i * 7 % 13) as f64) - 6.0).collect();
         for (path, s) in [("sequential", s.clone()), ("forked", forked(&s))] {
             let f = LuSolver::factor(a, &s).unwrap();

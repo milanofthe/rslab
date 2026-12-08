@@ -3,12 +3,8 @@
 //! once per pattern, with the lazily built permutation program and
 //! left-looking schedule every factorization of the pattern reuses.
 
-use crate::constants::{
-    NARROW_TREE_MAX_WIDTH, SMALL_WORK_MAX_FLOPS, SMALL_WORK_THREADS, THIN_FRONT_MAX_ROWS,
-    THIN_PATTERN_THREADS,
-};
 use crate::error::RslabError;
-use crate::numeric::settings::{stack_for_depth, SolverSettings};
+use crate::numeric::settings::SolverSettings;
 use crate::numeric::supernodal::LlSchedule;
 use crate::sparse::csc::CscPattern;
 use crate::symbolic::SymbolicFactorization;
@@ -153,22 +149,6 @@ pub(crate) fn analyze_with(
     mate: Option<&[Option<usize>]>,
 ) -> Result<SupernodalAnalysis, RslabError> {
     let n = pattern.n;
-    // https://github.com/milanofthe/rslab/issues/289
-    opts.threads.run(
-        stack_for_depth(n),
-        |cap| cap,
-        || analyze_with_inner(pattern, nnz, opts, amd, mate),
-    )
-}
-
-fn analyze_with_inner(
-    pattern: CscPattern<i32>,
-    nnz: usize,
-    opts: &SolverSettings,
-    amd: Option<&[usize]>,
-    mate: Option<&[Option<usize>]>,
-) -> Result<SupernodalAnalysis, RslabError> {
-    let n = pattern.n;
     if n == 0 {
         return Ok(SupernodalAnalysis {
             inner: None,
@@ -220,47 +200,4 @@ fn analyze_with_inner(
         n,
         nnz,
     })
-}
-
-pub(crate) fn recommend_threads_for_sym(symb: &SupernodalAnalysis, max_cores: usize) -> usize {
-    let fd = symb.front_dims();
-    let flops: u64 = fd
-        .iter()
-        .map(|&(nc, nr)| (nr as u64) * (nr as u64) * (nc as u64))
-        .sum();
-    let front_nrow_max = fd.iter().map(|&(_, nr)| nr).max().unwrap_or(0);
-    let tree_width_max = symb.level_widths().into_iter().max().unwrap_or(0);
-    recommend_threads_from(flops, front_nrow_max, tree_width_max, max_cores)
-}
-
-pub(crate) fn auto_threads(
-    symb: &SupernodalAnalysis,
-    estimate: &crate::diagnostics::MemoryEstimate,
-    cap: usize,
-) -> usize {
-    #[cfg(feature = "tuning")]
-    if let Some((cores, calib)) = crate::tuning::cached_calibration() {
-        return crate::tuning::recommend_threads_cost_model(estimate, &calib, cap, cores);
-    }
-    let _ = estimate;
-    recommend_threads_for_sym(symb, cap)
-}
-
-fn recommend_threads_from(
-    factor_flops: u64,
-    front_nrow_max: usize,
-    tree_width_max: usize,
-    max_cores: usize,
-) -> usize {
-    let cores = max_cores.max(1);
-    let thin_fronts = front_nrow_max < THIN_FRONT_MAX_ROWS;
-    let narrow_tree = tree_width_max < NARROW_TREE_MAX_WIDTH;
-    if thin_fronts && narrow_tree {
-        return cores.min(THIN_PATTERN_THREADS);
-    }
-    let small_work = factor_flops < SMALL_WORK_MAX_FLOPS;
-    if small_work {
-        return cores.min(SMALL_WORK_THREADS);
-    }
-    cores
 }

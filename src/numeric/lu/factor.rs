@@ -242,7 +242,7 @@ fn factor_lu_left_looking<T: Scalar>(
             // SAFETY: each supernode placed once, after the forest.
             unsafe { emit.place(s, eoff) };
         }
-        crate::parallel::ranges::<crate::parallel::Rayon>(
+        crate::parallel::ranges::<crate::parallel::Here>(
             ns,
             crate::parallel::Work::ns(f64::INFINITY),
             |r| r.for_each(|k| emit_and_free(k, &emit, sym, st, &pools.finish)),
@@ -361,11 +361,8 @@ pub(crate) fn factor_general_lu_numeric<T: Scalar>(
         None => {
             let _s = rsprobe::scope!("scale");
             // https://github.com/milanofthe/rslab/issues/288
-            let (r, c, steps) = opts.threads.run(
-                0,
-                |cap| cap,
-                || crate::scaling::equilibrate_general(a, &opts.scaling, opts.pivoting.threshold),
-            );
+            let (r, c, steps) =
+                crate::scaling::equilibrate_general(a, &opts.scaling, opts.pivoting.threshold);
             rsprobe::add!("steps", steps);
             (r, c)
         }
@@ -378,53 +375,46 @@ pub(crate) fn factor_general_lu_numeric<T: Scalar>(
     });
     let (d_row_elim, d_col_elim): (Vec<f64>, Vec<f64>) =
         sym.perm.iter().map(|&i| (d_row[i], d_col[i])).unzip();
-    let stack = crate::numeric::settings::stack_for_depth(
-        crate::numeric::settings::supernode_tree_depth(sym),
-    );
 
-    let mut fac = opts.threads.run(
-        stack,
-        |cap| crate::numeric::supernodal::analysis::recommend_threads_for_sym(&lusym.symb, cap),
-        || {
-            let inp = Input::new(prog, &a.values, Some((&d_row_elim, &d_col_elim)));
-            let sched = lusym
-                .symb
-                .ll_schedule()
-                .ok_or_else(|| RslabError::InvalidInput("internal: empty symbolic".to_string()))?;
-            let growth = delay_growth;
-            let run = |growth: f64, storage| {
-                let st = &lusym.structure;
-                let kt = opts.kernel();
-                factor_lu_left_looking(
-                    sym,
-                    sched,
-                    st,
-                    inp,
-                    &d_row,
-                    &d_col,
-                    perturb_floor,
-                    growth,
-                    kt,
-                    storage,
-                    pools,
-                )
-            };
-            match run(growth, storage)? {
-                Some(fac) => Ok(fac),
-                None => {
-                    rsprobe::warn!(
-                        "delayed pivots exceed their allowance ({growth}); factored without \
+    let mut fac = {
+        let inp = Input::new(prog, &a.values, Some((&d_row_elim, &d_col_elim)));
+        let sched = lusym
+            .symb
+            .ll_schedule()
+            .ok_or_else(|| RslabError::InvalidInput("internal: empty symbolic".to_string()))?;
+        let growth = delay_growth;
+        let run = |growth: f64, storage| {
+            let st = &lusym.structure;
+            let kt = opts.kernel();
+            factor_lu_left_looking(
+                sym,
+                sched,
+                st,
+                inp,
+                &d_row,
+                &d_col,
+                perturb_floor,
+                growth,
+                kt,
+                storage,
+                pools,
+            )
+        };
+        match run(growth, storage)? {
+            Some(fac) => Ok(fac),
+            None => {
+                rsprobe::warn!(
+                    "delayed pivots exceed their allowance ({growth}); factored without \
                          delays"
-                    );
-                    let mut fac = run(0.0, None)?.ok_or_else(|| {
-                        RslabError::InvalidInput("internal: no delays, no allowance".to_string())
-                    })?;
-                    fac.delays_dropped = true;
-                    Ok(fac)
-                }
+                );
+                let mut fac = run(0.0, None)?.ok_or_else(|| {
+                    RslabError::InvalidInput("internal: no delays, no allowance".to_string())
+                })?;
+                fac.delays_dropped = true;
+                Ok(fac)
             }
-        },
-    )?;
+        }
+    }?;
     finish_matching(&mut fac, lusym);
     Ok(fac)
 }

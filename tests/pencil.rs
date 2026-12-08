@@ -266,11 +266,7 @@ fn same_bits_on_one_and_several_threads() {
         .collect();
     let xr: Vec<f64> = x.iter().map(|v| v.re).collect();
     let run = |threads: usize| {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap();
-        pool.install(|| {
+        common::on(threads, || {
             let mut fr = vec![0.0; p.layout().nnz()];
             p.fill(0.75, &[], &mut fr);
             let mut fc = vec![C::new(0.0, 0.0); p.layout().nnz()];

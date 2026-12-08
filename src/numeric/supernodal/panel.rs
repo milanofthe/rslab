@@ -315,7 +315,7 @@ impl<T: Scalar> PanelArena<T> {
         let total = slot_ptr.last().copied().unwrap_or(0);
         vals.clear();
         vals.reserve(total);
-        crate::parallel::chunks_mut::<crate::parallel::Rayon, _>(
+        crate::parallel::chunks_mut::<crate::parallel::Here, _>(
             &mut vals.spare_capacity_mut()[..total],
             crate::constants::ZERO_FILL_CHUNK,
             crate::parallel::Work::ns(f64::INFINITY),
@@ -413,7 +413,7 @@ impl<T: Scalar> PanelArena<T> {
         if vals <= chunk {
             std::ptr::write_bytes(at.get(), 0, vals);
         } else {
-            crate::parallel::ranges::<crate::parallel::Rayon>(
+            crate::parallel::ranges::<crate::parallel::Here>(
                 vals.div_ceil(chunk),
                 crate::parallel::Work::ns(f64::INFINITY),
                 |r| {

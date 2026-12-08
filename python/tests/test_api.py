@@ -37,15 +37,13 @@ def _circuit(n, seed=2):
 
 def test_settings_roundtrip_and_repr():
     floor = 1e-4
-    s = rslab.Settings(threads=2, ordering="metis", preconditioner=floor, relax=(128, 32))
+    s = rslab.Settings(ordering="metis", preconditioner=floor, relax=(128, 32))
     d = s.to_dict()
-    assert d["threads"] == 2
     assert d["ordering"] == "metis"
     assert d["preconditioner"] == floor
     assert d["relax"] == (128, 32)
     assert "Settings(" in repr(s) and "ordering='metis'" in repr(s)
     assert rslab.Settings().to_dict()["ordering"] == "auto"
-    assert rslab.Settings().to_dict()["threads"] is None
 
 
 def test_lu_matching_setting():
@@ -100,7 +98,7 @@ def test_settings_reject_unknown_and_invalid():
 
 def test_settings_object_and_kwargs_compose():
     A = _spd(200)
-    s = rslab.Settings(ordering="amd", threads=1)
+    s = rslab.Settings(ordering="amd")
     f1 = rslab.ldlt(A, settings=s)
     f2 = rslab.ldlt(A, settings=s, ordering="rcm")
     assert f1.diagnostics()["decisions"]["ordering_used"].lower().startswith("amd")
@@ -114,9 +112,6 @@ def test_klu_settings():
     d = s.to_dict()
     assert d["pivot_threshold"] == 0.5 and d["parallel"] is False and d["btf"] is True
     assert rslab.KluSettings().to_dict()["parallel"] is None
-    assert rslab.KluSettings().to_dict()["threads"] is None
-    assert rslab.KluSettings(threads=2).to_dict()["threads"] == 2
-    assert rslab.KluSettings(threads="ambient").to_dict()["threads"] == "ambient"
     with pytest.raises(TypeError):
         rslab.KluSettings(ordering="amd")
     f = rslab.klu(_circuit(300), settings=s)
@@ -147,7 +142,7 @@ def test_analyze_then_factor_sweep(path):
     assert plan["nrhs"] == 4
     assert plan["peak_bytes"] >= plan["resident_bytes"] >= plan["factor_bytes"] > 0
     if path != "klu":
-        assert sym.memory_plan(threads=2)["threads"] == 2
+        assert sym.memory_plan()["threads"] == rslab.threads()
         assert sym.memory_plan("complex64")["factor_bytes"] < plan["factor_bytes"]
     if path != "klu":
         assert sym.n_levels >= 1
@@ -160,7 +155,7 @@ def test_analyze_then_factor_sweep(path):
     for scale in (1.0, 2.5):
         f = sym.factor(prepared.data * scale)
         assert backward_error(A * scale, f.solve(b), b) <= solve_backward_error(n, U64)
-    f = sym.factor(prepared.data, threads=1) if path != "klu" else sym.factor(prepared.data, pivot_threshold=1.0)
+    f = sym.factor(prepared.data, preconditioner=1e-12) if path != "klu" else sym.factor(prepared.data, pivot_threshold=1.0)
     assert backward_error(A, f.solve(b), b) <= solve_backward_error(n, U64)
 
 
@@ -474,7 +469,6 @@ def test_every_setting_round_trips():
     import numpy as np
 
     s = rslab.Settings(
-        threads=("auto", 2),
         preconditioner=1e-6,
         ordering="amf",
         scaling="mc64",
@@ -490,7 +484,6 @@ def test_every_setting_round_trips():
         use_gemm_schur=False,
     )
     d = s.to_dict()
-    assert d["threads"] == ("auto", 2)
     assert d["ordering"] == "amf" and d["scaling"] == "mc64"
     assert d["relax"] == (4, 12) and d["nd_ensemble"] is True
     assert (d["panel_nb"], d["scalar_gate"], d["par_gemm"], d["par_cdiv"]) == (32, 1000, 100000, 200000)
@@ -602,3 +595,17 @@ def test_krylov_defaults_are_the_core_constants():
         p = inspect.signature(f).parameters
         assert p["tol"].default == ext.KRYLOV_TOL, f.__qualname__
         assert p["maxit"].default == ext.KRYLOV_MAX_ITER, f.__qualname__
+
+
+def test_set_threads():
+    before = rslab.threads()
+    A = _spd(300)
+    b = np.arange(300, dtype=float)
+    xs = []
+    for n in (1, 3):
+        rslab.set_threads(n)
+        assert rslab.threads() == n
+        xs.append(rslab.ldlt(A).solve(b))
+    rslab.set_threads(before)
+    for x in xs:
+        assert backward_error(A, x, b) <= solve_backward_error(300, U64)

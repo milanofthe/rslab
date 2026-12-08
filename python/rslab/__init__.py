@@ -70,10 +70,10 @@ Example
 Note
 ----
 The numeric factor is **bit-identical regardless of the thread count**; the
-worker budget affects wall time and transient memory, not the result. By
-default the factorization uses at most 4 workers (the pareto-optimal
-throughput-per-core point on typical sparse factorizations); pass an explicit
-``threads`` to override.
+worker count affects wall time and transient memory, not the result. Every
+call runs on one pool of worker threads, 4 by default (the pareto-optimal
+throughput-per-core point on typical sparse factorizations);
+:func:`set_threads` sets another count.
 
 References
 ----------
@@ -106,7 +106,8 @@ from ._rslab import (
     LuSymbolic,
     Recycle,
     Settings,
-    install_diagnose,
+    set_threads,
+    threads,
     log_level,
     set_log_level,
     set_log_sink,
@@ -136,7 +137,8 @@ __all__ = [
     "cocr",
     "KrylovResult",
     "Recycle",
-    "install_diagnose",
+    "set_threads",
+    "threads",
     "set_log_level",
     "log_level",
     "set_log_sink",
@@ -224,7 +226,7 @@ def ldlt(A, *, settings: Settings | None = None, **kwargs) -> Ldlt:
     settings : Settings, optional
         A prepared :class:`Settings` object.
     **kwargs
-        Any :class:`Settings` keyword (``threads``, ``preconditioner``,
+        Any :class:`Settings` keyword (``preconditioner``,
         ``force_accept``, ``ordering``, ``scaling``, ``nemin``,
         ``relax``, ``panel_nb``, ``interrupt`` ...),
         overriding ``settings``.
@@ -250,7 +252,7 @@ def ldlt(A, *, settings: Settings | None = None, **kwargs) -> Ldlt:
     .. code-block:: python
 
         f = rslab.ldlt(A)                       # defaults
-        f = rslab.ldlt(A, ordering="metis", threads=2)
+        f = rslab.ldlt(A, ordering="metis")
         f = rslab.ldlt(A, preconditioner=1e-8)  # never-fail static pivoting
         x = f.solve(b, refine=2)
         print(f.inertia, f.diagnostics()["summary"])

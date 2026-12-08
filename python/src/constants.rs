@@ -33,3 +33,13 @@ pub const C64_BYTES: usize = std::mem::size_of::<num_complex::Complex<f64>>();
 
 /// See [`F64_BYTES`] (`complex64`).
 pub const C32_BYTES: usize = std::mem::size_of::<num_complex::Complex<f32>>();
+
+/// Worker threads of the pool the bindings lend to the core until
+/// `rslab.set_threads` sets another count (threads).
+/// Used by: `threads::init`.
+/// Why: the strong-scaling efficiency knee of the factorizations is at about
+/// 4 to 6 threads, so 4 is the best throughput per core and leaves room for
+/// concurrent solves.
+/// Contract: timing (the results do not depend on the thread count beyond
+/// rounding).
+pub const DEFAULT_THREADS: usize = 4;
