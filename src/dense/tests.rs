@@ -17,34 +17,37 @@ use crate::test_xorshift::Rng;
 
 pub(crate) trait Sample: Scalar {
     const UNIT_ROUNDOFF: f64;
-    fn sample(rng: &mut Rng) -> Self;
+    fn of(re: f64, im: f64) -> Self;
+    fn sample(rng: &mut Rng) -> Self {
+        Self::of(rng.next_f64(), rng.next_f64())
+    }
 }
 
 impl Sample for f64 {
     const UNIT_ROUNDOFF: f64 = U64;
-    fn sample(rng: &mut Rng) -> Self {
-        rng.next_f64()
+    fn of(re: f64, _: f64) -> Self {
+        re
     }
 }
 
 impl Sample for f32 {
     const UNIT_ROUNDOFF: f64 = U32;
-    fn sample(rng: &mut Rng) -> Self {
-        rng.next_f64() as f32
+    fn of(re: f64, _: f64) -> Self {
+        re as f32
     }
 }
 
 impl Sample for Complex<f64> {
     const UNIT_ROUNDOFF: f64 = U64;
-    fn sample(rng: &mut Rng) -> Self {
-        Complex::new(rng.next_f64(), rng.next_f64())
+    fn of(re: f64, im: f64) -> Self {
+        Complex::new(re, im)
     }
 }
 
 impl Sample for Complex<f32> {
     const UNIT_ROUNDOFF: f64 = U32;
-    fn sample(rng: &mut Rng) -> Self {
-        Complex::new(rng.next_f64() as f32, rng.next_f64() as f32)
+    fn of(re: f64, im: f64) -> Self {
+        Complex::new(re as f32, im as f32)
     }
 }
 

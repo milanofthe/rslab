@@ -6,7 +6,9 @@
 //!
 //! A view addresses entry `(i, j)` at `i * rs + j * cs` from its first
 //! entry, so its transpose [`MatRef::t`] swaps the strides without a copy
-//! (and without conjugation).
+//! (and without conjugation), and the rows before and from a row are two
+//! views again ([`MatRef::split_rows`]). The two halves of a
+//! [`MatMut::split_rows`] hold disjoint entries, so both may be written.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use std::marker::PhantomData;
@@ -82,6 +84,10 @@ impl<T: Scalar> Mat<T> {
         &self.data
     }
 
+    pub(crate) fn col_major_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
     pub(crate) fn as_ref(&self) -> MatRef<'_, T> {
         MatRef::from_col_major(&self.data, self.rows, self.cols)
     }
@@ -137,7 +143,8 @@ pub(crate) struct MatMut<'a, T> {
     life: PhantomData<&'a mut [T]>,
 }
 
-// SAFETY: a `MatMut` owns the access to its entries, as `&mut [T]` does.
+// SAFETY: a `MatMut` owns the access to its entries, as `&mut [T]` does;
+// the halves of a split share no entry.
 unsafe impl<T: Send> Send for MatMut<'_, T> {}
 unsafe impl<T: Sync> Sync for MatMut<'_, T> {}
 
@@ -193,6 +200,16 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         }
     }
 
+    pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
+        assert!(at <= self.rows, "a split at row {at} of {}", self.rows);
+        let below = MatRef {
+            ptr: self.ptr.wrapping_offset(offset(at, 0, self.rs, self.cs)),
+            rows: self.rows - at,
+            ..self
+        };
+        (MatRef { rows: at, ..self }, below)
+    }
+
     pub(crate) fn to_mat(self) -> Mat<T> {
         Mat::from_fn(self.rows, self.cols, |i, j| self.get(i, j))
     }
@@ -213,6 +230,27 @@ impl<'a, T: Scalar> MatMut<'a, T> {
             cs: rows as isize,
             life: PhantomData,
         }
+    }
+
+    pub(crate) fn rb_mut(&mut self) -> MatMut<'_, T> {
+        MatMut {
+            ptr: self.ptr,
+            rows: self.rows,
+            cols: self.cols,
+            rs: self.rs,
+            cs: self.cs,
+            life: PhantomData,
+        }
+    }
+
+    pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
+        assert!(at <= self.rows, "a split at row {at} of {}", self.rows);
+        let below = MatMut {
+            ptr: self.ptr.wrapping_offset(offset(at, 0, self.rs, self.cs)),
+            rows: self.rows - at,
+            ..self
+        };
+        (MatMut { rows: at, ..self }, below)
     }
 
     pub(crate) fn fill(&mut self, v: T) {
