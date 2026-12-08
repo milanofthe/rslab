@@ -3,6 +3,7 @@
 //! solves, [`eigen`]. The dense kernels of the factorizations (`gemm_backend`)
 //! are internal.
 
+pub(crate) mod eig;
 pub(crate) mod gemm_backend;
 pub(crate) mod lu;
 pub(crate) mod mat;

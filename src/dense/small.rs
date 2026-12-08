@@ -4,8 +4,8 @@
 //! `O(d^3)` routines on row-major `Complex<f64>` matrices of up to a few hundred
 //! rows, independent of the sparse solvers.
 
+use crate::dense::eig::{lu, normalize, qr_budget, schur_form, triangular_eigenvector};
 use crate::error::RslabError;
-use crate::numeric::dense_eig::{lu, normalize, qr_budget, schur_form, triangular_eigenvector};
 use num_complex::Complex;
 
 type C = Complex<f64>;
@@ -209,7 +209,7 @@ pub fn eigen(a: &[C], d: usize) -> Result<Eigen, RslabError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numeric::dense_eig::eigenvalues;
+    use crate::dense::eig::eigenvalues;
     use crate::test_constants::{
         eig_backward_error, eigenvalue_error, gamma, solve_backward_error, U64, UC64,
     };

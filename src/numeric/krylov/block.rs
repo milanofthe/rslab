@@ -1172,7 +1172,7 @@ where
     /// cycle is open or the solve deflates itself (its relation then has the
     /// deflated part too).
     pub fn harvest(&self, k: usize) -> Option<BlockRecycle<T>> {
-        use crate::numeric::dense_eig::harmonic_ritz_smallest;
+        use crate::dense::eig::harmonic_ritz_smallest;
         type Cx = num_complex::Complex<f64>;
         if self.rec.is_some() || k == 0 {
             return None;
