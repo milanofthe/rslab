@@ -3,6 +3,7 @@
 
 use num_complex::Complex;
 
+use super::plan::{Op, Plan};
 use super::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::svd::jacobi_svd;
@@ -10,7 +11,8 @@ use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_s
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
 use crate::numeric::krylov::{gmres, KrylovSettings, NoPreconditioner, Preconditioner};
-use crate::test_constants::LAPACK_THRESHOLD;
+use crate::parallel::{install, Workers};
+use crate::test_constants::{LAPACK_THRESHOLD, U64};
 use crate::test_xorshift::Rng;
 
 fn dense<T: Sample>(block: &LowRank<T>) -> Mat<T> {
@@ -162,32 +164,40 @@ fn halved(start: usize, len: usize, clusters: &mut Vec<Cluster>) {
     }
 }
 
-struct Line<T> {
-    at: Vec<f64>,
+type Point = [f64; 2];
+
+struct Points<T> {
+    at: Vec<Point>,
     tree: ClusterTree,
-    spans: Vec<(f64, f64)>,
+    boxes: Vec<(Point, Point)>,
     tol: Option<f64>,
     on_the_diagonal: f64,
     rows_swapped_in_pairs: bool,
     scalar: std::marker::PhantomData<T>,
 }
 
-impl<T: Sample> Line<T> {
-    fn at(at: Vec<f64>, tol: Option<f64>) -> Self {
-        let n = at.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&i, &j| at[i].total_cmp(&at[j]));
+impl<T: Sample> Points<T> {
+    fn in_order(at: Vec<Point>, order: Vec<usize>, tol: Option<f64>) -> Self {
         let mut clusters = Vec::new();
-        halved(0, n, &mut clusters);
-        let spans = clusters
-            .iter()
-            .map(|c| (at[order[c.start]], at[order[c.start + c.len - 1]]))
-            .collect();
+        halved(0, at.len(), &mut clusters);
+        let corners = |c: &Cluster| {
+            let members = order[c.start..c.start + c.len].iter().map(|&i| at[i]);
+            members.fold(
+                ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+                |(lo, hi), p| {
+                    (
+                        [lo[0].min(p[0]), lo[1].min(p[1])],
+                        [hi[0].max(p[0]), hi[1].max(p[1])],
+                    )
+                },
+            )
+        };
+        let boxes = clusters.iter().map(corners).collect();
         let tree = ClusterTree::new(order, clusters).expect("a tree of halves");
-        Line {
+        Points {
             at,
             tree,
-            spans,
+            boxes,
             tol,
             on_the_diagonal: 0.0,
             rows_swapped_in_pairs: false,
@@ -195,9 +205,15 @@ impl<T: Sample> Line<T> {
         }
     }
 
+    fn on_a_line(at: Vec<f64>, tol: Option<f64>) -> Self {
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_by(|&i, &j| at[i].total_cmp(&at[j]));
+        Self::in_order(at.into_iter().map(|x| [x, 0.0]).collect(), order, tol)
+    }
+
     fn scattered(tol: Option<f64>) -> Self {
         let n = 240;
-        Self::at(
+        Self::on_a_line(
             (0..n).map(|i| ((i * 7919) % n) as f64 / n as f64).collect(),
             tol,
         )
@@ -207,9 +223,33 @@ impl<T: Sample> Line<T> {
         let pairs = 128;
         let dominant = 8.0;
         let of_pair = |i: usize| (((i / 2) * 7919) % pairs) as f64 / pairs as f64;
-        Line {
+        Points {
             on_the_diagonal: dominant,
-            ..Self::at((0..2 * pairs).map(of_pair).collect(), tol)
+            ..Self::on_a_line((0..2 * pairs).map(of_pair).collect(), tol)
+        }
+    }
+
+    fn on_a_grid(tol: Option<f64>) -> Self {
+        let (edge, dominant) = (16, 8.0);
+        let at = (0..edge * edge)
+            .map(|p| {
+                [
+                    (p % edge) as f64 / edge as f64,
+                    (p / edge) as f64 / edge as f64,
+                ]
+            })
+            .collect();
+        let interleaved = |p: &usize| {
+            let (x, y) = (p % edge, p / edge);
+            (0..usize::BITS / 2).fold(0, |z, bit| {
+                z | ((x >> bit) & 1) << (2 * bit) | ((y >> bit) & 1) << (2 * bit + 1)
+            })
+        };
+        let mut order: Vec<usize> = (0..edge * edge).collect();
+        order.sort_by_key(interleaved);
+        Points {
+            on_the_diagonal: dominant,
+            ..Self::in_order(at, order, tol)
         }
     }
 
@@ -222,10 +262,13 @@ impl<T: Sample> Line<T> {
         if self.rows_swapped_in_pairs && row != j && row / 2 == j / 2 {
             return T::zero();
         }
-        let (x, y) = (self.at[row], self.at[j]);
-        let near = 1.0 / (1.0 + 40.0 * (x - y).abs());
+        let (p, q) = (self.at[row], self.at[j]);
+        let near = 1.0 / (1.0 + 40.0 * (p[0] - q[0]).hypot(p[1] - q[1]));
         let shift = if row == j { self.on_the_diagonal } else { 0.0 };
-        T::of((1.0 + 0.5 * x) * near + shift, 0.3 * x * (1.0 - y) * near)
+        T::of(
+            (1.0 + 0.5 * p[0]) * near + shift,
+            0.3 * p[0] * (1.0 - q[0]) * near,
+        )
     }
 
     fn exact(&self) -> Mat<T> {
@@ -233,11 +276,13 @@ impl<T: Sample> Line<T> {
     }
 }
 
-impl<T: Sample> BlockSource<T> for Line<T> {
+impl<T: Sample> BlockSource<T> for Points<T> {
     fn admissible(&self, rows: usize, cols: usize) -> bool {
-        let ((a0, a1), (b0, b1)) = (self.spans[rows], self.spans[cols]);
-        let apart = (b0 - a1).max(a0 - b1);
-        apart > 0.0 && (a1 - a0).min(b1 - b0) <= apart
+        let ((a0, a1), (b0, b1)) = (self.boxes[rows], self.boxes[cols]);
+        let gap = |k: usize| (b0[k] - a1[k]).max(a0[k] - b1[k]).max(0.0);
+        let across = |lo: Point, hi: Point| (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+        let apart = gap(0).hypot(gap(1));
+        apart > 0.0 && across(a0, a1).min(across(b0, b1)) <= apart
     }
 
     fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
@@ -269,7 +314,7 @@ fn applied<T: Sample>(h: &HMatrix<T>) -> Mat<T> {
 
 fn operator_within_tolerance<T: Sample>() {
     for tol in [1e-2, 1e-4] {
-        let line = Line::<T>::scattered(Some(tol));
+        let line = Points::<T>::scattered(Some(tol));
         let n = line.n();
         let h = HMatrix::build(&line.tree, &line).expect("factors of the sizes of their clusters");
         let exact = line.exact();
@@ -295,7 +340,7 @@ fn the_matrix_applies_as_the_operator_within_its_tolerance() {
 }
 
 fn dense_leaves_alone<T: Sample>() {
-    let line = Line::<T>::scattered(None);
+    let line = Points::<T>::scattered(None);
     let n = line.n();
     let h = HMatrix::build(&line.tree, &line).expect("dense leaves");
     assert_eq!((h.stored(), h.max_rank()), (n * n, 0));
@@ -394,7 +439,7 @@ impl BlockSource<f64> for Constant {
 
 #[test]
 fn factors_of_the_wrong_size_are_reported() {
-    let tree = Line::<f64>::scattered(None).tree;
+    let tree = Points::<f64>::scattered(None).tree;
     let wrong = Constant {
         entry: 1.0,
         every_block_admissible: false,
@@ -424,19 +469,25 @@ fn rounding_of_a_solve<T: Sample>(h: &HMatrix<T>) -> f64 {
 }
 
 fn lu_without_truncation<T: Sample>() {
-    for rows_swapped_in_pairs in [false, true] {
-        let line = Line::<T> {
-            rows_swapped_in_pairs,
-            ..Line::in_pairs(Some(T::UNIT_ROUNDOFF))
-        };
-        let h = HMatrix::build(&line.tree, &line).expect("factors of the sizes of their clusters");
+    let tol = Some(T::UNIT_ROUNDOFF);
+    let cases = [
+        ("pairs", Points::<T>::in_pairs(tol)),
+        (
+            "rows swapped in pairs",
+            Points::<T> {
+                rows_swapped_in_pairs: true,
+                ..Points::in_pairs(tol)
+            },
+        ),
+        ("grid", Points::<T>::on_a_grid(tol)),
+    ];
+    for (case, points) in cases {
+        let h =
+            HMatrix::build(&points.tree, &points).expect("factors of the sizes of their clusters");
         assert!(h.max_rank() > 0, "the factorization meets low-rank blocks");
         let lu = h.lu(0.0).expect("a pivot in every leaf");
         let (error, bound) = (residual(&h, &lu), rounding_of_a_solve(&h));
-        assert!(
-            error <= bound,
-            "rows swapped {rows_swapped_in_pairs}: {error:e} above {bound:e}"
-        );
+        assert!(error <= bound, "{case}: {error:e} above {bound:e}");
     }
 }
 
@@ -446,25 +497,30 @@ fn the_lu_without_truncation_solves_to_rounding_also_with_a_zero_diagonal() {
 }
 
 fn residual_against_tolerance<T: Sample>() {
-    let line = Line::<T>::in_pairs(Some(T::UNIT_ROUNDOFF));
-    let h = HMatrix::build(&line.tree, &line).expect("factors of the sizes of their clusters");
-    let floor = rounding_of_a_solve(&h);
-    let tols = [1e-1, 1e-3, 1e-5];
-    let residuals: Vec<f64> = tols
-        .iter()
-        .map(|&tol| residual(&h, &h.lu(tol).expect("a pivot in every leaf")))
-        .collect();
-    for k in 1..tols.len() {
-        let half_the_order = (tols[k] / tols[k - 1]).sqrt();
-        let falls = residuals[k] <= half_the_order * residuals[k - 1];
-        assert!(
-            falls || residuals[k] <= floor,
-            "tolerances {tols:?}: residuals {residuals:?}"
-        );
+    for points in [
+        Points::<T>::in_pairs(Some(T::UNIT_ROUNDOFF)),
+        Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF)),
+    ] {
+        let h =
+            HMatrix::build(&points.tree, &points).expect("factors of the sizes of their clusters");
+        let floor = rounding_of_a_solve(&h);
+        let tols = [1e-1, 1e-3, 1e-5];
+        let residuals: Vec<f64> = tols
+            .iter()
+            .map(|&tol| residual(&h, &h.lu(tol).expect("a pivot in every leaf")))
+            .collect();
+        for k in 1..tols.len() {
+            let half_the_order = (tols[k] / tols[k - 1]).sqrt();
+            let falls = residuals[k] <= half_the_order * residuals[k - 1];
+            assert!(
+                falls || residuals[k] <= floor,
+                "tolerances {tols:?}: residuals {residuals:?}"
+            );
+        }
+        let coarse = h.lu(tols[0]).expect("a pivot in every leaf");
+        let fine = h.lu(tols[tols.len() - 1]).expect("a pivot in every leaf");
+        assert!(coarse.stored() <= fine.stored() && coarse.max_rank() <= fine.max_rank());
     }
-    let coarse = h.lu(tols[0]).expect("a pivot in every leaf");
-    let fine = h.lu(tols[tols.len() - 1]).expect("a pivot in every leaf");
-    assert!(coarse.stored() <= fine.stored() && coarse.max_rank() <= fine.max_rank());
 }
 
 #[test]
@@ -473,7 +529,7 @@ fn the_residual_of_the_lu_falls_with_its_tolerance() {
 }
 
 fn preconditioned_gmres<T: Sample>() {
-    let line = Line::<T>::scattered(Some(T::UNIT_ROUNDOFF.sqrt()));
+    let line = Points::<T>::scattered(Some(T::UNIT_ROUNDOFF.sqrt()));
     let h = HMatrix::build(&line.tree, &line).expect("factors of the sizes of their clusters");
     let lu = h
         .lu(T::UNIT_ROUNDOFF.sqrt())
@@ -499,9 +555,62 @@ fn the_lu_preconditions_gmres() {
     on_every_scalar!(preconditioned_gmres);
 }
 
+fn solved_on<T: Sample>(threads: usize) -> Vec<T> {
+    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
+    let solved = || {
+        let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+        let lu = h
+            .lu(T::UNIT_ROUNDOFF.sqrt())
+            .expect("a pivot in every leaf");
+        let b: Mat<T> = random(h.n(), 1, &mut Rng(43));
+        let mut x = vec![T::zero(); h.n()];
+        lu.apply(b.col_major(), &mut x)
+            .expect("a right-hand side of the order of the matrix");
+        x
+    };
+    if threads < 2 {
+        return solved();
+    }
+    let workers = Workers::new(threads).expect("the workers start");
+    install(std::sync::Arc::new(workers), solved)
+}
+
+fn same_on_any_threads<T: Sample>() {
+    let alone = solved_on::<T>(1);
+    for threads in [2, 4, 7] {
+        assert!(
+            solved_on::<T>(threads) == alone,
+            "{threads} threads give other factors than one"
+        );
+    }
+}
+
+#[test]
+fn the_plan_makes_every_leaf_final_once() {
+    let grid = Points::<f64>::on_a_grid(Some(U64.sqrt()));
+    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+    let plan = Plan::new(&h.nodes).expect("halves of both clusters of a split block");
+    let mut made_final = vec![0; h.leaves.len()];
+    let mut merges = 0;
+    for op in &plan.ops {
+        match *op {
+            Op::Factor { leaf, .. } | Op::Solve { leaf, .. } => made_final[leaf] += 1,
+            Op::Merge(_) => merges += 1,
+            Op::Push(_) | Op::Product { .. } | Op::Done(_) => {}
+        }
+    }
+    assert!(made_final.iter().all(|&times| times == 1));
+    assert!(merges > 0, "no leaf takes a product of two split blocks");
+}
+
+#[test]
+fn the_factors_do_not_depend_on_the_number_of_threads() {
+    on_every_scalar!(same_on_any_threads);
+}
+
 #[test]
 fn a_factorization_that_cannot_be_is_reported() {
-    let line = Line::<f64>::scattered(None);
+    let line = Points::<f64>::scattered(None);
     let build = |source: &Constant| {
         HMatrix::build(&line.tree, source).expect("blocks of the sizes of their clusters")
     };

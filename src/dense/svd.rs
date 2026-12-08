@@ -8,7 +8,7 @@
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::constants::JACOBI_SWEEPS;
-use crate::dense::mat::{Mat, MatRef};
+use crate::dense::mat::{norm, Mat, MatRef};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 
@@ -16,10 +16,6 @@ pub(crate) struct Svd<T> {
     pub(crate) u: Mat<T>,
     pub(crate) s: Vec<f64>,
     pub(crate) v: Mat<T>,
-}
-
-fn norm<T: Scalar>(x: &[T]) -> f64 {
-    x.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt()
 }
 
 fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], cos: f64, sin: f64, turn: T) {

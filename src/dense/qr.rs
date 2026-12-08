@@ -1,60 +1,170 @@
-//! The thin QR factorization of a dense matrix by Householder reflections:
-//! [`thin_qr`] gives `A = Q R` of an `m x k` matrix, `Q` of `r` orthonormal
-//! columns and `R` an `r x k` upper triangle, `r = min(m, k)`. The diagonal
-//! of `R` is complex for a complex matrix.
+//! The QR factorization of a dense matrix by Householder reflections, held
+//! as its reflectors ([`Qr`]): `A = Q R` of an `m x k` matrix, `Q` of `r`
+//! orthonormal columns ([`Qr::q_times`] is its product with a matrix) and `R` an `r x k` upper triangle
+//! ([`Qr::r`]) whose diagonal is complex for a complex matrix.
+//!
+//! [`Qr::of`] takes all `r = min(m, k)` steps in the order of the columns.
+//! [`Qr::pivoted`] takes the column of the largest remaining norm in each
+//! step and ends once the Frobenius norm of what remains is at most a
+//! tolerance times the largest column norm of the matrix, or at the
+//! rounding of the matrix. Its `R` is in the order of the columns of the
+//! matrix, so `Q R` is the matrix up to that remainder
+//! ([`Qr::remainder`]).
+//!
+//! The norms of the remaining columns are updated from step to step and
+//! computed anew where the update has lost half of its digits (Drmac and
+//! Bujanovic 2008, as in LAPACK `xGEQP3`).
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use std::cmp::Ordering;
-
-use crate::dense::mat::{Mat, MatRef};
+use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::scalar::Scalar;
 
-fn reflect<T: Scalar>(w: &[T], gamma: f64, x: &mut [T]) {
-    let w_h_x = w
-        .iter()
-        .zip(x.iter())
-        .fold(T::zero(), |s, (&w, &x)| s + w.conj() * x);
-    let step = w_h_x * T::from_real(gamma);
-    for (x, &w) in x.iter_mut().zip(w) {
-        *x = *x - step * w;
+pub(crate) struct Qr<T> {
+    reduced: Mat<T>,
+    gammas: Vec<f64>,
+    diagonal: Vec<T>,
+    order: Vec<usize>,
+    remainder: f64,
+}
+
+fn reflect<T: Scalar>(w: MatRef<'_, T>, gamma: f64, x: MatMut<'_, T>) {
+    if x.cols() == 0 || gamma == 0.0 {
+        return;
+    }
+    let mut w_h_x = Mat::zeros(1, x.cols());
+    gemm_conj(w_h_x.as_mut(), false, w.t(), x.rb(), T::one());
+    gemm(x, true, w, w_h_x.as_ref(), T::from_real(-gamma));
+}
+
+fn swap_cols<T: Scalar>(a: &mut Mat<T>, i: usize, j: usize) {
+    if i != j {
+        let (x, y) = a.two_cols_mut(i.min(j), i.max(j));
+        x.swap_with_slice(y);
     }
 }
 
-pub(crate) fn thin_qr<T: Scalar>(a: MatRef<'_, T>) -> (Mat<T>, Mat<T>) {
-    let (m, k) = (a.rows(), a.cols());
-    let r = m.min(k);
-    let mut reduced = a.to_mat();
-    let mut gammas = vec![0.0f64; r];
-    let mut diagonal = vec![T::zero(); r];
-    for j in 0..r {
-        let x = &mut reduced.col_mut(j)[j..];
-        let norm = x.iter().map(|v| v.magnitude_sq()).sum::<f64>().sqrt();
-        if norm > 0.0 {
+impl<T: Scalar> Qr<T> {
+    pub(crate) fn of(a: Mat<T>) -> Self {
+        Self::reduce(a, None)
+    }
+
+    pub(crate) fn pivoted(a: Mat<T>, tol: f64) -> Self {
+        Self::reduce(a, Some(tol))
+    }
+
+    fn reduce(mut reduced: Mat<T>, pivoting: Option<f64>) -> Self {
+        let (m, k) = (reduced.rows(), reduced.cols());
+        let mut order: Vec<usize> = (0..k).collect();
+        let mut partial: Vec<f64> = (0..k).map(|c| norm(reduced.col(c))).collect();
+        let mut reference = partial.clone();
+        let largest = partial.iter().copied().fold(0.0, f64::max);
+        let rounding = T::EPSILON * norm(&partial);
+        let floor = pivoting.map(|tol| (tol * largest).max(rounding));
+        let (mut gammas, mut diagonal) = (Vec::new(), Vec::new());
+        for j in 0..m.min(k) {
+            if let Some(floor) = floor {
+                if norm(&partial[j..]) <= floor {
+                    break;
+                }
+                let pivot = (j..k).fold(j, |p, c| if partial[c] > partial[p] { c } else { p });
+                swap_cols(&mut reduced, j, pivot);
+                order.swap(j, pivot);
+                partial.swap(j, pivot);
+                reference.swap(j, pivot);
+            }
+            let x = &mut reduced.col_mut(j)[j..];
+            let length = norm(x);
             let head = x[0].magnitude();
             let phase = if head > 0.0 {
                 x[0] * T::from_real(1.0 / head)
             } else {
                 T::one()
             };
-            diagonal[j] = -(phase * T::from_real(norm));
-            x[0] = x[0] - diagonal[j];
-            gammas[j] = 1.0 / (norm * (norm + head));
+            let on_diagonal = -(phase * T::from_real(length));
+            let gamma = if length > 0.0 {
+                x[0] = x[0] - on_diagonal;
+                1.0 / (length * (length + head))
+            } else {
+                0.0
+            };
+            gammas.push(gamma);
+            diagonal.push(on_diagonal);
+            let (left, right) = reduced.as_mut().split_cols(j + 1);
+            reflect(
+                left.rb().sub(j, m - j, j, 1),
+                gamma,
+                right.sub(j, m - j, 0, k - j - 1),
+            );
+            if floor.is_none() {
+                continue;
+            }
+            for c in j + 1..k {
+                if partial[c] == 0.0 {
+                    continue;
+                }
+                let share = (reduced[(j, c)].magnitude() / partial[c]).min(1.0);
+                let remaining = (1.0 - share) * (1.0 + share);
+                let kept = partial[c] / reference[c];
+                if remaining * kept * kept <= T::EPSILON.sqrt() {
+                    partial[c] = norm(&reduced.col(c)[j + 1..]);
+                    reference[c] = partial[c];
+                } else {
+                    partial[c] *= remaining.sqrt();
+                }
+            }
         }
-        for c in j + 1..k {
-            let (reflector, column) = reduced.two_cols_mut(j, c);
-            reflect(&reflector[j..], gammas[j], &mut column[j..]);
+        let remainder = match floor {
+            Some(_) => norm(&partial[gammas.len()..]),
+            None => 0.0,
+        };
+        Qr {
+            reduced,
+            gammas,
+            diagonal,
+            order,
+            remainder,
         }
     }
-    let upper = Mat::from_fn(r, k, |i, c| match i.cmp(&c) {
-        Ordering::Less => reduced[(i, c)],
-        Ordering::Equal => diagonal[i],
-        Ordering::Greater => T::zero(),
-    });
-    let mut q = Mat::from_fn(m, r, |i, c| if i == c { T::one() } else { T::zero() });
-    for j in (0..r).rev() {
-        for c in j..r {
-            reflect(&reduced.col(j)[j..], gammas[j], &mut q.col_mut(c)[j..]);
-        }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.gammas.len()
     }
-    (q, upper)
+
+    pub(crate) fn remainder(&self) -> f64 {
+        self.remainder
+    }
+
+    pub(crate) fn r(&self) -> Mat<T> {
+        let mut upper = Mat::zeros(self.rank(), self.reduced.cols());
+        for (c, &column) in self.order.iter().enumerate() {
+            for i in 0..self.rank().min(c + 1) {
+                upper[(i, column)] = if i == c {
+                    self.diagonal[i]
+                } else {
+                    self.reduced[(i, c)]
+                };
+            }
+        }
+        upper
+    }
+
+    pub(crate) fn q_times(&self, x: MatRef<'_, T>) -> Mat<T> {
+        assert_eq!(x.rows(), self.rank(), "a row for each column of Q");
+        let m = self.reduced.rows();
+        let mut product = Mat::from_fn(m, x.cols(), |i, c| {
+            if i < x.rows() {
+                x.get(i, c)
+            } else {
+                T::zero()
+            }
+        });
+        for j in (0..self.rank()).rev() {
+            reflect(
+                self.reduced.as_ref().sub(j, m - j, j, 1),
+                self.gammas[j],
+                product.as_mut().sub(j, m - j, 0, x.cols()),
+            );
+        }
+        product
+    }
 }

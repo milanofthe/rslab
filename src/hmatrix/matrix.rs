@@ -1,11 +1,13 @@
 //! A matrix as a tree of blocks over a cluster tree, built from the leaves
-//! the caller fills, with its product with vectors.
+//! the caller fills, with its product with vectors. The blocks are nodes
+//! numbered from the root, and the leaves among them hold the entries.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
+use crate::constants::GEMM_NS_PER_FLOP;
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{join, Work};
+use crate::parallel::{join, map, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
 use super::low_rank::LowRank;
@@ -31,26 +33,90 @@ pub trait BlockSource<T: Scalar>: Sync {
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum Block<T> {
-    Dense(Mat<T>),
-    LowRank(LowRank<T>),
-    Split(Box<Quad<T>>),
-}
+static APPLY_RATE: ScalarRates = ScalarRates::new(GEMM_NS_PER_FLOP);
 
 #[derive(Clone, Debug)]
-pub(super) struct Quad<T> {
-    pub(super) rows: [usize; 2],
-    pub(super) cols: [usize; 2],
-    pub(super) kids: [Block<T>; 4],
+pub(super) enum Leaf<T> {
+    Dense(Mat<T>),
+    LowRank(LowRank<T>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Kind {
+    Split([usize; 4]),
+    Leaf(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Node {
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) kind: Kind,
+    pub(super) stored: usize,
+}
+
+pub(super) trait Leaves<T>: Sync {
+    fn get(&self, at: usize) -> &Leaf<T>;
+}
+
+impl<T: Sync> Leaves<T> for [Leaf<T>] {
+    fn get(&self, at: usize) -> &Leaf<T> {
+        &self[at]
+    }
+}
+
+impl<T: Send + Sync> Leaves<T> for Ordered<Leaf<T>> {
+    fn get(&self, at: usize) -> &Leaf<T> {
+        self.read(at)
+    }
+}
+
+pub(super) struct Blocks<'a, L: ?Sized> {
+    pub(super) nodes: &'a [Node],
+    pub(super) leaves: &'a L,
+}
+
+impl<L: ?Sized> Clone for Blocks<'_, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<L: ?Sized> Copy for Blocks<'_, L> {}
+
+type Clusters = (usize, usize, bool);
+
+fn shape<T: Scalar>(
+    tree: &ClusterTree,
+    source: &impl BlockSource<T>,
+    (rows, cols): (usize, usize),
+    nodes: &mut Vec<Node>,
+    places: &mut Vec<Clusters>,
+) -> usize {
+    let clusters = tree.clusters();
+    let admissible = source.admissible(rows, cols);
+    let at = nodes.len();
+    nodes.push(Node {
+        rows: clusters[rows].len,
+        cols: clusters[cols].len,
+        kind: Kind::Leaf(places.len()),
+        stored: 0,
+    });
+    match clusters[rows].children.zip(clusters[cols].children) {
+        Some(((r0, r1), (c0, c1))) if !admissible => {
+            let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)]
+                .map(|halves| shape(tree, source, halves, nodes, places));
+            nodes[at].kind = Kind::Split(kids);
+        }
+        _ => places.push((rows, cols, admissible)),
+    }
+    at
 }
 
 fn leaf<T: Scalar>(
     tree: &ClusterTree,
     source: &impl BlockSource<T>,
-    (rows, cols): (usize, usize),
-    admissible: bool,
-) -> Result<Block<T>, RslabError> {
+    (rows, cols, admissible): Clusters,
+) -> Result<Leaf<T>, RslabError> {
     let (rows, cols) = (tree.unknowns(rows), tree.unknowns(cols));
     let factors = if admissible {
         source.low_rank(rows, cols)
@@ -64,102 +130,74 @@ fn leaf<T: Scalar>(
                     return Err(RslabError::DimensionMismatch { expected, got });
                 }
             }
-            Ok(Block::LowRank(block))
+            Ok(Leaf::LowRank(block))
         }
         None => {
             let mut entries = Mat::zeros(rows.len(), cols.len());
             source.dense(rows, cols, entries.col_major_mut());
-            Ok(Block::Dense(entries))
+            Ok(Leaf::Dense(entries))
         }
     }
 }
 
-fn block<T: Scalar>(
-    tree: &ClusterTree,
-    source: &impl BlockSource<T>,
-    (rows, cols): (usize, usize),
-) -> Result<Block<T>, RslabError> {
-    let clusters = tree.clusters();
-    let admissible = source.admissible(rows, cols);
-    let ((r0, r1), (c0, c1)) = match clusters[rows].children.zip(clusters[cols].children) {
-        Some(halves) if !admissible => halves,
-        _ => return leaf(tree, source, (rows, cols), admissible),
-    };
-    let all = || Work::ns(f64::INFINITY);
-    let pair = |a: (usize, usize), b: (usize, usize)| {
-        join(all(), || block(tree, source, a), || block(tree, source, b))
-    };
-    let ((k00, k01), (k10, k11)) = join(
-        all(),
-        || pair((r0, c0), (r0, c1)),
-        || pair((r1, c0), (r1, c1)),
-    );
-    Ok(Block::Split(Box::new(Quad {
-        rows: [clusters[r0].len, clusters[r1].len],
-        cols: [clusters[c0].len, clusters[c1].len],
-        kids: [k00?, k01?, k10?, k11?],
-    })))
-}
-
-impl<T: Scalar> Block<T> {
-    pub(super) fn dims(&self) -> (usize, usize) {
-        match self {
-            Block::Dense(entries) => (entries.rows(), entries.cols()),
-            Block::LowRank(block) => (block.rows(), block.cols()),
-            Block::Split(quad) => (quad.rows[0] + quad.rows[1], quad.cols[0] + quad.cols[1]),
-        }
-    }
-
+impl<T: Scalar> Leaf<T> {
     pub(super) fn apply_add(&self, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
         match self {
-            Block::Dense(entries) if transposed => gemm(y, true, entries.as_ref().t(), x, alpha),
-            Block::Dense(entries) => gemm(y, true, entries.as_ref(), x, alpha),
-            Block::LowRank(block) => block.apply_add_to(transposed, alpha, x, y),
-            Block::Split(quad) => {
-                let (from, onto) = if transposed {
-                    (quad.rows, quad.cols)
-                } else {
-                    (quad.cols, quad.rows)
-                };
-                let (x0, x1) = x.split_rows(from[0]);
-                let (mut y0, mut y1) = y.split_rows(onto[0]);
-                let kid =
-                    |i: usize, j: usize| &quad.kids[if transposed { 2 * j + i } else { 2 * i + j }];
-                kid(0, 0).apply_add(transposed, alpha, x0, y0.rb_mut());
-                kid(0, 1).apply_add(transposed, alpha, x1, y0);
-                kid(1, 0).apply_add(transposed, alpha, x0, y1.rb_mut());
-                kid(1, 1).apply_add(transposed, alpha, x1, y1);
-            }
-        }
-    }
-
-    pub(super) fn for_each_leaf(&self, f: &mut impl FnMut(&Block<T>)) {
-        match self {
-            Block::Split(quad) => quad.kids.iter().for_each(|kid| kid.for_each_leaf(f)),
-            leaf => f(leaf),
+            Leaf::Dense(entries) if transposed => gemm(y, true, entries.as_ref().t(), x, alpha),
+            Leaf::Dense(entries) => gemm(y, true, entries.as_ref(), x, alpha),
+            Leaf::LowRank(block) => block.apply_add_to(transposed, alpha, x, y),
         }
     }
 
     pub(super) fn stored(&self) -> usize {
-        let mut scalars = 0;
-        self.for_each_leaf(&mut |leaf| {
-            scalars += match leaf {
-                Block::Dense(entries) => entries.rows() * entries.cols(),
-                Block::LowRank(block) => block.rank() * (block.rows() + block.cols()),
-                Block::Split(_) => 0,
-            }
-        });
-        scalars
+        match self {
+            Leaf::Dense(entries) => entries.rows() * entries.cols(),
+            Leaf::LowRank(block) => block.rank() * (block.rows() + block.cols()),
+        }
     }
 
-    pub(super) fn max_rank(&self) -> usize {
-        let mut largest = 0;
-        self.for_each_leaf(&mut |leaf| {
-            if let Block::LowRank(block) = leaf {
-                largest = largest.max(block.rank());
-            }
-        });
-        largest
+    pub(super) fn rank(&self) -> usize {
+        match self {
+            Leaf::Dense(_) => 0,
+            Leaf::LowRank(block) => block.rank(),
+        }
+    }
+}
+
+impl<L: ?Sized> Blocks<'_, L> {
+    pub(super) fn apply_add<T: Scalar>(
+        self,
+        at: usize,
+        transposed: bool,
+        alpha: T,
+        x: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+    ) where
+        L: Leaves<T>,
+    {
+        let kids = match self.nodes[at].kind {
+            Kind::Leaf(leaf) => return self.leaves.get(leaf).apply_add(transposed, alpha, x, y),
+            Kind::Split(kids) => kids,
+        };
+        let first = self.nodes[kids[0]];
+        let (from, onto) = if transposed {
+            (first.rows, first.cols)
+        } else {
+            (first.cols, first.rows)
+        };
+        let (x0, x1) = x.split_rows(from);
+        let (y0, y1) = y.split_rows(onto);
+        let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
+        let onto_half = |i: usize, mut y: MatMut<'_, T>| {
+            self.apply_add(kid(i, 0), transposed, alpha, x0, y.rb_mut());
+            self.apply_add(kid(i, 1), transposed, alpha, x1, y);
+        };
+        let flops = (self.nodes[at].stored * x.cols()) as f64;
+        join(
+            Work::of(flops, APPLY_RATE.of::<T>()),
+            || onto_half(0, y0),
+            || onto_half(1, y1),
+        );
     }
 }
 
@@ -176,7 +214,8 @@ impl<T: Scalar> Block<T> {
 #[derive(Clone, Debug)]
 pub struct HMatrix<T> {
     pub(super) order: Vec<usize>,
-    pub(super) root: Block<T>,
+    pub(super) nodes: Vec<Node>,
+    pub(super) leaves: Vec<Leaf<T>>,
 }
 
 impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
@@ -194,47 +233,83 @@ impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
 }
 
 impl<T: Scalar> HMatrix<T> {
-    /// The matrix of `source` on `tree`. The blocks are filled on the
-    /// current workers ([`crate::parallel`]), the four blocks of a split
-    /// side by side, each leaf by one call of [`BlockSource::dense`] or
-    /// [`BlockSource::low_rank`].
+    /// The matrix of `source` on `tree`. The blocks are filled side by
+    /// side on the current workers ([`crate::parallel`]), each by one call
+    /// of [`BlockSource::dense`] or [`BlockSource::low_rank`].
     ///
     /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
     /// block do not have the sizes of its clusters.
     pub fn build(tree: &ClusterTree, source: &impl BlockSource<T>) -> Result<Self, RslabError> {
+        let (mut nodes, mut places) = (Vec::new(), Vec::new());
+        shape(tree, source, (0, 0), &mut nodes, &mut places);
+        let leaves = map::<Here, _>(places.len(), Work::ns(f64::INFINITY), |at| {
+            leaf(tree, source, places[at])
+        });
+        let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
+        for at in (0..nodes.len()).rev() {
+            nodes[at].stored = match nodes[at].kind {
+                Kind::Leaf(leaf) => leaves[leaf].stored(),
+                Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+            };
+        }
         Ok(HMatrix {
             order: tree.order().to_vec(),
-            root: block(tree, source, (0, 0))?,
+            nodes,
+            leaves,
         })
     }
 
     /// The scalars the blocks hold: the entries of the dense blocks and of
     /// the factors of the low-rank ones.
     pub fn stored(&self) -> usize {
-        self.root.stored()
+        self.nodes[0].stored
     }
 
     /// The largest rank of a low-rank block.
     pub fn max_rank(&self) -> usize {
-        self.root.max_rank()
+        self.leaves.iter().map(Leaf::rank).max().unwrap_or(0)
     }
+}
+
+pub(super) fn in_the_order_of<T: Scalar>(
+    order: &[usize],
+    x: &[T],
+    s: usize,
+    solved: impl FnOnce(&mut Mat<T>) -> Result<(), RslabError>,
+    y: &mut [T],
+) -> Result<(), RslabError> {
+    let n = order.len();
+    for (got, expected) in [(x.len(), n * s), (y.len(), n * s)] {
+        if got != expected {
+            return Err(RslabError::DimensionMismatch { expected, got });
+        }
+    }
+    let mut columns = Mat::from_fn(n, s, |p, c| x[c * n + order[p]]);
+    solved(&mut columns)?;
+    for c in 0..s {
+        for (p, &unknown) in order.iter().enumerate() {
+            y[c * n + unknown] = columns[(p, c)];
+        }
+    }
+    Ok(())
 }
 
 impl<T: Scalar> HMatrix<T> {
     fn multiplied(&self, x: &[T], y: &mut [T], s: usize) {
+        let blocks = Blocks {
+            nodes: &self.nodes,
+            leaves: &self.leaves[..],
+        };
+        let product = |columns: &mut Mat<T>| {
+            let mut product = Mat::zeros(columns.rows(), s);
+            blocks.apply_add(0, false, T::one(), columns.as_ref(), product.as_mut());
+            *columns = product;
+            Ok(())
+        };
         let n = self.order.len();
         assert!(
-            x.len() == n * s && y.len() == n * s,
+            in_the_order_of(&self.order, x, s, product, y).is_ok(),
             "{s} columns of {n} entries"
         );
-        let in_tree_order = Mat::from_fn(n, s, |p, c| x[c * n + self.order[p]]);
-        let mut product = Mat::zeros(n, s);
-        self.root
-            .apply_add(false, T::one(), in_tree_order.as_ref(), product.as_mut());
-        for c in 0..s {
-            for (p, &unknown) in self.order.iter().enumerate() {
-                y[c * n + unknown] = product[(p, c)];
-            }
-        }
     }
 }

@@ -5,54 +5,32 @@
 //! partial pivoting. No pivot leaves its leaf, so the rows of a leaf must
 //! hold a pivot for each of its columns once the leaves before it are
 //! eliminated.
+//!
+//! The elimination runs the operations of its [`Plan`] on the current
+//! workers ([`crate::parallel`]), each once the operations it waits for
+//! have run, so the factors are the same on any number of threads.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
+
+use crate::constants::SCAN_NS_PER_ENTRY;
 use crate::dense::lu::Lu;
-use crate::dense::mat::{Mat, MatMut};
+use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
+use crate::parallel::{map, threads, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
-use super::matrix::{Block, HMatrix};
+use super::matrix::{in_the_order_of, Blocks, HMatrix, Kind, Leaf, Leaves, Node};
+use super::plan::{Op, Plan, Side};
+use super::sum::Sum;
 
-enum Factor<T> {
-    Leaf(Lu<T>),
-    Split(Box<Halves<T>>),
-}
+static COPY_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
 
-struct Halves<T> {
-    first: Factor<T>,
-    second: Factor<T>,
-    lower: Block<T>,
-    upper: Block<T>,
-    rows_of_first: usize,
-}
-
-fn factored<T: Scalar>(diagonal: Block<T>, tol: f64) -> Result<Factor<T>, RslabError> {
-    match diagonal {
-        Block::Dense(entries) => Lu::factor(entries, 0.0)
-            .map(Factor::Leaf)
-            .ok_or(RslabError::NumericallyRankDeficient),
-        Block::LowRank(_) => Err(RslabError::InvalidInput(
-            "a block of a cluster with itself is admissible".to_string(),
-        )),
-        Block::Split(quad) => {
-            let rows_of_first = quad.rows[0];
-            let [a, mut upper, mut lower, mut d] = quad.kids;
-            let first = factored(a, tol)?;
-            first.solve_lower(&mut upper, tol)?;
-            first.solve_upper(&mut lower, tol)?;
-            d.mul_sub(&lower, &upper, tol)?;
-            let second = factored(d, tol)?;
-            Ok(Factor::Split(Box::new(Halves {
-                first,
-                second,
-                lower,
-                upper,
-                rows_of_first,
-            })))
-        }
-    }
+fn lock<X>(held: &Mutex<X>) -> MutexGuard<'_, X> {
+    held.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Clone, Copy)]
@@ -62,96 +40,226 @@ enum Sweep {
     BackwardTransposed,
 }
 
-impl<T: Scalar> Factor<T> {
-    fn sweep(&self, pass: Sweep, x: MatMut<'_, T>) {
-        let halves = match self {
-            Factor::Leaf(lu) => {
-                return match pass {
+struct Factors<'a, T, L: ?Sized> {
+    blocks: Blocks<'a, L>,
+    pivots: &'a [OnceLock<Lu<T>>],
+}
+
+impl<T, L: ?Sized> Clone for Factors<'_, T, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T, L: ?Sized> Copy for Factors<'_, T, L> {}
+
+impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
+    fn sweep(self, at: usize, pass: Sweep, x: MatMut<'_, T>) -> Result<(), RslabError> {
+        let kids = match self.blocks.nodes[at].kind {
+            Kind::Leaf(leaf) => {
+                let lu = self.pivots[leaf].get().ok_or_else(|| {
+                    RslabError::InvalidInput("a solve with a leaf that is not factored".to_string())
+                })?;
+                match pass {
                     Sweep::Forward => lu.forward(x),
                     Sweep::Backward => lu.backward(x),
                     Sweep::BackwardTransposed => lu.backward_transposed(x),
                 }
+                return Ok(());
             }
-            Factor::Split(halves) => halves,
+            Kind::Split(kids) => kids,
         };
-        let (x0, x1) = x.split_rows(halves.rows_of_first);
+        let (x0, x1) = x.split_rows(self.blocks.nodes[kids[0]].rows);
         let (coupling, transposed) = match pass {
-            Sweep::Forward => (&halves.lower, false),
-            Sweep::Backward => (&halves.upper, false),
-            Sweep::BackwardTransposed => (&halves.upper, true),
+            Sweep::Forward => (kids[2], false),
+            Sweep::Backward => (kids[1], false),
+            Sweep::BackwardTransposed => (kids[1], true),
         };
         let ((before, mut solved), (after, mut open)) = match pass {
-            Sweep::Backward => ((&halves.second, x1), (&halves.first, x0)),
-            Sweep::Forward | Sweep::BackwardTransposed => {
-                ((&halves.first, x0), (&halves.second, x1))
-            }
+            Sweep::Backward => ((kids[3], x1), (kids[0], x0)),
+            Sweep::Forward | Sweep::BackwardTransposed => ((kids[0], x0), (kids[3], x1)),
         };
-        before.sweep(pass, solved.rb_mut());
-        coupling.apply_add(transposed, -T::one(), solved.rb(), open.rb_mut());
-        after.sweep(pass, open);
+        self.sweep(before, pass, solved.rb_mut())?;
+        self.blocks
+            .apply_add(coupling, transposed, -T::one(), solved.rb(), open.rb_mut());
+        self.sweep(after, pass, open)
     }
+}
 
-    fn solve_lower(&self, b: &mut Block<T>, tol: f64) -> Result<(), RslabError> {
-        match (self, &mut *b) {
-            (_, Block::Dense(entries)) => self.sweep(Sweep::Forward, entries.as_mut()),
-            (_, Block::LowRank(block)) => self.sweep(Sweep::Forward, block.factors_mut().0),
-            (Factor::Split(halves), Block::Split(quad)) => {
-                let [b00, b01, b10, b11] = &mut quad.kids;
-                halves.first.solve_lower(b00, tol)?;
-                halves.first.solve_lower(b01, tol)?;
-                b10.mul_sub(&halves.lower, b00, tol)?;
-                b11.mul_sub(&halves.lower, b01, tol)?;
-                halves.second.solve_lower(b10, tol)?;
-                halves.second.solve_lower(b11, tol)?;
-            }
-            (Factor::Leaf(_), Block::Split(_)) => {
-                let mut dense = b.to_dense();
-                self.sweep(Sweep::Forward, dense.as_mut());
-                *b = Block::Dense(dense);
-            }
-        }
-        Ok(())
-    }
+struct Elimination<'a, T> {
+    plan: &'a Plan<'a>,
+    leaves: Ordered<Leaf<T>>,
+    pivots: Vec<OnceLock<Lu<T>>>,
+    sums: Vec<Mutex<Sum<T>>>,
+    tol: f64,
+}
 
-    fn solve_upper(&self, b: &mut Block<T>, tol: f64) -> Result<(), RslabError> {
-        match (self, &mut *b) {
-            (_, Block::Dense(entries)) => {
-                self.sweep(Sweep::BackwardTransposed, entries.as_mut().t())
-            }
-            (_, Block::LowRank(block)) => {
-                self.sweep(Sweep::BackwardTransposed, block.factors_mut().1)
-            }
-            (Factor::Split(halves), Block::Split(quad)) => {
-                let [b00, b01, b10, b11] = &mut quad.kids;
-                halves.first.solve_upper(b00, tol)?;
-                halves.first.solve_upper(b10, tol)?;
-                b01.mul_sub(b00, &halves.upper, tol)?;
-                b11.mul_sub(b10, &halves.upper, tol)?;
-                halves.second.solve_upper(b01, tol)?;
-                halves.second.solve_upper(b11, tol)?;
-            }
-            (Factor::Leaf(_), Block::Split(_)) => {
-                let mut dense = b.to_dense();
-                self.sweep(Sweep::BackwardTransposed, dense.as_mut().t());
-                *b = Block::Dense(dense);
-            }
-        }
-        Ok(())
-    }
-
-    fn for_each_block(&self, f: &mut impl FnMut(&Block<T>)) {
-        if let Factor::Split(halves) = self {
-            halves.first.for_each_block(f);
-            f(&halves.lower);
-            f(&halves.upper);
-            halves.second.for_each_block(f);
+impl<T: Scalar> Elimination<'_, T> {
+    fn blocks(&self) -> Blocks<'_, Ordered<Leaf<T>>> {
+        Blocks {
+            nodes: self.plan.nodes,
+            leaves: &self.leaves,
         }
     }
 
-    fn leaf_entries(&self) -> usize {
-        match self {
-            Factor::Leaf(lu) => lu.n() * lu.n(),
-            Factor::Split(halves) => halves.first.leaf_entries() + halves.second.leaf_entries(),
+    fn taken(&self, at: usize) -> Sum<T> {
+        let spot = self.plan.spots[at];
+        std::mem::replace(&mut *lock(&self.sums[at]), Sum::zero(spot.rows, spot.cols))
+    }
+
+    fn product(&self, into: usize, left: usize, right: usize) -> Result<(), RslabError> {
+        let (plan, one) = (self.plan, T::one());
+        let held = |at: usize| match plan.nodes.get(at)?.kind {
+            Kind::Leaf(leaf) => Some(self.leaves.read(leaf)),
+            Kind::Split(_) => None,
+        };
+        let (a, b) = (held(left), held(right));
+        let (rows, inner, cols) = (
+            plan.spots[left].rows,
+            plan.spots[left].cols,
+            plan.spots[right].cols,
+        );
+        let left_times = |x: MatRef<'_, T>| {
+            let mut product = Mat::zeros(rows, x.cols());
+            match a {
+                Some(leaf) => leaf.apply_add(false, one, x, product.as_mut()),
+                None => self
+                    .blocks()
+                    .apply_add(left, false, one, x, product.as_mut()),
+            }
+            product
+        };
+        let times_right = |x: MatRef<'_, T>| {
+            let mut product = Mat::zeros(cols, x.cols());
+            match b {
+                Some(leaf) => leaf.apply_add(true, one, x, product.as_mut()),
+                None => self
+                    .blocks()
+                    .apply_add(right, true, one, x, product.as_mut()),
+            }
+            product
+        };
+        let add = |u: MatRef<'_, T>, v: MatRef<'_, T>| {
+            let _s = rsprobe::scope!(DEBUG, "add");
+            lock(&self.sums[into]).add(-one, (0, 0), u, v, self.tol)
+        };
+        match (a, b) {
+            (Some(Leaf::LowRank(a)), _) => {
+                let (u, v) = a.factors();
+                add(u, times_right(v).as_ref())
+            }
+            (_, Some(Leaf::LowRank(b))) => {
+                let (u, v) = b.factors();
+                add(left_times(u).as_ref(), v)
+            }
+            (Some(Leaf::Dense(a)), Some(Leaf::Dense(b))) => add(a.as_ref(), b.as_ref().t()),
+            (Some(Leaf::Dense(a)), None) if rows <= inner => add(
+                Mat::identity(rows).as_ref(),
+                times_right(a.as_ref().t()).as_ref(),
+            ),
+            (Some(Leaf::Dense(a)), None) => add(
+                a.as_ref(),
+                times_right(Mat::identity(inner).as_ref()).as_ref(),
+            ),
+            (None, Some(Leaf::Dense(b))) if cols <= inner => add(
+                left_times(b.as_ref()).as_ref(),
+                Mat::identity(cols).as_ref(),
+            ),
+            (None, Some(Leaf::Dense(b))) => add(
+                left_times(Mat::identity(inner).as_ref()).as_ref(),
+                b.as_ref().t(),
+            ),
+            (None, None) => add(
+                left_times(Mat::identity(inner).as_ref()).as_ref(),
+                times_right(Mat::identity(inner).as_ref()).as_ref(),
+            ),
+        }
+    }
+
+    fn run(&self, op: Op) -> Result<(), RslabError> {
+        let (plan, tol) = (self.plan, self.tol);
+        match op {
+            Op::Push(at) => {
+                let _s = rsprobe::scope!(DEBUG, "push");
+                let mut whole = self.taken(at);
+                whole.settle(tol)?;
+                for (kid, place) in plan.spots[at]
+                    .kids
+                    .map(|kids| plan.places(kids))
+                    .into_iter()
+                    .flatten()
+                {
+                    lock(&self.sums[kid]).add_part_of(&whole, place, tol)?;
+                }
+                Ok(())
+            }
+            Op::Merge(at) => {
+                let _s = rsprobe::scope!(DEBUG, "merge");
+                for (kid, place) in plan.spots[at]
+                    .kids
+                    .map(|kids| plan.places(kids))
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut part = self.taken(kid);
+                    part.settle(tol)?;
+                    lock(&self.sums[at]).add_part(&part, place, tol)?;
+                }
+                Ok(())
+            }
+            Op::Product { into, left, right } => {
+                let _s = rsprobe::scope!(DEBUG, "product");
+                self.product(into, left, right)
+            }
+            Op::Done(_) => Ok(()),
+            Op::Factor { at, leaf } => {
+                let _s = rsprobe::scope!(DEBUG, "leaf");
+                // SAFETY: the graph runs this operation after those that
+                // updated the leaf and before those that read it.
+                let held = unsafe { self.leaves.write(leaf) };
+                self.taken(at).add_to(held, tol)?;
+                let entries = match std::mem::replace(held, Leaf::Dense(Mat::zeros(0, 0))) {
+                    Leaf::Dense(entries) => entries,
+                    Leaf::LowRank(_) => {
+                        return Err(RslabError::InvalidInput(
+                            "a block of a cluster with itself is admissible".to_string(),
+                        ))
+                    }
+                };
+                let lu = Lu::factor(entries, 0.0).ok_or(RslabError::NumericallyRankDeficient)?;
+                self.pivots[leaf].get_or_init(|| lu);
+                Ok(())
+            }
+            Op::Solve {
+                side,
+                pivot,
+                block,
+                leaf,
+            } => {
+                let _s = rsprobe::scope!(DEBUG, "solve");
+                // SAFETY: the graph runs this operation after those that
+                // updated the leaf and before those that read it.
+                let held = unsafe { self.leaves.write(leaf) };
+                self.taken(block).add_to(held, tol)?;
+                let factors = Factors {
+                    blocks: self.blocks(),
+                    pivots: &self.pivots[..],
+                };
+                let _s = rsprobe::scope!(DEBUG, "sweep");
+                match (held, side) {
+                    (Leaf::Dense(entries), Side::Lower) => {
+                        factors.sweep(pivot, Sweep::Forward, entries.as_mut())
+                    }
+                    (Leaf::LowRank(block), Side::Lower) => {
+                        factors.sweep(pivot, Sweep::Forward, block.factors_mut().0)
+                    }
+                    (Leaf::Dense(entries), Side::Upper) => {
+                        factors.sweep(pivot, Sweep::BackwardTransposed, entries.as_mut().t())
+                    }
+                    (Leaf::LowRank(block), Side::Upper) => {
+                        factors.sweep(pivot, Sweep::BackwardTransposed, block.factors_mut().1)
+                    }
+                }
+            }
         }
     }
 }
@@ -161,18 +269,22 @@ impl<T: Scalar> Factor<T> {
 /// tolerance near the rounding of the scalar a direct solver.
 pub struct HLu<T> {
     order: Vec<usize>,
-    root: Factor<T>,
+    nodes: Vec<Node>,
+    leaves: Vec<Leaf<T>>,
+    pivots: Vec<OnceLock<Lu<T>>>,
 }
 
 impl<T: Scalar> HMatrix<T> {
-    /// The LU factorization of the matrix in its blocks. Every sum of
-    /// low-rank terms that the elimination makes is truncated at `tol`
-    /// times its largest singular value ([`LowRank::truncate`]), so a
-    /// smaller tolerance gives factors of higher ranks that are closer to
-    /// those of the matrix, and a tolerance of zero drops nothing.
+    /// The LU factorization of the matrix in its blocks. The updates of a
+    /// block are gathered as a sum of low-rank terms that is truncated at
+    /// `tol` times its largest singular value ([`LowRank::truncate`]) as it
+    /// grows and when it enters the block, so a smaller tolerance gives
+    /// factors of higher ranks that are closer to those of the matrix, and
+    /// a tolerance of zero drops nothing.
     ///
-    /// The matrix itself is kept, so the factors take their memory beside
-    /// it.
+    /// The elimination runs on the current workers ([`crate::parallel`]),
+    /// and its factors do not depend on their number. The matrix itself is
+    /// kept, so the factors take their memory beside it.
     ///
     /// Fails with [`RslabError::NumericallyRankDeficient`] where a diagonal
     /// leaf has no pivot above zero for one of its columns, with
@@ -182,9 +294,69 @@ impl<T: Scalar> HMatrix<T> {
     ///
     /// [`LowRank::truncate`]: super::LowRank::truncate
     pub fn lu(&self, tol: f64) -> Result<HLu<T>, RslabError> {
+        let _s = rsprobe::scope!("hlu");
+        let plan = {
+            let _s = rsprobe::scope!(DEBUG, "plan");
+            Plan::new(&self.nodes)?
+        };
+        let copy = {
+            let _s = rsprobe::scope!(DEBUG, "copy");
+            let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
+            map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].clone())
+        };
+        let work = Elimination {
+            plan: &plan,
+            leaves: Ordered::new(copy),
+            pivots: self.leaves.iter().map(|_| OnceLock::new()).collect(),
+            sums: plan
+                .spots
+                .iter()
+                .map(|spot| Mutex::new(Sum::zero(spot.rows, spot.cols)))
+                .collect(),
+            tol,
+        };
+        if threads() == 1 {
+            plan.ops.iter().try_for_each(|&op| work.run(op))?;
+        } else {
+            let graph = {
+                let _s = rsprobe::scope!(DEBUG, "graph");
+                plan.graph()
+            };
+            let (failed, error) = (AtomicBool::new(false), Mutex::new(None));
+            let probed = rsprobe::active!();
+            let took: Vec<AtomicU64> = plan.ops.iter().map(|_| AtomicU64::new(0)).collect();
+            graph.run(&|at| {
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let started = probed.then(Instant::now);
+                if let Err(e) = work.run(plan.ops[at]) {
+                    failed.store(true, Ordering::Relaxed);
+                    lock(&error).get_or_insert(e);
+                }
+                if let Some(started) = started {
+                    took[at].store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            });
+            if probed {
+                let took: Vec<u64> = took.iter().map(|ns| ns.load(Ordering::Relaxed)).collect();
+                let chain = graph.longest(&took);
+                rsprobe::add!(DEBUG, "work_ns", took.iter().sum::<u64>() as usize);
+                rsprobe::add!(
+                    DEBUG,
+                    "chain_ns",
+                    chain.iter().map(|&at| took[at]).sum::<u64>() as usize
+                );
+            }
+            if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e);
+            }
+        }
         Ok(HLu {
             order: self.order.clone(),
-            root: factored(self.root.clone(), tol)?,
+            nodes: self.nodes.clone(),
+            leaves: work.leaves.into_inner(),
+            pivots: work.pivots,
         })
     }
 }
@@ -192,18 +364,14 @@ impl<T: Scalar> HMatrix<T> {
 impl<T: Scalar> HLu<T> {
     /// The scalars the factors hold.
     pub fn stored(&self) -> usize {
-        let mut scalars = self.root.leaf_entries();
-        self.root
-            .for_each_block(&mut |block| scalars += block.stored());
-        scalars
+        let pivots = self.pivots.iter().filter_map(OnceLock::get);
+        self.leaves.iter().map(Leaf::stored).sum::<usize>()
+            + pivots.map(|lu| lu.n() * lu.n()).sum::<usize>()
     }
 
     /// The largest rank of a low-rank block of the factors.
     pub fn max_rank(&self) -> usize {
-        let mut largest = 0;
-        self.root
-            .for_each_block(&mut |block| largest = largest.max(block.max_rank()));
-        largest
+        self.leaves.iter().map(Leaf::rank).max().unwrap_or(0)
     }
 }
 
@@ -213,19 +381,23 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        for (got, expected) in [(n, self.order.len()), (r.len(), n * s), (z.len(), n * s)] {
-            if got != expected {
-                return Err(RslabError::DimensionMismatch { expected, got });
-            }
+        if n != self.order.len() {
+            return Err(RslabError::DimensionMismatch {
+                expected: self.order.len(),
+                got: n,
+            });
         }
-        let mut x = Mat::from_fn(n, s, |p, c| r[c * n + self.order[p]]);
-        self.root.sweep(Sweep::Forward, x.as_mut());
-        self.root.sweep(Sweep::Backward, x.as_mut());
-        for c in 0..s {
-            for (p, &unknown) in self.order.iter().enumerate() {
-                z[c * n + unknown] = x[(p, c)];
-            }
-        }
-        Ok(())
+        let factors = Factors {
+            blocks: Blocks {
+                nodes: &self.nodes,
+                leaves: &self.leaves[..],
+            },
+            pivots: &self.pivots[..],
+        };
+        let solved = |x: &mut Mat<T>| {
+            factors.sweep(0, Sweep::Forward, x.as_mut())?;
+            factors.sweep(0, Sweep::Backward, x.as_mut())
+        };
+        in_the_order_of(&self.order, r, s, solved, z)
     }
 }

@@ -2,7 +2,7 @@
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
-use crate::dense::qr::thin_qr;
+use crate::dense::qr::Qr;
 use crate::dense::svd::jacobi_svd;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
@@ -26,6 +26,25 @@ use crate::scalar::Scalar;
 pub struct LowRank<T> {
     u: Mat<T>,
     v: Mat<T>,
+}
+
+fn cut<T: Scalar>(left: &Qr<T>, tol: f64) -> Result<(Mat<T>, Mat<T>), RslabError> {
+    let right = Qr::of(left.r().as_ref().t().to_mat());
+    let svd = {
+        let _s = rsprobe::scope!(DEBUG, "svd");
+        jacobi_svd(right.r().as_ref().t())?
+    };
+    let largest = svd.s.first().copied().unwrap_or(0.0);
+    let bound = (tol * largest - left.remainder()).max(0.0);
+    let keep = svd.s.iter().take_while(|&&s| s > bound).count();
+    let scaled = Mat::from_fn(left.rank(), keep, |i, c| {
+        svd.u[(i, c)] * T::from_real(svd.s[c])
+    });
+    let turned = Mat::from_fn(left.rank(), keep, |i, c| svd.v[(i, c)].conj());
+    Ok((
+        left.q_times(scaled.as_ref()),
+        right.q_times(turned.as_ref()),
+    ))
 }
 
 impl<T: Scalar> LowRank<T> {
@@ -121,13 +140,8 @@ impl<T: Scalar> LowRank<T> {
                 return Err(RslabError::DimensionMismatch { expected, got });
             }
         }
-        self.append(alpha, other.u.as_ref(), other.v.as_ref());
+        self.append(alpha, (0, 0), other.u.as_ref(), other.v.as_ref());
         Ok(())
-    }
-
-    pub(crate) fn of_factors(u: Mat<T>, v: Mat<T>) -> Self {
-        assert_eq!(u.cols(), v.cols(), "factors of one rank");
-        LowRank { u, v }
     }
 
     pub(crate) fn factors(&self) -> (MatRef<'_, T>, MatRef<'_, T>) {
@@ -138,17 +152,30 @@ impl<T: Scalar> LowRank<T> {
         (self.u.as_mut(), self.v.as_mut())
     }
 
-    pub(crate) fn append(&mut self, sign: T, u: MatRef<'_, T>, v: MatRef<'_, T>) {
-        self.u.push_cols(sign, u);
-        self.v.push_cols(T::one(), v);
+    pub(crate) fn append(
+        &mut self,
+        sign: T,
+        (above, left): (usize, usize),
+        u: MatRef<'_, T>,
+        v: MatRef<'_, T>,
+    ) {
+        self.u.push_cols(sign, above, u);
+        self.v.push_cols(T::one(), left, v);
     }
 
-    /// Drops the part of the block below `tol` times its largest singular
-    /// value: the factors are reduced to triangles by a QR each, the SVD of
-    /// the product of the triangles orders the block by its singular values,
-    /// and the factors keep the columns to the values above the bound. The
-    /// error in the spectral norm is at most that bound. A block that keeps
-    /// every column is left as it is.
+    pub(crate) fn compressed(entries: Mat<T>, tol: f64) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!(DEBUG, "compress");
+        let (u, v) = cut(&Qr::pivoted(entries, tol / 2.0), tol)?;
+        Ok(LowRank { u, v })
+    }
+
+    /// Drops a part of the block that is at most `tol` times its largest
+    /// singular value in the spectral norm. One factor is reduced to a
+    /// triangle by a QR, a QR with column pivoting of the other factor
+    /// times that triangle ends once half of the bound is met, and the SVD
+    /// of its triangle orders what is left by its singular values, of which
+    /// the block keeps those the rest of the bound calls for. A block that
+    /// keeps every column is left as it is.
     ///
     /// Fails with [`RslabError::NotConverged`] where the SVD does not
     /// converge, which entries that are not finite cause; the block is then
@@ -157,23 +184,23 @@ impl<T: Scalar> LowRank<T> {
         if self.rank() == 0 {
             return Ok(());
         }
-        let ((qu, ru), (qv, rv)) = (thin_qr(self.u.as_ref()), thin_qr(self.v.as_ref()));
-        let mut core = Mat::zeros(ru.rows(), rv.rows());
-        gemm(core.as_mut(), false, ru.as_ref(), rv.as_ref().t(), T::one());
-        let svd = jacobi_svd(core.as_ref())?;
-        let bound = tol * svd.s.first().copied().unwrap_or(0.0);
-        let keep = svd.s.iter().take_while(|&&s| s > bound).count();
-        if keep >= self.rank() {
-            return Ok(());
+        let _s = rsprobe::scope!(DEBUG, "truncate");
+        rsprobe::add!(DEBUG, "columns", self.rank());
+        let right = Qr::of(self.v.clone());
+        let triangle = right.r();
+        let mut scaled = Mat::zeros(self.rows(), triangle.rows());
+        gemm(
+            scaled.as_mut(),
+            false,
+            self.u.as_ref(),
+            triangle.as_ref().t(),
+            T::one(),
+        );
+        let (u, v) = cut(&Qr::pivoted(scaled, tol / 2.0), tol)?;
+        if u.cols() < self.rank() {
+            self.u = u;
+            self.v = right.q_times(v.as_ref());
         }
-        let left = Mat::from_fn(ru.rows(), keep, |i, c| {
-            svd.u[(i, c)] * T::from_real(svd.s[c])
-        });
-        let right = Mat::from_fn(rv.rows(), keep, |i, c| svd.v[(i, c)].conj());
-        let (mut u, mut v) = (Mat::zeros(self.rows(), keep), Mat::zeros(self.cols(), keep));
-        gemm(u.as_mut(), false, qu.as_ref(), left.as_ref(), T::one());
-        gemm(v.as_mut(), false, qv.as_ref(), right.as_ref(), T::one());
-        (self.u, self.v) = (u, v);
         Ok(())
     }
 }

@@ -8,8 +8,8 @@ use num_complex::Complex;
 
 use crate::constants::JACOBI_SWEEPS;
 use crate::dense::lu::Lu;
-use crate::dense::mat::{gemm, Mat};
-use crate::dense::qr::thin_qr;
+use crate::dense::mat::{gemm, norm, Mat};
+use crate::dense::qr::Qr;
 use crate::dense::svd::jacobi_svd;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
@@ -134,13 +134,26 @@ fn the_product_of_views_is_the_triple_sum() {
     on_every_scalar!(product_of_views);
 }
 
+fn q_of<T: Sample>(qr: &Qr<T>) -> Mat<T> {
+    qr.q_times(Mat::identity(qr.rank()).as_ref())
+}
+
+fn of_singular_values<T: Sample>(m: usize, given: &[f64], rng: &mut Rng) -> Mat<T> {
+    let n = given.len();
+    let left = q_of(&Qr::of(random::<T>(m, n, rng)));
+    let right = q_of(&Qr::of(random::<T>(n, n, rng)));
+    let scaled = Mat::from_fn(m, n, |i, j| left[(i, j)] * T::from_real(given[j]));
+    triple_sum(&scaled, &adjoint(&right))
+}
+
 fn qr_ratios<T: Sample>() {
     let mut rng = Rng(11);
     for (m, k) in [(40, 12), (12, 12), (9, 20)] {
         let mut a: Mat<T> = random(m, k, &mut rng);
         let zero_from_its_diagonal = 3;
         a.col_mut(zero_from_its_diagonal)[zero_from_its_diagonal..].fill(T::zero());
-        let (q, r) = thin_qr(a.as_ref());
+        let qr = Qr::of(a.clone());
+        let (q, r) = (q_of(&qr), qr.r());
         let rank = m.min(k);
         assert_eq!((q.rows(), q.cols(), r.rows(), r.cols()), (m, rank, rank, k));
         let below_the_diagonal = (0..k).flat_map(|j| (j + 1..rank).map(move |i| (i, j)));
@@ -207,12 +220,9 @@ fn the_svd_reproduces_the_matrix_with_orthonormal_factors() {
 
 fn given_singular_values<T: Sample>() {
     let mut rng = Rng(17);
-    let (m, n) = (24, 10);
+    let (m, n): (usize, usize) = (24, 10);
     let given: Vec<f64> = (0..n).map(|j| 10f64.powi(-(j as i32))).collect();
-    let (left, _) = thin_qr(random::<T>(m, n, &mut rng).as_ref());
-    let (right, _) = thin_qr(random::<T>(n, n, &mut rng).as_ref());
-    let scaled = Mat::from_fn(m, n, |i, j| left[(i, j)] * T::from_real(given[j]));
-    let a = triple_sum(&scaled, &adjoint(&right));
+    let a: Mat<T> = of_singular_values(m, &given, &mut rng);
     let svd = jacobi_svd(a.as_ref()).expect("a finite matrix");
     let weyl_of_the_backward_error = LAPACK_THRESHOLD * m as f64 * T::UNIT_ROUNDOFF * given[0];
     for (found, exact) in svd.s.iter().zip(&given) {
@@ -222,6 +232,47 @@ fn given_singular_values<T: Sample>() {
             "{found:e} for {exact:e}: off by {error:e}"
         );
     }
+}
+
+fn pivoted_qr_to_a_tolerance<T: Sample>() {
+    let mut rng = Rng(23);
+    let (m, n): (usize, usize) = (24, 10);
+    let given: Vec<f64> = (0..n).map(|j| 10f64.powi(-(j as i32))).collect();
+    let a: Mat<T> = of_singular_values(m, &given, &mut rng);
+    let largest_column = (0..n).map(|j| norm(a.col(j))).fold(0.0, f64::max);
+    let rounding = LAPACK_THRESHOLD * m as f64 * T::UNIT_ROUNDOFF * frobenius(&a);
+    for tol in [1e-1, 1e-3] {
+        let qr = Qr::pivoted(a.clone(), tol);
+        let (q, r) = (q_of(&qr), qr.r());
+        assert!(qr.rank() < n, "tolerance {tol:e} keeps every column");
+        assert!(
+            qr.remainder() <= tol * largest_column,
+            "tolerance {tol:e}: a remainder of {:e}",
+            qr.remainder()
+        );
+        let error = distance(&triple_sum(&q, &r), &a);
+        assert!(
+            error <= qr.remainder() + rounding,
+            "tolerance {tol:e}: |A - Q R| is {error:e}, the remainder {:e}",
+            qr.remainder()
+        );
+        let orthogonality = off_orthonormal(&q) / (m as f64 * T::UNIT_ROUNDOFF);
+        assert!(
+            orthogonality <= LAPACK_THRESHOLD,
+            "tolerance {tol:e}: |Q^H Q - I| ratio {orthogonality}"
+        );
+    }
+    let all = Qr::pivoted(a.clone(), 0.0);
+    let error = distance(&triple_sum(&q_of(&all), &all.r()), &a);
+    assert!(
+        error <= rounding,
+        "without a tolerance: |A - Q R| is {error:e}"
+    );
+}
+
+#[test]
+fn the_pivoted_qr_ends_at_its_tolerance() {
+    on_every_scalar!(pivoted_qr_to_a_tolerance);
 }
 
 #[test]

@@ -2,7 +2,9 @@
 //! column-major matrix ([`Mat`]) and strided views of one ([`MatRef`],
 //! [`MatMut`]), with the product of views through the one GEMM entry:
 //! [`gemm`] is `dst <- dst + beta a b`, or `dst <- beta a b` unless `keep`,
-//! on the calling thread.
+//! on the calling thread, [`gemm_conj`] the same with the conjugate of `a`,
+//! [`add`] is `dst <- dst + scale src`, and [`norm`] the Euclidean norm of
+//! a column.
 //!
 //! A view addresses entry `(i, j)` at `i * rs + j * cs` from its first
 //! entry, so its transpose [`MatRef::t`] swaps the strides without a copy
@@ -84,11 +86,26 @@ impl<T: Scalar> Mat<T> {
         )
     }
 
-    pub(crate) fn push_cols(&mut self, scale: T, more: MatRef<'_, T>) {
-        assert_eq!(more.rows(), self.rows, "columns of the rows of the matrix");
+    pub(crate) fn push_cols(&mut self, scale: T, above: usize, more: MatRef<'_, T>) {
+        assert!(
+            above + more.rows() <= self.rows,
+            "columns of {} rows from row {above} of {}",
+            more.rows(),
+            self.rows
+        );
+        let filled = self.data.len();
+        self.data
+            .resize(filled + self.rows * more.cols(), T::zero());
         for j in 0..more.cols() {
-            self.data
-                .extend((0..self.rows).map(|i| scale * more.get(i, j)));
+            let at = filled + j * self.rows + above;
+            let column = &mut self.data[at..at + more.rows()];
+            match more.col(j) {
+                Some(entries) => column.copy_from_slice(entries),
+                None => (0..more.rows()).for_each(|i| column[i] = more.get(i, j)),
+            }
+            if scale != T::one() {
+                column.iter_mut().for_each(|x| *x = scale * *x);
+            }
         }
         self.cols += more.cols();
     }
@@ -201,6 +218,15 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         );
         // SAFETY: the entry is inside the view, which its borrow keeps alive.
         unsafe { *self.ptr.offset(offset(i, j, self.rs, self.cs)) }
+    }
+
+    pub(crate) fn col(self, j: usize) -> Option<&'a [T]> {
+        assert!(j < self.cols, "column {j} of {}", self.cols);
+        // SAFETY: with a row stride of one the column is the `rows`
+        // consecutive entries from its first, inside the borrow of the view.
+        (self.rs == 1).then(|| unsafe {
+            std::slice::from_raw_parts(self.ptr.offset(offset(0, j, self.rs, self.cs)), self.rows)
+        })
     }
 
     pub(crate) fn t(self) -> Self {
@@ -329,6 +355,10 @@ impl<'a, T: Scalar> MatMut<'a, T> {
         Self::unique(self.shared().t())
     }
 
+    pub(crate) fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
+        Self::unique(self.shared().sub(r0, nr, c0, nc))
+    }
+
     pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
         let (above, below) = self.shared().split_rows(at);
         (Self::unique(above), Self::unique(below))
@@ -369,10 +399,50 @@ impl<'a, T: Scalar> MatMut<'a, T> {
     }
 }
 
+pub(crate) fn norm<T: Scalar>(x: &[T]) -> f64 {
+    x.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt()
+}
+
+pub(crate) fn add<T: Scalar>(mut dst: MatMut<'_, T>, scale: T, src: MatRef<'_, T>) {
+    assert!(
+        src.rows == dst.rows && src.cols == dst.cols,
+        "a sum of {} x {} and {} x {}",
+        dst.rows,
+        dst.cols,
+        src.rows,
+        src.cols
+    );
+    for j in 0..src.cols {
+        for i in 0..src.rows {
+            dst.set(i, j, dst.get(i, j) + scale * src.get(i, j));
+        }
+    }
+}
+
 pub(crate) fn gemm<T: Scalar>(
-    mut dst: MatMut<'_, T>,
+    dst: MatMut<'_, T>,
     keep: bool,
     a: MatRef<'_, T>,
+    b: MatRef<'_, T>,
+    beta: T,
+) {
+    product(dst, keep, (a, false), b, beta)
+}
+
+pub(crate) fn gemm_conj<T: Scalar>(
+    dst: MatMut<'_, T>,
+    keep: bool,
+    a: MatRef<'_, T>,
+    b: MatRef<'_, T>,
+    beta: T,
+) {
+    product(dst, keep, (a, true), b, beta)
+}
+
+fn product<T: Scalar>(
+    mut dst: MatMut<'_, T>,
+    keep: bool,
+    (a, conj_a): (MatRef<'_, T>, bool),
     b: MatRef<'_, T>,
     beta: T,
 ) {
@@ -416,7 +486,7 @@ pub(crate) fn gemm<T: Scalar>(
             T::one(),
             beta,
             false,
-            false,
+            conj_a,
             false,
             mode,
         )
