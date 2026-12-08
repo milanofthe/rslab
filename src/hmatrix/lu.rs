@@ -55,53 +55,46 @@ fn factored<T: Scalar>(diagonal: Block<T>, tol: f64) -> Result<Factor<T>, RslabE
     }
 }
 
+#[derive(Clone, Copy)]
+enum Sweep {
+    Forward,
+    Backward,
+    BackwardTransposed,
+}
+
 impl<T: Scalar> Factor<T> {
-    fn forward(&self, x: MatMut<'_, T>) {
-        match self {
-            Factor::Leaf(lu) => lu.forward(x),
-            Factor::Split(halves) => {
-                let (mut x0, mut x1) = x.split_rows(halves.rows_of_first);
-                halves.first.forward(x0.rb_mut());
-                halves
-                    .lower
-                    .apply_add(false, -T::one(), x0.rb(), x1.rb_mut());
-                halves.second.forward(x1);
+    fn sweep(&self, pass: Sweep, x: MatMut<'_, T>) {
+        let halves = match self {
+            Factor::Leaf(lu) => {
+                return match pass {
+                    Sweep::Forward => lu.forward(x),
+                    Sweep::Backward => lu.backward(x),
+                    Sweep::BackwardTransposed => lu.backward_transposed(x),
+                }
             }
-        }
-    }
-
-    fn backward(&self, x: MatMut<'_, T>) {
-        match self {
-            Factor::Leaf(lu) => lu.backward(x),
-            Factor::Split(halves) => {
-                let (mut x0, mut x1) = x.split_rows(halves.rows_of_first);
-                halves.second.backward(x1.rb_mut());
-                halves
-                    .upper
-                    .apply_add(false, -T::one(), x1.rb(), x0.rb_mut());
-                halves.first.backward(x0);
+            Factor::Split(halves) => halves,
+        };
+        let (x0, x1) = x.split_rows(halves.rows_of_first);
+        let (coupling, transposed) = match pass {
+            Sweep::Forward => (&halves.lower, false),
+            Sweep::Backward => (&halves.upper, false),
+            Sweep::BackwardTransposed => (&halves.upper, true),
+        };
+        let ((before, mut solved), (after, mut open)) = match pass {
+            Sweep::Backward => ((&halves.second, x1), (&halves.first, x0)),
+            Sweep::Forward | Sweep::BackwardTransposed => {
+                ((&halves.first, x0), (&halves.second, x1))
             }
-        }
-    }
-
-    fn backward_transposed(&self, x: MatMut<'_, T>) {
-        match self {
-            Factor::Leaf(lu) => lu.backward_transposed(x),
-            Factor::Split(halves) => {
-                let (mut x0, mut x1) = x.split_rows(halves.rows_of_first);
-                halves.first.backward_transposed(x0.rb_mut());
-                halves
-                    .upper
-                    .apply_add(true, -T::one(), x0.rb(), x1.rb_mut());
-                halves.second.backward_transposed(x1);
-            }
-        }
+        };
+        before.sweep(pass, solved.rb_mut());
+        coupling.apply_add(transposed, -T::one(), solved.rb(), open.rb_mut());
+        after.sweep(pass, open);
     }
 
     fn solve_lower(&self, b: &mut Block<T>, tol: f64) -> Result<(), RslabError> {
         match (self, &mut *b) {
-            (_, Block::Dense(entries)) => self.forward(entries.as_mut()),
-            (_, Block::LowRank(block)) => self.forward(block.factors_mut().0),
+            (_, Block::Dense(entries)) => self.sweep(Sweep::Forward, entries.as_mut()),
+            (_, Block::LowRank(block)) => self.sweep(Sweep::Forward, block.factors_mut().0),
             (Factor::Split(halves), Block::Split(quad)) => {
                 let [b00, b01, b10, b11] = &mut quad.kids;
                 halves.first.solve_lower(b00, tol)?;
@@ -113,7 +106,7 @@ impl<T: Scalar> Factor<T> {
             }
             (Factor::Leaf(_), Block::Split(_)) => {
                 let mut dense = b.to_dense();
-                self.forward(dense.as_mut());
+                self.sweep(Sweep::Forward, dense.as_mut());
                 *b = Block::Dense(dense);
             }
         }
@@ -122,8 +115,12 @@ impl<T: Scalar> Factor<T> {
 
     fn solve_upper(&self, b: &mut Block<T>, tol: f64) -> Result<(), RslabError> {
         match (self, &mut *b) {
-            (_, Block::Dense(entries)) => self.backward_transposed(entries.as_mut().t()),
-            (_, Block::LowRank(block)) => self.backward_transposed(block.factors_mut().1),
+            (_, Block::Dense(entries)) => {
+                self.sweep(Sweep::BackwardTransposed, entries.as_mut().t())
+            }
+            (_, Block::LowRank(block)) => {
+                self.sweep(Sweep::BackwardTransposed, block.factors_mut().1)
+            }
             (Factor::Split(halves), Block::Split(quad)) => {
                 let [b00, b01, b10, b11] = &mut quad.kids;
                 halves.first.solve_upper(b00, tol)?;
@@ -135,7 +132,7 @@ impl<T: Scalar> Factor<T> {
             }
             (Factor::Leaf(_), Block::Split(_)) => {
                 let mut dense = b.to_dense();
-                self.backward_transposed(dense.as_mut().t());
+                self.sweep(Sweep::BackwardTransposed, dense.as_mut().t());
                 *b = Block::Dense(dense);
             }
         }
@@ -222,8 +219,8 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
             }
         }
         let mut x = Mat::from_fn(n, s, |p, c| r[c * n + self.order[p]]);
-        self.root.forward(x.as_mut());
-        self.root.backward(x.as_mut());
+        self.root.sweep(Sweep::Forward, x.as_mut());
+        self.root.sweep(Sweep::Backward, x.as_mut());
         for c in 0..s {
             for (p, &unknown) in self.order.iter().enumerate() {
                 z[c * n + unknown] = x[(p, c)];
