@@ -1,8 +1,8 @@
 //! A block of low rank in factored form, with its truncation.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
-use crate::dense::qr::Qr;
+use crate::dense::mat::{gemm, gemm_conj, Mat, MatMut, MatRef};
+use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::jacobi_svd;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
@@ -28,14 +28,14 @@ pub struct LowRank<T> {
     v: Mat<T>,
 }
 
-fn cut<T: Scalar>(left: &Qr<T>, tol: f64) -> Result<(Mat<T>, Mat<T>), RslabError> {
+fn cut<T: Scalar>(left: &Qr<T>, bound: Bound) -> Result<(Mat<T>, Mat<T>), RslabError> {
     let right = Qr::of(left.r().as_ref().t().to_mat());
     let svd = {
         let _s = rsprobe::scope!(DEBUG, "svd");
         jacobi_svd(right.r().as_ref().t())?
     };
     let largest = svd.s.first().copied().unwrap_or(0.0);
-    let bound = (tol * largest - left.remainder()).max(0.0);
+    let bound = (bound.at(largest) - left.remainder()).max(0.0);
     let keep = svd.s.iter().take_while(|&&s| s > bound).count();
     let scaled = Mat::from_fn(left.rank(), keep, |i, c| {
         svd.u[(i, c)] * T::from_real(svd.s[c])
@@ -171,10 +171,24 @@ impl<T: Scalar> LowRank<T> {
         self.v.push_cols(T::one(), left, v);
     }
 
-    pub(crate) fn compressed(entries: Mat<T>, tol: f64) -> Result<Self, RslabError> {
+    pub(crate) fn compressed(entries: Mat<T>, bound: Bound) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!(DEBUG, "compress");
-        let (u, v) = cut(&Qr::pivoted(entries, tol / 2.0), tol)?;
+        let (u, v) = cut(&Qr::pivoted(entries, bound.halved()), bound)?;
         Ok(LowRank { u, v })
+    }
+
+    pub(crate) fn frobenius(&self) -> f64 {
+        let k = self.rank();
+        let (mut of_u, mut of_v) = (Mat::zeros(k, k), Mat::zeros(k, k));
+        let (u, v) = self.factors();
+        gemm_conj(of_u.as_mut(), false, u.t(), u, T::one());
+        gemm_conj(of_v.as_mut(), false, v.t(), v, T::one());
+        let squared = of_u
+            .col_major()
+            .iter()
+            .zip(of_v.col_major())
+            .fold(0.0, |sum, (&a, &b)| sum + (a * b).real());
+        squared.max(0.0).sqrt()
     }
 
     /// Drops a part of the block that is at most `tol` times its largest
@@ -189,6 +203,10 @@ impl<T: Scalar> LowRank<T> {
     /// converge, which entries that are not finite cause; the block is then
     /// unchanged.
     pub fn truncate(&mut self, tol: f64) -> Result<(), RslabError> {
+        self.truncate_to(Bound::Relative(tol))
+    }
+
+    pub(crate) fn truncate_to(&mut self, bound: Bound) -> Result<(), RslabError> {
         if self.rank() == 0 {
             return Ok(());
         }
@@ -204,7 +222,7 @@ impl<T: Scalar> LowRank<T> {
             triangle.as_ref().t(),
             T::one(),
         );
-        let (u, v) = cut(&Qr::pivoted(scaled, tol / 2.0), tol)?;
+        let (u, v) = cut(&Qr::pivoted(scaled, bound.halved()), bound)?;
         if u.cols() < self.rank() {
             self.u = u;
             self.v = right.q_times(v.as_ref());

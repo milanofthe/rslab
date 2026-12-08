@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use crate::dense::lu::Lu;
 use crate::dense::mat::{Mat, MatMut, MatRef};
+use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::parallel::{map, threads, Here, Ordered, Work};
@@ -87,6 +88,7 @@ struct Elimination<'a, T> {
     leaves: Ordered<Leaf<T>>,
     pivots: Vec<OnceLock<Lu<T>>>,
     sums: Vec<Mutex<Sum<T>>>,
+    bounds: Vec<Bound>,
     tol: f64,
 }
 
@@ -137,7 +139,7 @@ impl<T: Scalar> Elimination<'_, T> {
         };
         let add = |u: MatRef<'_, T>, v: MatRef<'_, T>| {
             let _s = rsprobe::scope!(DEBUG, "add");
-            lock(&self.sums[into]).add(-one, (0, 0), u, v, self.tol)
+            lock(&self.sums[into]).add(-one, (0, 0), u, v, self.bounds[into])
         };
         match (a, b) {
             (Some(Leaf::LowRank(a)), _) => {
@@ -174,32 +176,26 @@ impl<T: Scalar> Elimination<'_, T> {
 
     fn run(&self, op: Op) -> Result<(), RslabError> {
         let (plan, tol) = (self.plan, self.tol);
+        let halves = |at: usize| {
+            let kids = plan.spots[at].kids.map(|kids| plan.places(kids));
+            kids.into_iter().flatten()
+        };
         match op {
             Op::Push(at) => {
                 let _s = rsprobe::scope!(DEBUG, "push");
                 let mut whole = self.taken(at);
-                whole.settle(tol)?;
-                for (kid, place) in plan.spots[at]
-                    .kids
-                    .map(|kids| plan.places(kids))
-                    .into_iter()
-                    .flatten()
-                {
-                    lock(&self.sums[kid]).add_part_of(&whole, place, tol)?;
+                whole.settle(self.bounds[at])?;
+                for (kid, place) in halves(at) {
+                    lock(&self.sums[kid]).add_part_of(&whole, place, self.bounds[kid])?;
                 }
                 Ok(())
             }
             Op::Merge(at) => {
                 let _s = rsprobe::scope!(DEBUG, "merge");
-                for (kid, place) in plan.spots[at]
-                    .kids
-                    .map(|kids| plan.places(kids))
-                    .into_iter()
-                    .flatten()
-                {
+                for (kid, place) in halves(at) {
                     let mut part = self.taken(kid);
-                    part.settle(tol)?;
-                    lock(&self.sums[at]).add_part(&part, place, tol)?;
+                    part.settle(self.bounds[kid])?;
+                    lock(&self.sums[at]).add_part(&part, place, self.bounds[at])?;
                 }
                 Ok(())
             }
@@ -273,11 +269,13 @@ pub struct HLu<T> {
 
 impl<T: Scalar> HMatrix<T> {
     /// The LU factorization of the matrix in its blocks. The updates of a
-    /// block are gathered as a sum of low-rank terms that is truncated at
-    /// `tol` times its largest singular value ([`LowRank::truncate`]) as it
-    /// grows and when it enters the block, so a smaller tolerance gives
-    /// factors of higher ranks that are closer to those of the matrix, and
-    /// a tolerance of zero drops nothing.
+    /// block are gathered as a sum of low-rank terms. A sum drops a part of
+    /// at most `tol` times the scale of the weakest leaf it reaches, and a
+    /// leaf that takes its sum is truncated at `tol` times its largest
+    /// singular value ([`LowRank::truncate`]), so every block of the
+    /// factors is accurate to `tol` against its own entries. A smaller
+    /// tolerance gives factors of higher ranks that are closer to those of
+    /// the matrix, and a tolerance of zero drops nothing.
     ///
     /// The elimination runs on the current workers ([`crate::parallel`]),
     /// and its factors do not depend on their number. The matrix itself is
@@ -301,6 +299,31 @@ impl<T: Scalar> HMatrix<T> {
             let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
             map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].clone())
         };
+        let bounds = {
+            let _s = rsprobe::scope!(DEBUG, "scales");
+            let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
+            let of_leaves =
+                map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].scale());
+            let mut scales = vec![f64::INFINITY; plan.spots.len()];
+            for at in (0..self.nodes.len()).rev() {
+                scales[at] = match self.nodes[at].kind {
+                    Kind::Leaf(leaf) => of_leaves[leaf],
+                    Kind::Split(kids) => kids
+                        .iter()
+                        .map(|&kid| scales[kid])
+                        .fold(f64::INFINITY, f64::min),
+                };
+            }
+            for at in 0..plan.spots.len() {
+                for kid in plan.spots[at].kids.into_iter().flatten() {
+                    scales[kid] = scales[kid].min(scales[at]);
+                }
+            }
+            scales
+                .into_iter()
+                .map(|scale| Bound::Absolute(tol * scale))
+                .collect()
+        };
         let work = Elimination {
             plan: &plan,
             leaves: Ordered::new(copy),
@@ -310,6 +333,7 @@ impl<T: Scalar> HMatrix<T> {
                 .iter()
                 .map(|spot| Mutex::new(Sum::zero(spot.rows, spot.cols)))
                 .collect(),
+            bounds,
             tol,
         };
         if threads() == 1 {

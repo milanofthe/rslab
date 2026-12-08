@@ -4,7 +4,7 @@
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY};
-use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
+use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
 use crate::parallel::{join, map, Here, Ordered, ScalarRates, Work};
@@ -178,6 +178,17 @@ impl<T: Scalar> Leaf<T> {
             Leaf::Dense(_) => 0,
             Leaf::LowRank(block) => block.rank(),
         }
+    }
+
+    pub(super) fn scale(&self) -> f64 {
+        let (norm, rank) = match self {
+            Leaf::Dense(entries) => (
+                norm(entries.col_major()),
+                entries.rows().min(entries.cols()),
+            ),
+            Leaf::LowRank(block) => (block.frobenius(), block.rank()),
+        };
+        norm / (rank.max(1) as f64).sqrt()
     }
 }
 

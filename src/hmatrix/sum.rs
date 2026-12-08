@@ -1,7 +1,9 @@
 //! The updates a block of the elimination has received and not yet passed
-//! on: a [`Sum`] of low-rank terms, truncated at a tolerance
-//! ([`LowRank::truncate`]) each time the terms since the last truncation
-//! have doubled its columns. A sum on a block that is small against its
+//! on: a [`Sum`] of low-rank terms, truncated each time the terms since the
+//! last truncation have doubled its columns. A sum drops a part of at most
+//! a [`Bound`] that its block gives it, which is the tolerance of the
+//! factorization times the scale of the weakest leaf the sum reaches, so
+//! that every leaf takes its part at the accuracy of its own entries. A sum on a block that is small against its
 //! rank is held dense ([`SUM_DENSE_GAIN`]), and a dense sum that enters a
 //! larger one is compressed first. A leaf is dense where its factors would
 //! hold more scalars than its entries.
@@ -13,6 +15,7 @@
 
 use crate::constants::SUM_DENSE_GAIN;
 use crate::dense::mat::{add, gemm, Mat, MatRef};
+use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 
@@ -60,7 +63,7 @@ impl<T: Scalar> Sum<T> {
         at: (usize, usize),
         u: MatRef<'_, T>,
         v: MatRef<'_, T>,
-        tol: f64,
+        bound: Bound,
     ) -> Result<(), RslabError> {
         if u.cols() == 0 {
             return Ok(());
@@ -78,7 +81,7 @@ impl<T: Scalar> Sum<T> {
         if *settled == 0 {
             *settled = terms.rank();
         } else if terms.rank() >= 2 * *settled {
-            terms.truncate(tol)?;
+            terms.truncate_to(bound)?;
             *settled = terms.rank();
         }
         if dense_is_cheaper(rows, cols, terms.rank()) {
@@ -91,22 +94,22 @@ impl<T: Scalar> Sum<T> {
         &mut self,
         at: (usize, usize),
         block: MatRef<'_, T>,
-        tol: f64,
+        bound: Bound,
     ) -> Result<(), RslabError> {
         if let Sum::Dense(entries) = self {
             let part = entries.as_mut().sub(at.0, block.rows(), at.1, block.cols());
             add(part, T::one(), block);
             return Ok(());
         }
-        let compressed = LowRank::compressed(block.to_mat(), tol)?;
+        let compressed = LowRank::compressed(block.to_mat(), bound)?;
         let (u, v) = compressed.factors();
-        self.add(T::one(), at, u, v, tol)
+        self.add(T::one(), at, u, v, bound)
     }
 
-    pub(super) fn settle(&mut self, tol: f64) -> Result<(), RslabError> {
+    pub(super) fn settle(&mut self, bound: Bound) -> Result<(), RslabError> {
         if let Sum::Factored { terms, settled } = self {
             if terms.rank() > *settled {
-                terms.truncate(tol)?;
+                terms.truncate_to(bound)?;
                 *settled = terms.rank();
             }
         }
@@ -117,7 +120,7 @@ impl<T: Scalar> Sum<T> {
         &mut self,
         whole: &Sum<T>,
         at: (usize, usize),
-        tol: f64,
+        bound: Bound,
     ) -> Result<(), RslabError> {
         let (rows, cols) = self.dims();
         match whole {
@@ -127,10 +130,10 @@ impl<T: Scalar> Sum<T> {
                     u.sub(at.0, rows, 0, u.cols()),
                     v.sub(at.1, cols, 0, v.cols()),
                 );
-                self.add(T::one(), (0, 0), u, v, tol)
+                self.add(T::one(), (0, 0), u, v, bound)
             }
             Sum::Dense(entries) => {
-                self.add_block((0, 0), entries.as_ref().sub(at.0, rows, at.1, cols), tol)
+                self.add_block((0, 0), entries.as_ref().sub(at.0, rows, at.1, cols), bound)
             }
         }
     }
@@ -139,14 +142,14 @@ impl<T: Scalar> Sum<T> {
         &mut self,
         part: &Sum<T>,
         at: (usize, usize),
-        tol: f64,
+        bound: Bound,
     ) -> Result<(), RslabError> {
         match part {
             Sum::Factored { terms, .. } => {
                 let (u, v) = terms.factors();
-                self.add(T::one(), at, u, v, tol)
+                self.add(T::one(), at, u, v, bound)
             }
-            Sum::Dense(entries) => self.add_block(at, entries.as_ref(), tol),
+            Sum::Dense(entries) => self.add_block(at, entries.as_ref(), bound),
         }
     }
 
@@ -171,7 +174,7 @@ impl<T: Scalar> Sum<T> {
             (Leaf::LowRank(block), Sum::Dense(mut entries)) => {
                 let (u, v) = block.factors();
                 gemm(entries.as_mut(), true, u, v.t(), T::one());
-                let compressed = LowRank::compressed(entries.clone(), tol)?;
+                let compressed = LowRank::compressed(entries.clone(), Bound::Relative(tol))?;
                 let (rows, cols) = (entries.rows(), entries.cols());
                 *leaf = if dense_is_smaller(rows, cols, compressed.rank()) {
                     Leaf::Dense(entries)
