@@ -518,6 +518,7 @@ fn order_blocks<T: Scalar>(
     for (k, &r) in pre_row_perm.iter().enumerate() {
         pinv0[r] = k as Ki;
     }
+    let ordering = crate::numeric::settings::OrderingSettings::default();
     let mut score = 0u64;
     let mut estimate = KluEstimate::default();
     for b in 0..block_ptr.len() - 1 {
@@ -529,119 +530,28 @@ fn order_blocks<T: Scalar>(
             estimate.flops += c + c * c;
             continue;
         }
-        let cap: usize = (bs..be)
-            .map(|j| {
-                let c = col_perm[j];
-                a.col_ptr[c + 1] - a.col_ptr[c]
-            })
-            .sum();
-        let mut bcol = Vec::with_capacity(bn + 1);
-        bcol.push(0usize);
-        let mut bri: Vec<i32> = Vec::with_capacity(cap);
-        for lj in 0..bn {
+        let (full, _) = crate::symbolic::symmetrized(bn, |lj| {
             let c = col_perm[bs + lj];
-            for &r in &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]] {
-                let pre = pinv0[r] as usize;
-                if pre >= bs && pre < be && pre - bs != lj {
-                    bri.push((pre - bs) as i32);
-                }
-            }
-            bcol.push(bri.len());
-        }
-        let m = bcol[bn];
-        let mut tcol = vec![0usize; bn + 1];
-        for &li in &bri {
-            tcol[li as usize + 1] += 1;
-        }
-        for j in 0..bn {
-            tcol[j + 1] += tcol[j];
-        }
-        let mut tri = vec![0i32; m];
-        {
-            let mut cur = tcol[..bn].to_vec();
-            for lj in 0..bn {
-                for &li in &bri[bcol[lj]..bcol[lj + 1]] {
-                    tri[cur[li as usize]] = lj as i32;
-                    cur[li as usize] += 1;
-                }
-            }
-        }
-        {
-            let mut cur = bcol[..bn].to_vec();
-            for li in 0..bn {
-                for &lj in &tri[tcol[li]..tcol[li + 1]] {
-                    bri[cur[lj as usize]] = li as i32;
-                    cur[lj as usize] += 1;
-                }
-            }
-        }
-        let mut colptr_i32 = Vec::with_capacity(bn + 1);
-        let mut rowidx_i32 = Vec::with_capacity(2 * m + bn);
-        colptr_i32.push(0i32);
-        for lj in 0..bn {
-            let (mut p, pe) = (bcol[lj], bcol[lj + 1]);
-            let (mut q, qe) = (tcol[lj], tcol[lj + 1]);
-            let d = lj as i32;
-            let mut d_pending = true;
-            let mut last = -1i32;
-            while p < pe || q < qe || d_pending {
-                let bv = if p < pe { bri[p] } else { i32::MAX };
-                let tv = if q < qe { tri[q] } else { i32::MAX };
-                let dv = if d_pending { d } else { i32::MAX };
-                let v = bv.min(tv).min(dv);
-                if v == bv {
-                    p += 1;
-                } else if v == tv {
-                    q += 1;
-                } else {
-                    d_pending = false;
-                }
-                if v != last {
-                    rowidx_i32.push(v);
-                    last = v;
-                }
-            }
-            colptr_i32.push(rowidx_i32.len() as i32);
-        }
-        let pat = rslab_ordering_core::CscPattern::new(bn, &colptr_i32, &rowidx_i32)
-            .ok_or_else(|| RslabError::InvalidInput("klu: malformed block pattern".to_string()))?;
-        let lperm = rslab_amd::amd_order(&pat)
-            .map_err(|e| RslabError::InvalidInput(format!("klu: AMD ordering failed: {e:?}")))?;
-        {
-            let mut newpos = vec![0usize; bn];
-            for (k, &lp) in lperm.iter().enumerate() {
-                newpos[lp as usize] = k;
-            }
-            let mut pcp = Vec::with_capacity(bn + 1);
-            pcp.push(0usize);
-            let mut pri = Vec::with_capacity(rowidx_i32.len());
-            for &lp in lperm.iter() {
-                let lp = lp as usize;
-                for &r in &rowidx_i32[colptr_i32[lp] as usize..colptr_i32[lp + 1] as usize] {
-                    pri.push(newpos[r as usize]);
-                }
-                pcp.push(pri.len());
-            }
-            let pat_p = crate::sparse::csc::CscPattern {
-                n: bn,
-                col_ptr: pcp,
-                row_idx: pri,
-            };
-            let etree = crate::ordering::elimination_tree::EliminationTree::from_pattern(&pat_p);
-            let cc = crate::symbolic::column_counts_gnp(&pat_p, &etree);
-            let lnz = crate::symbolic::total_factor_nnz(&cc) as u64;
-            score += lnz;
-            estimate.factor_nnz += 2 * lnz - bn as u64;
-            for &count in &cc {
-                let c = count.saturating_sub(1) as u64;
-                estimate.flops += c + c * c;
-            }
+            a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]]
+                .iter()
+                .filter_map(|&r| {
+                    let pre = pinv0[r] as usize;
+                    (bs..be).contains(&pre).then(|| pre - bs)
+                })
+        })?;
+        let (lperm, counts) = crate::symbolic::minimum_degree(&full, &ordering)?;
+        let lnz = counts.iter().sum::<usize>() as u64;
+        score += lnz;
+        estimate.factor_nnz += 2 * lnz - bn as u64;
+        for &count in &counts {
+            let c = count.saturating_sub(1) as u64;
+            estimate.flops += c + c * c;
         }
         let old_rows: Vec<usize> = pre_row_perm[bs..be].to_vec();
         let old_cols: Vec<usize> = col_perm[bs..be].to_vec();
         for (i, &lp) in lperm.iter().enumerate() {
-            pre_row_perm[bs + i] = old_rows[lp as usize];
-            col_perm[bs + i] = old_cols[lp as usize];
+            pre_row_perm[bs + i] = old_rows[lp];
+            col_perm[bs + i] = old_cols[lp];
         }
     }
     Ok(OrderedForm {

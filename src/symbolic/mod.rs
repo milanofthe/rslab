@@ -104,6 +104,101 @@ pub fn full_pattern(
     })
 }
 
+// https://github.com/milanofthe/rslab/issues/288
+pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
+    n: usize,
+    rows: impl Fn(usize) -> R,
+) -> Result<(CscPattern<i32>, usize), RslabError> {
+    let _s = rsprobe::scope!(DEBUG, "symmetrize");
+    let (mut by_row, mut by_col) = (vec![0usize; n + 1], vec![0usize; n + 1]);
+    for j in 0..n {
+        for i in rows(j) {
+            by_row[i + 1] += 1;
+            by_col[j + 1] += 1;
+        }
+    }
+    for k in 0..n {
+        by_row[k + 1] += by_row[k];
+        by_col[k + 1] += by_col[k];
+    }
+    let m = by_row[n];
+    if n > i32::MAX as usize || 2 * m > i32::MAX as usize {
+        return Err(RslabError::InvalidInput(
+            "matrix too large for i32-indexed ordering crates".to_string(),
+        ));
+    }
+    let mut transposed = vec![0i32; m];
+    let mut next = by_row[..n].to_vec();
+    for j in 0..n {
+        for i in rows(j) {
+            transposed[next[i]] = j as i32;
+            next[i] += 1;
+        }
+    }
+    let mut sorted = vec![0i32; m];
+    next.copy_from_slice(&by_col[..n]);
+    for i in 0..n {
+        for &j in &transposed[by_row[i]..by_row[i + 1]] {
+            sorted[next[j as usize]] = i as i32;
+            next[j as usize] += 1;
+        }
+    }
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    let mut row_idx = Vec::with_capacity(2 * m);
+    let mut lower = 0;
+    col_ptr.push(0i32);
+    for j in 0..n {
+        let (a, t) = (
+            &sorted[by_col[j]..by_col[j + 1]],
+            &transposed[by_row[j]..by_row[j + 1]],
+        );
+        let (mut p, mut q) = (0, 0);
+        while p < a.len() || q < t.len() {
+            let v = match (a.get(p), t.get(q)) {
+                (Some(&x), Some(&y)) if x == y => {
+                    p += 1;
+                    q += 1;
+                    x
+                }
+                (Some(&x), Some(&y)) if x < y => {
+                    p += 1;
+                    x
+                }
+                (Some(&x), None) => {
+                    p += 1;
+                    x
+                }
+                (_, Some(&y)) => {
+                    q += 1;
+                    y
+                }
+                (None, None) => unreachable!(),
+            };
+            if row_idx.last() != Some(&v) || row_idx.len() == col_ptr[j] as usize {
+                lower += usize::from(v as usize >= j);
+                row_idx.push(v);
+            }
+        }
+        col_ptr.push(row_idx.len() as i32);
+    }
+    Ok((
+        CscPattern {
+            n,
+            col_ptr,
+            row_idx,
+        },
+        lower,
+    ))
+}
+
+pub(crate) fn minimum_degree(
+    full: &CscPattern<i32>,
+    ordering: &OrderingSettings,
+) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
+    let s = ordering_graph::minimum_degree(full, ordering)?;
+    Ok((s.perm, s.col_counts))
+}
+
 /// Analyze the lower triangle (`col_ptr`, `row_idx`) of an `n x n` pattern.
 pub fn analyze(
     n: usize,
