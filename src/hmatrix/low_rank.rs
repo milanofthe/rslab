@@ -90,12 +90,15 @@ impl<T: Scalar> LowRank<T> {
                 });
             }
         }
-        let mut inner = Mat::zeros(self.rank(), s);
         let x = MatRef::from_col_major(x, self.cols(), s);
-        gemm(inner.as_mut(), false, self.v.as_ref().t(), x, T::one());
-        let y = MatMut::from_col_major(y, self.rows(), s);
-        gemm(y, true, self.u.as_ref(), inner.as_ref(), alpha);
+        self.apply_add_to(alpha, x, MatMut::from_col_major(y, self.rows(), s));
         Ok(())
+    }
+
+    pub(crate) fn apply_add_to(&self, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
+        let mut inner = Mat::zeros(self.rank(), x.cols());
+        gemm(inner.as_mut(), false, self.v.as_ref().t(), x, T::one());
+        gemm(y, true, self.u.as_ref(), inner.as_ref(), alpha);
     }
 
     /// `self <- self + alpha other`, as the factors of both side by side:
