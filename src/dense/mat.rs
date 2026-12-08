@@ -110,6 +110,14 @@ impl<T: Scalar> Mat<T> {
         self.cols += more.cols();
     }
 
+    pub(crate) fn demoted(&self) -> Mat<T::Low> {
+        Mat {
+            rows: self.rows,
+            cols: self.cols,
+            data: self.data.iter().map(|&v| v.demote()).collect(),
+        }
+    }
+
     pub(crate) fn col_major(&self) -> &[T] {
         &self.data
     }

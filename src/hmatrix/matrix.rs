@@ -3,7 +3,7 @@
 //! numbered from the root, and the leaves among them hold the entries.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::constants::GEMM_NS_PER_FLOP;
+use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY};
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
@@ -50,6 +50,7 @@ pub fn dense_block<T>(
 }
 
 static APPLY_RATE: ScalarRates = ScalarRates::new(GEMM_NS_PER_FLOP);
+pub(super) static COPY_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
 
 #[derive(Clone, Debug)]
 pub(super) enum Leaf<T> {
@@ -273,6 +274,25 @@ impl<T: Scalar> HMatrix<T> {
             nodes,
             leaves,
         })
+    }
+
+    /// This matrix in the lower-precision field, with the same blocks: the
+    /// input of an LU whose factors take half the memory, which
+    /// [`MixedPrecision`](crate::MixedPrecision) applies inside an iteration
+    /// in the higher field.
+    pub fn demoted(&self) -> HMatrix<T::Low> {
+        let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
+        let leaves = map::<Here, _>(self.leaves.len(), entries, |leaf| {
+            match &self.leaves[leaf] {
+                Leaf::Dense(entries) => Leaf::Dense(entries.demoted()),
+                Leaf::LowRank(block) => Leaf::LowRank(block.demoted()),
+            }
+        });
+        HMatrix {
+            order: self.order.clone(),
+            nodes: self.nodes.clone(),
+            leaves,
+        }
     }
 
     /// The scalars the blocks hold: the entries of the dense blocks and of

@@ -15,19 +15,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use crate::constants::SCAN_NS_PER_ENTRY;
 use crate::dense::lu::Lu;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::{map, threads, Here, Ordered, ScalarRates, Work};
+use crate::parallel::{map, threads, Here, Ordered, Work};
 use crate::scalar::Scalar;
 
-use super::matrix::{in_the_order_of, Blocks, HMatrix, Kind, Leaf, Leaves, Node};
+use super::matrix::{in_the_order_of, Blocks, HMatrix, Kind, Leaf, Leaves, Node, COPY_RATE};
 use super::plan::{Op, Plan, Side};
 use super::sum::Sum;
-
-static COPY_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
 
 fn lock<X>(held: &Mutex<X>) -> MutexGuard<'_, X> {
     held.lock().unwrap_or_else(|e| e.into_inner())

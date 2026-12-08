@@ -19,7 +19,7 @@
 use num_complex::Complex;
 use rslab::hmatrix::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use rslab::parallel::{install, Pool, Workers};
-use rslab::{gmres, KrylovSettings, LinearOperator};
+use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -154,6 +154,17 @@ impl BlockSource<C> for Planes {
     }
 }
 
+fn iterations_of(
+    h: &HMatrix<C>,
+    b: &[C],
+    lu: &impl Preconditioner<C>,
+    settings: &KrylovSettings,
+) -> usize {
+    gmres(h, b, lu, settings, None)
+        .expect("vectors of the order of the matrix")
+        .iters
+}
+
 fn main() {
     let arg = |k: usize| std::env::args().nth(k);
     let edge: usize = arg(1).and_then(|s| s.parse().ok()).unwrap_or(48);
@@ -161,6 +172,7 @@ fn main() {
     let leaf: usize = arg(3).and_then(|s| s.parse().ok()).unwrap_or(64);
     let tol: f64 = arg(4).and_then(|s| s.parse().ok()).unwrap_or(1e-5);
     let threads: usize = arg(5).and_then(|s| s.parse().ok()).unwrap_or(1);
+    let single = arg(6).as_deref() == Some("single");
     let spacing = 1.0 / edge as f64;
     let at: Vec<[f64; 3]> = (0..planes * edge * edge)
         .map(|p| {
@@ -202,13 +214,19 @@ fn main() {
         }
         t.elapsed().as_secs_f64()
     };
-    let (mut h, mut lu) = (None, None);
+    let (mut h, mut double, mut low) = (None, None, None);
     let build_s = timed(&mut || {
         h = Some(HMatrix::build(&clusters, &source).expect("blocks of the sizes of their clusters"))
     });
     let h = h.expect("the matrix is built");
-    let lu_s = timed(&mut || lu = Some(h.lu(tol).expect("a pivot in every leaf")));
-    let lu = lu.expect("the matrix is factored");
+    let lu_s = timed(&mut || {
+        if single {
+            let factors = h.demoted().lu(tol).expect("a pivot in every leaf");
+            low = Some(MixedPrecision::new(factors));
+        } else {
+            double = Some(h.lu(tol).expect("a pivot in every leaf"));
+        }
+    });
     let x: Vec<C> = (0..n * RIGHT_HAND_SIDES)
         .map(|k| C::new((k as f64 * 0.37).sin(), (k as f64 * 0.11).cos()))
         .collect();
@@ -217,10 +235,17 @@ fn main() {
     let mut iterations = 0;
     let settings = KrylovSettings::default().with_tol(1e-8);
     let gmres_s = timed(&mut || {
-        iterations = gmres(&h, &x[..n], &lu, &settings, None)
-            .expect("vectors of the order of the matrix")
-            .iters;
+        iterations = match (&double, &low) {
+            (Some(lu), _) => iterations_of(&h, &x[..n], lu, &settings),
+            (_, Some(lu)) => iterations_of(&h, &x[..n], lu, &settings),
+            _ => 0,
+        };
     });
+    let (factor_scalars, factor_rank) = match (&double, &low) {
+        (Some(lu), _) => (lu.stored(), lu.max_rank()),
+        (_, Some(lu)) => (lu.inner().stored(), lu.inner().max_rank()),
+        _ => (0, 0),
+    };
     let peak_mb = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -231,11 +256,10 @@ fn main() {
     println!(
         "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"build_s\": {build_s:.3}, \
          \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
-         \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {}, \"factor_rank\": {}}}",
+         \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {factor_scalars}, \
+         \"factor_rank\": {factor_rank}, \"single\": {single}}}",
         h.stored(),
         h.max_rank(),
-        lu.stored(),
-        lu.max_rank()
     );
     ctx.param("n", n);
     ctx.param("leaf", leaf);
