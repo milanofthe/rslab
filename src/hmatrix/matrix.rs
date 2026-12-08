@@ -5,7 +5,7 @@
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{map, Rayon, Work};
+use crate::parallel::{join, Work};
 use crate::scalar::Scalar;
 
 use super::low_rank::LowRank;
@@ -45,45 +45,14 @@ struct Quad<T> {
     kids: [Block<T>; 4],
 }
 
-#[derive(Clone, Copy)]
-struct Leaf {
-    rows: usize,
-    cols: usize,
+fn leaf<T: Scalar>(
+    tree: &ClusterTree,
+    source: &impl BlockSource<T>,
+    (rows, cols): (usize, usize),
     admissible: bool,
-}
-
-fn leaves<T: Scalar>(
-    tree: &ClusterTree,
-    source: &impl BlockSource<T>,
-    rows: usize,
-    cols: usize,
-    out: &mut Vec<Leaf>,
-) {
-    let halves = tree.clusters()[rows]
-        .children
-        .zip(tree.clusters()[cols].children);
-    let admissible = source.admissible(rows, cols);
-    match halves {
-        Some(((r0, r1), (c0, c1))) if !admissible => {
-            for (r, c) in [(r0, c0), (r0, c1), (r1, c0), (r1, c1)] {
-                leaves(tree, source, r, c, out);
-            }
-        }
-        _ => out.push(Leaf {
-            rows,
-            cols,
-            admissible,
-        }),
-    }
-}
-
-fn filled<T: Scalar>(
-    tree: &ClusterTree,
-    source: &impl BlockSource<T>,
-    leaf: Leaf,
 ) -> Result<Block<T>, RslabError> {
-    let (rows, cols) = (tree.unknowns(leaf.rows), tree.unknowns(leaf.cols));
-    let factors = if leaf.admissible {
+    let (rows, cols) = (tree.unknowns(rows), tree.unknowns(cols));
+    let factors = if admissible {
         source.low_rank(rows, cols)
     } else {
         None
@@ -105,25 +74,31 @@ fn filled<T: Scalar>(
     }
 }
 
-fn grown<T: Scalar>(
+fn block<T: Scalar>(
     tree: &ClusterTree,
-    rows: usize,
-    cols: usize,
-    filled: &mut std::iter::Peekable<impl Iterator<Item = (Leaf, Block<T>)>>,
-) -> Block<T> {
-    if let Some((_, block)) = filled.next_if(|(leaf, _)| (leaf.rows, leaf.cols) == (rows, cols)) {
-        return block;
-    }
+    source: &impl BlockSource<T>,
+    (rows, cols): (usize, usize),
+) -> Result<Block<T>, RslabError> {
     let clusters = tree.clusters();
-    let Some(((r0, r1), (c0, c1))) = clusters[rows].children.zip(clusters[cols].children) else {
-        unreachable!("a block that is no leaf has halves on both sides")
+    let admissible = source.admissible(rows, cols);
+    let ((r0, r1), (c0, c1)) = match clusters[rows].children.zip(clusters[cols].children) {
+        Some(halves) if !admissible => halves,
+        _ => return leaf(tree, source, (rows, cols), admissible),
     };
-    let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)].map(|(r, c)| grown(tree, r, c, filled));
-    Block::Split(Box::new(Quad {
+    let all = || Work::ns(f64::INFINITY);
+    let pair = |a: (usize, usize), b: (usize, usize)| {
+        join(all(), || block(tree, source, a), || block(tree, source, b))
+    };
+    let ((k00, k01), (k10, k11)) = join(
+        all(),
+        || pair((r0, c0), (r0, c1)),
+        || pair((r1, c0), (r1, c1)),
+    );
+    Ok(Block::Split(Box::new(Quad {
         rows: [clusters[r0].len, clusters[r1].len],
         cols: [clusters[c0].len, clusters[c1].len],
-        kids,
-    }))
+        kids: [k00?, k01?, k10?, k11?],
+    })))
 }
 
 impl<T: Scalar> Block<T> {
@@ -167,33 +142,17 @@ pub struct HMatrix<T> {
 }
 
 impl<T: Scalar> HMatrix<T> {
-    /// The matrix of `source` on `tree`. The leaves are filled on the
-    /// current workers ([`crate::parallel`]), the largest first, each by one
-    /// call of [`BlockSource::dense`] or [`BlockSource::low_rank`].
+    /// The matrix of `source` on `tree`. The blocks are filled on the
+    /// current workers ([`crate::parallel`]), the four blocks of a split
+    /// side by side, each leaf by one call of [`BlockSource::dense`] or
+    /// [`BlockSource::low_rank`].
     ///
     /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
     /// block do not have the sizes of its clusters.
     pub fn build(tree: &ClusterTree, source: &impl BlockSource<T>) -> Result<Self, RslabError> {
-        let mut todo = Vec::new();
-        leaves(tree, source, 0, 0, &mut todo);
-        let size = |leaf: &Leaf| tree.clusters()[leaf.rows].len * tree.clusters()[leaf.cols].len;
-        let mut largest_first: Vec<usize> = (0..todo.len()).collect();
-        largest_first.sort_by_key(|&k| std::cmp::Reverse(size(&todo[k])));
-        let blocks = map::<Rayon, _>(todo.len(), Work::ns(f64::INFINITY), |k| {
-            filled(tree, source, todo[largest_first[k]])
-        });
-        let mut in_order: Vec<Option<Block<T>>> = todo.iter().map(|_| None).collect();
-        for (block, &k) in blocks.into_iter().zip(&largest_first) {
-            in_order[k] = Some(block?);
-        }
-        let mut filled = todo
-            .iter()
-            .copied()
-            .zip(in_order.into_iter().flatten())
-            .peekable();
         Ok(HMatrix {
             order: tree.order().to_vec(),
-            root: grown(tree, 0, 0, &mut filled),
+            root: block(tree, source, (0, 0))?,
         })
     }
 

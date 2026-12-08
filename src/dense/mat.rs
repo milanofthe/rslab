@@ -244,13 +244,24 @@ impl<'a, T: Scalar> MatMut<'a, T> {
     }
 
     pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
-        assert!(at <= self.rows, "a split at row {at} of {}", self.rows);
-        let below = MatMut {
-            ptr: self.ptr.wrapping_offset(offset(at, 0, self.rs, self.cs)),
-            rows: self.rows - at,
-            ..self
+        let shared = MatRef {
+            ptr: self.ptr.cast_const(),
+            rows: self.rows,
+            cols: self.cols,
+            rs: self.rs,
+            cs: self.cs,
+            life: PhantomData::<&'a [T]>,
         };
-        (MatMut { rows: at, ..self }, below)
+        let unique = |half: MatRef<'a, T>| MatMut {
+            ptr: half.ptr.cast_mut(),
+            rows: half.rows,
+            cols: half.cols,
+            rs: half.rs,
+            cs: half.cs,
+            life: PhantomData,
+        };
+        let (above, below) = shared.split_rows(at);
+        (unique(above), unique(below))
     }
 
     pub(crate) fn fill(&mut self, v: T) {
