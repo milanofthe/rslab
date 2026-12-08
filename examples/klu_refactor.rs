@@ -5,7 +5,7 @@
 //! on a lent pool of `threads` workers.
 //!
 //! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--reps n] [--interleave MB]`
-use rslab::{GeneralCsc, KluParallel, KluSettings, MtxLoaded};
+use rslab::{GeneralCsc, KluParallel, MtxLoaded, Settings};
 use std::time::Instant;
 
 #[path = "lent.rs"]
@@ -53,12 +53,12 @@ fn main() {
         let variants = [
             (
                 "sequential",
-                KluSettings::default().with_parallel(KluParallel::Off),
+                Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off),
             ),
-            ("auto", KluSettings::default()),
+            ("auto", Settings::default()),
             (
                 "pipelined",
-                KluSettings::default().with_parallel(KluParallel::On),
+                Settings::default().tuned(|t| t.klu.parallel = KluParallel::On),
             ),
         ];
         let mut run = || {

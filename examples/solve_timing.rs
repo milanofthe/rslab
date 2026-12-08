@@ -1,6 +1,6 @@
 //! Time the LDL^T solves (single and blocked right-hand sides) on a 3D grid.
 //! `cargo run --release --example solve_timing -- [m] [nrhs]`.
-use rslab::{CscMatrix, LdltSolver, OrderingMethod, SolverSettings};
+use rslab::{CscMatrix, LdltSolver, OrderingMethod, Settings};
 use std::time::Instant;
 
 fn grid3d(m: usize) -> CscMatrix<f64> {
@@ -57,7 +57,7 @@ fn run() {
     let t = Instant::now();
     let s = LdltSolver::factor(
         &a,
-        &SolverSettings::default().with_ordering(OrderingMethod::MetisND),
+        &Settings::default().with_ordering(OrderingMethod::MetisND),
     )
     .unwrap();
     println!(

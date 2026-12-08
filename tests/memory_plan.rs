@@ -6,8 +6,7 @@
 
 use num_complex::Complex64;
 use rslab::{
-    CscMatrix, GeneralCsc, KluSettings, KluSymbolic, LdltSymbolic, LuSymbolic, MemoryPlan, Scalar,
-    SolverSettings,
+    CscMatrix, GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic, MemoryPlan, Scalar, Settings,
 };
 
 pub mod common;
@@ -49,8 +48,8 @@ fn close(what: &str, predicted: u64, actual: u64, tol: f64) {
     );
 }
 
-fn opts() -> SolverSettings {
-    SolverSettings::default()
+fn opts() -> Settings {
+    Settings::default()
 }
 
 fn check_ldlt<T: Scalar>() {
@@ -93,9 +92,9 @@ fn check_lu<T: Scalar>() {
 fn check_klu<T: Scalar>() {
     let (n, r, c, v) = grid::<T>(60, true);
     let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
-    let plan = sym.memory_plan::<T>(&KluSettings::default(), 1);
-    let f = sym.factor(&a, &KluSettings::default()).unwrap();
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+    let plan = sym.memory_plan::<T>(&Settings::default(), 1);
+    let f = sym.factor(&a, &Settings::default()).unwrap();
     close("klu factor", plan.factor_bytes, f.heap_bytes(), 0.01);
     assert_eq!(plan.analysis_bytes, sym.heap_bytes());
 }

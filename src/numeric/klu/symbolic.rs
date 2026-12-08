@@ -18,16 +18,13 @@ impl KluSymbolic {
             + vec_bytes(&self.pat_row_idx)
     }
 
-    /// Analyze the pattern of `a`: BTF (unless disabled) + per-block AMD.
+    /// Analyze the pattern of `a`: BTF + per-block AMD.
     /// The values are read only by the row matching.
     ///
     /// Fails with [`RslabError::StructurallySingular`] when no complete
     /// matching exists (some set of `k` columns has entries in fewer than `k`
     /// rows), such a matrix is singular for *every* value assignment.
-    pub fn analyze<T: Scalar>(
-        a: &GeneralCsc<T>,
-        settings: &KluSettings,
-    ) -> Result<Self, RslabError> {
+    pub fn analyze<T: Scalar>(a: &GeneralCsc<T>, settings: &Settings) -> Result<Self, RslabError> {
         a.validate()?;
         let _s = rsprobe::scope!("analyze");
         rsprobe::add!("nonzeros", a.nnz());
@@ -38,7 +35,7 @@ impl KluSymbolic {
             ));
         }
 
-        let weighted = if settings.btf && settings.matching {
+        let weighted = if settings.matching {
             let _s = rsprobe::scope!(DEBUG, "matching");
             let cache = crate::scaling::mc64::compute_matching_general(a)?;
             (cache.n_matched == n).then_some(cache.perm)
@@ -47,35 +44,21 @@ impl KluSymbolic {
         };
         let ordered = if let Some(m) = weighted {
             let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-            order_blocks(a, form)?
-        } else if settings.btf {
+            order_blocks(a, form, settings)?
+        } else {
             // https://github.com/milanofthe/rslab/issues/290
             let cands = btf::matching_candidates(n, &a.col_ptr, &a.row_idx)
                 .ok_or(RslabError::StructurallySingular)?;
             let mut best: Option<OrderedForm> = None;
             for m in cands {
                 let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-                let of = order_blocks(a, form)?;
+                let of = order_blocks(a, form, settings)?;
                 best = match best {
                     Some(b) if b.score <= of.score => Some(b),
                     _ => Some(of),
                 };
             }
-            let Some(of) = best else {
-                return Err(RslabError::InvalidInput(
-                    "klu: no matching candidate".to_string(),
-                ));
-            };
-            of
-        } else {
-            let ident: Vec<usize> = (0..n).collect();
-            let bp = if n == 0 { vec![0] } else { vec![0, n] };
-            let form = btf::BtfForm {
-                row_perm: ident.clone(),
-                col_perm: ident,
-                block_ptr: bp,
-            };
-            order_blocks(a, form)?
+            best.ok_or_else(|| RslabError::InvalidInput("klu: no matching candidate".to_string()))?
         };
         let OrderedForm {
             pre_row_perm,
@@ -263,12 +246,15 @@ impl KluSymbolic {
         }
     }
 
-    pub(super) fn parallel_blocks<T: Scalar>(&self, settings: &KluSettings) -> bool {
+    pub(super) fn parallel_blocks<T: Scalar>(&self, settings: &Settings) -> bool {
         let nblocks = self.block_ptr.len() - 1;
         if nblocks < 2 {
             return false;
         }
-        match (settings.parallel, settings.par_min_nnz) {
+        match (
+            settings.tuning.klu.parallel,
+            settings.tuning.klu.par_min_nnz,
+        ) {
             (KluParallel::On, _) => true,
             (KluParallel::Off, _) => false,
             (KluParallel::Auto, Some(min)) => {
@@ -327,7 +313,7 @@ impl KluSymbolic {
     /// factor_flops` and `max_tree_width == 1`; there are no dense panels.
     pub fn estimate_memory<T: Scalar>(&self) -> crate::diagnostics::MemoryEstimate {
         let fill = self.symbolic_fill();
-        let plan = self.memory_plan::<T>(&KluSettings::default(), 1);
+        let plan = self.memory_plan::<T>(&Settings::default(), 1);
         crate::diagnostics::MemoryEstimate {
             value_bytes: std::mem::size_of::<T>(),
             factor_nnz: fill.l_nnz + fill.u_nnz + self.n as u64 + fill.f_nnz,
@@ -347,7 +333,7 @@ impl KluSymbolic {
     /// [`LuSymbolic::memory_plan`](crate::LuSymbolic::memory_plan). The fill
     /// is exact under diagonal pivoting; the first call pays the symbolic
     /// fill pass, about the cost of a factorization.
-    pub fn memory_plan<T: Scalar>(&self, settings: &KluSettings, nrhs: usize) -> crate::MemoryPlan {
+    pub fn memory_plan<T: Scalar>(&self, settings: &Settings, nrhs: usize) -> crate::MemoryPlan {
         let fill = self.symbolic_fill();
         let vb = std::mem::size_of::<T>() as u64;
         let (n, nnz) = (self.n as u64, self.nnz as u64);
@@ -384,7 +370,7 @@ impl KluSymbolic {
         let (mut planned, mut levels) = (0usize, 0u64);
         for (b, &(_, nlev)) in fill.replay.iter().enumerate() {
             let bn = self.block_ptr[b + 1] - self.block_ptr[b];
-            if super::factor::planned(bn, nlev, settings.parallel) {
+            if super::factor::planned(bn, nlev, settings.tuning.klu.parallel) {
                 planned += 1;
                 levels += (std::mem::size_of::<Ki>() * bn
                     + IDX32_BYTES * (nlev + 1)
@@ -453,7 +439,7 @@ impl KluSymbolic {
     pub fn factor<T: Scalar>(
         &self,
         a: &GeneralCsc<T>,
-        settings: &KluSettings,
+        settings: &Settings,
     ) -> Result<KluSolver<T>, RslabError> {
         let _s = rsprobe::scope!("factor");
         rsprobe::add!("blocks", self.n_blocks());
@@ -473,15 +459,16 @@ impl KluSymbolic {
             decisions: crate::diagnostics::Decisions {
                 ordering_requested: "Amd".to_string(),
                 ordering_used: "Amd".to_string(),
-                scaling: if settings.row_scaling {
+                scaling: if settings.row_scaled() {
                     "RowMaxAbs".to_string()
                 } else {
                     "Identity".to_string()
                 },
                 method: "Klu".to_string(),
-                btf_blocks: if settings.btf { self.n_blocks() } else { 0 },
+                btf_blocks: self.n_blocks(),
                 ..Default::default()
             },
+            warnings: settings.ignored_on(FactorPath::Klu),
             ..Default::default()
         };
         diagnostics.probe();
@@ -506,6 +493,7 @@ struct OrderedForm {
 fn order_blocks<T: Scalar>(
     a: &GeneralCsc<T>,
     form: btf::BtfForm,
+    settings: &Settings,
 ) -> Result<OrderedForm, RslabError> {
     let _s = rsprobe::scope!(DEBUG, "ordering");
     let n = a.n;
@@ -518,7 +506,6 @@ fn order_blocks<T: Scalar>(
     for (k, &r) in pre_row_perm.iter().enumerate() {
         pinv0[r] = k as Ki;
     }
-    let ordering = crate::numeric::settings::OrderingSettings::default();
     let mut score = 0u64;
     let mut estimate = KluEstimate::default();
     for b in 0..block_ptr.len() - 1 {
@@ -539,7 +526,7 @@ fn order_blocks<T: Scalar>(
                     (bs..be).contains(&pre).then(|| pre - bs)
                 })
         })?;
-        let (lperm, counts) = crate::symbolic::minimum_degree(&full, &ordering)?;
+        let (lperm, counts) = crate::symbolic::minimum_degree(&full, settings)?;
         let lnz = counts.iter().sum::<usize>() as u64;
         score += lnz;
         estimate.factor_nnz += 2 * lnz - bn as u64;

@@ -348,7 +348,7 @@ impl<T: Scalar> SolvePlan<T> {
         let mut out = vec![T::zero(); li * lj];
         let mode = crate::dense::gemm_backend::GemmMode::new(
             gemm::Parallelism::None,
-            &crate::KernelSettings::default(),
+            &crate::Kernels::default(),
         );
         let (mut p, mut q) = (0, 0);
         while p < bi.nodes.len() && q < bj.nodes.len() {
@@ -403,7 +403,7 @@ impl<T: Scalar> SolvePlan<T> {
 #[cfg(all(test, feature = "matgen"))]
 mod tests {
     use super::*;
-    use crate::numeric::settings::SolverSettings;
+    use crate::numeric::settings::Settings;
     use crate::numeric::supernodal::solve::PlanWork;
     use crate::sparse::csc::CscMatrix;
     use crate::LdltSolver;
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn reach_holds_the_forward_sweep_and_compact_equals_full() {
         let a = grid(18);
-        let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
         let (plan, pv, scale) = f.parts();
         let maps = plan.column_maps(&pv.perm);
         let mut sc = ReachScratch::default();

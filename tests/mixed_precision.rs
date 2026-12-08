@@ -9,8 +9,7 @@ use common::constants::{recomputed_residual, solve_backward_error, U64};
 use num_complex::Complex64;
 use rslab::{
     gmres_block, BackwardError, CscMatrix, Factorization, GeneralCsc, KrylovSettings, LdltSymbolic,
-    LuSymbolic, MixedPrecision, Preconditioner, RefineOperator, RefinePolicy, Scalar,
-    SolverSettings,
+    LuSymbolic, MixedPrecision, Preconditioner, RefineOperator, RefinePolicy, Scalar, Settings,
 };
 
 fn grid<T: Scalar>(
@@ -88,7 +87,7 @@ fn block_gmres_with_a_single_precision_lu_reaches_double_accuracy() {
     let c = Complex64::new;
     let (n, r, cc, v) = grid(40, false, c(4.0, 0.5), c(-1.0, 0.1));
     let a = GeneralCsc::from_triplets(n, &r, &cc, &v).unwrap();
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     let sym = LuSymbolic::analyze(&a, &opts).unwrap();
     let m = MixedPrecision::new(sym.factor(&a.demoted(), &opts).unwrap());
     let nrhs = 3;
@@ -135,11 +134,8 @@ fn refinement_against_the_double_matrix_recovers_double_accuracy() {
     };
     let (n, r, c, v) = grid(40, true, 4.5f64, -1.0);
     let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
-    let m = MixedPrecision::new(
-        sym.factor(&a.demoted(), &SolverSettings::default())
-            .unwrap(),
-    );
+    let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
+    let m = MixedPrecision::new(sym.factor(&a.demoted(), &Settings::default()).unwrap());
     let b: Vec<f64> = (0..n).map(|i| (i % 5) as f64 - 2.0).collect();
     let once = Factorization::solve(&m, &b).unwrap();
     let (x, outcome) = m.solve_refined(&a, &b, &policy).unwrap();

@@ -32,7 +32,7 @@ use crate::constants::{
     WORD_BYTES,
 };
 use crate::error::RslabError;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::analysis::{
     analyze_with as analyze_pattern_with, SupernodalAnalysis,
 };
@@ -122,7 +122,7 @@ impl<T: Scalar> LdltSolver<T> {
 
     /// Analyze, equilibrate and factor `A = P^T L D L^T P` in one call; for
     /// the *analyze once, factor many* workflow use [`LdltSymbolic`].
-    pub fn factor(a: &CscMatrix<T>, opts: &SolverSettings) -> Result<Self, RslabError> {
+    pub fn factor(a: &CscMatrix<T>, opts: &Settings) -> Result<Self, RslabError> {
         LdltSymbolic::analyze(a, opts)?.factor(a, opts)
     }
 }
@@ -258,11 +258,11 @@ fn equilibration<T: Scalar>(
 /// share the pattern.
 ///
 /// ```
-/// use rslab::{LdltSymbolic, SolverSettings, CscMatrix};
+/// use rslab::{LdltSymbolic, Settings, CscMatrix};
 /// # fn demo(pattern_vals: &[f64], updated_vals: &[f64]) -> Result<(), rslab::RslabError> {
 /// let a = CscMatrix::<f64>::from_triplets(2, &[0, 1], &[0, 1], &[2.0, 3.0])?;
-/// let analysis = LdltSymbolic::analyze(&a, &SolverSettings::default())?;        // phase 1, once
-/// let f1 = analysis.factor(&a, &SolverSettings::default())?; // phase 2/3
+/// let analysis = LdltSymbolic::analyze(&a, &Settings::default())?;        // phase 1, once
+/// let f1 = analysis.factor(&a, &Settings::default())?; // phase 2/3
 /// let _x = f1.solve(&[1.0, 1.0])?;
 /// // ... later, same pattern, new values: analysis.factor(&a2, &opts)? ...
 /// # Ok(()) }
@@ -290,13 +290,13 @@ impl LdltSymbolic {
     /// Bunch-Kaufman) with their largest off-diagonal entry, and the
     /// analysis keeps each pair in one supernode, where the factorization
     /// pivots it as a 2x2 block. A zero-valued template pairs nothing.
-    pub fn analyze<T: Scalar>(a: &CscMatrix<T>, opts: &SolverSettings) -> Result<Self, RslabError> {
+    pub fn analyze<T: Scalar>(a: &CscMatrix<T>, opts: &Settings) -> Result<Self, RslabError> {
         Self::analyze_from(a, opts, None)
     }
 
     pub(crate) fn analyze_from<T: Scalar>(
         a: &CscMatrix<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         amd: Option<&[usize]>,
     ) -> Result<Self, RslabError> {
         a.validate()?;
@@ -376,7 +376,7 @@ impl LdltSymbolic {
                 nr * nc
             })
             .sum();
-        let settings = SolverSettings::default();
+        let settings = Settings::default();
         let plan = self.memory_plan::<T>(&settings, 1);
         let mut crit = vec![0u64; nsuper];
         let mut cp = 0u64;
@@ -415,7 +415,7 @@ impl LdltSymbolic {
     /// scheduling factorizations side by side. The kernels' scratch grows
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
-    pub fn memory_plan<T: Scalar>(&self, opts: &SolverSettings, nrhs: usize) -> crate::MemoryPlan {
+    pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
         let threads = crate::parallel::threads();
         let mut plan = crate::MemoryPlan {
             threads,
@@ -447,7 +447,7 @@ impl LdltSymbolic {
             &parent,
             &widths,
             &|s| &sched.rows(s)[w(s)..],
-            &opts.solve,
+            &opts.tuning.solve,
             threads,
         );
         let (growth, growth_build) = if inner.input.get().is_some() {
@@ -498,7 +498,7 @@ impl LdltSymbolic {
     pub fn factor<T: Scalar>(
         &self,
         a: &CscMatrix<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
     ) -> Result<LdltSolver<T>, RslabError> {
         let _s = rsprobe::scope!("factor");
         let pools = super::bunch_kaufman::BkPools::new();
@@ -509,7 +509,7 @@ impl LdltSymbolic {
                 factor,
                 &factors.supernode_parent,
                 true,
-                opts.solve,
+                opts.tuning.solve,
             )
         };
         Ok(LdltSolver {
@@ -533,7 +533,7 @@ impl LdltSymbolic {
     pub fn refactor<T: Scalar>(
         &self,
         a: &CscMatrix<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         ldlt: &mut LdltSolver<T>,
     ) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("refactor");
@@ -544,7 +544,7 @@ impl LdltSymbolic {
         {
             let _s = rsprobe::scope!("solve layout");
             ldlt.plan
-                .refill(factor, &factors.supernode_parent, true, opts.solve);
+                .refill(factor, &factors.supernode_parent, true, opts.tuning.solve);
         }
         ldlt.factors = factors;
         ldlt.scale = scale;
@@ -557,7 +557,7 @@ impl LdltSymbolic {
     fn numeric<T: Scalar>(
         &self,
         a: &CscMatrix<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         storage: Option<crate::numeric::supernodal::panel::PanelStorage<T>>,
         pools: &super::bunch_kaufman::BkPools<T>,
     ) -> Result<
@@ -566,7 +566,7 @@ impl LdltSymbolic {
             LdltPivots<T>,
             Vec<f64>,
             crate::diagnostics::Diagnostics,
-            SolverSettings,
+            Settings,
         ),
         RslabError,
     > {
@@ -576,7 +576,10 @@ impl LdltSymbolic {
         let warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Ldlt);
         let scale = {
             let _s = rsprobe::scope!("scale");
-            equilibration(a, &opts.scaling)?
+            equilibration(
+                a,
+                &opts.equilibration(crate::numeric::settings::FactorPath::Ldlt),
+            )?
         };
         let numeric = factor_numeric(&self.symbolic, a, scale.as_deref(), opts, storage, pools)?;
         let scale = scale.unwrap_or_else(|| vec![1.0; a.n]);
@@ -658,12 +661,12 @@ mod tests {
         let a = grid3d(24);
         let sym_amd = LdltSymbolic::analyze(
             &a,
-            &SolverSettings::default().with_ordering(crate::symbolic::OrderingMethod::Amd),
+            &Settings::default().with_ordering(crate::symbolic::OrderingMethod::Amd),
         )
         .unwrap();
         let amd_fill = sym_amd.symbolic_factor_nnz();
 
-        let s_pick = SolverSettings::default();
+        let s_pick = Settings::default();
         let sym_pick = LdltSymbolic::analyze(&a, &s_pick).unwrap();
         assert!(
             sym_pick.symbolic_factor_nnz() <= amd_fill,
@@ -683,12 +686,12 @@ mod tests {
         let a = crate::matgen::fem::curl_curl(&[22, 22, 22], 0.8, 0.1);
         let sym_amd = LdltSymbolic::analyze(
             &a,
-            &SolverSettings::default().with_ordering(crate::symbolic::OrderingMethod::Amd),
+            &Settings::default().with_ordering(crate::symbolic::OrderingMethod::Amd),
         )
         .unwrap();
         let amd_fill = sym_amd.symbolic_factor_nnz();
 
-        let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
+        let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
         eprintln!(
             "curl_curl fill {} (amd {amd_fill})",
             sym.symbolic_factor_nnz()
@@ -717,7 +720,7 @@ mod tests {
         }
         let a = CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap();
         let b: Vec<f64> = (0..n).map(|i| (i as f64) + 1.0).collect();
-        let solver = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let solver = LdltSolver::factor(&a, &Settings::default()).unwrap();
         let x = solver.solve(&b).unwrap();
         let mut ax = vec![0.0; n];
         a.symv(&x, &mut ax);
@@ -768,7 +771,7 @@ mod tests {
             }
         }
         let a = CscMatrix::<f64>::from_triplets(n, &r, &cc, &v).unwrap();
-        let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
+        let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
         let est = sym.estimate_memory::<f64>();
         assert!(est.critical_path_flops > 0, "critical path populated");
         assert!(
@@ -807,14 +810,14 @@ mod tests {
         }
         let a = CscMatrix::<f64>::from_triplets(n, &r, &cc, &v).unwrap();
         let b: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
-        let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
+        let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
         for strat in [
             ScalingStrategy::OnePassInfNorm,
             ScalingStrategy::Identity,
             ScalingStrategy::InfNorm,
             ScalingStrategy::Mc64Symmetric,
         ] {
-            let opts = SolverSettings::default().with_scaling(strat.clone());
+            let opts = Settings::default().with_scaling(strat.clone());
             let solver = sym.factor(&a, &opts).unwrap();
             let x = solver.solve(&b).unwrap();
             let omega = backward_error(&a, &x, &b);
@@ -824,7 +827,7 @@ mod tests {
             );
         }
         assert_eq!(
-            SolverSettings::default().scaling,
+            Settings::default().equilibration(crate::numeric::settings::FactorPath::Ldlt),
             ScalingStrategy::OnePassInfNorm
         );
     }
@@ -844,7 +847,7 @@ mod tests {
             }
         }
         let a = CscMatrix::<f64>::from_triplets(n, &r, &cc, &v).unwrap();
-        let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
         let nrhs = 4;
         let b: Vec<f64> = (0..n * nrhs).map(|k| (k % 5) as f64 - 2.0).collect();
         let x = f.solve_many(&b, nrhs).unwrap();
@@ -863,7 +866,7 @@ mod tests {
         let n = diag.len();
         let (rows, cols): (Vec<_>, Vec<_>) = (0..n).map(|i| (i, i)).unzip();
         let a = CscMatrix::<f64>::from_triplets(n, &rows, &cols, &diag).unwrap();
-        let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
         let inertia = f.inertia();
         assert_eq!(
             (inertia.positive, inertia.negative, inertia.zero),
@@ -875,7 +878,7 @@ mod tests {
     #[test]
     fn f64_inertia_indefinite_2x2() {
         let a = CscMatrix::<f64>::from_triplets(2, &[0, 1], &[0, 0], &[0.0, 1.0]).unwrap();
-        let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
         assert_eq!(
             (f.inertia().positive, f.inertia().negative, f.inertia().zero),
             (1, 1, 0)
@@ -902,7 +905,7 @@ mod tests {
             &vec![c(1.0, 0.0); rows.len()],
         )
         .unwrap();
-        let analysis = LdltSymbolic::analyze(&template, &SolverSettings::default()).unwrap();
+        let analysis = LdltSymbolic::analyze(&template, &Settings::default()).unwrap();
         assert_eq!(analysis.n(), n);
 
         for shift in [0.0, 2.0, -1.5] {
@@ -920,8 +923,8 @@ mod tests {
             let a = CscMatrix::<Complex<f64>>::from_triplets(n, &rows, &cols, &vals).unwrap();
             let b: Vec<Complex<f64>> = (0..n).map(|i| c(i as f64 - 4.0, 1.0)).collect();
 
-            let phased = analysis.factor(&a, &SolverSettings::default()).unwrap();
-            let one_shot = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+            let phased = analysis.factor(&a, &Settings::default()).unwrap();
+            let one_shot = LdltSolver::factor(&a, &Settings::default()).unwrap();
             let x_phased = phased.solve(&b).unwrap();
             let x_one = one_shot.solve(&b).unwrap();
 
@@ -945,8 +948,8 @@ mod tests {
             }
         }
         let a = CscMatrix::<f64>::from_triplets(n, &r, &c, &v).unwrap();
-        let bare = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
-        let with_default = LdltSymbolic::analyze(&a, &crate::SolverSettings::default()).unwrap();
+        let bare = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
+        let with_default = LdltSymbolic::analyze(&a, &crate::Settings::default()).unwrap();
         assert_eq!(bare.front_dims(), with_default.front_dims());
         assert_eq!(bare.level_widths(), with_default.level_widths());
     }
@@ -978,14 +981,14 @@ mod tests {
         let a = CscMatrix::<Complex<f64>>::from_triplets(n, &rows, &cols, &vals).unwrap();
         let b: Vec<Complex<f64>> = (0..n).map(|i| c(i as f64 - 30.0, 1.0)).collect();
         for opts in [
-            crate::SolverSettings::default().with_ordering(crate::OrderingMethod::Amd),
-            crate::SolverSettings::default().with_ordering(crate::OrderingMethod::MetisND),
-            crate::SolverSettings::default().with_nemin(1),
-            crate::SolverSettings::default().with_relax(None),
+            crate::Settings::default().with_ordering(crate::OrderingMethod::Amd),
+            crate::Settings::default().with_ordering(crate::OrderingMethod::MetisND),
+            crate::Settings::default().tuned(|t| t.amalgamation.nemin = 1),
+            crate::Settings::default().tuned(|t| t.amalgamation.relax = None),
         ] {
             let f = LdltSymbolic::analyze(&a, &opts)
                 .unwrap()
-                .factor(&a, &SolverSettings::default())
+                .factor(&a, &Settings::default())
                 .unwrap();
             let x = f.solve(&b).unwrap();
             assert!(
@@ -999,7 +1002,7 @@ mod tests {
     fn analysis_rejects_mismatched_pattern() {
         let a =
             CscMatrix::<f64>::from_triplets(3, &[0, 1, 2], &[0, 1, 2], &[2.0, 2.0, 2.0]).unwrap();
-        let analysis = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
+        let analysis = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
         let a2 = CscMatrix::<f64>::from_triplets(
             3,
             &[0, 1, 1, 2],
@@ -1007,7 +1010,7 @@ mod tests {
             &[2.0, -1.0, 2.0, 2.0],
         )
         .unwrap();
-        assert!(analysis.factor(&a2, &SolverSettings::default()).is_err());
+        assert!(analysis.factor(&a2, &Settings::default()).is_err());
     }
 
     #[test]
@@ -1042,7 +1045,7 @@ mod tests {
             }
         }
         let a = CscMatrix::<Complex<f64>>::from_triplets(n, &rows, &cols, &vals).unwrap();
-        let solver = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let solver = LdltSolver::factor(&a, &Settings::default()).unwrap();
 
         for shift in [0.0, 1.0] {
             let b: Vec<Complex<f64>> = (0..n).map(|i| c(i as f64 - 10.0 + shift, 1.0)).collect();
@@ -1074,7 +1077,7 @@ mod tests {
         }
         let a = CscMatrix::<Complex<f64>>::from_triplets(n, &rows, &cols, &vals).unwrap();
         let b: Vec<Complex<f64>> = (0..n).map(|i| c(i as f64 - 15.0, 2.0)).collect();
-        let solver = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let solver = LdltSolver::factor(&a, &Settings::default()).unwrap();
 
         let x_plain = solver.solve(&b).unwrap();
         let x_ref = solver
@@ -1095,7 +1098,7 @@ mod tests {
     #[test]
     fn dimension_mismatch_is_rejected() {
         let a = CscMatrix::<f64>::from_triplets(2, &[0, 1], &[0, 1], &[2.0, 3.0]).unwrap();
-        let solver = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let solver = LdltSolver::factor(&a, &Settings::default()).unwrap();
         assert!(matches!(
             solver.solve(&[1.0, 2.0, 3.0]),
             Err(RslabError::DimensionMismatch { .. })

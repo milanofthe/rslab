@@ -10,7 +10,7 @@ use rslab::ordering::elimination_tree::EliminationTree;
 use rslab::symbolic::{pick_amalgamation_strategy, AmalgamationStrategy};
 
 fn default_fraction() -> f64 {
-    rslab::AmalgamationSettings::default().path_like_fraction
+    rslab::Amalgamation::default().path_like_fraction
 }
 
 fn pick(etree: &EliminationTree) -> AmalgamationStrategy {

@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use rslab::{GeneralCsc, KluSettings, KluSymbolic, LuSolver, SolverSettings};
+use rslab::{GeneralCsc, KluSymbolic, LuSolver, Settings};
 
 #[path = "../tests/common/xorshift.rs"]
 mod xorshift;
@@ -79,8 +79,8 @@ use constants::{solve_backward_error, U64};
 // https://github.com/milanofthe/rslab/issues/294
 fn settings_sweep() {
     println!(
-        "{:>10} {:>8} {:>5} {:>5} | {:>9} {:>9} {:>9} {:>10} {:>7} {:>9}",
-        "matrix", "ptol", "scal", "btf", "ana-ms", "fac-ms", "refac-ms", "fill", "blocks", "resid"
+        "{:>10} {:>8} {:>5} | {:>9} {:>9} {:>9} {:>10} {:>7} {:>9}",
+        "matrix", "ptol", "scal", "ana-ms", "fac-ms", "refac-ms", "fill", "blocks", "resid"
     );
     for &(n, stages, bad_scaling) in &[
         (10_000usize, 16usize, false),
@@ -97,61 +97,58 @@ fn settings_sweep() {
         }
         let name = format!("{}{}", n, if bad_scaling { "-badscale" } else { "" });
         let b: Vec<f64> = (0..n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
-        for &btf in &[true, false] {
-            for &scal in &[true, false] {
-                for &ptol in &[1e-3f64, 1e-2, 0.1, 1.0] {
-                    let s = KluSettings::default()
-                        .with_pivot_threshold(ptol)
-                        .with_row_scaling(scal)
-                        .with_btf(btf);
-                    let t = Instant::now();
-                    let sym = match KluSymbolic::analyze(&a, &s) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            println!(
-                                "{name:>10} {ptol:>8.0e} {scal:>5} {btf:>5} | analyze FAILED {e}"
-                            );
-                            continue;
-                        }
-                    };
-                    let ana = t.elapsed().as_secs_f64() * 1e3;
-                    let mut fac_best = f64::INFINITY;
-                    let mut refac_best = f64::INFINITY;
-                    let mut fill = 0usize;
-                    let mut blocks = 0usize;
-                    let mut res = f64::NAN;
-                    let mut failed = false;
-                    for _ in 0..3 {
-                        let t = Instant::now();
-                        match sym.factor(&a, &s) {
-                            Ok(mut f) => {
-                                fac_best = fac_best.min(t.elapsed().as_secs_f64() * 1e3);
-                                let t = Instant::now();
-                                if f.refactor(&a).is_ok() {
-                                    refac_best = refac_best.min(t.elapsed().as_secs_f64() * 1e3);
-                                }
-                                fill = f.factor_nnz();
-                                blocks = f.n_blocks();
-                                if let Ok(x) = f.solve(&b) {
-                                    res = resid(&a, &x, &b);
-                                }
-                            }
-                            Err(e) => {
-                                println!(
-                                    "{name:>10} {ptol:>8.0e} {scal:>5} {btf:>5} | factor FAILED {e}"
-                                );
-                                failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if failed {
+        for &scal in &[true, false] {
+            for &ptol in &[1e-3f64, 1e-2, 0.1, 1.0] {
+                let s = Settings::default()
+                    .with_pivot_threshold(ptol)
+                    .with_scaling(if scal {
+                        rslab::ScalingStrategy::RowMax
+                    } else {
+                        rslab::ScalingStrategy::Identity
+                    });
+                let t = Instant::now();
+                let sym = match KluSymbolic::analyze(&a, &s) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        println!("{name:>10} {ptol:>8.0e} {scal:>5} | analyze FAILED {e}");
                         continue;
                     }
-                    println!(
-                        "{name:>10} {ptol:>8.0e} {scal:>5} {btf:>5} | {ana:>9.1} {fac_best:>9.1} {refac_best:>9.1} {fill:>10} {blocks:>7} {res:>9.1e}"
-                    );
+                };
+                let ana = t.elapsed().as_secs_f64() * 1e3;
+                let mut fac_best = f64::INFINITY;
+                let mut refac_best = f64::INFINITY;
+                let mut fill = 0usize;
+                let mut blocks = 0usize;
+                let mut res = f64::NAN;
+                let mut failed = false;
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    match sym.factor(&a, &s) {
+                        Ok(mut f) => {
+                            fac_best = fac_best.min(t.elapsed().as_secs_f64() * 1e3);
+                            let t = Instant::now();
+                            if f.refactor(&a).is_ok() {
+                                refac_best = refac_best.min(t.elapsed().as_secs_f64() * 1e3);
+                            }
+                            fill = f.factor_nnz();
+                            blocks = f.n_blocks();
+                            if let Ok(x) = f.solve(&b) {
+                                res = resid(&a, &x, &b);
+                            }
+                        }
+                        Err(e) => {
+                            println!("{name:>10} {ptol:>8.0e} {scal:>5} | factor FAILED {e}");
+                            failed = true;
+                            break;
+                        }
+                    }
                 }
+                if failed {
+                    continue;
+                }
+                println!(
+                        "{name:>10} {ptol:>8.0e} {scal:>5} | {ana:>9.1} {fac_best:>9.1} {refac_best:>9.1} {fill:>10} {blocks:>7} {res:>9.1e}"
+                    );
             }
         }
     }
@@ -192,10 +189,10 @@ fn main() {
         let b: Vec<f64> = (0..n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
 
         let t = Instant::now();
-        let sym = KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
+        let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
         let t_ana = t.elapsed();
         let t = Instant::now();
-        let mut klu = sym.factor(&a, &KluSettings::default()).unwrap();
+        let mut klu = sym.factor(&a, &Settings::default()).unwrap();
         let t_fac = t.elapsed();
         let t = Instant::now();
         klu.refactor(&a).unwrap();
@@ -208,7 +205,7 @@ fn main() {
         let blocks = klu.n_blocks();
 
         let t = Instant::now();
-        let f = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let f = LuSolver::factor(&a, &Settings::default()).unwrap();
         let t_mf_fac = t.elapsed();
         let t = Instant::now();
         let xm = f.solve(&b).unwrap();
@@ -246,7 +243,7 @@ fn main() {
                 row_idx: a.row_idx.clone(),
                 values: a.values.iter().map(|&v| v * scale).collect(),
             };
-            let f2 = LuSolver::factor(&a2, &SolverSettings::default()).unwrap();
+            let f2 = LuSolver::factor(&a2, &Settings::default()).unwrap();
             let _ = f2.solve(&b).unwrap();
         }
         let t_sweep_mf = t.elapsed();
@@ -276,7 +273,7 @@ fn main() {
         let mut klu_par = sym
             .factor(
                 &a,
-                &KluSettings::default().with_parallel(rslab::KluParallel::On),
+                &Settings::default().tuned(|t| t.klu.parallel = rslab::KluParallel::On),
             )
             .unwrap();
         let t_fac_par = t.elapsed();

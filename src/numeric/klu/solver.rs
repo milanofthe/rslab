@@ -99,7 +99,7 @@ impl<T: Scalar> KluSolver<T> {
     /// estimate and stage timing (empty [`diagnostics`](Self::diagnostics)),
     /// like [`LuSolver::factor`](crate::LuSolver::factor); use the phased
     /// [`KluSymbolic::factor`] for populated diagnostics.
-    pub fn factor(a: &GeneralCsc<T>, settings: &KluSettings) -> Result<Self, RslabError> {
+    pub fn factor(a: &GeneralCsc<T>, settings: &Settings) -> Result<Self, RslabError> {
         KluSymbolic::analyze(a, settings)?.factor(a, settings)
     }
 

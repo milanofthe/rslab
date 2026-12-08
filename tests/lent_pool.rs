@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use num_complex::Complex;
 use rslab::parallel::{install, Dispatch, Pool};
-use rslab::{CscMatrix, GeneralCsc, KluSettings, KluSolver, LdltSolver, LuSolver, SolverSettings};
+use rslab::{CscMatrix, GeneralCsc, KluSolver, LdltSolver, LuSolver, Settings};
 
 struct Serial {
     reverse: bool,
@@ -132,7 +132,7 @@ const K: usize = if cfg!(debug_assertions) { 12 } else { 20 };
 fn ldlt_on_a_lent_pool() {
     let a = grid3d(K);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = SolverSettings::default();
+    let s = Settings::default();
     same_on_every_pool("LDLT", || {
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -152,7 +152,7 @@ fn ldlt_on_a_lent_pool() {
 fn lu_on_a_lent_pool() {
     let a = grid3d_conv(K);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = SolverSettings::default();
+    let s = Settings::default();
     same_on_every_pool("LU", || {
         LuSolver::<f64>::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -177,7 +177,7 @@ fn lu_on_a_lent_pool() {
 fn klu_on_a_lent_pool() {
     let a = grid3d_conv(K);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = KluSettings::default();
+    let s = Settings::default();
     same_on_every_pool("KLU", || {
         let mut k = KluSolver::factor(&a, &s).unwrap();
         k.refactor(&a).unwrap();
@@ -208,7 +208,7 @@ fn dense(n: usize, lower: bool) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
 fn dense_fronts_on_a_lent_pool() {
     let n = 600;
     let b: Vec<f64> = (0..n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = SolverSettings::default();
+    let s = Settings::default();
     let (r, c, v) = dense(n, true);
     let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
     same_on_every_pool("dense LDLT", || {

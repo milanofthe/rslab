@@ -11,7 +11,7 @@
 //! must not change under a memory change.
 //!
 //! `cargo run --release --features matgen,rsprobe/alloc --example analysis_memory -- <n> <per_col> [reps] [threads] [ordering]`
-use rslab::{GeneralCsc, LuSymbolic, OrderingMethod, SolverSettings};
+use rslab::{GeneralCsc, LuSymbolic, OrderingMethod, Settings};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -117,7 +117,7 @@ fn main() {
             t.elapsed().as_secs_f64(),
             LIVE.load(Relaxed) as f64 / GB
         );
-        let opts = SolverSettings::exact()
+        let opts = Settings::exact()
             .with_matching(false)
             .with_ordering(ordering);
 

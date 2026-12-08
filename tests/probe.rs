@@ -3,8 +3,8 @@
 //! setting the chosen path does not read is a WARN event the record keeps.
 
 use rslab::{
-    CscMatrix, GeneralCsc, KluParallel, KluSettings, KluSymbolic, LdltSolver, LdltSymbolic,
-    LuSymbolic, OrderingMethod, SolverSettings,
+    CscMatrix, GeneralCsc, KluParallel, KluSymbolic, LdltSolver, LdltSymbolic, LuSymbolic,
+    OrderingMethod, Settings,
 };
 use rsprobe::{Buffer, Context, Kind, Level};
 
@@ -40,7 +40,7 @@ fn a_factorization_reports_its_progress_in_percent() {
     let a = grid_lower(12);
     {
         let _on = ctx.enter();
-        LdltSolver::factor(&a, &SolverSettings::exact()).unwrap();
+        LdltSolver::factor(&a, &Settings::exact()).unwrap();
     }
     let steps = rslab::constants::PROGRESS_STEPS;
     let mut seen = Vec::new();
@@ -57,7 +57,7 @@ fn a_factorization_reports_its_progress_in_percent() {
     assert_eq!(seen.iter().max(), Some(&steps));
 }
 
-fn analysis_progress(a: &CscMatrix<f64>, opts: &SolverSettings, part: &str) -> Vec<u64> {
+fn analysis_progress(a: &CscMatrix<f64>, opts: &Settings, part: &str) -> Vec<u64> {
     let buffer = Buffer::default();
     let ctx = Context::builder()
         .progress_interval(0)
@@ -84,10 +84,10 @@ fn analysis_progress(a: &CscMatrix<f64>, opts: &SolverSettings, part: &str) -> V
 fn an_analysis_reports_its_ordering_in_percent() {
     let steps = rslab::constants::PROGRESS_STEPS;
     let a = grid_lower(60);
-    let mut nd = SolverSettings::default();
-    nd.ordering.race.nd_min_n = 0;
-    nd.ordering.race.nd_min_work = 0;
-    let mut amd = SolverSettings::default();
+    let mut nd = Settings::default();
+    nd.tuning.race.nd_min_n = 0;
+    nd.tuning.race.nd_min_work = 0;
+    let mut amd = Settings::default();
     amd.ordering.method = OrderingMethod::Amd;
     for (opts, part) in [
         (&nd, "ordering"),
@@ -115,7 +115,7 @@ fn a_factorization_records_its_phases_counts_and_events() {
     let a = grid_lower(12);
     let f = {
         let _on = ctx.enter();
-        let opts = SolverSettings::exact().with_pivot_threshold(0.5);
+        let opts = Settings::exact().with_pivot_threshold(0.5);
         let f = LdltSolver::factor(&a, &opts).unwrap();
         f.solve(&vec![1.0; a.n]).unwrap();
         f
@@ -168,7 +168,7 @@ fn finer_scopes_open_with_the_threshold() {
     let a = grid_lower(12);
     {
         let _on = ctx.enter();
-        let f = LdltSolver::factor(&a, &SolverSettings::exact()).unwrap();
+        let f = LdltSolver::factor(&a, &Settings::exact()).unwrap();
         f.solve(&vec![1.0; a.n]).unwrap();
     }
     let r = ctx.record();
@@ -188,7 +188,7 @@ fn finer_scopes_open_with_the_threshold() {
 }
 
 fn f_supernodes(a: &CscMatrix<f64>) -> u64 {
-    let f = LdltSolver::factor(a, &SolverSettings::exact()).unwrap();
+    let f = LdltSolver::factor(a, &Settings::exact()).unwrap();
     f.diagnostics().decisions.n_supernodes as u64
 }
 
@@ -219,7 +219,7 @@ fn klu_runs_on_the_workers_it_is_lent() {
     let width = 2;
     let ctx = Context::builder().threshold(Level::INFO).build();
     let a = grid_unsym(120);
-    let s = (KluSettings::default()).with_parallel(KluParallel::On);
+    let s = (Settings::default()).tuned(|t| t.klu.parallel = KluParallel::On);
     let lent = rslab::parallel::Workers::new(width).expect("the workers start");
     rslab::parallel::install(std::sync::Arc::new(lent), || {
         let _on = ctx.enter();
@@ -247,10 +247,10 @@ fn a_budget_of_one_thread_opens_no_section() {
     let b = vec![1.0; sym.n];
     {
         let _on = ctx.enter();
-        let f = LdltSolver::factor(&sym, &SolverSettings::default()).unwrap();
+        let f = LdltSolver::factor(&sym, &Settings::default()).unwrap();
         f.solve(&b).unwrap();
         f.solve(&b).unwrap();
-        let s = KluSettings::default();
+        let s = Settings::default();
         let mut k = KluSymbolic::analyze(&unsym, &s)
             .unwrap()
             .factor(&unsym, &s)
@@ -276,7 +276,7 @@ fn a_budget_of_one_thread_opens_no_section() {
 #[test]
 fn work_below_the_section_threshold_stays_off_the_lent_pool() {
     let wide = std::sync::Arc::new(rslab::parallel::Workers::new(16).expect("the workers start"));
-    let ambient = SolverSettings::default();
+    let ambient = Settings::default();
     let one = GeneralCsc::from_triplets(1, &[0], &[0], &[2.0]).unwrap();
     let one_lower = CscMatrix::from_triplets(1, &[0], &[0], &[2.0]).unwrap();
     let run = || {

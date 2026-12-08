@@ -7,16 +7,13 @@
 //! supernodes.
 
 use rslab::symbolic::SymbolicFactorization;
-use rslab::{
-    AmalgamationSettings, AmalgamationStrategy, CscMatrix, OrderingMethod, OrderingSettings,
-};
+use rslab::{Amalgamation, AmalgamationStrategy, CscMatrix, OrderingMethod, Settings};
 
-fn analyze(m: &CscMatrix<f64>, params: &AmalgamationSettings) -> SymbolicFactorization {
-    let ordering = OrderingSettings {
-        method: OrderingMethod::Amd,
-        ..Default::default()
-    };
-    rslab::symbolic::analyze(m.n, &m.col_ptr, &m.row_idx, &ordering, params).unwrap()
+fn analyze(m: &CscMatrix<f64>, params: &Amalgamation) -> SymbolicFactorization {
+    let settings = Settings::default()
+        .with_ordering(OrderingMethod::Amd)
+        .tuned(|t| t.amalgamation = params.clone());
+    rslab::symbolic::analyze(m.n, &m.col_ptr, &m.row_idx, &settings).unwrap()
 }
 
 fn arrow_matrix(n: usize) -> CscMatrix {
@@ -64,7 +61,7 @@ fn arrow_matrix_collapses_under_renumber() {
     let nemin = 32;
     assert!(nemin >= n, "every merge stays within the size rule");
     let m = arrow_matrix(n);
-    let adj_params = AmalgamationSettings {
+    let adj_params = Amalgamation {
         nemin,
         strategy: AmalgamationStrategy::Adjacency,
         ..Default::default()
@@ -75,7 +72,7 @@ fn arrow_matrix_collapses_under_renumber() {
         "adjacency strategy on arrow matrix should under-merge; got {} supernodes",
         adj_sym.supernodes.len()
     );
-    let renum_params = AmalgamationSettings {
+    let renum_params = Amalgamation {
         nemin,
         strategy: AmalgamationStrategy::Renumber,
         ..Default::default()
@@ -92,7 +89,7 @@ fn arrow_matrix_collapses_under_renumber() {
 #[test]
 fn bushy_fan_collapses_under_renumber() {
     let m = bushy_fan(33);
-    let params = AmalgamationSettings {
+    let params = Amalgamation {
         nemin: 64,
         strategy: AmalgamationStrategy::Renumber,
         ..Default::default()
@@ -109,12 +106,12 @@ fn bushy_fan_collapses_under_renumber() {
 #[test]
 fn tridiagonal_renumber_is_at_least_as_aggressive() {
     let m = tridiagonal(8);
-    let adj_params = AmalgamationSettings {
+    let adj_params = Amalgamation {
         nemin: 32,
         strategy: AmalgamationStrategy::Adjacency,
         ..Default::default()
     };
-    let renum_params = AmalgamationSettings {
+    let renum_params = Amalgamation {
         nemin: 32,
         strategy: AmalgamationStrategy::Renumber,
         ..Default::default()
@@ -137,7 +134,7 @@ fn tridiagonal_renumber_is_at_least_as_aggressive() {
 fn perm_is_valid_bijection_under_renumber() {
     for n in [4, 8, 33, 64] {
         let m = arrow_matrix(n);
-        let params = AmalgamationSettings {
+        let params = Amalgamation {
             nemin: 32,
             strategy: AmalgamationStrategy::Renumber,
             ..Default::default()

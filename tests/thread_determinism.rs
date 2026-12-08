@@ -10,8 +10,8 @@
 
 use num_complex::Complex;
 use rslab::{
-    CscMatrix, GeneralCsc, KluParallel, KluSettings, KluSolver, LdltSolver, LdltSymbolic, LuSolver,
-    OrderingMethod, Scalar, SolverSettings,
+    CscMatrix, GeneralCsc, KluParallel, KluSolver, LdltSolver, LdltSymbolic, LuSolver,
+    OrderingMethod, Scalar, Settings,
 };
 
 pub mod common;
@@ -161,7 +161,7 @@ fn ldlt_meets_the_bound_at_every_thread_count() {
     let a = grid3d(K_LDLT);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
     check("LDL^T", &symmetric(&a), &b, || {
-        let s = SolverSettings::default();
+        let s = Settings::default();
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
 }
@@ -181,7 +181,7 @@ fn complex_ldlt_meets_the_bound_at_every_thread_count() {
         .map(|i| Complex::new(((i % 11) as f64) - 5.0, 1.0))
         .collect();
     check("complex LDL^T", &symmetric(&a), &b, || {
-        let s = SolverSettings::default();
+        let s = Settings::default();
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
 }
@@ -192,7 +192,7 @@ fn lu_meets_the_bound_at_every_thread_count() {
     let a = grid3d_conv(K_LU);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
     check("LU", &general(&a), &b, || {
-        let s = SolverSettings::default();
+        let s = Settings::default();
         LuSolver::<f64>::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
 }
@@ -212,7 +212,7 @@ fn complex_lu_meets_the_bound_at_every_thread_count() {
         .map(|i| Complex::new(((i % 11) as f64) - 5.0, (i % 3) as f64))
         .collect();
     check("complex LU", &general(&a), &b, || {
-        let s = SolverSettings::default();
+        let s = Settings::default();
         LuSolver::<Complex<f64>>::factor(&a, &s)
             .unwrap()
             .solve(&b)
@@ -255,13 +255,13 @@ fn unsymmetric(n: usize, holes: bool) -> GeneralCsc<f64> {
 fn the_race_is_thread_count_invariant() {
     let a = grid3d(16);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 13) as f64) - 6.0).collect();
-    let mut open = SolverSettings::default().with_nd_ensemble(true);
-    let race = &mut open.ordering.race;
+    let mut open = Settings::default().with_nd_ensemble(true);
+    let race = &mut open.tuning.race;
     (race.nd_min_n, race.nd_min_work, race.ensemble_min_flops) = (0, 0, 0);
     let solve = |t: usize| -> Vec<f64> {
         let sym = common::on(t, || LdltSymbolic::analyze(&a, &open).unwrap());
         common::on(4, || {
-            let f = sym.factor(&a, &SolverSettings::default()).unwrap();
+            let f = sym.factor(&a, &Settings::default()).unwrap();
             f.solve(&b).unwrap()
         })
     };
@@ -276,7 +276,7 @@ fn lu_with_matching_and_klu_across_threads() {
     let a = unsymmetric(if cfg!(debug_assertions) { 2000 } else { 20_000 }, true);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
     check("LU with matching", &general(&a), &b, || {
-        let s = SolverSettings::default().with_ordering(OrderingMethod::Amd);
+        let s = Settings::default().with_ordering(OrderingMethod::Amd);
         let f = LuSolver::factor(&a, &s).unwrap();
         assert!(
             f.diagnostics().decisions.scaling.contains("Mc64"),
@@ -285,7 +285,7 @@ fn lu_with_matching_and_klu_across_threads() {
         f.solve(&b).unwrap()
     });
     let klu = |t: usize| {
-        let s = (KluSettings::default()).with_parallel(KluParallel::On);
+        let s = (Settings::default()).tuned(|t| t.klu.parallel = KluParallel::On);
         common::on(t, || KluSolver::factor(&a, &s).unwrap().solve(&b).unwrap())
     };
     assert!(

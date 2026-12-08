@@ -1,10 +1,10 @@
 //! The kernel knobs as the kernels take them.
 
-use crate::numeric::settings::KernelSettings;
+use crate::numeric::settings::Kernels;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelTuning<'a> {
-    pub k: KernelSettings,
+    pub k: Kernels,
     pub pivot_threshold: f64,
     pub interrupt: Option<&'a std::sync::atomic::AtomicBool>,
     /// The workers of the pool the factorization runs on (the whole pool,
@@ -28,7 +28,7 @@ impl KernelTuning<'_> {
 #[cfg(test)]
 mod tests {
     use crate::test_constants::{solve_backward_error, UC64};
-    use crate::{CscMatrix, KernelSettings, LdltSolver, SolverSettings};
+    use crate::{CscMatrix, Kernels, LdltSolver, Settings};
     use num_complex::Complex;
 
     fn inf_norm(v: &[Complex<f64>]) -> f64 {
@@ -82,32 +82,30 @@ mod tests {
     #[test]
     fn scalar_serial_and_gemm_parallel_kernels_solve_alike() {
         let (a, b) = helmholtz(10);
-        let solve = |s: &SolverSettings| LdltSolver::factor(&a, s).unwrap().solve(&b).unwrap();
+        let solve = |s: &Settings| LdltSolver::factor(&a, s).unwrap().solve(&b).unwrap();
 
-        let x_def = solve(&SolverSettings::default());
-        let x_scalar = solve(&SolverSettings {
-            kernels: KernelSettings {
+        let x_def = solve(&Settings::default());
+        let x_scalar = solve(&Settings::default().tuned(|t| {
+            t.kernels = Kernels {
                 scalar_gate: usize::MAX,
                 par_gemm: usize::MAX,
                 par_cdiv: usize::MAX,
                 ..Default::default()
-            },
-            ..SolverSettings::default()
-        });
+            }
+        }));
         let pool = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
         let x_par = crate::parallel::install(
             pool.clone() as std::sync::Arc<dyn crate::parallel::Pool>,
             || {
-                solve(&SolverSettings {
-                    kernels: KernelSettings {
+                solve(&Settings::default().tuned(|t| {
+                    t.kernels = Kernels {
                         scalar_gate: 0,
                         par_gemm: 0,
                         par_cdiv: 0,
                         fork_min_flops: 0,
                         ..Default::default()
-                    },
-                    ..SolverSettings::default()
-                })
+                    }
+                }))
             },
         );
         assert!(
@@ -130,8 +128,8 @@ mod tests {
     fn every_panel_width_gives_a_backward_stable_solve() {
         let (a, b) = helmholtz(9);
         for nb in [8usize, 12, 16, 64] {
-            let mut s = SolverSettings::default();
-            s.kernels.panel_nb = nb;
+            let mut s = Settings::default();
+            s.tuning.kernels.panel_nb = nb;
             let x = LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap();
             let omega = backward_error(&a, &x, &b);
             assert!(

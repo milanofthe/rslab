@@ -5,11 +5,12 @@
 //! [`AutoSolver`] over it (one per solve loop or sweep worker). The analysis
 //! routes the pattern by the work KLU's analysis predicts for it: a pattern
 //! whose flops per factor entry stay below
-//! [`AutoSettings::supernodal_flops_per_entry`] is sparse work and goes to
+//! [`AUTO_SUPERNODAL_FLOPS_PER_ENTRY`](crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY) is sparse work and goes to
 //! [`KluSolver`], whose numeric-only refactor replays the frozen pivots; a
 //! pattern above it (large fronts, as in a power grid or a mesh) goes to the
 //! supernodal paths, whose blocked kernels turn that work into dense
-//! products:
+//! products, as does a pattern whose settings ask for a near-zero pivot
+//! policy other than failing, which KLU does not implement:
 //!
 //! * [`LdltSolver`] when the pattern is structurally symmetric and the
 //!   values of the factorization at hand are symmetric (checked per
@@ -27,68 +28,15 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::RslabError;
 use crate::numeric::direct::{SolveCore, SolveWork};
-use crate::numeric::klu::{KluSettings, KluSolver, KluSymbolic};
+use crate::numeric::klu::{KluSolver, KluSymbolic};
 use crate::numeric::ldlt::{LdltSolver, LdltSymbolic};
 use crate::numeric::lu::{LuSolver, LuSymbolic};
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::pencil::Pencil;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
 use crate::sparse::layout::CscLayout;
-
-/// The settings of the automatic path: each path's own, and the routing
-/// threshold between them.
-#[derive(Debug, Clone)]
-pub struct AutoSettings {
-    /// The KLU path's analysis and factorization.
-    pub klu: KluSettings,
-    /// The supernodal LDL^T and LU paths' analyses and factorizations.
-    pub supernodal: SolverSettings,
-    /// The flops per factor entry, as KLU's analysis predicts them, from
-    /// which a pattern is supernodal work. Default `25`: below it KLU's
-    /// refactor is faster on every matrix class measured, above it the
-    /// supernodal kernels win by a growing factor.
-    pub supernodal_flops_per_entry: f64,
-    /// The tolerance of the value-symmetry test that selects LDL^T on a
-    /// structurally symmetric supernodal pattern: `|a_ij - a_ji| <= tol *
-    /// max|a|`. Default `0`, exact symmetry; above it LDL^T factors the
-    /// lower triangle of a matrix symmetric only within `tol`.
-    pub symmetry_tol: f64,
-}
-
-impl Default for AutoSettings {
-    fn default() -> Self {
-        Self {
-            klu: KluSettings::default(),
-            supernodal: SolverSettings::default(),
-            supernodal_flops_per_entry: crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY,
-            symmetry_tol: crate::constants::AUTO_SYMMETRY_TOL,
-        }
-    }
-}
-
-impl AutoSettings {
-    pub fn with_klu(mut self, klu: KluSettings) -> Self {
-        self.klu = klu;
-        self
-    }
-
-    pub fn with_supernodal(mut self, supernodal: SolverSettings) -> Self {
-        self.supernodal = supernodal;
-        self
-    }
-
-    pub fn with_supernodal_flops_per_entry(mut self, flops: f64) -> Self {
-        self.supernodal_flops_per_entry = flops;
-        self
-    }
-
-    pub fn with_symmetry_tol(mut self, tol: f64) -> Self {
-        self.symmetry_tol = tol;
-        self
-    }
-}
 
 /// The path a factorization of the automatic path took.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,7 +58,7 @@ impl LdltCandidate {
     fn build<T: Scalar>(
         layout: &CscLayout,
         values: &[T],
-        opts: &SolverSettings,
+        opts: &Settings,
         amd: &[usize],
     ) -> Option<Self> {
         let tpair = layout.transpose_slots()?;
@@ -221,7 +169,7 @@ impl AutoSymbolic {
     pub fn analyze<T: Scalar>(
         layout: CscLayout,
         values: &[T],
-        settings: &AutoSettings,
+        settings: &Settings,
     ) -> Result<Self, RslabError> {
         let sym = Self::new(layout)?;
         let a = sym.layout.matrix(values.to_vec());
@@ -269,13 +217,13 @@ impl AutoSymbolic {
     /// and the peaks are the larger one's.
     pub fn memory_plan<T: Scalar>(
         &self,
-        settings: &AutoSettings,
+        settings: &Settings,
         nrhs: usize,
     ) -> Option<crate::MemoryPlan> {
         match self.route.get()? {
-            Route::Klu(k) => Some(k.memory_plan::<T>(&settings.klu, nrhs)),
+            Route::Klu(k) => Some(k.memory_plan::<T>(settings, nrhs)),
             Route::Supernodal { ldlt, lu, .. } => {
-                let opts = &settings.supernodal;
+                let opts = settings;
                 let a = ldlt.as_ref().map(|c| c.sym.memory_plan::<T>(opts, nrhs));
                 let b = lu.get().map(|s| s.memory_plan::<T>(opts, nrhs));
                 match (a, b) {
@@ -303,12 +251,13 @@ impl AutoSymbolic {
     fn route<T: Scalar>(
         &self,
         a: &GeneralCsc<T>,
-        settings: &AutoSettings,
+        settings: &Settings,
         eager: bool,
     ) -> Result<Route, RslabError> {
-        let klu = KluSymbolic::analyze(a, &settings.klu)?;
+        let klu = KluSymbolic::analyze(a, settings)?;
         let per_entry = klu.estimated_flops() as f64 / klu.estimated_factor_nnz().max(1) as f64;
-        let supernodal = per_entry >= settings.supernodal_flops_per_entry;
+        let supernodal = per_entry >= settings.tuning.supernodal_flops_per_entry
+            || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
         rsprobe::debug!(
             "auto: n={} nnz={} flops/entry={per_entry:.1} -> {}",
             a.n,
@@ -319,7 +268,7 @@ impl AutoSymbolic {
             return Ok(Route::Klu(Box::new(klu)));
         }
         let amd = klu.into_ordering();
-        let opts = &settings.supernodal;
+        let opts = settings;
         let lu = OnceLock::new();
         if eager {
             let _ = lu.set(Box::new(LuSymbolic::analyze_from(a, opts, Some(&amd))?));
@@ -401,7 +350,7 @@ impl<T: Scalar> AutoSolver<'static, T> {
 
     /// Analyze and factor `a` on the path its work selects, the solver holding
     /// its analysis: the one-shot form.
-    pub fn factor(a: &GeneralCsc<T>, settings: &AutoSettings) -> Result<Self, RslabError> {
+    pub fn factor(a: &GeneralCsc<T>, settings: &Settings) -> Result<Self, RslabError> {
         let sym = AutoSymbolic::new(CscLayout::of(a)?)?;
         let mut s = AutoSolver::new(Arc::new(sym));
         s.values_mut().copy_from_slice(&a.values);
@@ -489,7 +438,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         pencil: &Pencil,
         alpha: T,
         extra: &[T],
-        settings: &AutoSettings,
+        settings: &Settings,
     ) -> Result<bool, RslabError> {
         let (id, generation) = pencil.key();
         if self.active.is_some()
@@ -520,7 +469,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
     /// Factor the loaded values, in place of the last factor of the path
     /// they take. A value set equal to the last factored one keeps its
     /// factor; after an error no factor is held.
-    pub fn refactor(&mut self, settings: &AutoSettings) -> Result<AutoBackend, RslabError> {
+    pub fn refactor(&mut self, settings: &Settings) -> Result<AutoBackend, RslabError> {
         if let Some(b) = self.active {
             // https://github.com/milanofthe/rslab/issues/290
             if self.prev == self.csc.values {
@@ -532,7 +481,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         Ok(b)
     }
 
-    fn factor_now(&mut self, settings: &AutoSettings) -> Result<AutoBackend, RslabError> {
+    fn factor_now(&mut self, settings: &Settings) -> Result<AutoBackend, RslabError> {
         self.active = None;
         self.prev.clear();
         self.member = None;
@@ -541,7 +490,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         Ok(b)
     }
 
-    fn factor_values(&mut self, settings: &AutoSettings) -> Result<AutoBackend, RslabError> {
+    fn factor_values(&mut self, settings: &Settings) -> Result<AutoBackend, RslabError> {
         let sym = self.sym.get();
         let route = match sym.route.get() {
             Some(r) => r,
@@ -561,15 +510,15 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
                 }
                 if self.pinned {
                     self.own = None;
-                    self.own = Some(ks.factor(csc, &settings.klu)?);
+                    self.own = Some(ks.factor(csc, settings)?);
                     return Ok(AutoBackend::Klu);
                 }
                 self.klu = None;
-                self.klu = Some(ks.factor(csc, &settings.klu)?);
+                self.klu = Some(ks.factor(csc, settings)?);
                 Ok(AutoBackend::Klu)
             }
             Route::Supernodal { ldlt, lu, amd } => {
-                let opts = &settings.supernodal;
+                let opts = settings;
                 if let Some(cand) = ldlt {
                     if cand.equals_transpose(&csc.values, settings.symmetry_tol) {
                         cand.lower(&csc.values, &mut self.lower);
@@ -743,10 +692,7 @@ mod tests {
         let sym = layout(2, &[0, 0, 0, 1], &[0, 0, 1, 1]);
         let mut f = sym.factorizer::<f64>();
         f.assemble(&[1.5, 0.5, 1.0, 3.0]);
-        assert_eq!(
-            f.refactor(&AutoSettings::default()).unwrap(),
-            AutoBackend::Klu
-        );
+        assert_eq!(f.refactor(&Settings::default()).unwrap(), AutoBackend::Klu);
         assert!(close(&f.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
         assert!(close(&f.solve_transpose(&[2.0, 7.0]).unwrap(), &[1.0, 2.0]));
         let mut x = [0.0; 4];
@@ -761,7 +707,7 @@ mod tests {
     #[test]
     fn forks_factor_a_value_set_whatever_they_factored_before() {
         let sym = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
-        let s = AutoSettings::default();
+        let s = Settings::default();
         let mut origin = sym.factorizer::<f64>();
         origin.assemble(&[4.0, 1.0, 1.0, 3.0]);
         origin.refactor(&s).unwrap();
@@ -786,7 +732,7 @@ mod tests {
     #[test]
     fn forks_of_an_origin_without_a_factor_factor_every_value_set_afresh() {
         let sym = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
-        let s = AutoSettings::default();
+        let s = Settings::default();
         let mut origin = sym.factorizer::<f64>();
         origin.assemble(&[0.0, 0.0, 0.0, 0.0]);
         assert!(origin.refactor(&s).is_err());
@@ -812,7 +758,7 @@ mod tests {
     #[test]
     fn tracks_new_values_and_reports_singular() {
         let sym = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
-        let s = AutoSettings::default();
+        let s = Settings::default();
         let mut f = sym.factorizer::<f64>();
         f.assemble(&[2.0, 1.0, 0.0, 3.0]);
         f.refactor(&s).unwrap();
@@ -892,10 +838,7 @@ mod tests {
         let sym = layout(n, &rows, &cols);
         let mut f = sym.factorizer::<f64>();
         f.assemble(&laplacian(&rows, &cols));
-        assert_eq!(
-            f.refactor(&AutoSettings::default()).unwrap(),
-            AutoBackend::Klu
-        );
+        assert_eq!(f.refactor(&Settings::default()).unwrap(), AutoBackend::Klu);
         assert_eq!(sym.is_supernodal(), Some(false));
     }
 
@@ -903,7 +846,7 @@ mod tests {
     fn dense_work_takes_ldlt_then_lu_then_ldlt_in_place() {
         let (rows, cols) = grid(130);
         let n = 130 * 130;
-        let s = AutoSettings::default();
+        let s = Settings::default();
         let sym = layout(n, &rows, &cols);
         let vals = laplacian(&rows, &cols);
         let b = row_sums(n, &rows, &vals);
@@ -936,7 +879,7 @@ mod tests {
         let n = 130 * 130;
         let vals = laplacian(&rows, &cols);
         let a = GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap();
-        let s = AutoSettings::default();
+        let s = Settings::default();
         let one = AutoSolver::factor(&a, &s).unwrap();
         let sym = layout(n, &rows, &cols);
         let mut shared = sym.factorizer::<f64>();
@@ -961,12 +904,12 @@ mod tests {
         let mut exact = AutoSolver::<f64>::new(sym.clone());
         exact.assemble(&vals);
         assert_eq!(
-            exact.refactor(&AutoSettings::default()).unwrap(),
+            exact.refactor(&Settings::default()).unwrap(),
             AutoBackend::Lu
         );
         let mut within = AutoSolver::<f64>::new(sym);
         within.assemble(&vals);
-        let s = AutoSettings::default().with_symmetry_tol(1e-12);
+        let s = Settings::default().with_symmetry_tol(1e-12);
         assert_eq!(within.refactor(&s).unwrap(), AutoBackend::Ldlt);
         let b = row_sums(n, &rows, &vals);
         let (x1, x2) = (exact.solve(&b).unwrap(), within.solve(&b).unwrap());
@@ -991,8 +934,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         let flag = Arc::new(AtomicBool::new(false));
-        let s =
-            AutoSettings::default().with_klu(KluSettings::default().with_interrupt(flag.clone()));
+        let s = Settings::default().with_interrupt(flag.clone());
         let sym = layout(2, &[0, 1], &[0, 1]);
         let mut f = sym.factorizer::<f64>();
         f.assemble(&[2.0, 4.0]);
@@ -1016,14 +958,11 @@ mod tests {
         let layout = CscLayout::new(n, &rows, &cols).unwrap();
         let mut ref_vals = vec![c(0.0, 0.0); layout.nnz()];
         layout.scatter(&vals, &mut ref_vals);
-        let sym = AutoSymbolic::analyze(layout, &ref_vals, &AutoSettings::default()).unwrap();
+        let sym = AutoSymbolic::analyze(layout, &ref_vals, &Settings::default()).unwrap();
         assert_eq!(sym.is_supernodal(), Some(true));
         let mut f = sym.factorizer::<Complex<f64>>();
         f.values_mut().copy_from_slice(&ref_vals);
-        assert_eq!(
-            f.refactor(&AutoSettings::default()).unwrap(),
-            AutoBackend::Ldlt
-        );
+        assert_eq!(f.refactor(&Settings::default()).unwrap(), AutoBackend::Ldlt);
         let b = row_sums(n, &rows, &vals);
         let x = f.solve(&b).unwrap();
         let omega = backward_error(&rows, &cols, &vals, &x, &b);

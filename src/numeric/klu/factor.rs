@@ -54,15 +54,15 @@ fn compute_replay_plan(
     l_colptr: &[usize],
     u_colptr: &[usize],
     u_rowidx: &[Ki],
-    settings: &KluSettings,
+    settings: &Settings,
 ) -> ReplayPlan {
     let mut plan = ReplayPlan {
-        policy: settings.parallel,
-        min_work: settings.par_min_work,
-        min_ratio: settings.par_min_ratio,
+        policy: settings.tuning.klu.parallel,
+        min_work: settings.tuning.klu.par_min_work,
+        min_ratio: settings.tuning.klu.par_min_ratio,
         ..ReplayPlan::default()
     };
-    if settings.parallel == KluParallel::Off {
+    if settings.tuning.klu.parallel == KluParallel::Off {
         return plan;
     }
     let (mut level, mut colw): (Vec<Ki>, Vec<u64>) = Default::default();
@@ -88,7 +88,7 @@ fn compute_replay_plan(
         let w_b: u64 = colw.iter().sum();
         plan.total += w_b;
         plan.largest = plan.largest.max(w_b);
-        if planned(bn, nlev, settings.parallel) {
+        if planned(bn, nlev, settings.tuning.klu.parallel) {
             plan.blocks.push(BlockPlan::new(b, bs, &level, &colw, nlev));
         }
     }
@@ -251,7 +251,7 @@ impl<T: Scalar> KluScratch<T> {
 pub(super) fn factor_block<T: Scalar>(
     sym: &KluSymbolic,
     a: &GeneralCsc<T>,
-    settings: &KluSettings,
+    settings: &Settings,
     rs_inv: &[f64],
     pinv_pre: &[Ki],
     bs: usize,
@@ -443,7 +443,7 @@ pub(super) fn factor_block<T: Scalar>(
         };
         if mark[d][0] == stamp && mark[d][1] == KI_UNSET {
             let dm = x[d].magnitude();
-            if dm > 0.0 && dm >= settings.pivot_threshold * maxmag {
+            if dm > 0.0 && dm >= settings.threshold(FactorPath::Klu) * maxmag {
                 piv = d;
             }
         }
@@ -525,7 +525,7 @@ pub(super) fn factor_block<T: Scalar>(
 pub(super) fn factor_impl<T: Scalar>(
     sym: &KluSymbolic,
     a: &GeneralCsc<T>,
-    settings: &KluSettings,
+    settings: &Settings,
 ) -> Result<KluFactors<T>, RslabError> {
     a.validate()?;
     let n = sym.n;
@@ -544,7 +544,7 @@ pub(super) fn factor_impl<T: Scalar>(
         ));
     }
 
-    let rs_inv = row_scale_inv(a, settings.row_scaling);
+    let rs_inv = row_scale_inv(a, settings.row_scaled());
     let mut pinv_pre = vec![0 as Ki; n];
     for (k, &r) in sym.pre_row_perm.iter().enumerate() {
         pinv_pre[r] = k as Ki;
@@ -555,7 +555,7 @@ pub(super) fn factor_impl<T: Scalar>(
     let max_bn = sym.max_block_size();
     let rate = FACTOR_RATE.of::<T>();
     let entries = sym.nnz as f64;
-    let forced = settings.parallel == KluParallel::On;
+    let forced = settings.tuning.klu.parallel == KluParallel::On;
     let side = parallel;
 
     let mut l_colptr: Vec<usize> = Vec::with_capacity(n + 1);
@@ -791,7 +791,7 @@ pub(super) fn factor_impl<T: Scalar>(
         pinv,
         col_perm: sym.col_perm.clone(),
         rs_inv,
-        scaled: settings.row_scaling,
+        scaled: settings.row_scaled(),
         l_colptr,
         l_rowidx,
         l_val,

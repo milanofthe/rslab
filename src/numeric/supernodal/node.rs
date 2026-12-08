@@ -64,7 +64,7 @@ impl CmodPlan {
         updaters: &[Li],
         lists: impl Fn(usize) -> (usize, &'a [Li], &'a [Li]),
         count_u: bool,
-        k: &crate::KernelSettings,
+        k: &crate::Kernels,
     ) -> Self {
         let (first, ncol) = (sym.supernodes[s].first_col, sym.supernodes[s].ncol);
         let landing = |v: &[Li]| {
@@ -191,7 +191,7 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
     (tw, rb): (usize, usize),
     par: bool,
     pool: &crate::numeric::supernodal::ScratchPool<Vec<T>>,
-    ks: &crate::KernelSettings,
+    ks: &crate::Kernels,
 ) {
     use crate::constants::PANEL_BLOCK;
     use crate::dense::gemm_backend::{gemm, GemmMode};

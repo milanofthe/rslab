@@ -300,7 +300,7 @@ mod tests {
     use super::*;
     use crate::matgen::integration::backward_error;
     use crate::test_constants::{fixed_refinement, gamma, solve_backward_error, U64, UC64};
-    use crate::{LdltSymbolic, SolverSettings, ZeroPivotAction};
+    use crate::{LdltSymbolic, Settings, ZeroPivotAction};
 
     fn cube(k: usize) -> [usize; 3] {
         [k, k, k]
@@ -311,9 +311,9 @@ mod tests {
         let a = curl_curl(&cube(8), 2.0, 0.3);
         let max_im = a.values.iter().map(|v| v.im.abs()).fold(0.0, f64::max);
         assert!(max_im > 0.0, "curl-curl carries complex values");
-        let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
-        let opts = SolverSettings::default()
-            .with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-10 });
+        let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
+        let opts =
+            Settings::default().with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-10 });
         let solver = sym.factor(&a, &opts).unwrap();
         let n = a.n;
         let b: Vec<Complex<f64>> = (0..n)
@@ -331,9 +331,9 @@ mod tests {
     #[test]
     fn saddle_point_is_symmetric_indefinite_and_factors() {
         let a = saddle_point::<f64>(&[10usize, 10], 0.1);
-        let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
-        let opts = SolverSettings::default()
-            .with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-12 });
+        let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
+        let opts =
+            Settings::default().with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-12 });
         let solver = sym.factor(&a, &opts).unwrap();
         let n = a.n;
         let b: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
@@ -371,8 +371,8 @@ mod tests {
             }
         }
         assert!(asymmetric, "convection-diffusion is unsymmetric");
-        let sym = LuSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
-        let solver = sym.factor(&a, &SolverSettings::default()).unwrap();
+        let sym = LuSymbolic::analyze(&a, &Settings::default()).unwrap();
+        let solver = sym.factor(&a, &Settings::default()).unwrap();
         let n = a.n;
         let b: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
         let x = solver.solve(&b).unwrap();

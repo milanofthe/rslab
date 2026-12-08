@@ -14,7 +14,7 @@ static DIAGONAL_RATE: crate::parallel::Rate =
     crate::parallel::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
 use crate::error::RslabError;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::analysis::analyze_with;
 use crate::numeric::supernodal::panel::{PanelFactor, PanelStorage};
 use crate::scalar::Scalar;
@@ -63,7 +63,7 @@ impl LuSymbolic {
 
     /// The fill-reducing column ordering of the analysis (`perm[k]` the column of the
     /// (row-matched) matrix that became column `k`): pass it to
-    /// [`SolverSettings::with_permutation`] to analyse a nearby pattern without a new
+    /// [`Settings::with_permutation`] to analyse a nearby pattern without a new
     /// ordering.
     pub fn permutation(&self) -> &[usize] {
         self.symb.permutation()
@@ -75,14 +75,14 @@ impl LuSymbolic {
     /// many [`factor`](Self::factor) calls that share the pattern.
     pub fn analyze<T: Scalar>(
         a: &GeneralCsc<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
     ) -> Result<LuSymbolic, RslabError> {
         Self::analyze_from(a, opts, None)
     }
 
     pub(crate) fn analyze_from<T: Scalar>(
         a: &GeneralCsc<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         amd: Option<&[usize]>,
     ) -> Result<LuSymbolic, RslabError> {
         a.validate()?;
@@ -108,8 +108,7 @@ impl LuSymbolic {
         }
         let _s = rsprobe::scope!("analyze");
         let matching = if opts.pivoting.delayed
-            || (opts.matching.enabled
-                && diagonal_needs_matching(a, opts.matching.negligible_diagonal))
+            || (opts.matching && diagonal_needs_matching(a, opts.tuning.negligible_diagonal))
         {
             let cache = {
                 let _s = rsprobe::scope!(DEBUG, "matching");
@@ -180,7 +179,7 @@ impl LuSymbolic {
     pub fn factor<T: Scalar>(
         &self,
         a: &GeneralCsc<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
     ) -> Result<LuSolver<T>, RslabError> {
         let _s = rsprobe::scope!("factor");
         let pools = super::node::LuPools::new();
@@ -189,8 +188,8 @@ impl LuSymbolic {
             let _s = rsprobe::scope!("solve layout");
             let plan = crate::numeric::supernodal::solve::SolvePlan::from_panels;
             (
-                plan(l, &factors.supernode_parent, true, opts.solve),
-                plan(ut, &factors.supernode_parent, false, opts.solve),
+                plan(l, &factors.supernode_parent, true, opts.tuning.solve),
+                plan(ut, &factors.supernode_parent, false, opts.tuning.solve),
             )
         };
         Ok(LuSolver {
@@ -215,7 +214,7 @@ impl LuSymbolic {
     pub fn refactor<T: Scalar>(
         &self,
         a: &GeneralCsc<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         lu: &mut LuSolver<T>,
     ) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("refactor");
@@ -226,9 +225,9 @@ impl LuSymbolic {
         {
             let _s = rsprobe::scope!("solve layout");
             lu.plan_l
-                .refill(l, &factors.supernode_parent, true, opts.solve);
+                .refill(l, &factors.supernode_parent, true, opts.tuning.solve);
             lu.plan_u
-                .refill(ut, &factors.supernode_parent, false, opts.solve);
+                .refill(ut, &factors.supernode_parent, false, opts.tuning.solve);
         }
         lu.factors = factors;
         lu.nnz = nnz;
@@ -242,7 +241,7 @@ impl LuSymbolic {
     fn numeric<T: Scalar>(
         &self,
         a: &GeneralCsc<T>,
-        opts: &SolverSettings,
+        opts: &Settings,
         storage: Option<(PanelStorage<T>, PanelStorage<T>)>,
         pools: &super::node::LuPools<T>,
     ) -> Result<
@@ -252,7 +251,7 @@ impl LuSymbolic {
             LuPivots<T>,
             usize,
             crate::diagnostics::Diagnostics,
-            SolverSettings,
+            Settings,
         ),
         RslabError,
     > {
@@ -272,7 +271,10 @@ impl LuSymbolic {
         }
         let (l, ut, factors) = numeric.into_parts();
         let mut decisions = self.symb.decisions(self.requested_ordering);
-        decisions.scaling = match (&self.matching, &opts.scaling) {
+        decisions.scaling = match (
+            &self.matching,
+            &opts.equilibration(crate::numeric::settings::FactorPath::Lu),
+        ) {
             (Some(_), _) => "Mc64RowMatching",
             (None, crate::scaling::ScalingStrategy::InfNorm) => "TwoSidedRuiz",
             (None, crate::scaling::ScalingStrategy::Identity) => "Identity",
@@ -371,7 +373,7 @@ impl LuSymbolic {
         let panels: u64 = (0..nsuper)
             .map(|s| ((st.rows_l(s).len() + st.cols_u(s).len()) * sym.supernodes[s].ncol) as u64)
             .sum();
-        let settings = SolverSettings::default();
+        let settings = Settings::default();
         let plan = self.memory_plan::<T>(&settings, 1);
         crate::diagnostics::MemoryEstimate {
             value_bytes,
@@ -398,7 +400,7 @@ impl LuSymbolic {
     /// scheduling factorizations side by side. The kernels' scratch grows
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
-    pub fn memory_plan<T: Scalar>(&self, opts: &SolverSettings, nrhs: usize) -> crate::MemoryPlan {
+    pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
         let threads = crate::parallel::threads();
         let mut plan = crate::MemoryPlan {
             threads,
@@ -441,14 +443,14 @@ impl LuSymbolic {
             &parent,
             &widths,
             &|s| &st.rows_l(s)[w(s)..],
-            &opts.solve,
+            &opts.tuning.solve,
             cores,
         );
         let layout_u = layout_size(
             &parent,
             &widths,
             &|s| &st.cols_u(s)[w(s)..],
-            &opts.solve,
+            &opts.tuning.solve,
             cores,
         );
         let (growth, growth_build) = if self.input.get().is_some() {
@@ -521,7 +523,7 @@ impl<T: Scalar> LuSolver<T> {
     }
 
     /// One-shot analyze + equilibrate + factor of a general matrix `A`.
-    pub fn factor(a: &GeneralCsc<T>, opts: &SolverSettings) -> Result<Self, RslabError> {
+    pub fn factor(a: &GeneralCsc<T>, opts: &Settings) -> Result<Self, RslabError> {
         LuSymbolic::analyze(a, opts)?.factor(a, opts)
     }
 

@@ -11,7 +11,7 @@
 pub const GROWTH_EPS: f64 = 1e-14;
 
 /// Bunch-Kaufman panel width of the LDL^T kernels (columns).
-/// Used by: `KernelSettings::panel_nb`.
+/// Used by: `Kernels::panel_nb`.
 /// Why: tuned default; a global sweep found wider panels lose on small
 /// nodes.
 /// Contract: results (the pivot search window).
@@ -19,28 +19,28 @@ pub const PANEL_NB: usize = 64;
 
 /// Narrowest Bunch-Kaufman panel the kernels accept; a smaller
 /// `panel_nb` is raised to it (columns).
-/// Used by: `SolverSettings::kernel`.
+/// Used by: `Settings::kernel`.
 /// Why: guards the blocking against degenerate widths.
 /// Contract: results (for settings below it).
 pub const PANEL_NB_MIN: usize = 8;
 
 /// Below this an update runs as a scalar loop instead of a SIMD GEMM
 /// (flops).
-/// Used by: `KernelSettings::scalar_gate`.
+/// Used by: `Kernels::scalar_gate`.
 /// Why: tuned default; a GEMM call's setup outweighs tiny products.
 /// Contract: rounding (scalar mul-add vs FMA GEMM).
 pub const SCALAR_GATE: usize = 4096;
 
 /// From this an update GEMM takes the parallel path, on as many threads as
 /// its work is worth (flops).
-/// Used by: `KernelSettings::par_gemm`.
+/// Used by: `Kernels::par_gemm`.
 /// Why: tuned default.
 /// Contract: rounding (selects the tiled update path).
 pub const PAR_GEMM_MIN_FLOPS: usize = 1_000_000;
 
 /// From this a panel's trailing update takes the parallel path, on as many
 /// threads as its work is worth (flops).
-/// Used by: `KernelSettings::par_cdiv`.
+/// Used by: `Kernels::par_cdiv`.
 /// Why: tuned default.
 /// Contract: rounding.
 pub const PAR_CDIV_MIN_FLOPS: usize = 8_000_000;
@@ -49,14 +49,14 @@ pub const PAR_CDIV_MIN_FLOPS: usize = 8_000_000;
 /// threads as their work is worth (flops). A small node that forks pays
 /// the join-steal latency: its waiting thread steals other work, often a
 /// whole sibling subtree, and the node's chain stalls.
-/// Used by: `KernelSettings::fork_min_flops`.
+/// Used by: `Kernels::fork_min_flops`.
 /// Why: tuned default; a forking small node stalls its chain (74 ms of
 /// cmod at 0.03 Gflop measured on a 1046x170 node).
 /// Contract: rounding (selects the tiled update path).
 pub const FORK_MIN_FLOPS: usize = 100_000_000;
 
 /// Column tile of the lower-triangular Schur GEMM (columns).
-/// Used by: `KernelSettings::schur_tile`.
+/// Used by: `Kernels::schur_tile`.
 /// Why: tuned default.
 /// Contract: rounding.
 pub const SCHUR_TILE: usize = 256;
@@ -71,7 +71,7 @@ pub const LU_DEEP_ROWS: usize = 256;
 
 /// Columns per sub-block of the deferred trailing sweep in the
 /// Bunch-Kaufman panel, the rank of its GEMMs (columns).
-/// Used by: `KernelSettings::trailing_block`.
+/// Used by: `Kernels::trailing_block`.
 /// Why: 16 measured best; 32 doubles the scalar within-block work, 8
 /// halves the GEMM efficiency.
 /// Contract: rounding.
@@ -80,20 +80,20 @@ pub const TRAILING_BLOCK: usize = 16;
 /// A complex product runs as real products on split planes when its flops
 /// `m n k` are at least this many times its plane copies `m k + k n + m n`
 /// (1); thin products lose on the copies.
-/// Used by: `KernelSettings::complex_split_min_ratio`.
+/// Used by: `Kernels::complex_split_min_ratio`.
 /// Why: tuned default.
 /// Contract: rounding.
 pub const COMPLEX_SPLIT_MIN_RATIO: usize = 64;
 
 /// Tile edge of the complex split, which bounds its scratch (entries).
-/// Used by: `KernelSettings::complex_split_tile`.
+/// Used by: `Kernels::complex_split_tile`.
 /// Why: tuned default.
 /// Contract: rounding.
 pub const COMPLEX_SPLIT_TILE: usize = 256;
 
 /// Nodes with at least this many columns take wide cdiv panels of at least
 /// [`WIDE_PANEL_NB`] columns, LDL^T and LU alike (columns).
-/// Used by: `KernelSettings::wide_panel_min_ncol`.
+/// Used by: `Kernels::wide_panel_min_ncol`.
 /// Why: the deferred Schur GEMM's inner dimension is the panel width, and
 /// 64 is too thin to reach peak on root-class panels (about 79 Gflop/s
 /// measured); a global wider width loses because small panels pay, so only
@@ -103,21 +103,21 @@ pub const COMPLEX_SPLIT_TILE: usize = 256;
 pub const WIDE_PANEL_MIN_NCOL: usize = 512;
 
 /// Least cdiv panel width of a wide node (columns).
-/// Used by: `KernelSettings::wide_panel_nb`.
+/// Used by: `Kernels::wide_panel_nb`.
 /// Why: see [`WIDE_PANEL_MIN_NCOL`]; the extra serial panel work is
 /// `O(nb^3)`, negligible against the GEMM gain at this size.
 /// Contract: results.
 pub const WIDE_PANEL_NB: usize = 128;
 
 /// cdiv panel width of the LU path below [`WIDE_PANEL_MIN_NCOL`] (columns).
-/// Used by: `KernelSettings::lu_panel_nb`.
+/// Used by: `Kernels::lu_panel_nb`.
 /// Why: swept 32/48/64/96 on the MoM fronts, 32 is best for typical panels.
 /// Contract: results (the pivot window).
 pub const LU_PANEL_NB: usize = 32;
 
 /// Rows per task of the parallel `U12` triangular solve in the LU cdiv
 /// (rows).
-/// Used by: `KernelSettings::trsm_rows`.
+/// Used by: `Kernels::trsm_rows`.
 /// Why: tuned default; the rows are independent.
 /// Contract: timing (each row is solved alike in any blocking).
 pub const TRSM_ROWS: usize = 256;

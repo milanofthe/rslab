@@ -10,7 +10,7 @@
 //! of the dense reference, `A^-1` the dense solve of the identity.
 
 use num_complex::Complex64 as C;
-use rslab::{AutoSettings, AutoSymbolic, EntryRows, Pencil, Scalar};
+use rslab::{AutoSymbolic, EntryRows, Pencil, Scalar, Settings};
 
 pub mod common;
 
@@ -105,7 +105,7 @@ fn real_members_solve_as_dense() {
     let p = pencil(&f);
     let sym = AutoSymbolic::new(p.layout().clone()).unwrap();
     let mut s = sym.factorizer::<f64>();
-    let settings = AutoSettings::default();
+    let settings = Settings::default();
     let b: Vec<f64> = (0..f.n).map(|i| 1.0 + 0.5 * i as f64).collect();
     let extra = [0.75, -1.25];
     for alpha in [0.0, 0.5, 3.0, -0.25] {
@@ -135,7 +135,7 @@ fn complex_members_solve_as_dense() {
     let p = pencil(&f);
     let sym = AutoSymbolic::new(p.layout().clone()).unwrap();
     let mut s = sym.factorizer::<C>();
-    let settings = AutoSettings::default();
+    let settings = Settings::default();
     let b: Vec<C> = (0..f.n).map(|i| C::new(1.0, 0.5 * i as f64)).collect();
     for w in [0.0, 1.0, 7.5, 1e3] {
         let alpha = C::new(0.0, w);
@@ -155,7 +155,7 @@ fn unchanged_member_keeps_its_factor() {
     let mut p = pencil(&f);
     let sym = AutoSymbolic::new(p.layout().clone()).unwrap();
     let mut s = sym.factorizer::<f64>();
-    let st = AutoSettings::default();
+    let st = Settings::default();
     let extra = [0.75, -1.25];
     assert!(s.factor_member(&p, 2.0, &extra, &st).unwrap());
     assert!(!s.factor_member(&p, 2.0, &extra, &st).unwrap(), "unchanged");

@@ -109,7 +109,7 @@ pub unsafe fn gemm<T: Scalar>(
 }
 
 /// How one product runs: the `gemm` crate's parallelism, and the complex
-/// split gate and tile of [`KernelSettings`](crate::KernelSettings).
+/// split gate and tile of [`Kernels`](crate::Kernels).
 #[derive(Debug, Clone, Copy)]
 pub struct GemmMode {
     pub parallelism: gemm::Parallelism,
@@ -127,7 +127,7 @@ pub struct GemmMode {
 }
 
 impl GemmMode {
-    pub fn new(parallelism: gemm::Parallelism, k: &crate::KernelSettings) -> Self {
+    pub fn new(parallelism: gemm::Parallelism, k: &crate::Kernels) -> Self {
         Self {
             parallelism,
             split_min_ratio: k.complex_split_min_ratio,
@@ -147,7 +147,7 @@ pub(crate) fn split_plane_entries(
     n: usize,
     k: usize,
     par: bool,
-    ks: &crate::KernelSettings,
+    ks: &crate::Kernels,
 ) -> usize {
     if par || !split_worthwhile(m, n, k, false, ks.complex_split_min_ratio) {
         return 0;

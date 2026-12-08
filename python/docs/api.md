@@ -49,8 +49,8 @@ The API has four layers, each a thin step below the previous one:
 4. `gmres` / `gmres_block` / `cocg` / `cocr` -
    Krylov solvers, optionally preconditioned by any factor handle.
 
-Configuration is a `Settings` (LDL^T / LU) or `KluSettings`
-object, or the same keywords given to the factor functions directly.
+Configuration is a `Settings` object of every path, or the same
+keywords given to the factor functions directly.
 
 **Example**
 
@@ -73,10 +73,10 @@ for scale in (1.0, 2.0, 3.0):
 **Note**
 
 The numeric factor is **bit-identical regardless of the thread count**; the
-worker budget affects wall time and transient memory, not the result. By
-default the factorization uses at most 4 workers (the pareto-optimal
-throughput-per-core point on typical sparse factorizations); pass an explicit
-`threads` to override.
+worker count affects wall time and transient memory, not the result. Every
+call runs on one pool of worker threads, 4 by default (the pareto-optimal
+throughput-per-core point on typical sparse factorizations);
+`set_threads` sets another count.
 
 **References**
 
@@ -97,8 +97,8 @@ One-shot solve of `A x = b` (factor, solve, discard).
 
 Factors on the automatic path (`auto`): KLU for sparse work, the
 supernodal `L D L^T` (values symmetric within `1e-12` relative) or
-`L U` for dense work. Given `Settings` keywords configure the
-supernodal paths, so they take the matrix whatever its work. For repeated
+`L U` for dense work and under `preconditioner` or `force_accept`.
+Given `Settings` keywords configure the path taken. For repeated
 solves against one matrix keep the handle instead (`auto` /
 `ldlt` / `lu` / `klu`).
 
@@ -108,7 +108,7 @@ solves against one matrix keep the handle instead (`auto` /
 - `b` (ndarray): Right-hand side: a 1-D vector of length `n` or a 2-D `n x nrhs` block. Cast to the factor's dtype automatically.
 - `symmetric` (bool, optional): Force the symmetric `L D L^T` path (`True`) or the unsymmetric `L U` path (`False`). When omitted, the automatic path decides.
 - `refine` (int, default 0): Steps of iterative refinement against the original matrix, per right-hand side. Meaningful with `preconditioner=...`, where the factor is inexact.
-- `**kwargs`: Any `Settings` keyword, for the supernodal paths.
+- `**kwargs`: Any `Settings` keyword.
 
 **Returns**
 
@@ -129,25 +129,22 @@ x = rslab.spsolve(A, b, preconditioner=1e-8, refine=2)
 
 ## Factor handles
 
-### `auto(A, *, settings: 'Settings | None' = None, klu_settings: 'KluSettings | None' = None, supernodal_flops_per_entry: 'float | None' = None, symmetry_tol: 'float | None' = None, **kwargs) -> 'Auto'`
+### `auto(A, *, settings: 'Settings | None' = None, **kwargs) -> 'Auto'`
 
 Factor a matrix on the **automatic** path: the path its work calls for.
 
 KLU's analysis predicts the factorization's flops per factor entry. Below
-`supernodal_flops_per_entry` the matrix is sparse work and KLU factors
-it; above it (large fronts: meshes, power grids) the supernodal paths do,
-`L D L^T` when the matrix is structurally symmetric and its values are
-symmetric (within `symmetry_tol`), `L U` otherwise.
+25 the matrix is sparse work and KLU factors it; above it (large fronts:
+meshes, power grids) the supernodal paths do, `L D L^T` when the matrix
+is structurally symmetric and its values are symmetric (within the
+setting `symmetry_tol`), `L U` otherwise.
 `Auto.refactor` factors new values of the same pattern in place, on
 the path they take.
 
 **Parameters**
 
 - `A` (scipy.sparse matrix or array-like): The `n x n` system matrix (full, CSC after conversion).
-- `settings` (Settings, optional): The supernodal paths' settings.
-- `klu_settings` (KluSettings, optional): The KLU path's settings.
-- `supernodal_flops_per_entry` (float, optional): The routing threshold (default 25).
-- `symmetry_tol` (float, optional): Relative tolerance of the value-symmetry test for `L D L^T` (default 0, exact). Above zero, `L D L^T` factors the lower triangle of a matrix symmetric only within the tolerance.
+- `settings` (Settings, optional): The settings of every path.
 - `**kwargs`: Any `Settings` keyword, overriding `settings`.
 
 **Returns**
@@ -182,7 +179,7 @@ automatically), so `A` may be stored full or triangular.
 
 - `A` (scipy.sparse matrix or array-like): The symmetric `n x n` system matrix. Converted to CSC and its lower triangle taken; duplicate entries are summed.
 - `settings` (Settings, optional): A prepared `Settings` object.
-- `**kwargs`: Any `Settings` keyword (`threads`, `preconditioner`, `force_accept`, `ordering`, `scaling`, `nemin`, `relax`, `panel_nb`, `interrupt` ...), overriding `settings`.
+- `**kwargs`: Any `Settings` keyword (`preconditioner`, `force_accept`, `ordering`, `scaling`, `interrupt` ...), overriding `settings`.
 
 **Returns**
 
@@ -197,7 +194,7 @@ automatically), so `A` may be stored full or triangular.
 
 ```python
 f = rslab.ldlt(A)                       # defaults
-f = rslab.ldlt(A, ordering="metis", threads=2)
+f = rslab.ldlt(A, ordering="metis")
 f = rslab.ldlt(A, preconditioner=1e-8)  # never-fail static pivoting
 x = f.solve(b, refine=2)
 print(f.inertia, f.diagnostics()["summary"])
@@ -235,7 +232,7 @@ r = f.gmres(b, tol=1e-10)               # the factor as preconditioner
 x, converged, iters, res, stop = rslab.lu(A, preconditioner=1e-8).gmres(b)
 ```
 
-### `klu(A, *, settings: 'KluSettings | None' = None, **kwargs) -> 'Klu'`
+### `klu(A, *, settings: 'Settings | None' = None, **kwargs) -> 'Klu'`
 
 Factor a general matrix through the **KLU** path (circuit-shaped systems).
 
@@ -249,8 +246,8 @@ without symbolic work or pivot search.
 **Parameters**
 
 - `A` (scipy.sparse matrix or array-like): The `n x n` system matrix (full, CSC after conversion).
-- `settings` (KluSettings, optional): A prepared `KluSettings` object.
-- `**kwargs`: Any `KluSettings` keyword (`pivot_threshold`, `row_scaling`, `btf`, `parallel`, `interrupt`), overriding `settings`.
+- `settings` (Settings, optional): A prepared `Settings` object.
+- `**kwargs`: Any `Settings` keyword (`pivot_threshold`, `scaling`, `matching`, `interrupt`), overriding `settings`.
 
 **Returns**
 
@@ -1038,8 +1035,8 @@ parameter studies) pays it once and factors each value set through
 
 - `A` (scipy.sparse matrix or array-like): The `n x n` matrix whose pattern (and, for the LU and KLU row matching, values) is analyzed.
 - `path` ({'auto', 'ldlt', 'lu', 'klu'}, default 'auto'): The factorization path: `'ldlt'` for symmetric matrices (the lower triangle is analyzed), `'lu'` for general ones, `'klu'` for circuit-shaped ones. `'auto'` is the automatic path (see `auto`): the analysis routes the pattern by its predicted work, and each factorization takes `L D L^T` or `L U` by its values.
-- `settings` (Settings or KluSettings, optional): Analysis-time settings (`ordering`, `nemin`, `relax` for LDL^T / LU and the supernodal side of `'auto'`; `btf` for KLU). Numeric settings given here become the defaults of `factor`.
-- `**kwargs`: The same keywords, overriding `settings`; for `'auto'` also `klu_settings`, `supernodal_flops_per_entry` and `symmetry_tol` (see `auto`).
+- `settings` (Settings, optional): The settings of the analysis (`ordering`, `nd_ensemble`, `matching`). Numeric settings given here become the defaults of `factor`.
+- `**kwargs`: The same keywords, overriding `settings`.
 
 **Returns**
 
@@ -1101,7 +1098,7 @@ both kinds came, and the plan counts both.
 
 - `dtype` (str, default 'float64'): The value type the factor will use.
 - `nrhs` (int, default 1): Right-hand sides per solve.
-- `settings` (Settings, optional): The supernodal settings the factorization will run with; the analysis settings by default.
+- `settings` (Settings, optional): The settings the factorization will run with; the analysis settings by default.
 - `**kwargs`: Any settings keyword, overriding `settings`.
 
 ### class `LdltSymbolic`
@@ -1136,7 +1133,7 @@ A-priori memory and work estimate for a factor in the given dtype.
 
 Numeric factorization of `data` (the CSC value array of the lower
 triangle, in the analyzed pattern's order, in any supported dtype).
-Numeric settings (`threads`, `preconditioner`,
+Numeric settings (`preconditioner`,
 `pivot_threshold`, `scaling` ...) may be overridden per call.
 Numeric factorization of new values on the analyzed pattern.
 
@@ -1165,12 +1162,12 @@ and for scheduling factorizations side by side.
 
 - `dtype` (str, default 'float64'): The value type the factor will use.
 - `nrhs` (int, default 1): Right-hand sides per solve.
-- `settings` (Settings, optional): The settings `factor` will run with (the threads matter: the kernels' scratch grows with them); the analysis settings by default.
+- `settings` (Settings, optional): The settings `factor` will run with; the analysis settings by default.
 - `**kwargs`: Any settings keyword, overriding `settings`.
 
 **Returns**
 
-- `dict`: `peak_bytes`, the heap peak from here through a factorization and a solve (the number to compare against the memory available), `resident_bytes`, what stays held while the factor is kept, and their parts: `analysis_bytes`, `analysis_growth_bytes`, `factor_bytes`, `factor_peak_bytes` (above what was live when the factorization began), `solve_bytes` and `kept_bytes` (what the worker threads, and a refactorized factor's scratch, keep for the next factorization), with `threads` and `nrhs`. The copies this binding keeps (the pattern, the matrix in the factor, a solve's right-hand sides) are included; NumPy's own arrays are not.
+- `dict`: `peak_bytes`, the heap peak from here through a factorization and a solve (the number to compare against the memory available), `resident_bytes`, what stays held while the factor is kept, and their parts: `analysis_bytes`, `analysis_growth_bytes`, `factor_bytes`, `factor_peak_bytes` (above what was live when the factorization began), `solve_bytes` and `kept_bytes` (what the worker threads, and a refactorized factor's scratch, keep for the next factorization), with `threads` (those of `rslab.set_threads`, which the kernels' scratch grows with) and `nrhs`. The copies this binding keeps (the pattern, the matrix in the factor, a solve's right-hand sides) are included; NumPy's own arrays are not.
 
 ### class `LuSymbolic`
 
@@ -1231,12 +1228,12 @@ and for scheduling factorizations side by side.
 
 - `dtype` (str, default 'float64'): The value type the factor will use.
 - `nrhs` (int, default 1): Right-hand sides per solve.
-- `settings` (Settings, optional): The settings `factor` will run with (the threads matter: the kernels' scratch grows with them); the analysis settings by default.
+- `settings` (Settings, optional): The settings `factor` will run with; the analysis settings by default.
 - `**kwargs`: Any settings keyword, overriding `settings`.
 
 **Returns**
 
-- `dict`: `peak_bytes`, the heap peak from here through a factorization and a solve (the number to compare against the memory available), `resident_bytes`, what stays held while the factor is kept, and their parts: `analysis_bytes`, `analysis_growth_bytes`, `factor_bytes`, `factor_peak_bytes` (above what was live when the factorization began), `solve_bytes` and `kept_bytes` (what the worker threads, and a refactorized factor's scratch, keep for the next factorization), with `threads` and `nrhs`. The copies this binding keeps (the pattern, the matrix in the factor, a solve's right-hand sides) are included; NumPy's own arrays are not.
+- `dict`: `peak_bytes`, the heap peak from here through a factorization and a solve (the number to compare against the memory available), `resident_bytes`, what stays held while the factor is kept, and their parts: `analysis_bytes`, `analysis_growth_bytes`, `factor_bytes`, `factor_peak_bytes` (above what was live when the factorization began), `solve_bytes` and `kept_bytes` (what the worker threads, and a refactorized factor's scratch, keep for the next factorization), with `threads` (those of `rslab.set_threads`, which the kernels' scratch grows with) and `nrhs`. The copies this binding keeps (the pattern, the matrix in the factor, a solve's right-hand sides) are included; NumPy's own arrays are not.
 
 ### class `KluSymbolic`
 
@@ -1297,89 +1294,43 @@ and for scheduling factorizations side by side.
 
 - `dtype` (str, default 'float64'): The value type the factor will use.
 - `nrhs` (int, default 1): Right-hand sides per solve.
-- `settings` (KluSettings, optional): The settings `factor` will run with (`parallel` decides the block buffers); the analysis settings by default.
+- `settings` (Settings, optional): The settings `factor` will run with (`parallel` decides the block buffers); the analysis settings by default.
 - `**kwargs`: Any settings keyword, overriding `settings`.
 
 **Returns**
 
-- `dict`: `peak_bytes`, the heap peak from here through a factorization and a solve (the number to compare against the memory available), `resident_bytes`, what stays held while the factor is kept, and their parts: `analysis_bytes`, `analysis_growth_bytes`, `factor_bytes`, `factor_peak_bytes` (above what was live when the factorization began), `solve_bytes` and `kept_bytes` (what the worker threads, and a refactorized factor's scratch, keep for the next factorization), with `threads` and `nrhs`. The copies this binding keeps (the pattern, the matrix in the factor, a solve's right-hand sides) are included; NumPy's own arrays are not.
+- `dict`: `peak_bytes`, the heap peak from here through a factorization and a solve (the number to compare against the memory available), `resident_bytes`, what stays held while the factor is kept, and their parts: `analysis_bytes`, `analysis_growth_bytes`, `factor_bytes`, `factor_peak_bytes` (above what was live when the factorization began), `solve_bytes` and `kept_bytes` (what the worker threads, and a refactorized factor's scratch, keep for the next factorization), with `threads` (those of `rslab.set_threads`, which the kernels' scratch grows with) and `nrhs`. The copies this binding keeps (the pattern, the matrix in the factor, a solve's right-hand sides) are included; NumPy's own arrays are not.
 
 ## Configuration
 
 ### class `Settings`
 
-Settings of the symmetric LDL^T and the unsymmetric LU factorizations.
+Settings of the KLU, LU and LDL^T paths and of the automatic route
+between them.
 
-Wraps the core's `SolverSettings`. Construct it from keyword arguments
-(`rslab.Settings(threads=2, ordering="metis")`) and pass it as
-`settings=` to `rslab.ldlt` / `rslab.lu` /
-`rslab.analyze`, or give the same keywords to those functions
-directly. Unknown keywords raise `TypeError`; invalid values `ValueError`.
-Every tuning constant of the solver is a keyword; the defaults are the
-tuned values, listed by `to_dict`.
+Wraps the core's `Settings`. Construct it from keyword arguments
+(`rslab.Settings(ordering="metis", pivot_threshold=0.5)`) and pass it as
+`settings=` to the factor and analysis functions, or give the same
+keywords to those functions directly. Unknown keywords raise
+`TypeError`; invalid values `ValueError`. An option a path does not
+read is reported in `diagnostics()['warnings']`. `to_dict` lists
+the values.
 
 **Parameters**
 
-- `ordering` ({'auto', 'amd', 'amf', 'metis', 'rcm'}, optional): Fill-reducing ordering. `'auto'` (default) races the orderings on the exact size of their factors: minimum degree, minimum fill and the band reducer always, nested dissection on large systems (with a seed ensemble under `nd_ensemble`). An explicit value analyzes with exactly that ordering, `'metis'` being one nested-dissection run. The ordering used is reported in `diagnostics()['decisions']`.
+- `ordering` ({'auto', 'amd', 'amf', 'metis', 'rcm'}, optional): Fill-reducing ordering of the supernodal paths. `'auto'` (default) races the orderings on the exact size of their factors: minimum degree, minimum fill and the band reducer always, nested dissection on large systems (with a seed ensemble under `nd_ensemble`). An explicit value analyzes with exactly that ordering, `'metis'` being one nested-dissection run. KLU orders each block of its block triangular form by minimum degree. The ordering used is reported in `diagnostics()['decisions']`.
 - `nd_ensemble` (bool, default False): Keep the best of several nested-dissection seeds on heavy factorizations: up to a few percent less fill for more dissections in the analysis. Pays over long sweeps that refactor one analysis.
-- `nemin` (int, default 16): Supernode amalgamation threshold. Smaller means finer supernodes: less fill, more per-front overhead.
-- `relax` (bool or (int, int), default False): Relaxed (fill-tolerant) amalgamation. `True` uses fronts up to 256 columns wide with at most 64 explicit-zero rows per merge, a pair `(max_width, max_extra_rows)` sets them.
-- `threads` (int or 'auto' or ('auto', int) or 'ambient', optional): Worker budget of the scoped factorization pool. `None` (default) is the per-matrix predictor capped at 4 workers (or the calibrated pick after `rslab.install_diagnose`); an `int` pins the count (`0` = all logical cores); `'auto'` is the predictor without the cap, `('auto', max)` the predictor capped at `max`; `'ambient'` runs on the caller's rayon pool. The factor is bit-identical for every value.
-- `preconditioner` (float, optional): Static-pivot floor: a pivot with magnitude below it is lifted to it, so the factorization never fails and produces the factor of a nearby `A + E`. Recover accuracy with `solve(b, refine=k)`, or solve `A + E` itself to working accuracy with `solve(b, refine=k, system='factored')`. The floor applies to the equilibrated matrix (entries of order one): `1e-8` (about `sqrt(eps)`) lifts only pivots that vanish to working precision; a larger floor also lifts genuine small pivots (those of the charge block of a saddle system lie at 1e-8 to 1e-6). `diagnostics()["numeric"]["min_pivot"]` shows the smallest one.
+- `pivot_threshold` (float, optional): Threshold partial pivoting of KLU and of the LU path in `[0, 1]`: the diagonal stays the pivot unless it is below `pivot_threshold` times the largest entry of its column (`1.0` is full partial pivoting). `None` (default) takes the path's own, `1e-3` on KLU and `0.1` on LU. The LDL^T path pivots by Bunch-Kaufman.
+- `delayed_pivots` (bool, default False): Delayed pivoting of the LU path: a column none of whose fully-summed rows passes the threshold over the whole column moves to the parent front, and the analysis matches rows on every column (MC64). Where the delays would grow the factor past their allowance, the factor is computed without them and a warning says so. `diagnostics()["numeric"]["delayed"]` and `["forced"]` count the delayed pivots and those that failed the threshold and stayed.
+- `scaling` ({'one_pass', 'inf_norm', 'mc64', 'row_max', 'identity'} or array, optional): Equilibration before the factorization. `None` (default) takes the path's own, `'row_max'` on KLU and `'one_pass'` on LU and LDL^T. KLU divides every row by its largest entry (`'row_max'`) or does not scale (`'identity'`). LU scales two-sided, `diag(r) A diag(c)`, in one step (`'one_pass'`), iterated until every row and column maximum is one (`'inf_norm'`) or not at all (`'identity'`), and under its row matching by the matching's own scaling. LDL^T scales symmetrically, `diag(s) A diag(s)`, by a named strategy other than `'row_max'` or by a float array `s` of length `n`.
+- `matching` (bool, default True): Maximum-product row matching (MC64): on KLU the transversal of the block triangular form, on LU the row permutation where a diagonal entry is negligible.
+- `symmetry_tol` (float, default 0): The tolerance of the value-symmetry test with which the automatic route takes LDL^T: `|a_ij - a_ji| <= symmetry_tol * max|a|`.
+- `preconditioner` (float, optional): Static-pivot floor of the supernodal paths: a pivot with magnitude below it is lifted to it, so the factorization never fails and produces the factor of a nearby `A + E`. Recover accuracy with `solve(b, refine=k)`, or solve `A + E` itself to working accuracy with `solve(b, refine=k, system='factored')`. The floor applies to the equilibrated matrix (entries of order one): `1e-8` (about `sqrt(eps)`) lifts only pivots that vanish to working precision; a larger floor also lifts genuine small pivots (those of the charge block of a saddle system lie at 1e-8 to 1e-6). `diagnostics()["numeric"]["min_pivot"]` shows the smallest one.
 - `force_accept` (bool, default False): In exact mode, accept tiny pivots instead of raising on rank deficiency. Ignored when `preconditioner` is set.
 - `factor_dtype` (str or dtype, optional): Store the factor in the lower-precision twin of the matrix's dtype (`'float32'` for float64, `'complex64'` for complex128): half the factor memory, single-precision kernels. The handle keeps the matrix in its own precision, so `solve(b, refine=k)` and the Krylov methods reach its accuracy. LDL^T and LU paths; `None` factors in the matrix's dtype.
-- `pivot_threshold` (float, default 0.1): Threshold partial pivoting of the LU path in `[0, 1]` (`1.0` is full partial pivoting). Ignored, and reported in the diagnostics, on the LDL^T path.
-- `delayed_pivots` (bool, default False): Delayed pivoting of the LU path: a column none of whose fully-summed rows passes the threshold over the whole column moves to the parent front, and the analysis matches rows on every column (MC64). Where the delays would grow the factor past their allowance, the factor is computed without them and a warning says so. `diagnostics()["numeric"]["delayed"]` and `["forced"]` count the delayed pivots and those that failed the threshold and stayed.
-- `scaling` ({'one_pass', 'inf_norm', 'mc64', 'identity'} or array, optional): Equilibration before the factorization. LDL^T: the symmetric `diag(s) A diag(s)`, a named strategy or a float array `s` of length `n`. LU: the two-sided `diag(r) A diag(c)`, `'one_pass'` (the default, one step), `'inf_norm'` (iterated until every row and column maximum is one, for rows and columns of unrelated scale) or `'identity'`; the symmetric `'mc64'` and an array are reported as ignored there, and under the LU's row matching the matching scales.
-- `matching` (bool, default True): Maximum-product row matching (MC64) before the LU analysis, applied where a diagonal entry is below `matching_negligible_diagonal` (default `1e-10`) times its column's largest entry. LU path only.
 - `interrupt` (Interrupt, optional): A cancellation flag polled by the numeric phase.
-
-**Other Parameters**
-
-- `race_candidates` (list of str, default ['amd', 'amf', 'rcm']): The cheap candidates of the ordering race.
-- `race_nd_min_n, race_nd_min_work, race_assumed_workers` (int): Nested dissection joins the race above `race_nd_min_n` unknowns (10 000) when the best cheap candidate predicts at least `race_nd_min_work` flops (1.25e9) per `race_assumed_workers` (4).
-- `race_ensemble_size, race_ensemble_min_flops` (int): Seeds of the `nd_ensemble` (3) and the flops from which it runs (5e10).
-- `compress_max_ratio` (float, default 0.95): Order the graph of indistinguishable-vertex groups when they shrink it to at most this share.
-- `nd_seed, nd_init_trials, nd_coarsen_floor, nd_leaf_size` (int): Nested dissection: seed (1), initial bisections (7), coarsest graph size (120), subgraphs ordered by minimum degree (200).
-- `nd_two_hop_ratio, nd_max_imbalance, nd_max_overshoot` (float): Coarsening ratio below which two-hop matching runs (0.85), allowed side imbalance (0.2), separator growth that ends a refinement pass (4).
-- `nd_fm_passes, nd_move_limit` (int): Refinement passes per level (10) and moves without improvement that end one (1 048 576).
-- `nd_parallel_min_vertices, nd_parallel_min_edges` (int, optional): Sizes from which subproblems and coarsening levels run in parallel; `None` (default): where that is worth it on the pool.
-- `amd_aggressive, amd_dense_alpha, amf_dense_alpha`: Minimum degree: aggressive absorption (True) and the dense-row threshold (10), also of minimum fill.
-- `amalgamation` ({'auto', 'adjacency', 'renumber'}, default 'auto'): How merges reach non-adjacent children; `'auto'` renumbers unless fewer than `path_like_fraction` (0.05) of the internal tree nodes have several children.
-- `relax_min_n` (int, default 1024): Relaxed amalgamation applies from this many unknowns.
-- `root_cap_min_n, root_cap_fraction, root_cap_max`: Merges into a root stop at `root_cap_fraction * n` columns (0.05), at most `root_cap_max` (2048), from `root_cap_min_n` unknowns (1024).
-- `panel_nb, trailing_block, schur_tile` (int): Bunch-Kaufman panel width (64), its trailing sub-block (16) and the Schur tile (256).
-- `scalar_gate, par_gemm, par_cdiv, fork_min_flops` (int): Update flops below which the scalar loop runs (4096), from which an update GEMM (1e6) and a panel's trailing update (8e6) run in parallel, and from which a supernode's updates and panel factorization fork (1e8).
-- `wide_panel_min_ncol, wide_panel_nb, lu_panel_nb` (int): Nodes from 512 columns factor in panels of at least 128 columns; the LU panel width below that (32).
-- `trsm_rows` (int): Rows per task of the LU panel's triangular solve (256).
-- `complex_split_min_ratio, complex_split_tile` (int): Complex products run as real products when their flops are this many times their plane copies (64), in tiles of this edge (256).
-- `use_gemm_schur` (bool, default True): SIMD GEMM (vs the scalar loop) for the LDL^T Schur update.
-- `solve_leaf_subtrees` (int): Triangular solves: leaf subtrees of the parallel sweeps (128).
-- `solve_par_min_work` (int, optional): The work (panel entries times right-hand sides, up to four) from which a sweep runs on the thread pool at all; `None` (default): the way the sweeps of its work measured fastest, starting on the pool from about a million.
-- `solve_gemm_task` (int): The work (panel entries times right-hand sides) of a row chunk of an ancestor's products on the thread pool (131072).
 
 #### `Settings.to_dict()`
-
-The settings as a plain dictionary, one key per keyword argument.
-
-### class `KluSettings`
-
-Settings of the KLU (circuit) path.
-
-**Parameters**
-
-- `pivot_threshold` (float, default 1e-3): Diagonal-preference threshold: the diagonal entry is the pivot when `|a_jj| >= pivot_threshold * max_i |a_ij|`; `1.0` is plain partial pivoting.
-- `row_scaling` (bool, default True): Divide each row by its max-magnitude entry before factoring.
-- `btf` (bool, default True): Permute to block upper triangular form first (keep it on).
-- `matching` (bool, default True): Maximum-product row matching (MC64) as the transversal of the block triangular form, so the diagonal-preference pivoting rarely leaves the diagonal; needs `btf`.
-- `parallel` (bool, optional): Parallel factor / refactor over the BTF blocks and inside a block. `None` (default): side by side as the work is worth on the pool; `True` / `False` force it. The result is bit-identical in every mode.
-- `par_min_nnz` (int, optional): A fixed gate in place of the time: nonzeros from which the first factor runs its blocks in parallel (no block holding half the columns). Default `None`.
-- `par_min_work` (int, optional): A fixed gate in place of the time: replay work a unit of parallel refactorization must carry, in fmadds (not the unit of `Settings(solve_par_min_work=...)`). Default `None`.
-- `par_min_ratio` (float, optional): With it, the simultaneous work the structure must offer for a parallel refactor. Default `None`.
-- `threads` (int or 'auto' or ('auto', int) or 'ambient', optional): Workers of the analysis, the factor and its refactors, as for `Settings`: `None` (default) up to 4, an `int` pins the count (`0` = all logical cores), `'auto'` all cores, `('auto', max)` up to `max`, `'ambient'` the caller's rayon pool. A factor or refactor with nothing worth a second thread runs on the calling thread.
-- `interrupt` (Interrupt, optional): A cancellation flag polled by the numeric phase.
-
-#### `KluSettings.to_dict()`
 
 The settings as a plain dictionary, one key per keyword argument.
 
@@ -1387,7 +1338,7 @@ The settings as a plain dictionary, one key per keyword argument.
 
 A caller-owned cancellation flag for a running factorization.
 
-Pass it as `interrupt=` to `Settings` / `KluSettings` (or
+Pass it as `interrupt=` to `Settings` (or
 as a keyword to the factor functions). The numeric phase polls the flag at
 supernode and panel boundaries and stops with `RuntimeError("interrupted")`
 once `cancel` was called, typically from another thread while the
@@ -1546,13 +1497,16 @@ fewer iterations than cold or warm starts.
 
 Drop the held vectors (the next solve starts cold).
 
-## Machine calibration and logging
+## Threads and logging
 
-### `install_diagnose()`
+### `set_threads(threads)`
 
-One-time machine calibration: measure this machine's factorization
-throughput and thread-speedup curve and cache them, so later factor calls
-pick their worker count from the measurement. Returns the measured values.
+Set the number of worker threads every later call runs on (`0`: one per
+logical core). The factors do not depend on it beyond rounding.
+
+### `threads()`
+
+The number of worker threads the calls run on.
 
 ### `set_log_level(level)`
 

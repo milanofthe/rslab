@@ -1,6 +1,6 @@
 use super::factor::factor_general_lu_numeric;
 use super::solver::*;
-use crate::numeric::settings::SolverSettings;
+use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::Li;
 use crate::scalar::Scalar;
 use crate::sparse::general::GeneralCsc;
@@ -62,7 +62,7 @@ fn lu_matching_bounds_pivot_growth() {
             .map(|(ri, di)| if *di > 0.0 { ri.abs() / di } else { 0.0 })
             .fold(0.0, f64::max)
     };
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     let s = LuSolver::factor(&a, &opts).unwrap();
     assert_eq!(s.diagnostics().decisions.scaling, "Mc64RowMatching");
     let x = s.solve(&b).unwrap();
@@ -123,7 +123,7 @@ fn iterated_equilibration_lifts_the_floored_pivots() {
             .map(|(ri, di)| if *di > 0.0 { ri.abs() / di } else { 0.0 })
             .fold(0.0, f64::max)
     };
-    let opts = SolverSettings::preconditioner(1e-6).with_matching(false);
+    let opts = Settings::preconditioner(1e-6).with_matching(false);
     assert!(matches!(
         opts.pivoting.on_zero_pivot,
         ZeroPivotAction::PerturbToEps { .. }
@@ -156,7 +156,7 @@ fn iterated_equilibration_lifts_the_floored_pivots() {
         omega(&x2)
     );
     let mut matched = opts.clone().with_matching(true);
-    matched.matching.negligible_diagonal = 2.0;
+    matched.tuning.negligible_diagonal = 2.0;
     let sm = LuSolver::factor(&a, &matched).unwrap();
     assert_eq!(sm.diagnostics().decisions.scaling, "Mc64RowMatching");
     let xm = sm.solve(&b).unwrap();
@@ -213,7 +213,7 @@ fn f64_unsymmetric_tridiag() {
     }
     let a = GeneralCsc::<f64>::from_triplets(n, &r, &c, &v).unwrap();
     let b: Vec<f64> = (0..n).map(|i| i as f64 - 9.5).collect();
-    let f = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LuSolver::factor(&a, &Settings::default()).unwrap();
     let x = f.solve(&b).unwrap();
     let omega = backward_error(&a, &x, &b);
     assert!(
@@ -240,7 +240,7 @@ fn lu_solve_many_matches_single() {
         }
     }
     let a = GeneralCsc::<f64>::from_triplets(n, &r, &c, &v).unwrap();
-    let solver = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let solver = LuSolver::factor(&a, &Settings::default()).unwrap();
     let nrhs = 5;
     let b: Vec<f64> = (0..n * nrhs).map(|k| (k % 7) as f64 - 3.0).collect();
     let x = solver.solve_many(&b, nrhs).unwrap();
@@ -319,7 +319,7 @@ fn lu_block_solve_is_the_single_solve_to_rounding() {
     };
     for (n, r, cc, v) in [grid(60, &mut rnd), grid3(24, &mut rnd)] {
         let a = GeneralCsc::<Complex<f64>>::from_triplets(n, &r, &cc, &v).unwrap();
-        let solver = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let solver = LuSolver::factor(&a, &Settings::default()).unwrap();
         for nrhs in [2usize, 3, 5] {
             let b: Vec<Complex<f64>> = (0..n * nrhs).map(|_| c(rnd(), rnd())).collect();
             let x = solver.solve_many(&b, nrhs).unwrap();
@@ -362,7 +362,7 @@ fn analysis_on_a_given_ordering() {
         }
     }
     let a = GeneralCsc::<f64>::from_triplets(n, &r, &c, &v).unwrap();
-    let o = SolverSettings::default().with_matching(false);
+    let o = Settings::default().with_matching(false);
     let s0 = LuSymbolic::analyze(&a, &o).unwrap();
     let f0 = s0.factor(&a, &o).unwrap();
     let o1 = o.clone().with_permutation(s0.permutation().into());
@@ -423,7 +423,7 @@ fn pivoting_triggered_small_diagonal() {
     }
     let a = GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vv).unwrap();
     let b: Vec<Complex<f64>> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let f = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LuSolver::factor(&a, &Settings::default()).unwrap();
     let x = f.solve(&b).unwrap();
     let omega = backward_error(&a, &x, &b);
     assert!(
@@ -468,7 +468,7 @@ fn lu_pivot_u_knob_wired_and_solves() {
     let a = GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vv).unwrap();
     let b: Vec<Complex<f64>> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
     for u in [0.0f64, 0.1, 0.5, 1.0] {
-        let s = SolverSettings::default().with_pivot_threshold(u);
+        let s = Settings::default().with_pivot_threshold(u);
         let f = LuSolver::factor(&a, &s).unwrap();
         let x = f.solve(&b).unwrap();
         let omega = backward_error(&a, &x, &b);
@@ -478,18 +478,18 @@ fn lu_pivot_u_knob_wired_and_solves() {
         );
     }
     assert_eq!(
-        SolverSettings::default()
+        Settings::default()
             .with_pivot_threshold(5.0)
             .pivoting
             .threshold,
-        1.0
+        Some(1.0)
     );
     assert_eq!(
-        SolverSettings::default()
+        Settings::default()
             .with_pivot_threshold(-2.0)
             .pivoting
             .threshold,
-        0.0
+        Some(0.0)
     );
 }
 
@@ -522,9 +522,9 @@ fn static_pivot_reuse_across_value_sweep() {
     let template =
         GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vec![c(1.0, 0.0); rr.len()])
             .unwrap();
-    let analysis = LuSymbolic::analyze(&template, &SolverSettings::default()).unwrap();
+    let analysis = LuSymbolic::analyze(&template, &Settings::default()).unwrap();
     let b: Vec<Complex<f64>> = (0..n).map(|i| c(i as f64 - 4.0, 0.7)).collect();
-    let static_opts = SolverSettings::default().with_pivot_threshold(0.0);
+    let static_opts = Settings::default().with_pivot_threshold(0.0);
     for shift in [0.0, 1.5, -0.8, 3.0] {
         let vv: Vec<Complex<f64>> = rr
             .iter()
@@ -586,7 +586,7 @@ fn complex_unsymmetric_2d_grid() {
     }
     let a = GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vv).unwrap();
     let b: Vec<Complex<f64>> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let f = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LuSolver::factor(&a, &Settings::default()).unwrap();
     let x = f.solve(&b).unwrap();
     let omega = backward_error(&a, &x, &b);
     assert!(
@@ -628,7 +628,7 @@ fn complex_f32_lu_solves() {
     }
     let a = GeneralCsc::<num_complex::Complex<f32>>::from_triplets(n, &rr, &cc, &vv).unwrap();
     let b: Vec<num_complex::Complex<f32>> = (0..n).map(|i| c((i % 5) as f32 - 2.0, 1.0)).collect();
-    let f = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LuSolver::factor(&a, &Settings::default()).unwrap();
     let x = f.solve(&b).unwrap();
     let omega = backward_error(&a, &x, &b);
     assert!(
@@ -666,7 +666,7 @@ fn phased_general_lu_analyze_once_factor_many() {
     let template =
         GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vec![c(1.0, 0.0); rr.len()])
             .unwrap();
-    let analysis = LuSymbolic::analyze(&template, &SolverSettings::default()).unwrap();
+    let analysis = LuSymbolic::analyze(&template, &Settings::default()).unwrap();
     assert_eq!(analysis.n(), n);
 
     let b: Vec<Complex<f64>> = (0..n).map(|i| c(i as f64 - 4.0, 1.0)).collect();
@@ -683,8 +683,8 @@ fn phased_general_lu_analyze_once_factor_many() {
             })
             .collect();
         let a = GeneralCsc::<Complex<f64>>::from_triplets(n, &rr, &cc, &vv).unwrap();
-        let phased = &analysis.factor(&a, &SolverSettings::default()).unwrap();
-        let one_shot = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let phased = &analysis.factor(&a, &Settings::default()).unwrap();
+        let one_shot = LuSolver::factor(&a, &Settings::default()).unwrap();
         let xp = phased.solve(&b).unwrap();
         let xo = one_shot.solve(&b).unwrap();
         assert_eq!(xp, xo);
@@ -727,7 +727,7 @@ fn unsymmetric_holes(n: usize, per_col: usize, seed: u64, holes: bool) -> Genera
 fn exact_structure_bounds_the_factor() {
     for (seed, matching) in [(7u64, false), (11, true), (13, true)] {
         let a = unsymmetric_holes(600, 3, seed, matching);
-        let opts = SolverSettings::default().with_matching(matching);
+        let opts = Settings::default().with_matching(matching);
         let lusym = LuSymbolic::analyze(&a, &opts).unwrap();
         assert_eq!(lusym.has_matching(), matching);
         let num =
@@ -776,7 +776,7 @@ fn exact_structure_bounds_the_factor() {
 
 #[test]
 fn matching_only_where_the_diagonal_needs_it() {
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     for (holes, expect) in [(false, false), (true, true)] {
         let a = unsymmetric_holes(300, 3, 5, holes);
         let lusym = LuSymbolic::analyze(&a, &opts).unwrap();
@@ -789,7 +789,7 @@ fn lu_solve_transpose_on_the_same_factors() {
     use crate::numeric::krylov::Factorization;
     for holes in [false, true] {
         let a = unsymmetric_holes(500, 3, 9, holes);
-        let s = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+        let s = LuSolver::factor(&a, &Settings::default()).unwrap();
         let b: Vec<f64> = (0..a.n).map(|i| ((i * 7) % 11) as f64 - 5.0).collect();
         let x = s.solve_transpose(&b).unwrap();
         let omega = backward_error(&a.transpose(), &x, &b);
@@ -821,7 +821,7 @@ fn lu_solve_transpose_on_the_same_factors() {
     let a = GeneralCsc::from_triplets(m * m, &r, &cc, &v).unwrap();
     let s = LuSolver::factor(
         &a,
-        &SolverSettings::default().with_ordering(crate::OrderingMethod::MetisND),
+        &Settings::default().with_ordering(crate::OrderingMethod::MetisND),
     )
     .unwrap();
     let b: Vec<_> = (0..a.n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
@@ -832,7 +832,7 @@ fn lu_solve_transpose_on_the_same_factors() {
 #[test]
 fn every_direct_solver_is_a_factorization() {
     use crate::numeric::krylov::Factorization;
-    use crate::{CscMatrix, KluSettings, KluSolver, LdltSolver};
+    use crate::{CscMatrix, KluSolver, LdltSolver, Settings};
     let n = 200;
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..n {
@@ -855,11 +855,11 @@ fn every_direct_solver_is_a_factorization() {
         }
     }
     let full = GeneralCsc::<f64>::from_triplets(n, &rf, &cf, &vf).unwrap();
-    let s = SolverSettings::default();
+    let s = Settings::default();
     let solvers: Vec<Box<dyn Factorization<f64>>> = vec![
         Box::new(LdltSolver::factor(&lower, &s).unwrap()),
         Box::new(LuSolver::factor(&full, &s).unwrap()),
-        Box::new(KluSolver::factor(&full, &KluSettings::default()).unwrap()),
+        Box::new(KluSolver::factor(&full, &Settings::default()).unwrap()),
     ];
     let b: Vec<f64> = (0..2 * n).map(|i| (i % 9) as f64 - 4.0).collect();
     let reference = solvers[0].solve_many(&b, 2).unwrap();
@@ -885,7 +885,7 @@ fn every_direct_solver_is_a_factorization() {
 #[test]
 fn analysis_drops_the_pattern() {
     let a = unsymmetric_holes(600, 3, 7, false);
-    let opts = SolverSettings::default();
+    let opts = Settings::default();
     let lusym = LuSymbolic::analyze(&a, &opts).unwrap();
     let (sym, _) = lusym.symb.sym_and_levels().unwrap();
     assert!(sym.pattern.col_ptr.is_empty() && sym.pattern.row_idx.is_empty());
@@ -996,20 +996,19 @@ fn analyses_match_the_recorded_fingerprints() {
     let near = near_field::<f64>(3000, 150, 0.3, 5);
     let pairs = fingerprint::pairs(&near_field::<f64>(1500, 60, 0.3, 6));
     let holes = unsymmetric_holes(2000, 4, 11, true);
-    let plain = SolverSettings::default().with_matching(false);
+    let plain = Settings::default().with_matching(false);
     let nd = plain.clone().with_ordering(OrderingMethod::MetisND);
     let mut raced = plain.clone();
-    raced.ordering.race.nd_min_n = 0;
-    raced.ordering.race.nd_min_work = 0;
-    raced.ordering.race.ensemble = true;
-    raced.ordering.race.ensemble_min_flops = 0;
+    raced.tuning.race.nd_min_n = 0;
+    raced.tuning.race.nd_min_work = 0;
+    raced.ordering.ensemble = true;
+    raced.tuning.race.ensemble_min_flops = 0;
     let rev: Vec<usize> = (0..near.n).rev().collect();
     let given = plain.clone().with_permutation(rev.into());
-    let lu = |a: &GeneralCsc<f64>, s: &SolverSettings| {
-        fingerprint::lu(&LuSymbolic::analyze(a, s).unwrap())
-    };
+    let lu =
+        |a: &GeneralCsc<f64>, s: &Settings| fingerprint::lu(&LuSymbolic::analyze(a, s).unwrap());
     let lap = crate::matgen::stencil::laplacian::<f64>(&[14, 14, 14], &Default::default());
-    let lower = |s: &SolverSettings| {
+    let lower = |s: &Settings| {
         let mut h = fingerprint::Fnv::new();
         let full = crate::symbolic::full_pattern(lap.n, &lap.col_ptr, &lap.row_idx).unwrap();
         fingerprint::analysis(
@@ -1028,7 +1027,7 @@ fn analyses_match_the_recorded_fingerprints() {
         ("near given", lu(&near, &given)),
         ("pairs nd", lu(&pairs, &nd)),
         ("pairs auto", lu(&pairs, &plain)),
-        ("holes matched", lu(&holes, &SolverSettings::default())),
+        ("holes matched", lu(&holes, &Settings::default())),
         ("lower nd", lower(&nd)),
         ("lower auto", lower(&plain)),
     ];
@@ -1078,8 +1077,8 @@ fn off_diagonal_pivots(k: usize, diag: f64, seed: u64) -> GeneralCsc<f64> {
     GeneralCsc::<f64>::from_triplets(n, &r, &c, &v).unwrap()
 }
 
-fn delays_settings(on: bool) -> SolverSettings {
-    SolverSettings::default().with_delayed_pivots(on)
+fn delays_settings(on: bool) -> Settings {
+    Settings::default().with_delayed_pivots(on)
 }
 
 #[test]
@@ -1229,23 +1228,20 @@ fn delayed_pivots_carry_rows_beyond_the_structure() {
 
 #[test]
 fn forked_update_on_unsymmetric_structures() {
-    use crate::numeric::settings::KernelSettings;
-    let forked = |s: &SolverSettings| SolverSettings {
-        kernels: KernelSettings {
-            fork_min_flops: 0,
-            par_gemm: 0,
-            ..s.kernels
-        },
-        ..s.clone()
+    let forked = |s: &Settings| {
+        s.clone().tuned(|t| {
+            t.kernels.fork_min_flops = 0;
+            t.kernels.par_gemm = 0;
+        })
     };
     let cases = [
         (
             unsymmetric_holes(600, 3, 7, false),
-            SolverSettings::default().with_matching(false),
+            Settings::default().with_matching(false),
         ),
         (
             unsymmetric_holes(600, 3, 11, true),
-            SolverSettings::default().with_matching(true),
+            Settings::default().with_matching(true),
         ),
         (
             unsymmetric_off_diagonal_pivots(26, 1e-9, 11),

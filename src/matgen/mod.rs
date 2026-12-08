@@ -93,7 +93,7 @@ mod integration {
     use super::*;
     use crate::refine::RefineOperator;
     use crate::test_constants::{solve_backward_error, U32, U64, UC32, UC64};
-    use crate::{Factorization, LdltSymbolic, LuSymbolic, SolverSettings};
+    use crate::{Factorization, LdltSymbolic, LuSymbolic, Settings};
     use num_complex::Complex;
 
     type C = Complex<f64>;
@@ -121,10 +121,10 @@ mod integration {
 
     fn resid<A: RefineOperator<C>, F: Factorization<C>>(
         a: &A,
-        factor: impl FnOnce(&A, &SolverSettings) -> F,
+        factor: impl FnOnce(&A, &Settings) -> F,
     ) -> f64 {
         let b = rhs(a.n());
-        let x = factor(a, &SolverSettings::default()).solve(&b).unwrap();
+        let x = factor(a, &Settings::default()).solve(&b).unwrap();
         backward_error(a, &x, &b)
     }
 
@@ -191,9 +191,9 @@ mod integration {
             let b: Vec<T> = (0..a.n)
                 .map(|i| T::from_real((i % 7) as f64 - 3.0))
                 .collect();
-            let f = LdltSymbolic::analyze(&a, &SolverSettings::default())
+            let f = LdltSymbolic::analyze(&a, &Settings::default())
                 .unwrap()
-                .factor(&a, &SolverSettings::default())
+                .factor(&a, &Settings::default())
                 .unwrap();
             let x = f.solve(&b).unwrap();
             let omega = backward_error(&a, &x, &b);
@@ -209,9 +209,9 @@ mod integration {
             let b: Vec<T> = (0..a.n)
                 .map(|i| T::from_real((i % 5) as f64 - 2.0))
                 .collect();
-            let f = LuSymbolic::analyze(&a, &SolverSettings::default())
+            let f = LuSymbolic::analyze(&a, &Settings::default())
                 .unwrap()
-                .factor(&a, &SolverSettings::default())
+                .factor(&a, &Settings::default())
                 .unwrap();
             let x = f.solve(&b).unwrap();
             let omega = backward_error(&a, &x, &b);
@@ -232,11 +232,11 @@ mod integration {
         unsym_ok::<Complex<f32>>(UC32);
 
         let a32 = random::random_unsym::<f32>(150, 8, 2.0, 1);
-        let e32 = LuSymbolic::analyze(&a32, &SolverSettings::default())
+        let e32 = LuSymbolic::analyze(&a32, &Settings::default())
             .unwrap()
             .estimate_memory::<f32>();
         let ac64 = random::random_unsym::<Complex<f64>>(150, 8, 2.0, 1);
-        let ec64 = LuSymbolic::analyze(&ac64, &SolverSettings::default())
+        let ec64 = LuSymbolic::analyze(&ac64, &Settings::default())
             .unwrap()
             .estimate_memory::<Complex<f64>>();
         assert_eq!(e32.value_bytes, 4);
@@ -250,9 +250,9 @@ mod integration {
     #[test]
     fn diagnostics_and_estimate_wired_on_both_paths() {
         let a = structured::banded::<C>(500, 8, 1.0, 1);
-        let opts = SolverSettings::default();
+        let opts = Settings::default();
         let f = crate::test_pool::on(3, || {
-            let sym = LdltSymbolic::analyze(&a, &SolverSettings::default()).unwrap();
+            let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
             sym.factor(&a, &opts).unwrap()
         });
         let d = f.diagnostics();
@@ -267,8 +267,8 @@ mod integration {
         );
 
         let g = bem::kernel(600, &bem::BemOpts::default());
-        let o2 = SolverSettings::default();
-        let lf = LuSymbolic::analyze(&g, &SolverSettings::default())
+        let o2 = Settings::default();
+        let lf = LuSymbolic::analyze(&g, &Settings::default())
             .unwrap()
             .factor(&g, &o2)
             .unwrap();

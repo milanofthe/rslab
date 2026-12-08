@@ -7,7 +7,7 @@
 //! such that the factored matrix is the congruence `A_hat = D A D`,
 //! `D = diag(s)`:
 //!
-//! - `OnePassInfNorm` (the `SolverSettings` default): a single
+//! - `OnePassInfNorm` (the `Settings` default): a single
 //!   Knight-Ruiz step `s_i = 1/sqrt(max_j |A_ij|)`; tolerates a zero
 //!   diagonal.
 //! - `InfNorm`: iterative Knight-Ruiz inf-norm equilibration.
@@ -82,11 +82,12 @@ pub(crate) fn inv_sqrt_scale_guarded(m: f64) -> f64 {
     }
 }
 
-/// The symmetric equilibration of the LDL^T path. `OnePassInfNorm` (the
-/// default) is the cheapest; `InfNorm` iterates it to convergence;
-/// `Mc64Symmetric` scales by a maximum-product matching, at its extra
-/// cost, which helps matrices whose large entries sit off the diagonal
-/// (saddle-point and KKT systems).
+/// The equilibration of a factor path ([`Settings::scaling`](crate::Settings::scaling)).
+/// `OnePassInfNorm` is the cheapest symmetric and two-sided one; `InfNorm`
+/// iterates it to convergence; `Mc64Symmetric` scales by a maximum-product
+/// matching, at its extra cost, which helps matrices whose large entries sit
+/// off the diagonal (saddle-point and KKT systems); `RowMax` divides every
+/// row by its largest magnitude, the one-sided scaling of KLU.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ScalingStrategy {
     /// Knight-Ruiz inf-norm iterative equilibration (the "iterative Ruiz"
@@ -95,7 +96,7 @@ pub enum ScalingStrategy {
     /// (`twosided::equilibrate_general`).
     InfNorm,
     /// One-pass symmetric inf-norm equilibration `s_i = 1/sqrt(max_j |A_ij|)` (a
-    /// single Knight-Ruiz step). The [`crate::SolverSettings`] default:
+    /// single Knight-Ruiz step). The default of the LU and LDL^T paths:
     /// cheapest, tolerates a zero diagonal, no iteration. See
     /// `infnorm::compute_onepass`; on the LU path the two-sided step
     /// `1/sqrt(row max)`, `1/sqrt(column max)`.
@@ -106,6 +107,11 @@ pub enum ScalingStrategy {
     /// (options%scaling=1). Useful on matrices where matching
     /// provides better conditioning than inf-norm balancing.
     Mc64Symmetric,
+    /// Every row divided by its largest magnitude (and the right-hand side
+    /// and the solution scaled accordingly), the default of KLU. Cheap and
+    /// markedly more robust on badly row-equilibrated inputs. One-sided, so
+    /// not a symmetric scaling.
+    RowMax,
     /// Identity scaling (no-op). Use for regression testing and for
     /// inputs where any scaling is inappropriate.
     Identity,
@@ -162,5 +168,8 @@ pub fn compute_scaling(
         ScalingStrategy::InfNorm => Ok(infnorm::compute_infnorm(matrix)),
         ScalingStrategy::OnePassInfNorm => Ok(infnorm::compute_onepass(matrix)),
         ScalingStrategy::Mc64Symmetric => mc64::compute_symmetric(matrix),
+        ScalingStrategy::RowMax => Err(RslabError::InvalidInput(
+            "RowMax is a one-sided scaling, not a symmetric one".to_string(),
+        )),
     }
 }

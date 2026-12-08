@@ -2,7 +2,7 @@
 //! method in `opts` decides the fill. (Regression: the one-shot factor path called the
 //! default analysis and silently factored every matrix with AMD, whatever `opts` said.)
 use num_complex::Complex;
-use rslab::{GeneralCsc, LuSolver, OrderingMethod, SolverSettings};
+use rslab::{GeneralCsc, LuSolver, OrderingMethod, Settings};
 
 fn grid(k: usize) -> GeneralCsc<Complex<f64>> {
     let n = k * k;
@@ -30,7 +30,7 @@ fn grid(k: usize) -> GeneralCsc<Complex<f64>> {
 fn factor_honours_the_ordering_in_the_settings() {
     let a = grid(60);
     let fill = |m: OrderingMethod| {
-        LuSolver::factor(&a, &SolverSettings::exact().with_ordering(m))
+        LuSolver::factor(&a, &Settings::exact().with_ordering(m))
             .unwrap()
             .factor_nnz()
     };
@@ -71,7 +71,7 @@ fn ldlt_factor_with_honours_the_ordering_in_the_settings() {
     }
     let a = CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap();
     let fill = |m: OrderingMethod| {
-        LdltSolver::factor(&a, &SolverSettings::exact().with_ordering(m))
+        LdltSolver::factor(&a, &Settings::exact().with_ordering(m))
             .unwrap()
             .factor_nnz()
     };

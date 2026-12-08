@@ -17,10 +17,10 @@
 //!   its thread (run with `THREADS=1`), against the factor's memory bandwidth;
 //! - `RSLAB_RELAX=width,rows`: a relaxed amalgamation, `RSLAB_NEMIN` the amalgamation's
 //!   width;
-//! - `RSLAB_LEAF=k`: `SolveSettings::leaf_subtrees`, `RSLAB_GEMM_TASK=k`:
-//!   `SolveSettings::gemm_task`.
+//! - `RSLAB_LEAF=k`: `Sweeps::leaf_subtrees`, `RSLAB_GEMM_TASK=k`:
+//!   `Sweeps::gemm_task`.
 use num_complex::Complex;
-use rslab::{LuSolver, OrderingMethod, Preconditioner, SolverSettings, ZeroPivotAction};
+use rslab::{LuSolver, OrderingMethod, Preconditioner, Settings, ZeroPivotAction};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -91,27 +91,29 @@ fn run() {
     };
     let n = a.n;
     let delayed = flag("RSLAB_DELAYED");
-    let mut opts = SolverSettings::exact()
+    let mut opts = Settings::exact()
         .with_zero_pivot(ZeroPivotAction::PerturbToEps { abs_floor: 1e-6 })
         .with_delayed_pivots(delayed)
         .with_matching(delayed)
         .with_ordering(OrderingMethod::MetisND);
     if let Ok(r) = std::env::var("RSLAB_RELAX") {
         let v: Vec<usize> = r.split(',').map(|x| x.parse().unwrap()).collect();
-        opts = opts.with_relax(Some(rslab::RelaxAmalgamation {
-            max_width: v[0],
-            max_extra_rows: v[1],
-        }));
+        opts = opts.tuned(|t| {
+            t.amalgamation.relax = Some(rslab::RelaxAmalgamation {
+                max_width: v[0],
+                max_extra_rows: v[1],
+            })
+        });
     }
     let env = |name: &str| std::env::var(name).ok().and_then(|s| s.parse().ok());
     if let Some(n) = env("RSLAB_NEMIN") {
-        opts = opts.with_nemin(n);
+        opts = opts.tuned(|t| t.amalgamation.nemin = n);
     }
     if let Some(k) = env("RSLAB_LEAF") {
-        opts.solve.leaf_subtrees = k;
+        opts.tuning.solve.leaf_subtrees = k;
     }
     if let Some(k) = env("RSLAB_GEMM_TASK") {
-        opts.solve.gemm_task = k;
+        opts.tuning.solve.gemm_task = k;
     }
     let traced = std::env::var("RSLAB_TRACE").ok();
     let t = Instant::now();
@@ -121,8 +123,8 @@ fn run() {
         "n={n} fill={} factor {factor_s:.2} s threads={} delayed={delayed} leaf_subtrees={} gemm_task={}",
         s.factor_nnz(),
         rslab::parallel::threads(),
-        opts.solve.leaf_subtrees,
-        opts.solve.gemm_task
+        opts.tuning.solve.leaf_subtrees,
+        opts.tuning.solve.gemm_task
     );
     let rhs = |k: usize| C::new(((k * 7) % 13) as f64 - 6.0, ((k * 3) % 5) as f64 - 2.0);
     let single: Vec<C> = (0..n).map(rhs).collect();

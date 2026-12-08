@@ -15,7 +15,7 @@ pub mod supernode;
 pub(crate) mod supervariables;
 
 use crate::error::RslabError;
-use crate::numeric::settings::{AmalgamationSettings, OrderingSettings};
+use crate::numeric::settings::Settings;
 use crate::sparse::csc::CscPattern;
 use ordering_graph::OrderingGraph;
 
@@ -32,7 +32,7 @@ pub enum OrderingMethod {
     /// the smallest: minimum degree, minimum fill and the band reducer
     /// always; nested dissection where the predicted factor time can pay for
     /// it, with a seed ensemble on heavy factorizations where
-    /// [`RaceSettings::ensemble`](crate::RaceSettings::ensemble) asks for it.
+    /// [`Ordering::ensemble`](crate::Ordering::ensemble) asks for it.
     #[default]
     Auto,
     /// Approximate minimum degree (Amestoy, Davis and Duff), on the
@@ -193,9 +193,9 @@ pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
 
 pub(crate) fn minimum_degree(
     full: &CscPattern<i32>,
-    ordering: &OrderingSettings,
+    settings: &Settings,
 ) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
-    let s = ordering_graph::minimum_degree(full, ordering)?;
+    let s = ordering_graph::minimum_degree(full, settings)?;
     Ok((s.perm, s.col_counts))
 }
 
@@ -204,41 +204,38 @@ pub fn analyze(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
-    ordering: &OrderingSettings,
-    amalgamation: &AmalgamationSettings,
+    settings: &Settings,
 ) -> Result<SymbolicFactorization, RslabError> {
-    analyze_pattern(full_pattern(n, col_ptr, row_idx)?, ordering, amalgamation)
+    analyze_pattern(full_pattern(n, col_ptr, row_idx)?, settings)
 }
 
 /// Analyze a full symmetric pattern ([`full_pattern`]), which the result
 /// keeps for the schedule.
 pub fn analyze_pattern(
     full: CscPattern<i32>,
-    ordering: &OrderingSettings,
-    amalgamation: &AmalgamationSettings,
+    settings: &Settings,
 ) -> Result<SymbolicFactorization, RslabError> {
-    analyze_pattern_from(full, ordering, amalgamation, None, None)
+    analyze_pattern_from(full, settings, None, None)
 }
 
 pub(crate) fn analyze_pattern_from(
     full: CscPattern<i32>,
-    ordering: &OrderingSettings,
-    amalgamation: &AmalgamationSettings,
+    settings: &Settings,
     amd: Option<&[usize]>,
     mate: Option<&[Option<usize>]>,
 ) -> Result<SymbolicFactorization, RslabError> {
-    let method = ordering.method;
+    let method = settings.ordering.method;
     let full = match mate {
         Some(m) => pairs::united(&full, m)?,
         None => full,
     };
     let px = {
         let _s = rsprobe::scope!(DEBUG, "ordering");
-        let graph = OrderingGraph::new(&full, ordering);
-        let px = if method == OrderingMethod::Auto && ordering.permutation.is_none() {
-            race::race(&graph, ordering, amd)?
+        let graph = OrderingGraph::new(&full, settings);
+        let px = if method == OrderingMethod::Auto && settings.ordering.permutation.is_none() {
+            race::race(&graph, settings, amd)?
         } else {
-            race::alone(&graph, ordering, method)?
+            race::alone(&graph, settings, method)?
         };
         match mate {
             Some(m) => race::paired(&full, px, m),
@@ -246,32 +243,28 @@ pub(crate) fn analyze_pattern_from(
         }
     };
     let _s = rsprobe::scope!(DEBUG, "supernodes");
-    race::finish(px, full, amalgamation)
+    race::finish(px, full, &settings.tuning.amalgamation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sparse::csc::CscMatrix;
-    use crate::SolverSettings;
 
     fn try_run(
         m: &CscMatrix<f64>,
-        s: &SolverSettings,
+        s: &Settings,
         method: OrderingMethod,
     ) -> Result<SymbolicFactorization, RslabError> {
-        let ordering = OrderingSettings {
-            method,
-            ..s.ordering.clone()
-        };
-        analyze(m.n, &m.col_ptr, &m.row_idx, &ordering, &s.amalgamation)
+        analyze(
+            m.n,
+            &m.col_ptr,
+            &m.row_idx,
+            &s.clone().with_ordering(method),
+        )
     }
 
-    fn run(
-        m: &CscMatrix<f64>,
-        s: &SolverSettings,
-        method: OrderingMethod,
-    ) -> SymbolicFactorization {
+    fn run(m: &CscMatrix<f64>, s: &Settings, method: OrderingMethod) -> SymbolicFactorization {
         try_run(m, s, method).unwrap()
     }
 
@@ -313,7 +306,7 @@ mod tests {
             OrderingMethod::MetisND,
             OrderingMethod::Rcm,
         ] {
-            let s = run(&a, &SolverSettings::default(), method);
+            let s = run(&a, &Settings::default(), method);
             assert_permutation(&s.perm, a.n);
             assert!((0..a.n).all(|k| s.perm_inv[s.perm[k]] == k));
             assert_eq!(s.supernodes.iter().map(|sn| sn.ncol).sum::<usize>(), a.n);
@@ -328,32 +321,31 @@ mod tests {
     #[test]
     fn the_race_is_never_worse_than_its_candidates() {
         let a = grid(40);
-        let raced = run(&a, &SolverSettings::default(), OrderingMethod::Auto).factor_nnz;
+        let raced = run(&a, &Settings::default(), OrderingMethod::Auto).factor_nnz;
         for method in [
             OrderingMethod::Amd,
             OrderingMethod::Amf,
             OrderingMethod::Rcm,
         ] {
-            assert!(raced <= run(&a, &SolverSettings::default(), method).factor_nnz);
+            assert!(raced <= run(&a, &Settings::default(), method).factor_nnz);
         }
     }
 
     #[test]
     fn a_given_minimum_degree_ordering_runs_in_its_place() {
         let a = grid(40);
-        let s = SolverSettings::default();
+        let s = Settings::default();
         let full = full_pattern(a.n, &a.col_ptr, &a.row_idx).unwrap();
-        let own = OrderingGraph::new(&full, &s.ordering)
+        let own = OrderingGraph::new(&full, &s)
             .order(
                 OrderingMethod::Amd,
-                s.ordering.nd.seed,
+                s.tuning.nd.seed,
                 None,
                 &Default::default(),
             )
             .unwrap();
-        let analyze = |amd: Option<&[usize]>| {
-            analyze_pattern_from(full.clone(), &s.ordering, &s.amalgamation, amd, None).unwrap()
-        };
+        let analyze =
+            |amd: Option<&[usize]>| analyze_pattern_from(full.clone(), &s, amd, None).unwrap();
         let (raced, given) = (analyze(None), analyze(Some(&own.perm)));
         assert_eq!(raced.perm, given.perm);
         assert_eq!(raced.factor_nnz, given.factor_nnz);
@@ -366,18 +358,18 @@ mod tests {
     #[test]
     fn the_race_settings_steer_nested_dissection() {
         let a = grid(40);
-        let mut s = SolverSettings::default();
-        s.ordering.race.nd_min_n = 0;
-        s.ordering.race.nd_min_work = 0;
+        let mut s = Settings::default();
+        s.tuning.race.nd_min_n = 0;
+        s.tuning.race.nd_min_work = 0;
         let one = run(&a, &s, OrderingMethod::Auto);
         let nd = run(&a, &s, OrderingMethod::MetisND);
         assert!(one.factor_nnz <= nd.factor_nnz);
-        s.ordering.race.ensemble = true;
-        s.ordering.race.ensemble_min_flops = 0;
+        s.ordering.ensemble = true;
+        s.tuning.race.ensemble_min_flops = 0;
         let ens = run(&a, &s, OrderingMethod::Auto);
         assert!(ens.factor_nnz <= one.factor_nnz);
-        let mut rcm_only = SolverSettings::default();
-        rcm_only.ordering.race.candidates = vec![OrderingMethod::Rcm];
+        let mut rcm_only = Settings::default();
+        rcm_only.tuning.race.candidates = vec![OrderingMethod::Rcm];
         let r = run(&a, &rcm_only, OrderingMethod::Auto);
         assert_eq!(r.resolved_method, OrderingMethod::Rcm);
         for bad in [
@@ -385,8 +377,8 @@ mod tests {
             vec![OrderingMethod::MetisND],
             vec![OrderingMethod::Auto],
         ] {
-            let mut s = SolverSettings::default();
-            s.ordering.race.candidates = bad;
+            let mut s = Settings::default();
+            s.tuning.race.candidates = bad;
             assert!(try_run(&a, &s, OrderingMethod::Auto).is_err());
         }
     }
@@ -395,11 +387,11 @@ mod tests {
     fn a_given_permutation_is_honoured() {
         let a = grid(10);
         let rev: Vec<usize> = (0..a.n).rev().collect();
-        let params = SolverSettings::default().with_permutation(rev.clone().into());
+        let params = Settings::default().with_permutation(rev.clone().into());
         let s = run(&a, &params, OrderingMethod::Auto);
         let direct = run(&a, &params, OrderingMethod::Amd);
         assert_eq!(s.factor_nnz, direct.factor_nnz);
-        let bad = SolverSettings::default().with_permutation(vec![0; a.n].into());
+        let bad = Settings::default().with_permutation(vec![0; a.n].into());
         assert!(try_run(&a, &bad, OrderingMethod::Amd).is_err());
     }
 
@@ -408,7 +400,7 @@ mod tests {
         use crate::numeric::supernodal::LlSchedule;
         let a = grid(20);
         for nemin in [1usize, 16, 32] {
-            let params = SolverSettings::default().with_nemin(nemin);
+            let params = Settings::default().tuned(|t| t.amalgamation.nemin = nemin);
             let sym = run(&a, &params, OrderingMethod::Amd);
             let sched = LlSchedule::build(&sym);
             assert!(
@@ -451,7 +443,7 @@ mod tests {
         let n = k * k * d;
         let a = CscMatrix::from_triplets(n, &r, &c, &vec![1.0; r.len()]).unwrap();
         let full = full_pattern(n, &a.col_ptr, &a.row_idx).unwrap();
-        let settings = OrderingSettings::default();
+        let settings = Settings::default();
         let graph = OrderingGraph::new(&full, &settings);
         for method in [
             OrderingMethod::Amd,
@@ -477,7 +469,7 @@ mod tests {
             }
         }
         let a = CscMatrix::from_triplets(n, &r, &c, &vec![1.0; r.len()]).unwrap();
-        let s = run(&a, &SolverSettings::default(), OrderingMethod::Amd);
+        let s = run(&a, &Settings::default(), OrderingMethod::Amd);
         assert_eq!(s.supernodes.len(), 1);
         assert_eq!(s.factor_nnz, n * (n + 1) / 2);
     }

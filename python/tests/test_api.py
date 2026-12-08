@@ -37,11 +37,11 @@ def _circuit(n, seed=2):
 
 def test_settings_roundtrip_and_repr():
     floor = 1e-4
-    s = rslab.Settings(ordering="metis", preconditioner=floor, relax=(128, 32))
+    s = rslab.Settings(ordering="metis", preconditioner=floor, pivot_threshold=0.5)
     d = s.to_dict()
     assert d["ordering"] == "metis"
     assert d["preconditioner"] == floor
-    assert d["relax"] == (128, 32)
+    assert d["pivot_threshold"] == 0.5
     assert "Settings(" in repr(s) and "ordering='metis'" in repr(s)
     assert rslab.Settings().to_dict()["ordering"] == "auto"
 
@@ -77,7 +77,6 @@ def test_lu_equilibration_setting():
 
 
 def test_klu_matching_setting():
-    assert rslab.KluSettings().to_dict()["matching"] is True
     A = _circuit(300)
     f1 = rslab.klu(A)
     f0 = rslab.klu(A, matching=False)
@@ -108,14 +107,12 @@ def test_settings_object_and_kwargs_compose():
 
 
 def test_klu_settings():
-    s = rslab.KluSettings(pivot_threshold=0.5, parallel=False)
-    d = s.to_dict()
-    assert d["pivot_threshold"] == 0.5 and d["parallel"] is False and d["btf"] is True
-    assert rslab.KluSettings().to_dict()["parallel"] is None
-    with pytest.raises(TypeError):
-        rslab.KluSettings(ordering="amd")
+    s = rslab.Settings(pivot_threshold=0.5, scaling="identity")
     f = rslab.klu(_circuit(300), settings=s)
     assert f.n == 300
+    assert f.diagnostics()["decisions"]["scaling"] == "Identity"
+    assert not f.diagnostics()["warnings"]
+    assert rslab.klu(_circuit(300), ordering="amd").diagnostics()["warnings"]
 
 
 def test_interrupt_cancels_factorization():
@@ -465,85 +462,29 @@ def test_symbolic_factor_reads_the_matrix_as_its_values(path, index):
 
 
 def test_every_setting_round_trips():
-    """Every Settings and KluSettings keyword is accepted and reported by to_dict."""
-    import numpy as np
-
+    """Every Settings keyword is accepted and reported by to_dict."""
+    tol = 1e-9
     s = rslab.Settings(
         preconditioner=1e-6,
         ordering="amf",
         scaling="mc64",
         pivot_threshold=0.5,
+        delayed_pivots=True,
         matching=False,
-        nemin=8,
         nd_ensemble=True,
-        relax=(4, 12),
-        panel_nb=32,
-        scalar_gate=1000,
-        par_gemm=100000,
-        par_cdiv=200000,
-        use_gemm_schur=False,
+        symmetry_tol=tol,
     )
     d = s.to_dict()
     assert d["ordering"] == "amf" and d["scaling"] == "mc64"
-    assert d["relax"] == (4, 12) and d["nd_ensemble"] is True
-    assert (d["panel_nb"], d["scalar_gate"], d["par_gemm"], d["par_cdiv"]) == (32, 1000, 100000, 200000)
-    assert d["use_gemm_schur"] is False and d["matching"] is False
-    ext = rslab.Settings(scaling=np.ones(3))
-    assert ext.to_dict()["scaling"] == "external"
-    k = rslab.KluSettings(pivot_threshold=0.5, row_scaling=False, btf=True, matching=False, parallel=True)
-    kd = k.to_dict()
-    assert kd["pivot_threshold"] == 0.5 and kd["row_scaling"] is False and kd["parallel"] is True
-    with pytest.raises(TypeError):
-        rslab.Settings(no_such_option=1)
-    with pytest.raises(TypeError):
-        rslab.Settings(blr=1e-6)
-
-
-def test_every_tuning_knob_round_trips():
-    """Each plain Settings / KluSettings keyword is set and reported back."""
-    for cls in (rslab.Settings, rslab.KluSettings):
-        for key, v in cls().to_dict().items():
-            if key == "relax":
-                continue
-            if isinstance(v, bool):
-                new = not v
-            elif isinstance(v, int):
-                new = v + 1
-            elif isinstance(v, float):
-                new = v * 0.5
-            else:
-                continue
-            assert cls(**{key: new}).to_dict()[key] == new, key
-
-
-def test_tuned_knobs_still_solve():
-    """Nondefault tuning constants change the schedule, not the solution."""
-    import numpy as np
-    import scipy.sparse as sp
-
-    k = 30
-    t = sp.diags([-1.0, 2.0, -1.0], [-1, 0, 1], shape=(k, k))
-    A = (sp.kron(sp.eye(k), t) + sp.kron(t, sp.eye(k))).tocsc()
-    b = np.arange(A.shape[0], dtype=float)
-    knobs = dict(
-        ordering="metis",
-        nd_fm_passes=2,
-        nd_init_trials=3,
-        nd_leaf_size=50,
-        compress_max_ratio=1.0,
-        amalgamation="renumber",
-        nemin=4,
-        panel_nb=16,
-        trailing_block=4,
-        schur_tile=32,
-        fork_min_flops=0,
-        solve_leaf_subtrees=4,
-    )
-    bound = solve_backward_error(A.shape[0], U64)
-    x = rslab.ldlt(A, **knobs).solve(b)
-    assert backward_error(A, x, b) <= bound
-    y = rslab.lu(A, race_candidates=["rcm", "amd"], pivot_threshold=1.0).solve(b)
-    assert backward_error(A, y, b) <= bound
+    assert d["pivot_threshold"] == 0.5 and d["delayed_pivots"] is True
+    assert d["nd_ensemble"] is True and d["matching"] is False and d["symmetry_tol"] == tol
+    assert rslab.Settings().to_dict()["pivot_threshold"] is None
+    assert rslab.Settings().to_dict()["scaling"] is None
+    assert rslab.Settings(scaling=np.ones(3)).to_dict()["scaling"] == "external"
+    assert rslab.Settings(scaling="row_max").to_dict()["scaling"] == "row_max"
+    for removed in ("no_such_option", "nemin", "btf", "row_scaling", "parallel"):
+        with pytest.raises(TypeError):
+            rslab.Settings(**{removed: 1})
 
 
 @pytest.mark.parametrize("path", ["ldlt", "lu", "klu"])

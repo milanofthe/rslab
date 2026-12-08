@@ -1,17 +1,13 @@
-//! Solver settings shared by the LDL^T and LU paths: the numeric and
-//! analysis knobs of [`SolverSettings`], grouped by phase, the static-pivot
-//! policy, and the worker-thread policy with the scoped pools the
-//! factorizations run in.
-//!
-//! Every tuning constant of the analysis, the kernels and the solve is a
-//! field here, with the tuned value as its default. The groups compose
-//! with struct update syntax:
+//! The settings of every analysis and factorization: the decisions of a
+//! caller ([`Settings`]), and the tuned values of the analysis, the kernels
+//! and the solves ([`Tuning`]), which hold the values of
+//! [`constants`](crate::constants) and are set by tests and benchmarks only.
 //!
 //! ```
-//! use rslab::{KernelSettings, SolverSettings};
-//! let mut s = SolverSettings::default();
-//! s.ordering.nd.fm_passes = 4;
-//! s.kernels = KernelSettings { panel_nb: 32, ..Default::default() };
+//! use rslab::{OrderingMethod, Settings};
+//! let s = Settings::default()
+//!     .with_ordering(OrderingMethod::Amd)
+//!     .with_pivot_threshold(0.5);
 //! ```
 
 use crate::constants::*;
@@ -25,7 +21,7 @@ pub use rslab_amf::AmfOptions;
 pub use rslab_metis::MetisOptions;
 
 /// Action to take when a near-zero pivot is encountered during factorization.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum ZeroPivotAction {
     /// Accept the tiny pivot at face value (zero the column, count as a zero in
     /// the inertia signature, flag for iterative refinement). The perturbation
@@ -33,6 +29,7 @@ pub enum ZeroPivotAction {
     /// loss in the perturbed positions and re-checks inertia.
     ForceAccept,
     /// Return [`RslabError::NumericallyRankDeficient`](crate::RslabError::NumericallyRankDeficient).
+    #[default]
     Fail,
     /// Replace the tiny pivot with `sign(d) * max(|d|, abs_floor)`, keeping the
     /// column live (LAPACK / MA57-style static pivoting). The factor satisfies
@@ -55,114 +52,68 @@ pub enum ZeroPivotAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FactorPath {
+    Klu,
     Ldlt,
     Lu,
 }
 
-/// Settings of the sparse LDL^T and LU factorizations. Defaults give an
-/// **exact** complete factorization that fails on rank deficiency; relaxing
-/// [`pivoting`](Self::pivoting) turns it into a robust preconditioner. The
-/// analysis groups
-/// ([`ordering`](Self::ordering), [`amalgamation`](Self::amalgamation)) are
-/// read when analyzing, the rest when factoring and solving.
+/// The settings of the KLU, LU and LDL^T paths and of the automatic route
+/// between them. An option that means the same on two paths is one field;
+/// a path reports in its diagnostics' warnings an option that it ignores.
+/// The analysis reads [`ordering`](Self::ordering) and
+/// [`matching`](Self::matching), the factorization the rest.
 #[derive(Debug, Clone)]
-pub struct SolverSettings {
+pub struct Settings {
+    /// The fill-reducing ordering.
+    pub ordering: Ordering,
     /// Pivot selection and the near-zero pivot policy.
-    pub pivoting: PivotSettings,
-    /// Equilibration: `A_hat = D A D` on the LDL^T path, the two-sided
-    /// `A_hat = D_r A D_c` on the LU path, which reads
-    /// [`OnePassInfNorm`](ScalingStrategy::OnePassInfNorm) (the default, one
-    /// step), [`InfNorm`](ScalingStrategy::InfNorm) (iterated until every row
-    /// and column maximum is one) and [`Identity`](ScalingStrategy::Identity)
-    /// (none); the symmetric strategies are ignored there, and under the LU's
-    /// row matching the matching's own scaling is the equilibration.
-    pub scaling: ScalingStrategy,
-    /// The row matching of the LU path.
-    pub matching: MatchingSettings,
-    /// The fill-reducing ordering. Analyze-time.
-    pub ordering: OrderingSettings,
-    /// How columns merge into supernodes. Analyze-time.
-    pub amalgamation: AmalgamationSettings,
-    /// Blocking and scheduling of the dense kernels. They change the
-    /// rounding at most, never the answer beyond it.
-    pub kernels: KernelSettings,
-    /// Scheduling of the triangular solves.
-    pub solve: SolveSettings,
-    /// Caller-owned cancellation flag for the numeric factorization. The solver
-    /// only ever *reads* it, at supernode and dense-panel boundaries; on the
-    /// first observation of `true` the factorization stops and returns
-    /// [`RslabError::Interrupted`](crate::RslabError::Interrupted). Re-arming
-    /// after an interrupt is the caller's `store(false)`. Default `None`.
+    pub pivoting: Pivoting,
+    /// The equilibration. `None` takes the one of the path that factors:
+    /// [`RowMax`](ScalingStrategy::RowMax) on KLU,
+    /// [`OnePassInfNorm`](ScalingStrategy::OnePassInfNorm) on LU and LDL^T.
+    /// KLU implements `RowMax` and `Identity`; the LU path the two-sided
+    /// `A_hat = D_r A D_c` of `OnePassInfNorm`, `InfNorm` (iterated until
+    /// every row and column maximum is one) and `Identity`, and under its row
+    /// matching the matching's own scaling; the LDL^T path the symmetric
+    /// `A_hat = D A D` of every strategy but `RowMax`.
+    pub scaling: Option<ScalingStrategy>,
+    /// Allow the maximum-product row matching (MC64). On KLU its matched,
+    /// largest-product entries are the transversal of the block triangular
+    /// form, so the diagonal preference rarely has to leave the diagonal; on
+    /// the ibmpg1 power grid the structural transversal leaves 14k of 45k
+    /// columns to off-diagonal pivots and the fill at seven times the
+    /// symbolic estimate. On LU it permutes and scales the rows where a
+    /// diagonal entry is negligible, which keeps the block-restricted
+    /// pivoting stable (on ibmpg1 the residual improves from 4e-5 to
+    /// roundoff). Value dependent; a refactorization keeps the matching.
+    /// Default `true`.
+    pub matching: bool,
+    /// The tolerance of the value-symmetry test with which the automatic
+    /// route takes LDL^T on a structurally symmetric supernodal pattern:
+    /// `|a_ij - a_ji| <= tol * max|a|`. Default `0`, exact symmetry; above
+    /// it LDL^T factors the lower triangle of a matrix symmetric only within
+    /// `tol`.
+    pub symmetry_tol: f64,
+    /// Caller-owned cancellation flag of the numeric phase. The solver only
+    /// ever *reads* it, at supernode, panel and block boundaries and inside
+    /// the pipelined KLU refactor at column boundaries; on the first
+    /// observation of `true` the factorization stops and returns
+    /// [`RslabError::Interrupted`](crate::RslabError::Interrupted). The flag
+    /// of a factorization is carried into its factors, so a later
+    /// refactorization observes it too. Re-arming after an interrupt is the
+    /// caller's `store(false)`. Default `None`.
     pub interrupt: Option<Arc<AtomicBool>>,
-}
-
-/// Pivot selection.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PivotSettings {
-    /// Threshold partial pivoting of the LU path, `u in [0, 1]`: the diagonal
-    /// stays the pivot unless it falls below `u * |colmax|`, the largest
-    /// entry of its column in the front (its off-block rows included); then
-    /// the largest fully-summed entry pivots. `1` is full partial pivoting,
-    /// `0` keeps the diagonal unless it is exactly zero. Default `0.1`. The
-    /// LDL^T path pivots by Bunch-Kaufman and ignores it.
-    pub threshold: f64,
-    /// Delayed pivoting of the LU path: where no fully-summed row of a
-    /// column passes the threshold over its whole column (the stable pivot
-    /// lies in a row of an ancestor), the column and a row are passed to the
-    /// parent front, which pivots them with its own; the analysis then runs
-    /// the row matching on every column (MC64, the pairing that keeps the
-    /// delays few), whatever [`MatchingSettings`] says. The memory plan
-    /// reserves the growth the delays may cause; a factorization whose
-    /// delays would need more is redone without them, with a warning.
-    /// Default `false`: every pivot stays in its front, and one that fails
-    /// the threshold over its column counts as
-    /// [`forced`](crate::NumericReport::forced). The LDL^T path ignores it.
-    pub delayed: bool,
-    /// What a pivot that is still too small does. Default
-    /// [`Fail`](ZeroPivotAction::Fail).
-    pub on_zero_pivot: ZeroPivotAction,
-}
-
-impl Default for PivotSettings {
-    fn default() -> Self {
-        Self {
-            threshold: LU_PIVOT_THRESHOLD,
-            delayed: false,
-            on_zero_pivot: ZeroPivotAction::Fail,
-        }
-    }
-}
-
-/// Maximum-product row matching (MC64) before the LU analysis: rows are
-/// permuted so the matched, largest-product entries form the diagonal and
-/// both sides are scaled to make them unit magnitude, which keeps the
-/// block-restricted pivoting stable (on the ibmpg1 power grid the residual
-/// improves from 4e-5 to roundoff). With a usable diagonal the permutation
-/// costs fill and pivot quality, so it is applied only where needed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MatchingSettings {
-    /// Allow the matching. Default `true`; `false` never matches.
-    pub enabled: bool,
-    /// A diagonal entry counts as missing below this fraction of its
-    /// column's largest magnitude; the matching runs when any is missing.
-    /// Default `1e-10`.
-    pub negligible_diagonal: f64,
-}
-
-impl Default for MatchingSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            negligible_diagonal: MATCHING_NEGLIGIBLE_DIAGONAL,
-        }
-    }
+    #[doc(hidden)]
+    pub tuning: Tuning,
 }
 
 /// The fill-reducing ordering.
-#[derive(Debug, Clone)]
-pub struct OrderingSettings {
-    /// The method. Default [`Auto`](OrderingMethod::Auto), the race of
-    /// [`race`](Self::race) on exact fill.
+#[derive(Debug, Clone, Default)]
+pub struct Ordering {
+    /// The method of the supernodal paths. Default
+    /// [`Auto`](OrderingMethod::Auto), a race of the orderings on exact
+    /// fill. KLU orders each block of its block triangular form by minimum
+    /// degree.
     pub method: OrderingMethod,
     /// An ordering to use instead of computing one (`perm[k]` the column that
     /// becomes column `k`). For a sequence of nearby patterns the previous
@@ -171,39 +122,49 @@ pub struct OrderingSettings {
     /// counts alone. With the LU row matching the ordering is one of the
     /// row-matched matrix, so it carries over only where the matching does.
     pub permutation: Option<Arc<[usize]>>,
-    /// Order the graph of indistinguishable-vertex groups only when the
-    /// groups shrink it to at most this share of its vertices. Default
-    /// `0.95`.
-    pub compress_max_ratio: f64,
-    /// The ordering race of [`OrderingMethod::Auto`].
-    pub race: RaceSettings,
-    /// Nested dissection.
-    pub nd: MetisOptions,
-    /// Approximate minimum degree.
-    pub amd: AmdOptions,
-    /// Approximate minimum fill.
-    pub amf: AmfOptions,
+    /// Keep the best of several nested-dissection seeds on heavy
+    /// factorizations under [`Auto`](OrderingMethod::Auto). Buys up to a few
+    /// percent of fill (15 percent on 3D meshes) for more dissections, which
+    /// pays over many refactorizations of one analysis. Default `false`.
+    pub ensemble: bool,
 }
 
-impl Default for OrderingSettings {
-    fn default() -> Self {
-        Self {
-            method: OrderingMethod::Auto,
-            permutation: None,
-            compress_max_ratio: COMPRESS_MAX_RATIO,
-            race: RaceSettings::default(),
-            nd: MetisOptions::default(),
-            amd: AmdOptions::default(),
-            amf: AmfOptions::default(),
-        }
-    }
+/// Pivot selection.
+/// Pivot selection.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Pivoting {
+    /// Threshold partial pivoting of KLU and of the LU path, `u in [0, 1]`:
+    /// the diagonal stays the pivot unless it falls below `u * |colmax|`,
+    /// the largest entry of its column (on LU within the front, its
+    /// off-block rows included); then the largest eligible entry pivots. `1`
+    /// is full partial pivoting, `0` keeps the diagonal unless it is exactly
+    /// zero. `None` takes the threshold of the path that factors:
+    /// [`KLU_PIVOT_THRESHOLD`](crate::constants::KLU_PIVOT_THRESHOLD) on KLU,
+    /// [`LU_PIVOT_THRESHOLD`](crate::constants::LU_PIVOT_THRESHOLD) on LU. The
+    /// LDL^T path pivots by Bunch-Kaufman and ignores it.
+    pub threshold: Option<f64>,
+    /// Delayed pivoting of the LU path: where no fully-summed row of a
+    /// column passes the threshold over its whole column (the stable pivot
+    /// lies in a row of an ancestor), the column and a row are passed to the
+    /// parent front, which pivots them with its own; the analysis then runs
+    /// the row matching on every column (MC64, the pairing that keeps the
+    /// delays few), whatever [`matching`](Settings::matching) says. The
+    /// memory plan reserves the growth the delays may cause; a factorization
+    /// whose delays would need more is redone without them, with a warning.
+    /// Default `false`: every pivot stays in its front, and one that fails
+    /// the threshold over its column counts as
+    /// [`forced`](crate::NumericReport::forced). Read by the LU path alone.
+    pub delayed: bool,
+    /// What a pivot that is still too small does on the supernodal paths.
+    /// Default [`Fail`](ZeroPivotAction::Fail).
+    pub on_zero_pivot: ZeroPivotAction,
 }
 
 /// The ordering race: the cheap candidates always run, nested dissection
 /// joins where the predicted factorization can pay for it, and the smallest
 /// exact factor wins, candidate order breaking ties.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RaceSettings {
+pub struct Race {
     /// The cheap candidates, run concurrently. Default AMD, AMF, RCM;
     /// nested dissection and `Auto` are not allowed here.
     pub candidates: Vec<OrderingMethod>,
@@ -216,19 +177,15 @@ pub struct RaceSettings {
     pub nd_min_work: u64,
     /// Workers the time prediction assumes. Default `4`.
     pub assumed_workers: usize,
-    /// Keep the best of several dissection seeds on heavy factorizations.
-    /// Buys up to a few percent of fill (15 percent on 3D meshes) for more
-    /// dissections, which pays over many refactorizations of one analysis.
-    /// Default `false`.
-    pub ensemble: bool,
-    /// Seeds of the ensemble, `nd.seed` upwards. Default `3`.
+    /// Seeds of the ensemble, `nd.seed` upwards, under
+    /// [`Ordering::ensemble`]. Default `3`.
     pub ensemble_size: usize,
     /// The ensemble runs from this predicted flop count (sum of squared
     /// column counts). Default `5e10`.
     pub ensemble_min_flops: u64,
 }
 
-impl Default for RaceSettings {
+impl Default for Race {
     fn default() -> Self {
         Self {
             candidates: vec![
@@ -239,7 +196,6 @@ impl Default for RaceSettings {
             nd_min_n: RACE_ND_MIN_N,
             nd_min_work: RACE_ND_MIN_WORK,
             assumed_workers: RACE_ASSUMED_WORKERS,
-            ensemble: false,
             ensemble_size: RACE_ENSEMBLE_SIZE,
             ensemble_min_flops: RACE_ENSEMBLE_MIN_FLOPS,
         }
@@ -248,7 +204,7 @@ impl Default for RaceSettings {
 
 /// How columns merge into supernodes.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AmalgamationSettings {
+pub struct Amalgamation {
     /// Supernodes narrower than this merge into their parent when the parent
     /// is narrower too. Default `16`; `1` turns the size rule off.
     pub nemin: usize,
@@ -278,7 +234,7 @@ pub struct AmalgamationSettings {
     pub root_cap_max: usize,
 }
 
-impl Default for AmalgamationSettings {
+impl Default for Amalgamation {
     fn default() -> Self {
         Self {
             nemin: NEMIN,
@@ -296,7 +252,7 @@ impl Default for AmalgamationSettings {
 /// Blocking and scheduling of the dense kernels, in flops of the update
 /// they gate unless noted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KernelSettings {
+pub struct Kernels {
     /// Bunch-Kaufman panel width. Changes the pivot search window (a
     /// different, equally valid factor). Default `64`, at least 8.
     pub panel_nb: usize,
@@ -351,7 +307,7 @@ pub struct KernelSettings {
     pub trsm_rows: usize,
 }
 
-impl KernelSettings {
+impl Kernels {
     pub(crate) fn panel_width(&self, base: usize, ncol: usize) -> usize {
         if ncol >= self.wide_panel_min_ncol {
             base.max(self.wide_panel_nb)
@@ -369,7 +325,7 @@ impl KernelSettings {
     }
 }
 
-impl Default for KernelSettings {
+impl Default for Kernels {
     fn default() -> Self {
         Self {
             panel_nb: PANEL_NB,
@@ -395,7 +351,7 @@ impl Default for KernelSettings {
 /// products run as GEMMs, in row chunks on the pool where their work is
 /// worth it there ([`crate::parallel`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SolveSettings {
+pub struct Sweeps {
     /// Independent leaf subtrees the tree is cut into for the parallel
     /// sweeps. Default
     /// [`SOLVE_LEAF_SUBTREES`](crate::constants::SOLVE_LEAF_SUBTREES).
@@ -403,7 +359,7 @@ pub struct SolveSettings {
     /// A fixed gate in place of the time gate: the work of a triangular
     /// sweep from which it runs on the thread pool, in the factor's panel
     /// entries times the right-hand sides, up to four (not the fmadds of
-    /// [`KluSettings::par_min_work`](crate::KluSettings::par_min_work)).
+    /// [`KluGates::par_min_work`]).
     /// Default `None`: a sweep runs the way the sweeps of its work were
     /// measured fastest, on the pool or on the calling thread
     /// ([`crate::parallel`]), starting on the pool from
@@ -417,7 +373,7 @@ pub struct SolveSettings {
     pub gemm_task: usize,
 }
 
-impl Default for SolveSettings {
+impl Default for Sweeps {
     fn default() -> Self {
         Self {
             leaf_subtrees: SOLVE_LEAF_SUBTREES,
@@ -427,22 +383,114 @@ impl Default for SolveSettings {
     }
 }
 
-impl Default for SolverSettings {
+/// The tuned values of the analysis, the kernels and the solves, by
+/// default those of [`constants`](crate::constants). They change the time
+/// and the rounding, never the answer beyond it; tests and benchmarks set
+/// them to reach a path on a small input or to measure a value.
+#[derive(Debug, Clone)]
+pub struct Tuning {
+    /// Order the graph of indistinguishable-vertex groups only when the
+    /// groups shrink it to at most this share of its vertices.
+    pub compress_max_ratio: f64,
+    /// The ordering race of [`OrderingMethod::Auto`].
+    pub race: Race,
+    /// Nested dissection.
+    pub nd: MetisOptions,
+    /// Approximate minimum degree.
+    pub amd: AmdOptions,
+    /// Approximate minimum fill.
+    pub amf: AmfOptions,
+    /// How columns merge into supernodes.
+    pub amalgamation: Amalgamation,
+    /// Blocking and scheduling of the dense kernels.
+    pub kernels: Kernels,
+    /// Scheduling of the supernodal triangular solves.
+    pub solve: Sweeps,
+    /// The parallel execution of KLU.
+    pub klu: KluGates,
+    /// A diagonal entry counts as missing below this fraction of its
+    /// column's largest magnitude; the LU row matching runs when any is
+    /// missing.
+    pub negligible_diagonal: f64,
+    /// The flops per factor entry, as KLU's analysis predicts them, from
+    /// which the automatic route takes the supernodal paths.
+    pub supernodal_flops_per_entry: f64,
+}
+
+impl Default for Tuning {
     fn default() -> Self {
         Self {
-            pivoting: PivotSettings::default(),
-            scaling: ScalingStrategy::OnePassInfNorm,
-            matching: MatchingSettings::default(),
-            ordering: OrderingSettings::default(),
-            amalgamation: AmalgamationSettings::default(),
-            kernels: KernelSettings::default(),
-            solve: SolveSettings::default(),
-            interrupt: None,
+            compress_max_ratio: COMPRESS_MAX_RATIO,
+            race: Race::default(),
+            nd: MetisOptions::default(),
+            amd: AmdOptions::default(),
+            amf: AmfOptions::default(),
+            amalgamation: Amalgamation::default(),
+            kernels: Kernels::default(),
+            solve: Sweeps::default(),
+            klu: KluGates::default(),
+            negligible_diagonal: MATCHING_NEGLIGIBLE_DIAGONAL,
+            supernodal_flops_per_entry: AUTO_SUPERNODAL_FLOPS_PER_ENTRY,
         }
     }
 }
 
-impl SolverSettings {
+/// The parallel execution of KLU's factor and refactor over the independent
+/// diagonal blocks, and of a refactor inside a block (level by level or
+/// pipelined), on the workers the caller lends ([`crate::parallel`]). Every
+/// mode gives the same bits: each column is replayed and each block factored
+/// sequentially by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct KluGates {
+    /// The policy. Default [`Auto`](KluParallel::Auto).
+    pub parallel: KluParallel,
+    /// A fixed structural gate for the first factor in place of the time
+    /// gate: blocks factor side by side from this many input nonzeros on,
+    /// where no block holds more than half the columns.
+    pub par_min_nnz: Option<usize>,
+    /// A fixed structural gate for the refactor in place of the time gate
+    /// (with [`par_min_ratio`](Self::par_min_ratio)): the replay work, in
+    /// fmadds and 32 a column, a block must carry to replay its columns side
+    /// by side, and all blocks together to replay side by side. Where it
+    /// passes, the replay goes as wide as the pool.
+    pub par_min_work: Option<u64>,
+    /// With [`par_min_work`](Self::par_min_work), the simultaneous work the
+    /// structure must offer for a parallel refactor: across blocks `sum work
+    /// / max block work`, inside a block the mean level width of its
+    /// elimination DAG.
+    pub par_min_ratio: Option<f64>,
+}
+
+/// The parallel policy of KLU ([`KluGates::parallel`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KluParallel {
+    /// Side by side, and on as many threads, as the work is worth on the
+    /// pool it runs on, or as the structural gates of [`KluGates`] decide,
+    /// where set.
+    #[default]
+    Auto,
+    /// Parallel wherever the structure allows it, on every thread of the
+    /// pool.
+    On,
+    /// Strictly sequential.
+    Off,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            ordering: Ordering::default(),
+            pivoting: Pivoting::default(),
+            scaling: None,
+            matching: true,
+            symmetry_tol: AUTO_SYMMETRY_TOL,
+            interrupt: None,
+            tuning: Tuning::default(),
+        }
+    }
+}
+
+impl Settings {
     /// Exact, complete factorization (the default): fail on a singular pivot.
     pub fn exact() -> Self {
         Self::default()
@@ -461,61 +509,55 @@ impl SolverSettings {
         self
     }
 
-    /// Set the LU pivot threshold `u`, clamped to `[0, 1]` (see
-    /// [`PivotSettings::threshold`]).
+    /// Set the pivot threshold `u`, clamped to `[0, 1]` (see
+    /// [`Pivoting::threshold`]).
     pub fn with_pivot_threshold(mut self, u: f64) -> Self {
-        self.pivoting.threshold = u.clamp(0.0, 1.0);
+        self.pivoting.threshold = Some(u.clamp(0.0, 1.0));
         self
     }
 
     /// Turn the LU path's delayed pivoting on or off (see
-    /// [`PivotSettings::delayed`]).
+    /// [`Pivoting::delayed`]).
     pub fn with_delayed_pivots(mut self, on: bool) -> Self {
         self.pivoting.delayed = on;
         self
     }
 
-    /// Set the ordering method. Analyze-time.
+    /// Set the ordering method.
     pub fn with_ordering(mut self, method: OrderingMethod) -> Self {
         self.ordering.method = method;
         self
     }
 
     /// Analyze with this ordering instead of computing one (see
-    /// [`OrderingSettings::permutation`]).
+    /// [`Ordering::permutation`]).
     pub fn with_permutation(mut self, perm: Arc<[usize]>) -> Self {
         self.ordering.permutation = Some(perm);
         self
     }
 
-    /// Run the nested-dissection seed ensemble (see
-    /// [`RaceSettings::ensemble`]).
+    /// Run the nested-dissection seed ensemble (see [`Ordering::ensemble`]).
     pub fn with_nd_ensemble(mut self, on: bool) -> Self {
-        self.ordering.race.ensemble = on;
+        self.ordering.ensemble = on;
         self
     }
 
-    /// Set the amalgamation `nemin`. Analyze-time.
-    pub fn with_nemin(mut self, nemin: usize) -> Self {
-        self.amalgamation.nemin = nemin;
-        self
-    }
-
-    /// Set the relaxed amalgamation (`None` for none). Analyze-time.
-    pub fn with_relax(mut self, relax: Option<RelaxAmalgamation>) -> Self {
-        self.amalgamation.relax = relax;
-        self
-    }
-
-    /// Set the symmetric equilibration of the LDL^T path.
+    /// Set the equilibration (see [`scaling`](Self::scaling)).
     pub fn with_scaling(mut self, scaling: ScalingStrategy) -> Self {
-        self.scaling = scaling;
+        self.scaling = Some(scaling);
         self
     }
 
-    /// Allow or forbid the LU row matching (see [`MatchingSettings`]).
+    /// Allow or forbid the row matching (see [`matching`](Self::matching)).
     pub fn with_matching(mut self, on: bool) -> Self {
-        self.matching.enabled = on;
+        self.matching = on;
+        self
+    }
+
+    /// Set the tolerance of the automatic route's value-symmetry test (see
+    /// [`symmetry_tol`](Self::symmetry_tol)).
+    pub fn with_symmetry_tol(mut self, tol: f64) -> Self {
+        self.symmetry_tol = tol;
         self
     }
 
@@ -526,79 +568,115 @@ impl SolverSettings {
         self
     }
 
+    #[doc(hidden)]
+    pub fn tuned(mut self, tune: impl FnOnce(&mut Tuning)) -> Self {
+        tune(&mut self.tuning);
+        self
+    }
+
+    pub(crate) fn interrupted(&self) -> Result<(), crate::RslabError> {
+        crate::numeric::klu::interrupt_check(self.interrupt.as_deref())
+    }
+
+    pub(crate) fn threshold(&self, path: FactorPath) -> f64 {
+        let default = match path {
+            FactorPath::Klu => KLU_PIVOT_THRESHOLD,
+            FactorPath::Ldlt | FactorPath::Lu => LU_PIVOT_THRESHOLD,
+        };
+        self.pivoting.threshold.unwrap_or(default).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn equilibration(&self, path: FactorPath) -> ScalingStrategy {
+        use ScalingStrategy::*;
+        match (path, &self.scaling) {
+            (FactorPath::Klu, Some(Identity)) => Identity,
+            (FactorPath::Klu, _) => RowMax,
+            (FactorPath::Lu, Some(s @ (InfNorm | Identity))) => s.clone(),
+            (FactorPath::Ldlt, Some(s)) if *s != RowMax => s.clone(),
+            (FactorPath::Ldlt | FactorPath::Lu, _) => OnePassInfNorm,
+        }
+    }
+
+    pub(crate) fn row_scaled(&self) -> bool {
+        self.equilibration(FactorPath::Klu) == ScalingStrategy::RowMax
+    }
+
     pub(crate) fn kernel(&self) -> crate::numeric::gemm_tuning::KernelTuning<'_> {
+        let k = &self.tuning.kernels;
         crate::numeric::gemm_tuning::KernelTuning {
-            k: KernelSettings {
-                panel_nb: self.kernels.panel_nb.max(PANEL_NB_MIN),
-                lu_panel_nb: self.kernels.lu_panel_nb.max(1),
-                trsm_rows: self.kernels.trsm_rows.max(1),
-                ..self.kernels
+            k: Kernels {
+                panel_nb: k.panel_nb.max(PANEL_NB_MIN),
+                lu_panel_nb: k.lu_panel_nb.max(1),
+                trsm_rows: k.trsm_rows.max(1),
+                ..*k
             },
-            pivot_threshold: self.pivoting.threshold.clamp(0.0, 1.0),
+            pivot_threshold: self.threshold(FactorPath::Lu),
             interrupt: self.interrupt.as_deref(),
             workers: crate::parallel::threads(),
         }
     }
 
     pub(crate) fn ignored_on(&self, path: FactorPath) -> Vec<String> {
-        let d = SolverSettings::default();
         let mut out = Vec::new();
+        let mut ignored = |what: String, why: &str| out.push(format!("{what} is ignored by {why}"));
+        if let Some(s) = self
+            .scaling
+            .as_ref()
+            .filter(|s| **s != self.equilibration(path))
+        {
+            ignored(
+                format!("scaling = {s:?}"),
+                match path {
+                    FactorPath::Klu => "KLU (row maxima or none)",
+                    FactorPath::Lu => {
+                        "the LU path (it equilibrates rows and columns one-pass, iterated or \
+                         not at all)"
+                    }
+                    FactorPath::Ldlt => "the LDL^T path (a one-sided scaling)",
+                },
+            );
+        }
         match path {
             FactorPath::Ldlt => {
-                if self.pivoting.threshold != d.pivoting.threshold {
-                    out.push(format!(
-                        "pivoting.threshold = {} is ignored by the LDL^T path (Bunch-Kaufman \
-                         pivots the fully-summed block)",
-                        self.pivoting.threshold
-                    ));
+                if let Some(u) = self.pivoting.threshold {
+                    ignored(
+                        format!("pivoting.threshold = {u}"),
+                        "the LDL^T path (Bunch-Kaufman pivots the fully-summed block)",
+                    );
+                }
+                if !self.matching {
+                    ignored("matching = false".to_string(), "the LDL^T path");
                 }
                 if self.pivoting.delayed {
-                    out.push(
-                        "pivoting.delayed is ignored by the LDL^T path (Bunch-Kaufman pivots \
-                         within the fully-summed block)"
-                            .to_string(),
-                    );
-                }
-                if self.matching != d.matching {
-                    out.push("matching is ignored by the LDL^T path (an LU setting)".to_string());
-                }
-                if self.kernels.lu_panel_nb != d.kernels.lu_panel_nb {
-                    out.push(format!(
-                        "kernels.lu_panel_nb = {} is ignored by the LDL^T path (an LU kernel knob)",
-                        self.kernels.lu_panel_nb
-                    ));
-                }
-                if self.kernels.trsm_rows != d.kernels.trsm_rows {
-                    out.push(format!(
-                        "kernels.trsm_rows = {} is ignored by the LDL^T path (an LU kernel knob)",
-                        self.kernels.trsm_rows
-                    ));
-                }
-            }
-            FactorPath::Lu => {
-                if matches!(
-                    self.scaling,
-                    ScalingStrategy::Mc64Symmetric | ScalingStrategy::External(_)
-                ) {
-                    out.push(format!(
-                        "scaling = {:?} is ignored by the LU path (a symmetric scaling; the LU \
-                         equilibrates rows and columns one-pass, iterated or not at all)",
-                        self.scaling
-                    ));
-                }
-                if self.kernels.panel_nb != d.kernels.panel_nb {
-                    out.push(format!(
-                        "kernels.panel_nb = {} is ignored by the LU path (an LDL^T kernel knob)",
-                        self.kernels.panel_nb
-                    ));
-                }
-                if self.kernels.use_gemm_schur != d.kernels.use_gemm_schur {
-                    out.push(
-                        "kernels.use_gemm_schur is ignored by the LU path (an LDL^T kernel knob)"
-                            .to_string(),
+                    ignored(
+                        "pivoting.delayed".to_string(),
+                        "the LDL^T path (Bunch-Kaufman pivots within the fully-summed block)",
                     );
                 }
             }
+            FactorPath::Klu => {
+                if self.pivoting.delayed {
+                    ignored(
+                        "pivoting.delayed".to_string(),
+                        "KLU (no fronts to delay to)",
+                    );
+                }
+                if self.pivoting.on_zero_pivot != ZeroPivotAction::Fail {
+                    ignored(
+                        format!("pivoting.on_zero_pivot = {:?}", self.pivoting.on_zero_pivot),
+                        "KLU",
+                    );
+                }
+                if self.ordering.method != OrderingMethod::Auto
+                    || self.ordering.permutation.is_some()
+                {
+                    ignored(
+                        "the ordering".to_string(),
+                        "KLU (minimum degree on each block)",
+                    );
+                }
+            }
+            FactorPath::Lu => {}
         }
         out
     }

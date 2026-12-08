@@ -30,8 +30,8 @@ use faer::{c64, Mat as FaerMat};
 use num_complex::Complex;
 use rslab::matgen::{bem, fem, stencil};
 use rslab::{
-    gmres, parse_mtx_complex_general, CscMatrix, GeneralCsc, KluSettings, KluSymbolic,
-    LdltSymbolic, LuSymbolic, SolverSettings,
+    gmres, parse_mtx_complex_general, CscMatrix, GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic,
+    Settings,
 };
 #[cfg(feature = "matgen-download")]
 use rslab::{read_mtx_any, MtxLoaded};
@@ -505,19 +505,19 @@ fn run_matrix(
     threads: i32,
     mem: bool,
     solvers: &[String],
-    opts: &SolverSettings,
+    opts: &Settings,
 ) {
     let (n, nnz) = (mat.n(), mat.nnz());
     let b = rhs(n);
     let has = |s: &str| solvers.iter().any(|x| x == s);
 
     if let Mat::Unsym(a) = mat {
-        if let Ok(sym) = LuSymbolic::analyze(a, &SolverSettings::default()) {
+        if let Ok(sym) = LuSymbolic::analyze(a, &Settings::default()) {
             eprintln!("[bench] {name} a-priori {}", sym.estimate_memory::<C>());
         }
     }
 
-    for (tag, o) in [("default", SolverSettings::default()), ("ll", opts.clone())] {
+    for (tag, o) in [("default", Settings::default()), ("ll", opts.clone())] {
         if !has(tag) {
             continue;
         }
@@ -535,10 +535,7 @@ fn run_matrix(
         match mat {
             Mat::Sym(a) => {
                 let t = Instant::now();
-                let sym = skip_err!(
-                    "analyze",
-                    LdltSymbolic::analyze(a, &SolverSettings::default())
-                );
+                let sym = skip_err!("analyze", LdltSymbolic::analyze(a, &Settings::default()));
                 let ana = t.elapsed().as_secs_f64() * 1e3;
                 let t = Instant::now();
                 let (fr, mm) = live_peak(|| sym.factor(a, &o));
@@ -568,10 +565,7 @@ fn run_matrix(
             }
             Mat::Unsym(a) => {
                 let t = Instant::now();
-                let sym = skip_err!(
-                    "analyze",
-                    LuSymbolic::analyze(a, &SolverSettings::default())
-                );
+                let sym = skip_err!("analyze", LuSymbolic::analyze(a, &Settings::default()));
                 let ana = t.elapsed().as_secs_f64() * 1e3;
                 let t = Instant::now();
                 let (fr, mm) = live_peak(|| sym.factor(a, &o));
@@ -607,7 +601,7 @@ fn run_matrix(
             match mat {
                 Mat::Sym(a) => {
                     let t = Instant::now();
-                    let s = rslab::SolverSettings::default();
+                    let s = rslab::Settings::default();
                     let sym = rslab::LdltSymbolic::analyze(a, &s)?;
                     let ana = t.elapsed().as_secs_f64() * 1e3;
                     let t = Instant::now();
@@ -638,7 +632,7 @@ fn run_matrix(
                 }
                 Mat::Unsym(a) => {
                     let t = Instant::now();
-                    let s = rslab::SolverSettings::default();
+                    let s = rslab::Settings::default();
                     let sym = rslab::LuSymbolic::analyze(a, &s)?;
                     let ana = t.elapsed().as_secs_f64() * 1e3;
                     let t = Instant::now();
@@ -685,10 +679,10 @@ fn run_matrix(
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000.0);
     let rslab_est_mb = match mat {
-        Mat::Sym(a) => LdltSymbolic::analyze(a, &SolverSettings::default())
+        Mat::Sym(a) => LdltSymbolic::analyze(a, &Settings::default())
             .ok()
             .map(|s| s.estimate_memory::<C>().transient_peak_bytes),
-        Mat::Unsym(a) => LuSymbolic::analyze(a, &SolverSettings::default())
+        Mat::Unsym(a) => LuSymbolic::analyze(a, &Settings::default())
             .ok()
             .map(|s| s.estimate_memory::<C>().transient_peak_bytes),
     }
@@ -802,7 +796,7 @@ fn run_matrix(
 
     if has("klu") {
         if let Mat::Unsym(a) = mat {
-            let ks = KluSettings::default();
+            let ks = Settings::default();
             let outcome = (|| -> Result<_, rslab::RslabError> {
                 let t = Instant::now();
                 let sym = KluSymbolic::analyze(a, &ks)?;
@@ -963,9 +957,9 @@ fn run_matrix(
         let floor = envf("RLA_BENCH_PC_FLOOR", 1e-4);
         let maxit = envf("RLA_BENCH_PC_MAXIT", 200.0) as usize;
         let restart = envf("RLA_BENCH_PC_RESTART", 100.0) as usize;
-        let pc_opts = SolverSettings::preconditioner(floor);
+        let pc_opts = Settings::preconditioner(floor);
         let outcome = match mat {
-            Mat::Sym(a) => LdltSymbolic::analyze(a, &SolverSettings::default()).and_then(|sym| {
+            Mat::Sym(a) => LdltSymbolic::analyze(a, &Settings::default()).and_then(|sym| {
                 let t = Instant::now();
                 let (fr, mm) = live_peak(|| sym.factor(a, &pc_opts));
                 let f = fr?;
@@ -994,7 +988,7 @@ fn run_matrix(
                     kr.converged,
                 ))
             }),
-            Mat::Unsym(a) => LuSymbolic::analyze(a, &SolverSettings::default()).and_then(|sym| {
+            Mat::Unsym(a) => LuSymbolic::analyze(a, &Settings::default()).and_then(|sym| {
                 let t = Instant::now();
                 let (fr, mm) = live_peak(|| sym.factor(a, &pc_opts));
                 let f = fr?;
@@ -1242,18 +1236,18 @@ fn main() {
             .append(true)
             .open(&out_path)
             .expect("open RLA_BENCH_OUT");
-        let mut opts = SolverSettings::default();
+        let mut opts = Settings::default();
         if let Ok(nb) = std::env::var("RLA_BENCH_NB") {
             if let Ok(nb) = nb.parse::<usize>() {
-                opts.kernels.panel_nb = nb;
+                opts.tuning.kernels.panel_nb = nb;
             }
         }
         if let Ok(g) = std::env::var("RLA_BENCH_GATES") {
             let v: Vec<usize> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             if v.len() == 3 {
-                opts.kernels.scalar_gate = v[0];
-                opts.kernels.par_gemm = v[1];
-                opts.kernels.par_cdiv = v[2];
+                opts.tuning.kernels.scalar_gate = v[0];
+                opts.tuning.kernels.par_gemm = v[1];
+                opts.tuning.kernels.par_cdiv = v[2];
             }
         }
 
@@ -1264,10 +1258,10 @@ fn main() {
         for (name, mat) in build_family(&family, &sizes) {
             if estimate_only {
                 let e = match &mat {
-                    Mat::Sym(a) => LdltSymbolic::analyze(a, &SolverSettings::default())
+                    Mat::Sym(a) => LdltSymbolic::analyze(a, &Settings::default())
                         .ok()
                         .map(|s| s.estimate_memory::<C>()),
-                    Mat::Unsym(a) => LuSymbolic::analyze(a, &SolverSettings::default())
+                    Mat::Unsym(a) => LuSymbolic::analyze(a, &Settings::default())
                         .ok()
                         .map(|s| s.estimate_memory::<C>()),
                 };

@@ -15,10 +15,7 @@
 //! the grid edge, or the dimension for `mom`.
 use num_complex::Complex;
 use rslab::matgen::{bem, fem, stencil};
-use rslab::{
-    GeneralCsc, KluSettings, KluSymbolic, LdltSymbolic, LuSymbolic, RefinePolicy, Scalar,
-    SolverSettings,
-};
+use rslab::{GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic, RefinePolicy, Scalar, Settings};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -106,7 +103,7 @@ fn main() {
     let threads: usize = arg(3).and_then(|s| s.parse().ok()).unwrap_or(1);
     rslab::parallel::install(lent::lend(Some(threads)), || {
         let reps: usize = arg(4).and_then(|s| s.parse().ok()).unwrap_or(5);
-        let opts = SolverSettings::default();
+        let opts = Settings::default();
         let level = match std::env::var("RSPROBE_LEVEL").as_deref() {
             Ok("trace") => rsprobe::Level::TRACE,
             Ok("debug") => rsprobe::Level::DEBUG,
@@ -150,7 +147,7 @@ fn main() {
                     true,
                 );
                 let (n, nnz) = (a.n, a.row_idx.len());
-                let s = KluSettings::default();
+                let s = Settings::default();
                 let (mut times, mut hash) = (Times::default(), 0);
                 for run in 0..=reps {
                     let keep = run > 0;

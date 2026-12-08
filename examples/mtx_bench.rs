@@ -6,9 +6,7 @@
 //!
 //! `cargo run --release --example mtx_bench -- <file.mtx> [threads]`
 use num_complex::Complex;
-use rslab::{
-    KluSettings, LdltSymbolic, LuSolver, LuSymbolic, MtxLoaded, OrderingMethod, SolverSettings,
-};
+use rslab::{LdltSymbolic, LuSolver, LuSymbolic, MtxLoaded, OrderingMethod, Settings};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -91,14 +89,14 @@ fn main() {
                         "MDOF/s"
                     );
                     for &(name, om) in &orderings {
-                        let mut opts = SolverSettings::default();
+                        let mut opts = Settings::default();
                         if let Some(o) = om {
                             opts = opts.with_ordering(o);
                         }
                         if let Some(n) =
                             std::env::var("MTX_NEMIN").ok().and_then(|v| v.parse().ok())
                         {
-                            opts = opts.with_nemin(n);
+                            opts = opts.tuned(|t| t.amalgamation.nemin = n);
                         }
                         let (ta, sym) = best(reps, || LdltSymbolic::analyze(&ar, &opts).unwrap());
                         let (tf, s) = best(reps, || sym.factor(&ar, &opts).unwrap());
@@ -151,7 +149,7 @@ fn main() {
                     "MDOF/s"
                 );
                 for &(name, om) in &orderings {
-                    let mut opts = SolverSettings::default();
+                    let mut opts = Settings::default();
                     if let Some(o) = om {
                         opts = opts.with_ordering(o);
                     }
@@ -193,11 +191,13 @@ fn main() {
                     .map(|i| C::new(((i * 7) % 13) as f64 - 6.0, 0.0))
                     .collect();
                 for (label, settings) in [
-                    ("klu", KluSettings::default()),
-                    ("klu-p1", KluSettings::default().with_pivot_threshold(1.0)),
-                    ("klu-p.1", KluSettings::default().with_pivot_threshold(0.1)),
-                    ("klu-nobtf", KluSettings::default().with_btf(false)),
-                    ("klu-noscl", KluSettings::default().with_row_scaling(false)),
+                    ("klu", Settings::default()),
+                    ("klu-p1", Settings::default().with_pivot_threshold(1.0)),
+                    ("klu-p.1", Settings::default().with_pivot_threshold(0.1)),
+                    (
+                        "klu-noscl",
+                        Settings::default().with_scaling(rslab::ScalingStrategy::Identity),
+                    ),
                 ] {
                     let Ok((ta, sym)) = std::panic::catch_unwind(|| {
                         best(2, || rslab::KluSymbolic::analyze(&a, &settings).unwrap())
@@ -226,7 +226,7 @@ fn main() {
                         values: a.values.iter().map(|v| v.re).collect::<Vec<f64>>(),
                     };
                     let br: Vec<f64> = b.iter().map(|v| v.re).collect();
-                    let settings = KluSettings::default();
+                    let settings = Settings::default();
                     let (ta, sym) =
                         best(2, || rslab::KluSymbolic::analyze(&ar, &settings).unwrap());
                     let (tf, mut k) = best(2, || sym.factor(&ar, &settings).unwrap());
@@ -249,8 +249,8 @@ fn main() {
                     k.factor_nnz(), k.n_blocks(), ta * 1e3, tf * 1e3, n as f64 / tf / 1e6, tr * 1e3, n as f64 / tr / 1e6, ts * 1e3, n as f64 / ts / 1e6);
                 }
                 {
-                    let sym = rslab::KluSymbolic::analyze(&a, &KluSettings::default()).unwrap();
-                    let k = sym.factor(&a, &KluSettings::default()).unwrap();
+                    let sym = rslab::KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+                    let k = sym.factor(&a, &Settings::default()).unwrap();
                     let d = k.diagnostics();
                     println!(
                         "{:>9} symbolic nnzLU={} actual={} max_block={} | {}",
@@ -265,9 +265,8 @@ fn main() {
                     }
                 }
                 {
-                    let s =
-                        LuSolver::factor(&a, &SolverSettings::default().with_pivot_threshold(1.0))
-                            .unwrap();
+                    let s = LuSolver::factor(&a, &Settings::default().with_pivot_threshold(1.0))
+                        .unwrap();
                     let x = s.solve(&b).unwrap();
                     let (xr, out) = s
                         .solve_refined(&a, &b, &rslab::RefinePolicy::steps(3))
@@ -281,7 +280,7 @@ fn main() {
                         out.steps,
                         resid(&a, &xr, &b)
                     );
-                    let s = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+                    let s = LuSolver::factor(&a, &Settings::default()).unwrap();
                     let (xr, out) = s
                         .solve_refined(&a, &b, &rslab::RefinePolicy::steps(3))
                         .unwrap();
@@ -294,7 +293,7 @@ fn main() {
                     );
                 }
                 for &(name, om) in &orderings {
-                    let mut opts = SolverSettings::default();
+                    let mut opts = Settings::default();
                     if let Some(o) = om {
                         opts = opts.with_ordering(o);
                     }

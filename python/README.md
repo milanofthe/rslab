@@ -78,14 +78,13 @@ x = M.solve(b, refine=5)             # mixed-precision refinement, full accuracy
 
 ## Settings
 
-Factor knobs are keyword arguments of `auto`, `ldlt`, `lu`, `spsolve` and `analyze`,
-or a `rslab.Settings` object (`rslab.KluSettings` for `klu`). Every tuning
-constant of the solver is one (`nd_fm_passes`, `race_candidates`,
-`solve_block`, ...), with the tuned value as default;
-`rslab.Settings().to_dict()` lists them all. Common overrides:
+The settings are keyword arguments of `auto`, `ldlt`, `lu`, `klu`, `spsolve`
+and `analyze`, or one `rslab.Settings` object for every path: the ordering,
+the pivoting, the scaling, the row matching and a cancellation flag.
+`rslab.Settings().to_dict()` lists them. Common overrides:
 
 ```python
-f = rslab.lu(A, ordering="metis", threads=8, pivot_threshold=0.5)
+f = rslab.lu(A, ordering="metis", pivot_threshold=0.5)
 s = rslab.Settings(preconditioner=1e-6, factor_dtype="complex64")
 ```
 

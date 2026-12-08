@@ -20,7 +20,7 @@ fn tiny_row_system() -> (CscMatrix<f64>, Vec<f64>) {
 #[test]
 fn normwise_certifies_what_componentwise_rejects() {
     let (a, b) = tiny_row_system();
-    let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
     let measure_only = |m| RefinePolicy {
         max_steps: 0,
         target: 4.0 * f64::EPSILON,
@@ -69,7 +69,7 @@ fn default_policy_stops_at_the_target() {
     }
     let a = CscMatrix::<f64>::from_triplets(n, &rows, &cols, &vals).unwrap();
     let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64).collect();
-    let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
 
     let policy = RefinePolicy {
         max_steps: 8,
@@ -119,7 +119,7 @@ fn entry_points_agree_bitwise() {
     }
     let a = CscMatrix::<f64>::from_triplets(n, &rows, &cols, &vals).unwrap();
     let b: Vec<f64> = (0..n).map(|i| ((i % 7) as f64) - 3.0).collect();
-    let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
 
     let policy = RefinePolicy::steps(2);
     let (x_alloc, _) = f.solve_refined(&a, &b, &policy).unwrap();
@@ -151,11 +151,11 @@ fn lu_and_klu_report_the_same_way() {
     let a = GeneralCsc::<f64>::from_triplets(n, &rows, &cols, &vals).unwrap();
     let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 3) as f64).collect();
 
-    let lu = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let (_, out) = lu.solve_refined(&a, &b, &RefinePolicy::default()).unwrap();
     assert!(out.certified, "lu omega {:.3e}", out.omega);
 
-    let klu = KluSolver::factor(&a, &KluSettings::default()).unwrap();
+    let klu = KluSolver::factor(&a, &Settings::default()).unwrap();
     let (_, out) = klu.solve_refined(&a, &b, &RefinePolicy::default()).unwrap();
     assert!(out.certified, "klu omega {:.3e}", out.omega);
 }
@@ -237,7 +237,7 @@ fn lu_perturbations_are_the_factored_matrix() {
     let a = GeneralCsc::<Z>::from_triplets(n, &r, &c, &v).unwrap();
     let b = rhs(n);
     for matching in [false, true] {
-        let opts = SolverSettings::preconditioner(FLOOR).with_matching(matching);
+        let opts = Settings::preconditioner(FLOOR).with_matching(matching);
         let s = LuSolver::factor(&a, &opts).unwrap();
         let floors = s.perturbations();
         assert!(!floors.is_empty(), "matching {matching}: no floor");
@@ -274,7 +274,7 @@ fn ldlt_perturbations_are_the_factored_matrix() {
     let (n, r, c, v) = floored_saddle(true);
     let a = CscMatrix::<Z>::from_triplets(n, &r, &c, &v).unwrap();
     let b = rhs(n);
-    let s = LdltSolver::factor(&a, &SolverSettings::preconditioner(FLOOR)).unwrap();
+    let s = LdltSolver::factor(&a, &Settings::preconditioner(FLOOR)).unwrap();
     let floors = s.perturbations();
     assert!(!floors.is_empty(), "no floor");
     assert_eq!(floors.len(), s.n_perturbed());
@@ -299,7 +299,7 @@ fn refinement_against_the_factored_matrix_converges() {
     let (n, r, c, v) = floored_saddle(false);
     let a = GeneralCsc::<Z>::from_triplets(n, &r, &c, &v).unwrap();
     let b = rhs(n);
-    let lu = LuSolver::factor(&a, &SolverSettings::preconditioner(FLOOR)).unwrap();
+    let lu = LuSolver::factor(&a, &Settings::preconditioner(FLOOR)).unwrap();
     let (_, given) = lu.solve_refined(&a, &b, &policy).unwrap();
     let (x, own) = lu.solve_refined(&a, &b, &factored).unwrap();
     eprintln!("lu: against A {given:?}, against A + E {own:?}");
@@ -310,7 +310,7 @@ fn refinement_against_the_factored_matrix_converges() {
     let (n, r, c, v) = floored_saddle(true);
     let a = CscMatrix::<Z>::from_triplets(n, &r, &c, &v).unwrap();
     let b = rhs(n);
-    let ldlt = LdltSolver::factor(&a, &SolverSettings::preconditioner(FLOOR)).unwrap();
+    let ldlt = LdltSolver::factor(&a, &Settings::preconditioner(FLOOR)).unwrap();
     let (_, given) = ldlt.solve_refined(&a, &b, &policy).unwrap();
     let (_, own) = ldlt.solve_refined(&a, &b, &factored).unwrap();
     eprintln!("ldlt: against A {given:?}, against A + E {own:?}");
@@ -323,7 +323,7 @@ fn mixed_precision_refines_against_the_factored_matrix() {
     let (n, r, c, v) = floored_saddle(false);
     let a = GeneralCsc::<Z>::from_triplets(n, &r, &c, &v).unwrap();
     let b = rhs(n);
-    let opts = SolverSettings::preconditioner(FLOOR);
+    let opts = Settings::preconditioner(FLOOR);
     let sym = LuSymbolic::analyze(&a, &opts).unwrap();
     let m = MixedPrecision::new(sym.factor(&a.demoted(), &opts).unwrap());
     let floors = Factorization::<Z>::perturbations(&m);
