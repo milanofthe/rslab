@@ -1,16 +1,14 @@
 //! Shared contract types for RSLAB's fill-reducing ordering crates.
 //!
 //! This crate exists so that `rslab-amd`, `rslab-amf`, and `rslab-metis`
-//! all accept the same input type and emit the same
-//! stats / error types without a type-conversion layer at their
-//! boundary. It also hosts the shared quotient-graph engine
+//! all accept the same input type and emit the same error type
+//! without a type-conversion layer at their boundary. It also hosts the shared quotient-graph engine
 //! ([`quotient_graph`]) behind AMD and AMF, and an RCM ordering
 //! ([`rcm_order`]).
 //!
 //! The public surface is deliberately minimal:
 //!
 //! - [`CscPattern`] - borrowed, full-symmetric, 0-based, `i32`-indexed.
-//! - [`OrderingStats`] - producer-agnostic diagnostic counters.
 //! - [`OrderingError`] - shared error shape.
 //! - [`Progress`] - the caller's progress callback of an ordering.
 //! - [`CONTRACT_VERSION`] - bumped on any breaking change.
@@ -19,14 +17,14 @@
 //! function with the signature:
 //!
 //! ```ignore
-//! pub fn xxx_order(
+//! pub fn xxx_order_opts(
 //!     pattern: &rslab_ordering_core::CscPattern<'_>,
 //!     opts: &XxxOptions,
-//! ) -> Result<
-//!     (Vec<i32>, rslab_ordering_core::OrderingStats, XxxStats),
-//!     rslab_ordering_core::OrderingError,
-//! >;
+//! ) -> Result<(Vec<i32>, XxxStats), rslab_ordering_core::OrderingError>;
 //! ```
+//!
+//! Time is not measured here: a caller records its phases (rsprobe
+//! scopes, for rslab).
 //!
 //! `perm[k] = j` means new index `k` corresponds to old index `j`
 //! (new-to-old). Callers that need the inverse compute it with a
@@ -35,8 +33,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Monotonic clock shim: std Instant natively, inert on wasm32 (no OS clock).
-pub mod clock;
 /// The numbers the minimum-degree orderings are defined by.
 #[doc(hidden)]
 pub mod constants;
@@ -51,11 +47,11 @@ use core::fmt;
 
 /// Version of the shared ordering-crate contract.
 ///
-/// Bumped on any breaking change to [`CscPattern`], [`OrderingStats`],
-/// [`OrderingError`], or the per-crate producer-function signature.
+/// Bumped on any breaking change to [`CscPattern`], [`OrderingError`],
+/// or the per-crate producer-function signature.
 /// Consumers can assert at build time that all linked ordering crates
 /// target the same contract version.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
 
 /// Borrowed symmetric sparsity pattern in CSC form.
 ///
@@ -136,25 +132,6 @@ impl<'a> CscPattern<'a> {
     pub fn nnz(&self) -> usize {
         self.row_idx.len()
     }
-}
-
-/// Diagnostic counters shared by every ordering producer.
-///
-/// Crate-specific counters live in the crate's own stats struct
-/// (e.g. `AmdStats`, `MetisStats`) returned alongside this one, not
-/// inside it.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct OrderingStats {
-    /// Wall-clock ordering time, microseconds.
-    pub time_us: u64,
-    /// Predicted non-zeros in L (upper bound if known).
-    ///
-    /// `None` when the algorithm does not produce an estimate.
-    /// AMD can populate this; METIS typically
-    /// cannot without a follow-up symbolic pass.
-    pub fill_estimate: Option<u64>,
-    /// Predicted factorization flops. `None` when not produced.
-    pub flop_estimate: Option<u64>,
 }
 
 /// Shared error shape for the ordering-crate contract.

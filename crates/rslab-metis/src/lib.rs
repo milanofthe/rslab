@@ -7,10 +7,10 @@
 //! (SIAM J. Numer. Anal., 1973).
 //!
 //! The public surface conforms to the ordering-crate contract of
-//! `rslab-ordering-core`: `CscPattern`, `OrderingStats`,
-//! `OrderingError`, and `CONTRACT_VERSION` are re-exported from it.
+//! `rslab-ordering-core`: `CscPattern`, `OrderingError` and
+//! `CONTRACT_VERSION` are re-exported from it.
 //!
-//! `metis_order_full` coarsens the graph (SHEM + 2-hop), picks the
+//! `metis_order_opts` coarsens the graph (SHEM + 2-hop), picks the
 //! best of `niparts` initial bisections scored on their post-FM cut,
 //! turns the coarsest edge bisection into a node separator via min
 //! vertex cover (Konig's theorem), refines that node separator at
@@ -44,7 +44,7 @@ mod sep_refine;
 #[allow(missing_docs)]
 pub mod separator;
 
-pub use rslab_ordering_core::{CscPattern, OrderingError, OrderingStats, CONTRACT_VERSION};
+pub use rslab_ordering_core::{CscPattern, OrderingError, CONTRACT_VERSION};
 
 /// Tunable parameters for METIS nested-dissection ordering.
 ///
@@ -128,10 +128,8 @@ impl Default for MetisOptions {
 
 /// Crate-specific diagnostic counters for METIS nested dissection.
 ///
-/// Populated per call to [`metis_order_full`]. Callers that only need
-/// the permutation should use [`metis_order`]; callers that need the
-/// shared [`OrderingStats`] (wall time) should use
-/// [`metis_order_full`].
+/// Populated per call to [`metis_order_opts`]. Callers that only need
+/// the permutation should use [`metis_order`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MetisStats {
     /// Number of coarsening levels built.
@@ -151,24 +149,15 @@ pub struct MetisStats {
 
 /// Compute a fill-reducing METIS nested-dissection ordering.
 ///
-/// Thin wrapper over [`metis_order_full`] that discards the
+/// Thin wrapper over [`metis_order_opts`] that discards the
 /// diagnostic stats. Returns a permutation `perm` (new-to-old).
 pub fn metis_order(pattern: &CscPattern<'_>) -> Result<Vec<i32>, OrderingError> {
-    metis_order_full(pattern, &MetisOptions::default()).map(|(perm, _, _)| perm)
+    metis_order_opts(pattern, &MetisOptions::default()).map(|(perm, _)| perm)
 }
 
-/// Contract-conforming ordering producer.
-///
-/// Signature matches the shape every RSLAB ordering crate must expose
-/// per the `rslab-ordering-core` contract: input is a
-/// full-symmetric [`CscPattern`] and options; output is a three-tuple
-/// of `(perm, OrderingStats, crate-stats)`, with errors in
-/// [`OrderingError`].
-///
-/// `OrderingStats.time_us` is the wall-clock time of this call.
-/// `fill_estimate` and `flop_estimate` stay `None` - METIS does not
-/// produce them at the ordering boundary; they belong to a downstream
-/// symbolic analysis.
+/// Contract-conforming ordering producer: input is a full-symmetric
+/// [`CscPattern`] and options, output `(perm, metis_stats)`, with errors
+/// in [`OrderingError`].
 ///
 /// Runs the full pipeline: coarsen, initial bisection, FM, separator
 /// construction and refinement, and recursive nested dissection with an
@@ -177,27 +166,20 @@ pub fn metis_order(pattern: &CscPattern<'_>) -> Result<Vec<i32>, OrderingError> 
 /// The two sides of every bisection are ordered in parallel on the pool the
 /// caller lends (`rspool`) once a subproblem is large enough; child seeds are derived
 /// structurally, so the permutation depends on `opts.seed` only.
-pub fn metis_order_full(
+pub fn metis_order_opts(
     pattern: &CscPattern<'_>,
     opts: &MetisOptions,
-) -> Result<(Vec<i32>, OrderingStats, MetisStats), OrderingError> {
+) -> Result<(Vec<i32>, MetisStats), OrderingError> {
     if pattern.col_ptr.len() != pattern.n + 1 {
         return Err(OrderingError::MalformedInput);
     }
-    let t0 = rslab_ordering_core::clock::Instant::now();
     let mut stats = MetisStats::default();
 
     let perm = node_nd::nd_order(pattern, None, opts, &mut stats)?;
-
-    let ordering_stats = OrderingStats {
-        time_us: t0.elapsed().as_micros() as u64,
-        fill_estimate: None,
-        flop_estimate: None,
-    };
-    Ok((perm, ordering_stats, stats))
+    Ok((perm, stats))
 }
 
-/// [`metis_order_full`] on a vertex-weighted graph.
+/// [`metis_order_opts`] on a vertex-weighted graph.
 ///
 /// `vwgt[v]` (at least 1) is the weight of vertex `v`, and the bisections
 /// balance the summed weight instead of the vertex count. The use is a
@@ -208,19 +190,13 @@ pub fn metis_order_weighted(
     pattern: &CscPattern<'_>,
     vwgt: &[i32],
     opts: &MetisOptions,
-) -> Result<(Vec<i32>, OrderingStats, MetisStats), OrderingError> {
+) -> Result<(Vec<i32>, MetisStats), OrderingError> {
     if pattern.col_ptr.len() != pattern.n + 1 {
         return Err(OrderingError::MalformedInput);
     }
-    let t0 = rslab_ordering_core::clock::Instant::now();
     let mut stats = MetisStats::default();
     let perm = node_nd::nd_order(pattern, Some(vwgt), opts, &mut stats)?;
-    let ordering_stats = OrderingStats {
-        time_us: t0.elapsed().as_micros() as u64,
-        fill_estimate: None,
-        flop_estimate: None,
-    };
-    Ok((perm, ordering_stats, stats))
+    Ok((perm, stats))
 }
 
 #[cfg(test)]
@@ -247,7 +223,7 @@ mod tests {
     fn diagonal_pattern_yields_permutation() {
         let (cp, ri) = trivial_pattern();
         let pat = CscPattern::new(3, &cp, &ri).unwrap();
-        let (perm, ostats, _mstats) = metis_order_full(&pat, &MetisOptions::default()).expect("ok");
+        let (perm, _) = metis_order_opts(&pat, &MetisOptions::default()).expect("ok");
         assert_eq!(perm.len(), 3);
         let mut seen = [false; 3];
         for &p in &perm {
@@ -255,8 +231,6 @@ mod tests {
             seen[p as usize] = true;
         }
         assert!(seen.iter().all(|&s| s));
-        assert!(ostats.fill_estimate.is_none());
-        assert!(ostats.flop_estimate.is_none());
     }
 
     #[test]

@@ -1453,8 +1453,8 @@ mod tests {
         let mut ws = ws_for(5, &cp, &ri);
         run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
         assert_eq!(ws.nel, 5);
-        for i in 0..5 {
-            assert!(ws.nv[i] >= 0, "nv[{}] = {}", i, ws.nv[i]);
+        for (i, &nv) in ws.nv.iter().enumerate().take(5) {
+            assert!(nv >= 0, "nv[{i}] = {nv}");
         }
     }
 

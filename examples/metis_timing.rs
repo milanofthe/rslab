@@ -1,5 +1,5 @@
 //! Time one nested-dissection ordering on regular grids, per option variant.
-use rslab_metis::{metis_order_full, MetisOptions};
+use rslab_metis::{metis_order_opts, MetisOptions};
 use rslab_ordering_core::CscPattern;
 use std::time::Instant;
 
@@ -82,7 +82,7 @@ fn run(name: &str, cp: &[i32], ri: &[i32], variants: &[(&str, MetisOptions)]) {
     };
     for (label, opts) in variants {
         let t = Instant::now();
-        let (perm, _, ms) = metis_order_full(&pat, opts).unwrap();
+        let (perm, ms) = metis_order_opts(&pat, opts).unwrap();
         let el = t.elapsed().as_secs_f64();
         let fill = exact_fill(cp, ri, &perm);
         println!(

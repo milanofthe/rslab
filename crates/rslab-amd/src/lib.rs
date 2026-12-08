@@ -10,21 +10,18 @@
 //! The elimination itself runs on the shared quotient-graph engine
 //! of `rslab-ordering-core` with the minimum-degree metric. The
 //! public surface conforms to the ordering-crate contract of
-//! `rslab-ordering-core`: `CscPattern`, `OrderingStats`,
-//! `OrderingError`, and `CONTRACT_VERSION` are re-exported from it.
+//! `rslab-ordering-core`: `CscPattern`, `OrderingError` and
+//! `CONTRACT_VERSION` are re-exported from it.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod stats;
 
-pub use rslab_ordering_core::{CscPattern, OrderingError, OrderingStats, CONTRACT_VERSION};
+pub use rslab_ordering_core::{CscPattern, OrderingError, CONTRACT_VERSION};
 pub use stats::AmdStats;
 
-use rslab_ordering_core::clock::Instant;
-use rslab_ordering_core::quotient_graph::{
-    finalize_permutation, order, run_elimination, MinDegree, Workspace, WorkspaceOptions,
-};
+use rslab_ordering_core::quotient_graph::{order, MinDegree, WorkspaceOptions};
 
 /// Tunable parameters for AMD ordering.
 ///
@@ -72,46 +69,13 @@ pub fn amd_order(pattern: &CscPattern<'_>) -> Result<Vec<i32>, OrderingError> {
     amd_order_opts(pattern, &AmdOptions::default()).map(|(perm, _)| perm)
 }
 
-/// Compute an AMD ordering and return the crate-specific diagnostic
-/// counters.
-///
-/// See [`amd_order`] and [`AmdStats`]. Callers that also need the
-/// shared [`OrderingStats`] (wall time, fill estimate) should use
-/// [`amd_order_full`] instead.
-pub fn amd_order_with_stats(
-    pattern: &CscPattern<'_>,
-) -> Result<(Vec<i32>, AmdStats), OrderingError> {
-    amd_order_opts(pattern, &AmdOptions::default())
-}
-
 /// Compute an AMD ordering with explicit options.
 ///
-/// Returns `(perm, amd_stats)`. See [`amd_order_full`] for the
-/// contract-conforming three-tuple return.
+/// Returns `(perm, amd_stats)`.
 pub fn amd_order_opts(
     pattern: &CscPattern<'_>,
     opts: &AmdOptions,
 ) -> Result<(Vec<i32>, AmdStats), OrderingError> {
-    amd_order_full(pattern, opts).map(|(perm, _, amd_stats)| (perm, amd_stats))
-}
-
-/// Contract-conforming ordering producer.
-///
-/// Signature matches the shape every RSLAB ordering crate must
-/// expose per the `rslab-ordering-core` contract: input is a
-/// full-symmetric [`CscPattern`] and options; output is a
-/// three-tuple of `(perm, OrderingStats, crate-stats)`, with
-/// errors in [`OrderingError`].
-///
-/// `OrderingStats.time_us` is the wall-clock time of this call.
-/// `fill_estimate` and `flop_estimate` are left as `None` for AMD -
-/// the per-crate [`AmdStats`] carries the `ndiv` / `nms_lu` /
-/// `nms_ldl` flop counters instead.
-pub fn amd_order_full(
-    pattern: &CscPattern<'_>,
-    opts: &AmdOptions,
-) -> Result<(Vec<i32>, OrderingStats, AmdStats), OrderingError> {
-    let t0 = Instant::now();
     let ws_opts = WorkspaceOptions {
         dense_alpha: opts.dense_alpha,
     };
@@ -127,73 +91,5 @@ pub fn amd_order_full(
         nms_lu: diag.flops.nms_lu.max(0.0) as u64,
         nms_ldl: diag.flops.nms_ldl.max(0.0) as u64,
     };
-    let ordering_stats = OrderingStats {
-        time_us: t0.elapsed().as_micros() as u64,
-        fill_estimate: None,
-        flop_estimate: None,
-    };
-    Ok((perm, ordering_stats, amd_stats))
-}
-
-/// Per-sub-stage wall-clock breakdown of one AMD call.
-///
-/// Returned by [`amd_order_substages`] alongside the permutation.
-/// All fields are wall-clock microseconds for that single call.
-/// Sum is approximately equal to the total time reported by
-/// [`amd_order_full`]'s [`OrderingStats::time_us`], modulo a few
-/// hundred ns of `Instant::now()` overhead.
-///
-/// Attributes the per-call AMD cost between workspace allocation,
-/// the main elimination loop, and permutation finalisation.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AmdSubstages {
-    /// Time spent in `Workspace::new`: input ingest, vector
-    /// allocations, initial degree lists, dense-row deferral.
-    pub workspace_new_us: u64,
-    /// Time spent in the main pivot/eliminate/finalize loop
-    /// (`select_pivot` + `create_element` + `finalize_step`).
-    pub run_elimination_us: u64,
-    /// Time spent in the assembly-tree postorder and final
-    /// permutation emission.
-    pub finalize_permutation_us: u64,
-}
-
-/// Compute an AMD ordering and report a per-sub-stage timing
-/// breakdown.
-///
-/// Behaves identically to [`amd_order_full`] but additionally
-/// returns an [`AmdSubstages`] split of the wall-clock time across
-/// `Workspace::new`, `run_elimination`, and `finalize_permutation`.
-/// Diagnostic-only - production callers should keep using
-/// [`amd_order`] / [`amd_order_full`]. The `Instant::now()` calls
-/// add at most ~100 ns vs the un-profiled path, but the API surface
-/// is intentionally separate to avoid polluting the stable
-/// contract-conforming function.
-pub fn amd_order_substages(
-    pattern: &CscPattern<'_>,
-    opts: &AmdOptions,
-) -> Result<(Vec<i32>, AmdSubstages), OrderingError> {
-    let t = Instant::now();
-    let ws_opts = WorkspaceOptions {
-        dense_alpha: opts.dense_alpha,
-    };
-    let mut ws = Workspace::new(pattern, &ws_opts)?;
-    let workspace_new_us = t.elapsed().as_micros() as u64;
-
-    let t = Instant::now();
-    let _flops = run_elimination::<MinDegree>(&mut ws, opts.aggressive, opts.progress.as_ref())?;
-    let run_elimination_us = t.elapsed().as_micros() as u64;
-
-    let t = Instant::now();
-    let perm = finalize_permutation(&mut ws);
-    let finalize_permutation_us = t.elapsed().as_micros() as u64;
-
-    Ok((
-        perm,
-        AmdSubstages {
-            workspace_new_us,
-            run_elimination_us,
-            finalize_permutation_us,
-        },
-    ))
+    Ok((perm, amd_stats))
 }
