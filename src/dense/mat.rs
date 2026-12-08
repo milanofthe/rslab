@@ -8,7 +8,9 @@
 //! entry, so its transpose [`MatRef::t`] swaps the strides without a copy
 //! (and without conjugation), and the rows before and from a row are two
 //! views again ([`MatRef::split_rows`]). The two halves of a
-//! [`MatMut::split_rows`] hold disjoint entries, so both may be written.
+//! [`MatMut::split_rows`] or [`MatMut::split_cols`] hold disjoint entries,
+//! so both may be written. A row-major matrix is the transpose of the
+//! column-major view of its data.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use std::marker::PhantomData;
@@ -200,14 +202,28 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         }
     }
 
-    pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
-        assert!(at <= self.rows, "a split at row {at} of {}", self.rows);
-        let below = MatRef {
-            ptr: self.ptr.wrapping_offset(offset(at, 0, self.rs, self.cs)),
-            rows: self.rows - at,
+    pub(crate) fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
+        assert!(
+            r0 + nr <= self.rows && c0 + nc <= self.cols,
+            "rows {r0}..{} and columns {c0}..{} of {} x {}",
+            r0 + nr,
+            c0 + nc,
+            self.rows,
+            self.cols
+        );
+        MatRef {
+            ptr: self.ptr.wrapping_offset(offset(r0, c0, self.rs, self.cs)),
+            rows: nr,
+            cols: nc,
             ..self
-        };
-        (MatRef { rows: at, ..self }, below)
+        }
+    }
+
+    pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
+        (
+            self.sub(0, at, 0, self.cols),
+            self.sub(at, self.rows - at, 0, self.cols),
+        )
     }
 
     pub(crate) fn to_mat(self) -> Mat<T> {
@@ -232,6 +248,25 @@ impl<'a, T: Scalar> MatMut<'a, T> {
         }
     }
 
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub(crate) fn rb(&self) -> MatRef<'_, T> {
+        MatRef {
+            ptr: self.ptr.cast_const(),
+            rows: self.rows,
+            cols: self.cols,
+            rs: self.rs,
+            cs: self.cs,
+            life: PhantomData,
+        }
+    }
+
     pub(crate) fn rb_mut(&mut self) -> MatMut<'_, T> {
         MatMut {
             ptr: self.ptr,
@@ -243,32 +278,63 @@ impl<'a, T: Scalar> MatMut<'a, T> {
         }
     }
 
-    pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
-        let shared = MatRef {
+    fn shared(self) -> MatRef<'a, T> {
+        MatRef {
             ptr: self.ptr.cast_const(),
             rows: self.rows,
             cols: self.cols,
             rs: self.rs,
             cs: self.cs,
-            life: PhantomData::<&'a [T]>,
-        };
-        let unique = |half: MatRef<'a, T>| MatMut {
-            ptr: half.ptr.cast_mut(),
-            rows: half.rows,
-            cols: half.cols,
-            rs: half.rs,
-            cs: half.cs,
             life: PhantomData,
-        };
-        let (above, below) = shared.split_rows(at);
-        (unique(above), unique(below))
+        }
+    }
+
+    fn unique(view: MatRef<'a, T>) -> Self {
+        MatMut {
+            ptr: view.ptr.cast_mut(),
+            rows: view.rows,
+            cols: view.cols,
+            rs: view.rs,
+            cs: view.cs,
+            life: PhantomData,
+        }
+    }
+
+    pub(crate) fn t(self) -> Self {
+        Self::unique(self.shared().t())
+    }
+
+    pub(crate) fn split_rows(self, at: usize) -> (Self, Self) {
+        let (above, below) = self.shared().split_rows(at);
+        (Self::unique(above), Self::unique(below))
+    }
+
+    pub(crate) fn split_cols(self, at: usize) -> (Self, Self) {
+        let (left, right) = self.t().split_rows(at);
+        (left.t(), right.t())
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize, j: usize) -> T {
+        self.rb().get(i, j)
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, i: usize, j: usize, v: T) {
+        assert!(
+            i < self.rows && j < self.cols,
+            "entry ({i}, {j}) of {} x {}",
+            self.rows,
+            self.cols
+        );
+        // SAFETY: the entry is inside the view, which holds it uniquely.
+        unsafe { *self.ptr.offset(offset(i, j, self.rs, self.cs)) = v }
     }
 
     pub(crate) fn fill(&mut self, v: T) {
         for j in 0..self.cols {
             for i in 0..self.rows {
-                // SAFETY: the entry is inside the view, which holds it uniquely.
-                unsafe { *self.ptr.offset(offset(i, j, self.rs, self.cs)) = v }
+                self.set(i, j, v);
             }
         }
     }

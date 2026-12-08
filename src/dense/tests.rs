@@ -7,6 +7,7 @@
 use num_complex::Complex;
 
 use crate::constants::JACOBI_SWEEPS;
+use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, Mat};
 use crate::dense::qr::thin_qr;
 use crate::dense::svd::jacobi_svd;
@@ -238,4 +239,80 @@ fn the_svd_of_a_matrix_that_is_not_finite_does_not_converge() {
             iterations: JACOBI_SWEEPS
         })
     ));
+}
+
+fn solve_ratios<T: Sample>() {
+    let mut rng = Rng(37);
+    for n in [1, 5, 16, 17, 40, 97] {
+        let a: Mat<T> = random(n, n, &mut rng);
+        let lu = Lu::factor(a.clone(), 0.0).expect("a regular matrix");
+        let b: Mat<T> = random(n, 3, &mut rng);
+        let scale = |x: &Mat<T>| n as f64 * T::UNIT_ROUNDOFF * frobenius(&a) * frobenius(x);
+        let mut x = b.clone();
+        lu.solve(x.as_mut());
+        let residual = distance(&triple_sum(&a, &x), &b) / scale(&x);
+        assert!(
+            residual <= LAPACK_THRESHOLD,
+            "order {n}: |A x - b| ratio {residual}"
+        );
+        let mut y = b.clone();
+        lu.solve_transposed(y.as_mut());
+        let transposed = a.as_ref().t().to_mat();
+        let residual = distance(&triple_sum(&transposed, &y), &b) / scale(&y);
+        assert!(
+            residual <= LAPACK_THRESHOLD,
+            "order {n}: |A^T y - b| ratio {residual}"
+        );
+    }
+}
+
+#[test]
+fn the_lu_solves_with_the_matrix_and_its_transpose() {
+    on_every_scalar!(solve_ratios);
+}
+
+fn pivoted_rows<T: Sample>() {
+    let n = 40;
+    let reversed: Mat<T> = Mat::from_fn(n, n, |i, j| {
+        if i + j == n - 1 {
+            T::of(1.0 + i as f64, 0.0)
+        } else {
+            T::zero()
+        }
+    });
+    let lu = Lu::factor(reversed.clone(), 0.0).expect("a regular matrix");
+    let mut x: Mat<T> = Mat::from_fn(n, 1, |i, _| T::of(1.0 + i as f64, 0.0));
+    lu.solve(x.as_mut());
+    assert!(
+        (0..n).all(|i| x[(i, 0)] == T::one()),
+        "a permuted diagonal solves exactly"
+    );
+}
+
+#[test]
+fn a_zero_diagonal_is_pivoted() {
+    on_every_scalar!(pivoted_rows);
+}
+
+#[test]
+fn a_pivot_at_the_floor_or_not_finite_ends_the_lu() {
+    let singular = Mat::from_fn(20, 20, |i, j| ((i + 1) * (j + 1)) as f64);
+    assert!(Lu::factor(singular, 0.0).is_none(), "a matrix of rank one");
+    let smallest = 1e-3;
+    let diagonal = Mat::from_fn(
+        3,
+        3,
+        |i, j| if i == j { [1.0, smallest, 1.0][i] } else { 0.0 },
+    );
+    assert!(
+        Lu::factor(diagonal.clone(), smallest / 2.0).is_some(),
+        "a floor below every pivot"
+    );
+    assert!(
+        Lu::factor(diagonal, smallest).is_none(),
+        "a pivot equal to the floor"
+    );
+    let mut not_finite: Mat<f64> = Mat::identity(3);
+    not_finite[(1, 1)] = f64::NAN;
+    assert!(Lu::factor(not_finite, 0.0).is_none());
 }
