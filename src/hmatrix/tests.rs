@@ -4,7 +4,7 @@
 use num_complex::Complex;
 
 use super::plan::{Op, Plan};
-use super::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
+use super::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::svd::jacobi_svd;
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_sum, Sample};
@@ -286,11 +286,7 @@ impl<T: Sample> BlockSource<T> for Points<T> {
     }
 
     fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
-        for (c, &j) in cols.iter().enumerate() {
-            for (r, &i) in rows.iter().enumerate() {
-                out[c * rows.len() + r] = self.entry(i, j);
-            }
-        }
+        dense_block(rows, cols, out, |i, j| self.entry(i, j));
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {

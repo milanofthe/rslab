@@ -26,5 +26,5 @@ mod tree;
 
 pub use low_rank::LowRank;
 pub use lu::HLu;
-pub use matrix::{BlockSource, HMatrix};
+pub use matrix::{dense_block, BlockSource, HMatrix};
 pub use tree::{Cluster, ClusterTree};

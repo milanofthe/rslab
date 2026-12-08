@@ -17,7 +17,7 @@
 //! diameter is at most the distance, and its factors come from a cross
 //! approximation with partial pivoting.
 use num_complex::Complex;
-use rslab::hmatrix::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
+use rslab::hmatrix::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator};
 use std::sync::Arc;
@@ -94,11 +94,7 @@ impl BlockSource<C> for Planes {
     }
 
     fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [C]) {
-        for (c, &j) in cols.iter().enumerate() {
-            for (r, &i) in rows.iter().enumerate() {
-                out[c * rows.len() + r] = self.entry(i, j);
-            }
-        }
+        dense_block(rows, cols, out, |i, j| self.entry(i, j));
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {

@@ -33,6 +33,22 @@ pub trait BlockSource<T: Scalar>: Sync {
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
 }
 
+/// Writes the entries `entry(i, j)` of the block of the unknowns
+/// `rows x cols` to `out`, column-major: the [`BlockSource::dense`] of a
+/// source that knows its operator entry by entry.
+pub fn dense_block<T>(
+    rows: &[usize],
+    cols: &[usize],
+    out: &mut [T],
+    entry: impl Fn(usize, usize) -> T,
+) {
+    for (c, &j) in cols.iter().enumerate() {
+        for (r, &i) in rows.iter().enumerate() {
+            out[c * rows.len() + r] = entry(i, j);
+        }
+    }
+}
+
 static APPLY_RATE: ScalarRates = ScalarRates::new(GEMM_NS_PER_FLOP);
 
 #[derive(Clone, Debug)]
