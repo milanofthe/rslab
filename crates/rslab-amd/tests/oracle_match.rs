@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rslab_amd::{amd_order_with_stats, CscPattern};
+use rslab_amd::{amd_order_opts, AmdOptions, CscPattern};
 
 #[path = "common/patterns.rs"]
 mod patterns;
@@ -90,7 +90,7 @@ fn oracle_path(name: &str) -> PathBuf {
 fn run_fixture(name: &str, cp: &[i32], ri: &[i32]) {
     let oracle = parse_oracle(&oracle_path(name));
     let pattern = CscPattern::new(oracle.n, cp, ri).expect("valid CSC");
-    let (perm, stats) = amd_order_with_stats(&pattern).expect("amd_order");
+    let (perm, stats) = amd_order_opts(&pattern, &AmdOptions::default()).expect("amd_order");
     assert_eq!(perm, oracle.perm, "{}: permutation mismatch", name);
     assert_eq!(stats.ncmpa, oracle.ncmpa, "{}: ncmpa mismatch", name);
     assert_eq!(
@@ -149,7 +149,7 @@ fn oracle_amd_demo_24() {
 fn mass_elim_fires_on_tridiag_10() {
     let (cp, ri) = band(10, 1);
     let pattern = CscPattern::new(10, &cp, &ri).unwrap();
-    let (_perm, stats) = amd_order_with_stats(&pattern).unwrap();
+    let (_perm, stats) = amd_order_opts(&pattern, &AmdOptions::default()).unwrap();
     assert!(
         stats.n_mass_elim > 0,
         "tridiag_10 must trigger mass elimination (got {})",
@@ -161,7 +161,7 @@ fn mass_elim_fires_on_tridiag_10() {
 fn mass_elim_fires_on_band_20_3() {
     let (cp, ri) = band(20, 3);
     let pattern = CscPattern::new(20, &cp, &ri).unwrap();
-    let (_perm, stats) = amd_order_with_stats(&pattern).unwrap();
+    let (_perm, stats) = amd_order_opts(&pattern, &AmdOptions::default()).unwrap();
     assert!(
         stats.n_mass_elim > 0,
         "band_20_3 must trigger mass elimination (got {})",
@@ -173,7 +173,7 @@ fn mass_elim_fires_on_band_20_3() {
 fn mass_elim_fires_on_grid_7x7() {
     let (cp, ri) = grid_2d(7, 7);
     let pattern = CscPattern::new(49, &cp, &ri).unwrap();
-    let (_perm, stats) = amd_order_with_stats(&pattern).unwrap();
+    let (_perm, stats) = amd_order_opts(&pattern, &AmdOptions::default()).unwrap();
     assert!(
         stats.n_mass_elim > 0,
         "grid_7x7 must trigger mass elimination (got {})",
@@ -185,7 +185,7 @@ fn mass_elim_fires_on_grid_7x7() {
 fn supervar_merge_fires_on_grid_7x7() {
     let (cp, ri) = grid_2d(7, 7);
     let pattern = CscPattern::new(49, &cp, &ri).unwrap();
-    let (_perm, stats) = amd_order_with_stats(&pattern).unwrap();
+    let (_perm, stats) = amd_order_opts(&pattern, &AmdOptions::default()).unwrap();
     assert!(
         stats.n_supervar_merge > 0,
         "grid_7x7 must trigger at least one supervariable merge (got {})",
@@ -197,7 +197,7 @@ fn supervar_merge_fires_on_grid_7x7() {
 fn supervar_merge_fires_on_band_20_3() {
     let (cp, ri) = band(20, 3);
     let pattern = CscPattern::new(20, &cp, &ri).unwrap();
-    let (_perm, stats) = amd_order_with_stats(&pattern).unwrap();
+    let (_perm, stats) = amd_order_opts(&pattern, &AmdOptions::default()).unwrap();
     assert!(
         stats.n_supervar_merge > 0,
         "band_20_3 must trigger at least one supervariable merge (got {})",

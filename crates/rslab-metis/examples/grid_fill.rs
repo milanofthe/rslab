@@ -1,14 +1,14 @@
 //! Fill experiment harness on the 40^3 7-point grid (the PARDISO
 //! reference pattern, helmholtz 40^3). Computes exact scalar
 //! nnz(L) (elimination-tree column counts, no supernode padding) for
-//! metis_order_full under varying options, plus an AMD baseline.
+//! metis_order_opts under varying options, plus an AMD baseline.
 //!
 //! Reference points (factor_probe_helmholtz, symbolic incl. padding):
 //! rslab MetisND 25.06 M, AMF 24.7 M, MKL PARDISO ND 12.9 M.
 //!
 //! `cargo run --release -p rslab-metis --example grid_fill`
 
-use rslab_metis::{metis_order_full, CscPattern, MetisOptions};
+use rslab_metis::{metis_order_opts, CscPattern, MetisOptions};
 
 fn grid3d_pattern(m: usize) -> (usize, Vec<i32>, Vec<i32>) {
     let idx = |x: usize, y: usize, z: usize| ((z * m + y) * m + x) as i32;
@@ -304,8 +304,8 @@ fn main() {
 
     let run = |name: &str, opts: MetisOptions| {
         let t0 = std::time::Instant::now();
-        match metis_order_full(&pat, &opts) {
-            Ok((perm, _, stats)) => {
+        match metis_order_opts(&pat, &opts) {
+            Ok((perm, stats)) => {
                 let (fill, flops) = fill_of_perm(n, &cp, &ri, &perm);
                 eprintln!(
                     "{:<40} fill {:>10.3} M  flops {:>8.3e}  sep {:>6}  leaves {:>4}  ({} ms)",

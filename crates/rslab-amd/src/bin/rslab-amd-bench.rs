@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use rslab_amd::{amd_order_with_stats, CscPattern};
+use rslab_amd::{amd_order_opts, AmdOptions, CscPattern};
 
 fn arrow(n: usize) -> (Vec<i32>, Vec<i32>) {
     let mut cp: Vec<i32> = vec![0];
@@ -76,7 +76,7 @@ fn run(label: &str, n: usize, cp: &[i32], ri: &[i32]) {
         }
     };
     let t0 = Instant::now();
-    let res = amd_order_with_stats(&pattern);
+    let res = amd_order_opts(&pattern, &AmdOptions::default());
     let dt = t0.elapsed();
     match res {
         Ok((_perm, stats)) => println!(

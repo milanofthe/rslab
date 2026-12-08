@@ -139,9 +139,9 @@ impl<'a> OrderingGraph<'a> {
                     });
                     match c {
                         Some(c) => rslab_metis::metis_order_weighted(&pat, &c.weights, &opts),
-                        None => rslab_metis::metis_order_full(&pat, &opts),
+                        None => rslab_metis::metis_order_opts(&pat, &opts),
                     }
-                    .map(|(perm, _, _)| perm)
+                    .map(|(perm, _)| perm)
                 }
                 OrderingMethod::Rcm => {
                     let _s = rsprobe::scope!(DEBUG, "rcm");

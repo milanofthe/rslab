@@ -16,9 +16,8 @@
 //! `Metric` impl.
 //!
 //! The public surface conforms to the ordering-crate contract of
-//! `rslab-ordering-core`. `CscPattern`,
-//! `OrderingStats`, `OrderingError`, and `CONTRACT_VERSION` are
-//! re-exported from `rslab-ordering-core`.
+//! `rslab-ordering-core`. `CscPattern`, `OrderingError` and
+//! `CONTRACT_VERSION` are re-exported from `rslab-ordering-core`.
 //!
 //! HAMF4 always aggressively absorbs elements, so [`AmfOptions`]
 //! does not expose an `aggressive` knob; the `dense_alpha` knob
@@ -30,10 +29,9 @@
 
 mod stats;
 
-pub use rslab_ordering_core::{CscPattern, OrderingError, OrderingStats, CONTRACT_VERSION};
+pub use rslab_ordering_core::{CscPattern, OrderingError, CONTRACT_VERSION};
 pub use stats::AmfStats;
 
-use rslab_ordering_core::clock::Instant;
 use rslab_ordering_core::quotient_graph::{order, MinFill, WorkspaceOptions};
 
 /// Tunable parameters for AMF ordering.
@@ -76,46 +74,13 @@ pub fn amf_order(pattern: &CscPattern<'_>) -> Result<Vec<i32>, OrderingError> {
     amf_order_opts(pattern, &AmfOptions::default()).map(|(perm, _)| perm)
 }
 
-/// Compute an AMF ordering and return the crate-specific diagnostic
-/// counters.
-///
-/// See [`amf_order`] and [`AmfStats`]. Callers that also need the
-/// shared [`OrderingStats`] (wall time, fill estimate) should use
-/// [`amf_order_full`] instead.
-pub fn amf_order_with_stats(
-    pattern: &CscPattern<'_>,
-) -> Result<(Vec<i32>, AmfStats), OrderingError> {
-    amf_order_opts(pattern, &AmfOptions::default())
-}
-
 /// Compute an AMF ordering with explicit options.
 ///
-/// Returns `(perm, amf_stats)`. See [`amf_order_full`] for the
-/// contract-conforming three-tuple return.
+/// Returns `(perm, amf_stats)`.
 pub fn amf_order_opts(
     pattern: &CscPattern<'_>,
     opts: &AmfOptions,
 ) -> Result<(Vec<i32>, AmfStats), OrderingError> {
-    amf_order_full(pattern, opts).map(|(perm, _, amf_stats)| (perm, amf_stats))
-}
-
-/// Contract-conforming ordering producer.
-///
-/// Signature matches the shape every RSLAB ordering crate must
-/// expose per the `rslab-ordering-core` contract: input is a
-/// full-symmetric [`CscPattern`] and options; output is a
-/// three-tuple of `(perm, OrderingStats, crate-stats)`, with
-/// errors in [`OrderingError`].
-///
-/// `OrderingStats.time_us` is the wall-clock time of this call.
-/// `fill_estimate` and `flop_estimate` are left as `None` for AMF -
-/// the per-crate [`AmfStats`] carries the `ndiv` / `nms_lu` /
-/// `nms_ldl` flop counters instead.
-pub fn amf_order_full(
-    pattern: &CscPattern<'_>,
-    opts: &AmfOptions,
-) -> Result<(Vec<i32>, OrderingStats, AmfStats), OrderingError> {
-    let t0 = Instant::now();
     let ws_opts = WorkspaceOptions {
         dense_alpha: opts.dense_alpha,
     };
@@ -131,10 +96,5 @@ pub fn amf_order_full(
         nms_lu: diag.flops.nms_lu.max(0.0) as u64,
         nms_ldl: diag.flops.nms_ldl.max(0.0) as u64,
     };
-    let ordering_stats = OrderingStats {
-        time_us: t0.elapsed().as_micros() as u64,
-        fill_estimate: None,
-        flop_estimate: None,
-    };
-    Ok((perm, ordering_stats, amf_stats))
+    Ok((perm, amf_stats))
 }

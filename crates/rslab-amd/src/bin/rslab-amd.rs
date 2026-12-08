@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::ExitCode;
 
-use rslab_amd::{amd_order_with_stats, CscPattern, OrderingError};
+use rslab_amd::{amd_order_opts, AmdOptions, CscPattern, OrderingError};
 
 fn read_triplet(path: &Path) -> std::io::Result<(usize, Vec<i32>, Vec<i32>)> {
     let f = File::open(path)?;
@@ -93,7 +93,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match amd_order_with_stats(&pattern) {
+    match amd_order_opts(&pattern, &AmdOptions::default()) {
         Ok((perm, stats)) => {
             println!("n: {}", n);
             println!("nnz: {}", pattern.nnz());
