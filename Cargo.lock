@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "rslab"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "approx",
  "criterion",
@@ -1547,21 +1547,21 @@ dependencies = [
 
 [[package]]
 name = "rslab-amd"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "rslab-ordering-core",
 ]
 
 [[package]]
 name = "rslab-amf"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "rslab-ordering-core",
 ]
 
 [[package]]
 name = "rslab-metis"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "rslab-amd",
  "rslab-ordering-core",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "rslab-ordering-core"
-version = "1.14.0"
+version = "2.0.0"
 
 [[package]]
 name = "rspool"

@@ -575,7 +575,7 @@ checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "rslab"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "gemm",
  "num-complex",
@@ -591,21 +591,21 @@ dependencies = [
 
 [[package]]
 name = "rslab-amd"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "rslab-ordering-core",
 ]
 
 [[package]]
 name = "rslab-amf"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "rslab-ordering-core",
 ]
 
 [[package]]
 name = "rslab-metis"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "rslab-amd",
  "rslab-ordering-core",
@@ -614,11 +614,11 @@ dependencies = [
 
 [[package]]
 name = "rslab-ordering-core"
-version = "1.14.0"
+version = "2.0.0"
 
 [[package]]
 name = "rslab-py"
-version = "1.14.0"
+version = "2.0.0"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
