@@ -96,27 +96,11 @@ fn diagonal_needs_matching<T: Scalar>(a: &GeneralCsc<T>, negligible: f64) -> boo
     })
 }
 
-pub(super) struct LuMatching {
-    pub(super) row_of: Vec<usize>,
-    pub(super) r: Vec<f64>,
-    pub(super) c: Vec<f64>,
-}
-
-impl LuMatching {
-    pub(super) fn row_map(&self) -> Vec<usize> {
-        let mut map = vec![0usize; self.row_of.len()];
-        for (i, &r) in self.row_of.iter().enumerate() {
-            map[r] = i;
-        }
-        map
-    }
-}
-
 pub struct LuSymbolic {
     pub(super) symb: crate::numeric::supernodal::analysis::SupernodalAnalysis,
     pub(super) n: usize,
     pub(super) nnz: usize,
-    pub(super) matching: Option<LuMatching>,
+    pub(super) matching: Option<crate::scaling::Transversal>,
     pub(super) requested_ordering: crate::symbolic::OrderingMethod,
     pub(super) est_cache: crate::diagnostics::EstimateCache,
     pub(super) input: std::sync::OnceLock<crate::numeric::supernodal::InputProgram>,
@@ -135,7 +119,7 @@ impl LuSymbolic {
             + self.structure.heap_bytes()
             + self.input.get().map_or(0, |p| p.heap_bytes())
             + self.matching.as_ref().map_or(0, |m| {
-                vec_bytes(&m.row_of) + vec_bytes(&m.r) + vec_bytes(&m.c)
+                vec_bytes(&m.row_of) + vec_bytes(&m.row_scale) + vec_bytes(&m.col_scale)
             })
     }
 
@@ -193,26 +177,21 @@ impl LuSymbolic {
                 let _s = rsprobe::scope!(DEBUG, "matching");
                 crate::scaling::mc64::compute_matching_general(a)?
             };
-            if cache.n_matched == n {
-                let (r, c) = crate::scaling::mc64::unsymmetric_scaling(&cache);
-                Some(LuMatching {
-                    row_of: cache.perm,
-                    r,
-                    c,
-                })
-            } else {
-                rsprobe::warn!(
-                    "structurally rank-deficient ({} of {n} columns matched); row matching skipped",
-                    cache.n_matched
-                );
-                None
+            match crate::scaling::Transversal::complete(cache) {
+                Ok(transversal) => Some(transversal),
+                Err(matched) => {
+                    rsprobe::warn!(
+                        "structurally rank-deficient ({matched} of {n} columns matched); row matching skipped"
+                    );
+                    None
+                }
             }
         } else {
             None
         };
         let (pattern, lower_nnz) = {
             let _s = rsprobe::scope!(DEBUG, "symmetrize");
-            let row_map = matching.as_ref().map(LuMatching::row_map);
+            let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
             let (col_ptr, row_idx) = symmetrized_lower_pattern(a, row_map.as_deref());
             (
                 crate::symbolic::full_pattern(n, &col_ptr, &row_idx)?,
@@ -222,7 +201,7 @@ impl LuSymbolic {
         let symb = analyze_with(pattern, lower_nnz, opts, amd, None)?;
         let structure = match (symb.sym_and_levels(), symb.ll_schedule()) {
             (Some((sym, levels)), Some(sched)) => {
-                let row_map = matching.as_ref().map(LuMatching::row_map);
+                let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
                 let _s = rsprobe::scope!(DEBUG, "structure");
                 {
                     LuStructure::build(

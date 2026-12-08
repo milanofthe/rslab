@@ -145,6 +145,20 @@ pub fn exp_of_logs(y: f64) -> f64 {
     LIBM_ULP * (y.abs() + 1.0)
 }
 
+/// Relative error of the product |a| r c of an entry a with the scales r =
+/// exp(u) and c = exp(v - top) of a maximum-product matching, against exp(ln
+/// |a| + u + v - top), where top is the largest logarithm of the entry's
+/// column. The cost of the entry is top - ln |a| rounded, the duals of a
+/// matched entry sum to it after one rounding, and v - top is rounded. Each of
+/// the three errs by the unit roundoff relative to a term of at most |ln a| +
+/// |ln r| + 2 |ln c| + |top|, and the logarithm of a by an ulp, which
+/// [`exp_of_logs`] of that sum covers with its own exponential. The second
+/// exponential adds [`LIBM_ULP`] and the two products gamma_2.
+pub fn scaled_by_duals(a: f64, r: f64, c: f64, top: f64) -> f64 {
+    let logs = a.ln().abs() + r.ln().abs() + 2.0 * c.ln().abs() + top.abs();
+    exp_of_logs(logs) + LIBM_ULP + gamma(2, U64)
+}
+
 /// Deviation from one of the row maxima of D A D after the symmetric
 /// Knight-Ruiz step d_i <- d_i / sqrt(m_i) that follows a sweep in which every
 /// row maximum m_i was within tol of one, the stopping test of

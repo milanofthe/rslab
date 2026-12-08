@@ -14,9 +14,14 @@
 //! [`HLu`] is its LU factorization at a truncation tolerance
 //! ([`HMatrix::lu`]), a [`Preconditioner`](crate::Preconditioner) that holds
 //! the far interactions of the operator as well as the near ones.
+//!
+//! [`MatchedBlocks`] puts the large entries of an operator on the diagonal
+//! before it is factored, by a [`Transversal`](crate::Transversal) of it:
+//! the LU pivots within a diagonal leaf alone.
 
 mod low_rank;
 mod lu;
+mod matched;
 mod matrix;
 mod plan;
 mod sum;
@@ -26,5 +31,6 @@ mod tree;
 
 pub use low_rank::LowRank;
 pub use lu::HLu;
+pub use matched::MatchedBlocks;
 pub use matrix::{dense_block, BlockSource, HMatrix};
 pub use tree::{Cluster, ClusterTree};
