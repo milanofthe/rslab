@@ -27,8 +27,3 @@ test-bound = [
     '^tests/mixed_precision\.rs: .*assert!\(\(a - b\)\.norm\(\) <= 1e-5 \* scale\)',
     '^tests/sparse_rhs\.rs: .*assert!\(d <= 1e-4, "near-singular port matrix differs by \{d:e\}"\)',
 ]
-
-[[reported]]
-check = "duplicate"
-match = '^src/numeric/krylov/operator\.rs: \}$'
-reason = "An implementation of LinearOperator repeats the three signatures of the trait (here HMatrix beside CscMatrix); the bodies share no logic."
