@@ -10,9 +10,6 @@ use crate::constants::{
     LU_PERM_SCALE_BYTES_PER_COL, LU_SCRATCH_POOLS, VEC_HEADER_BYTES, WORD_BYTES,
 };
 
-static SYMMETRIZE_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
-
 static DIAGONAL_RATE: crate::parallel::Rate =
     crate::parallel::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
@@ -22,65 +19,6 @@ use crate::numeric::supernodal::analysis::analyze_with;
 use crate::numeric::supernodal::panel::{PanelFactor, PanelStorage};
 use crate::scalar::Scalar;
 use crate::sparse::general::GeneralCsc;
-
-// https://github.com/milanofthe/rslab/issues/288
-fn symmetrized_lower_pattern<T: Scalar>(
-    a: &GeneralCsc<T>,
-    row_map: Option<&[usize]>,
-) -> (Vec<usize>, Vec<usize>) {
-    let n = a.n;
-    let row = |k: usize| row_map.map_or(a.row_idx[k], |m| m[a.row_idx[k]]);
-    let mut start = vec![0usize; n + 1];
-    for j in 0..n {
-        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-            start[row(k).min(j) + 1] += 1;
-        }
-    }
-    for j in 0..n {
-        start[j + 1] += start[j];
-    }
-    let mut scattered = vec![0usize; start[n]];
-    let mut cursor = start[..n].to_vec();
-    for j in 0..n {
-        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-            let i = row(k);
-            let (hi, lo) = if i >= j { (i, j) } else { (j, i) };
-            scattered[cursor[lo]] = hi;
-            cursor[lo] += 1;
-        }
-    }
-    let mut buckets: Vec<&mut [usize]> = Vec::with_capacity(n);
-    let mut rest: &mut [usize] = &mut scattered;
-    for j in 0..n {
-        let (head, tail) = rest.split_at_mut(start[j + 1] - start[j]);
-        buckets.push(head);
-        rest = tail;
-    }
-    let sorts = crate::parallel::Work::of(start[n] as f64, &SYMMETRIZE_RATE);
-    let kept: Vec<usize> =
-        crate::parallel::map_owned::<crate::parallel::Here, _, _>(buckets, sorts, |seg| {
-            seg.sort_unstable();
-            let mut len = 0;
-            for p in 0..seg.len() {
-                if len == 0 || seg[p] != seg[len - 1] {
-                    seg[len] = seg[p];
-                    len += 1;
-                }
-            }
-            len
-        });
-    let mut col_ptr = Vec::with_capacity(n + 1);
-    col_ptr.push(0);
-    let mut len = 0;
-    for j in 0..n {
-        scattered.copy_within(start[j]..start[j] + kept[j], len);
-        len += kept[j];
-        col_ptr.push(len);
-    }
-    scattered.truncate(len);
-    scattered.shrink_to_fit();
-    (col_ptr, scattered)
-}
 
 // https://github.com/milanofthe/rslab/issues/288
 fn diagonal_needs_matching<T: Scalar>(a: &GeneralCsc<T>, negligible: f64) -> bool {
@@ -190,13 +128,13 @@ impl LuSymbolic {
             None
         };
         let (pattern, lower_nnz) = {
-            let _s = rsprobe::scope!(DEBUG, "symmetrize");
             let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
-            let (col_ptr, row_idx) = symmetrized_lower_pattern(a, row_map.as_deref());
-            (
-                crate::symbolic::full_pattern(n, &col_ptr, &row_idx)?,
-                row_idx.len(),
-            )
+            let row_map = row_map.as_deref();
+            crate::symbolic::symmetrized(n, |j| {
+                a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]]
+                    .iter()
+                    .map(move |&r| row_map.map_or(r, |m| m[r]))
+            })?
         };
         let symb = analyze_with(pattern, lower_nnz, opts, amd, None)?;
         let structure = match (symb.sym_and_levels(), symb.ll_schedule()) {
