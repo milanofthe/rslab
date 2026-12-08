@@ -4,6 +4,7 @@
 //! are internal.
 
 pub(crate) mod gemm_backend;
+pub(crate) mod lu;
 pub(crate) mod mat;
 #[cfg(test)]
 pub(crate) mod matrix;
