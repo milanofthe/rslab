@@ -243,7 +243,7 @@ fn the_svd_of_a_matrix_that_is_not_finite_does_not_converge() {
 
 fn solve_ratios<T: Sample>() {
     let mut rng = Rng(37);
-    for n in [1, 5, 16, 17, 40, 97] {
+    for n in [1, 5, 16, 17, 40, 97, 300] {
         let a: Mat<T> = random(n, n, &mut rng);
         let lu = Lu::factor(a.clone(), 0.0).expect("a regular matrix");
         let b: Mat<T> = random(n, 3, &mut rng);

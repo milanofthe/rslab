@@ -1,11 +1,16 @@
 //! The LU factorization of a dense square matrix with partial pivoting,
 //! `P A = L U`, and the solves with it: [`Lu::solve`] for `A x = b` and
 //! [`Lu::solve_transposed`] for `A^T x = b`, each on a block of right-hand
-//! sides in place.
+//! sides in place, and the factors one by one for a caller that holds the
+//! matrix as a diagonal block of a larger factorization ([`Lu::forward`] is
+//! `L^-1 P`, [`Lu::backward`] is `U^-1`, [`Lu::backward_transposed`] is
+//! `U^-T`).
 //!
 //! The factorization and the triangular solves split their matrix in two
 //! halves joined by a product on the GEMM entry, down to
 //! [`DENSE_LU_BLOCK`] columns, where they run as scalar loops. `L` is unit
+//! A solve with an upper triangle is the solve with the lower triangle that
+//! its rows and columns make in reverse.
 //! lower triangular and shares the storage of `U`; row `k` was exchanged
 //! with row `swaps[k]` in step `k`. A pivot whose magnitude is at most the
 //! caller's floor, or that is not finite, ends the factorization.
@@ -116,28 +121,8 @@ fn lower<T: Scalar>(l: MatRef<'_, T>, unit: bool, mut x: MatMut<'_, T>) {
     lower(l.sub(first, n - first, first, n - first), unit, x1);
 }
 
-fn upper<T: Scalar>(u: MatRef<'_, T>, unit: bool, mut x: MatMut<'_, T>) {
-    let n = u.rows();
-    if n <= DENSE_LU_BLOCK {
-        for c in 0..x.cols() {
-            for i in (0..n).rev() {
-                let rest = (i + 1..n).fold(x.get(i, c), |s, k| s - u.get(i, k) * x.get(k, c));
-                x.set(i, c, if unit { rest } else { rest / u.get(i, i) });
-            }
-        }
-        return;
-    }
-    let first = n / 2;
-    let (mut x0, mut x1) = x.split_rows(first);
-    upper(u.sub(first, n - first, first, n - first), unit, x1.rb_mut());
-    gemm(
-        x0.rb_mut(),
-        true,
-        u.sub(0, first, first, n - first),
-        x1.rb(),
-        -T::one(),
-    );
-    upper(u.sub(0, first, 0, first), unit, x0);
+fn upper<T: Scalar>(u: MatRef<'_, T>, unit: bool, x: MatMut<'_, T>) {
+    lower(u.reversed(), unit, x.rows_reversed());
 }
 
 impl<T: Scalar> Lu<T> {
@@ -151,16 +136,27 @@ impl<T: Scalar> Lu<T> {
         self.swaps.len()
     }
 
-    pub(crate) fn solve(&self, mut x: MatMut<'_, T>) {
+    pub(crate) fn forward(&self, mut x: MatMut<'_, T>) {
         swap_rows(x.rb_mut(), &self.swaps, false);
-        lower(self.packed.as_ref(), true, x.rb_mut());
+        lower(self.packed.as_ref(), true, x);
+    }
+
+    pub(crate) fn backward(&self, x: MatMut<'_, T>) {
         upper(self.packed.as_ref(), false, x);
     }
 
+    pub(crate) fn backward_transposed(&self, x: MatMut<'_, T>) {
+        lower(self.packed.as_ref().t(), false, x);
+    }
+
+    pub(crate) fn solve(&self, mut x: MatMut<'_, T>) {
+        self.forward(x.rb_mut());
+        self.backward(x);
+    }
+
     pub(crate) fn solve_transposed(&self, mut x: MatMut<'_, T>) {
-        let transposed = self.packed.as_ref().t();
-        lower(transposed, false, x.rb_mut());
-        upper(transposed, true, x.rb_mut());
+        self.backward_transposed(x.rb_mut());
+        upper(self.packed.as_ref().t(), true, x.rb_mut());
         swap_rows(x, &self.swaps, true);
     }
 }

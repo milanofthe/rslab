@@ -11,6 +11,8 @@
 //! [`MatMut::split_rows`] or [`MatMut::split_cols`] hold disjoint entries,
 //! so both may be written. A row-major matrix is the transpose of the
 //! column-major view of its data.
+//! A view with its rows, or its rows and columns, in reverse has negative
+//! strides ([`MatRef::reversed`]).
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use std::marker::PhantomData;
@@ -80,6 +82,15 @@ impl<T: Scalar> Mat<T> {
             &mut head[i * self.rows..(i + 1) * self.rows],
             &mut tail[..self.rows],
         )
+    }
+
+    pub(crate) fn push_cols(&mut self, scale: T, more: MatRef<'_, T>) {
+        assert_eq!(more.rows(), self.rows, "columns of the rows of the matrix");
+        for j in 0..more.cols() {
+            self.data
+                .extend((0..self.rows).map(|i| scale * more.get(i, j)));
+        }
+        self.cols += more.cols();
     }
 
     pub(crate) fn col_major(&self) -> &[T] {
@@ -226,6 +237,20 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         )
     }
 
+    pub(crate) fn rows_reversed(self) -> Self {
+        MatRef {
+            ptr: self
+                .ptr
+                .wrapping_offset(offset(self.rows, 0, self.rs, self.cs) - self.rs),
+            rs: -self.rs,
+            ..self
+        }
+    }
+
+    pub(crate) fn reversed(self) -> Self {
+        self.rows_reversed().t().rows_reversed().t()
+    }
+
     pub(crate) fn to_mat(self) -> Mat<T> {
         Mat::from_fn(self.rows, self.cols, |i, j| self.get(i, j))
     }
@@ -312,6 +337,10 @@ impl<'a, T: Scalar> MatMut<'a, T> {
     pub(crate) fn split_cols(self, at: usize) -> (Self, Self) {
         let (left, right) = self.t().split_rows(at);
         (left.t(), right.t())
+    }
+
+    pub(crate) fn rows_reversed(self) -> Self {
+        Self::unique(self.shared().rows_reversed())
     }
 
     #[inline]

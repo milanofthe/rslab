@@ -32,17 +32,17 @@ pub trait BlockSource<T: Scalar>: Sync {
 }
 
 #[derive(Clone, Debug)]
-enum Block<T> {
+pub(super) enum Block<T> {
     Dense(Mat<T>),
     LowRank(LowRank<T>),
     Split(Box<Quad<T>>),
 }
 
 #[derive(Clone, Debug)]
-struct Quad<T> {
-    rows: [usize; 2],
-    cols: [usize; 2],
-    kids: [Block<T>; 4],
+pub(super) struct Quad<T> {
+    pub(super) rows: [usize; 2],
+    pub(super) cols: [usize; 2],
+    pub(super) kids: [Block<T>; 4],
 }
 
 fn leaf<T: Scalar>(
@@ -102,26 +102,64 @@ fn block<T: Scalar>(
 }
 
 impl<T: Scalar> Block<T> {
-    fn apply_add(&self, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
+    pub(super) fn dims(&self) -> (usize, usize) {
         match self {
+            Block::Dense(entries) => (entries.rows(), entries.cols()),
+            Block::LowRank(block) => (block.rows(), block.cols()),
+            Block::Split(quad) => (quad.rows[0] + quad.rows[1], quad.cols[0] + quad.cols[1]),
+        }
+    }
+
+    pub(super) fn apply_add(&self, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
+        match self {
+            Block::Dense(entries) if transposed => gemm(y, true, entries.as_ref().t(), x, alpha),
             Block::Dense(entries) => gemm(y, true, entries.as_ref(), x, alpha),
-            Block::LowRank(block) => block.apply_add_to(alpha, x, y),
+            Block::LowRank(block) => block.apply_add_to(transposed, alpha, x, y),
             Block::Split(quad) => {
-                let (x0, x1) = x.split_rows(quad.cols[0]);
-                let (mut y0, mut y1) = y.split_rows(quad.rows[0]);
-                quad.kids[0].apply_add(alpha, x0, y0.rb_mut());
-                quad.kids[1].apply_add(alpha, x1, y0);
-                quad.kids[2].apply_add(alpha, x0, y1.rb_mut());
-                quad.kids[3].apply_add(alpha, x1, y1);
+                let (from, onto) = if transposed {
+                    (quad.rows, quad.cols)
+                } else {
+                    (quad.cols, quad.rows)
+                };
+                let (x0, x1) = x.split_rows(from[0]);
+                let (mut y0, mut y1) = y.split_rows(onto[0]);
+                let kid =
+                    |i: usize, j: usize| &quad.kids[if transposed { 2 * j + i } else { 2 * i + j }];
+                kid(0, 0).apply_add(transposed, alpha, x0, y0.rb_mut());
+                kid(0, 1).apply_add(transposed, alpha, x1, y0);
+                kid(1, 0).apply_add(transposed, alpha, x0, y1.rb_mut());
+                kid(1, 1).apply_add(transposed, alpha, x1, y1);
             }
         }
     }
 
-    fn for_each_leaf(&self, f: &mut impl FnMut(&Block<T>)) {
+    pub(super) fn for_each_leaf(&self, f: &mut impl FnMut(&Block<T>)) {
         match self {
             Block::Split(quad) => quad.kids.iter().for_each(|kid| kid.for_each_leaf(f)),
             leaf => f(leaf),
         }
+    }
+
+    pub(super) fn stored(&self) -> usize {
+        let mut scalars = 0;
+        self.for_each_leaf(&mut |leaf| {
+            scalars += match leaf {
+                Block::Dense(entries) => entries.rows() * entries.cols(),
+                Block::LowRank(block) => block.rank() * (block.rows() + block.cols()),
+                Block::Split(_) => 0,
+            }
+        });
+        scalars
+    }
+
+    pub(super) fn max_rank(&self) -> usize {
+        let mut largest = 0;
+        self.for_each_leaf(&mut |leaf| {
+            if let Block::LowRank(block) = leaf {
+                largest = largest.max(block.rank());
+            }
+        });
+        largest
     }
 }
 
@@ -137,8 +175,8 @@ impl<T: Scalar> Block<T> {
 /// The matrix is a [`LinearOperator`] in the numbering of the caller.
 #[derive(Clone, Debug)]
 pub struct HMatrix<T> {
-    order: Vec<usize>,
-    root: Block<T>,
+    pub(super) order: Vec<usize>,
+    pub(super) root: Block<T>,
 }
 
 impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
@@ -173,26 +211,12 @@ impl<T: Scalar> HMatrix<T> {
     /// The scalars the blocks hold: the entries of the dense blocks and of
     /// the factors of the low-rank ones.
     pub fn stored(&self) -> usize {
-        let mut scalars = 0;
-        self.root.for_each_leaf(&mut |leaf| {
-            scalars += match leaf {
-                Block::Dense(entries) => entries.rows() * entries.cols(),
-                Block::LowRank(block) => block.rank() * (block.rows() + block.cols()),
-                Block::Split(_) => 0,
-            }
-        });
-        scalars
+        self.root.stored()
     }
 
     /// The largest rank of a low-rank block.
     pub fn max_rank(&self) -> usize {
-        let mut largest = 0;
-        self.root.for_each_leaf(&mut |leaf| {
-            if let Block::LowRank(block) = leaf {
-                largest = largest.max(block.rank());
-            }
-        });
-        largest
+        self.root.max_rank()
     }
 }
 
@@ -206,7 +230,7 @@ impl<T: Scalar> HMatrix<T> {
         let in_tree_order = Mat::from_fn(n, s, |p, c| x[c * n + self.order[p]]);
         let mut product = Mat::zeros(n, s);
         self.root
-            .apply_add(T::one(), in_tree_order.as_ref(), product.as_mut());
+            .apply_add(false, T::one(), in_tree_order.as_ref(), product.as_mut());
         for c in 0..s {
             for (p, &unknown) in self.order.iter().enumerate() {
                 y[c * n + unknown] = product[(p, c)];
