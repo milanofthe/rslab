@@ -1,7 +1,10 @@
 //! The LU factorization of a dense square matrix with partial pivoting,
 //! `P A = L U`, and the solves with it: [`Lu::solve`] for `A x = b` and
 //! [`Lu::solve_transposed`] for `A^T x = b`, each on a block of right-hand
-//! sides in place.
+//! sides in place, and the factors one by one for a caller that holds the
+//! matrix as a diagonal block of a larger factorization ([`Lu::forward`] is
+//! `L^-1 P`, [`Lu::backward`] is `U^-1`, [`Lu::backward_transposed`] is
+//! `U^-T`).
 //!
 //! The factorization and the triangular solves split their matrix in two
 //! halves joined by a product on the GEMM entry, down to
@@ -151,16 +154,27 @@ impl<T: Scalar> Lu<T> {
         self.swaps.len()
     }
 
-    pub(crate) fn solve(&self, mut x: MatMut<'_, T>) {
+    pub(crate) fn forward(&self, mut x: MatMut<'_, T>) {
         swap_rows(x.rb_mut(), &self.swaps, false);
-        lower(self.packed.as_ref(), true, x.rb_mut());
+        lower(self.packed.as_ref(), true, x);
+    }
+
+    pub(crate) fn backward(&self, x: MatMut<'_, T>) {
         upper(self.packed.as_ref(), false, x);
     }
 
+    pub(crate) fn backward_transposed(&self, x: MatMut<'_, T>) {
+        lower(self.packed.as_ref().t(), false, x);
+    }
+
+    pub(crate) fn solve(&self, mut x: MatMut<'_, T>) {
+        self.forward(x.rb_mut());
+        self.backward(x);
+    }
+
     pub(crate) fn solve_transposed(&self, mut x: MatMut<'_, T>) {
-        let transposed = self.packed.as_ref().t();
-        lower(transposed, false, x.rb_mut());
-        upper(transposed, true, x.rb_mut());
+        self.backward_transposed(x.rb_mut());
+        upper(self.packed.as_ref().t(), true, x.rb_mut());
         swap_rows(x, &self.swaps, true);
     }
 }

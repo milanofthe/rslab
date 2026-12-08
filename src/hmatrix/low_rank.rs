@@ -91,14 +91,25 @@ impl<T: Scalar> LowRank<T> {
             }
         }
         let x = MatRef::from_col_major(x, self.cols(), s);
-        self.apply_add_to(alpha, x, MatMut::from_col_major(y, self.rows(), s));
+        self.apply_add_to(false, alpha, x, MatMut::from_col_major(y, self.rows(), s));
         Ok(())
     }
 
-    pub(crate) fn apply_add_to(&self, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
+    pub(crate) fn apply_add_to(
+        &self,
+        transposed: bool,
+        alpha: T,
+        x: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+    ) {
+        let (onto, from) = if transposed {
+            (&self.v, &self.u)
+        } else {
+            (&self.u, &self.v)
+        };
         let mut inner = Mat::zeros(self.rank(), x.cols());
-        gemm(inner.as_mut(), false, self.v.as_ref().t(), x, T::one());
-        gemm(y, true, self.u.as_ref(), inner.as_ref(), alpha);
+        gemm(inner.as_mut(), false, from.as_ref().t(), x, T::one());
+        gemm(y, true, onto.as_ref(), inner.as_ref(), alpha);
     }
 
     /// `self <- self + alpha other`, as the factors of both side by side:
@@ -110,15 +121,26 @@ impl<T: Scalar> LowRank<T> {
                 return Err(RslabError::DimensionMismatch { expected, got });
             }
         }
-        let (m, n, k) = (self.rows(), self.cols(), self.rank() + other.rank());
-        let side_by_side = |a: &Mat<T>, b: &Mat<T>, scale: T| {
-            let mut all = a.col_major().to_vec();
-            all.extend(b.col_major().iter().map(|&x| scale * x));
-            all
-        };
-        self.u = Mat::from_col_major(m, k, side_by_side(&self.u, &other.u, alpha));
-        self.v = Mat::from_col_major(n, k, side_by_side(&self.v, &other.v, T::one()));
+        self.append(alpha, other.u.as_ref(), other.v.as_ref());
         Ok(())
+    }
+
+    pub(crate) fn of_factors(u: Mat<T>, v: Mat<T>) -> Self {
+        assert_eq!(u.cols(), v.cols(), "factors of one rank");
+        LowRank { u, v }
+    }
+
+    pub(crate) fn factors(&self) -> (MatRef<'_, T>, MatRef<'_, T>) {
+        (self.u.as_ref(), self.v.as_ref())
+    }
+
+    pub(crate) fn factors_mut(&mut self) -> (MatMut<'_, T>, MatMut<'_, T>) {
+        (self.u.as_mut(), self.v.as_mut())
+    }
+
+    pub(crate) fn append(&mut self, sign: T, u: MatRef<'_, T>, v: MatRef<'_, T>) {
+        self.u.push_cols(sign, u);
+        self.v.push_cols(T::one(), v);
     }
 
     /// Drops the part of the block below `tol` times its largest singular

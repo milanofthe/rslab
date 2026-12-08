@@ -82,6 +82,15 @@ impl<T: Scalar> Mat<T> {
         )
     }
 
+    pub(crate) fn push_cols(&mut self, scale: T, more: MatRef<'_, T>) {
+        assert_eq!(more.rows(), self.rows, "columns of the rows of the matrix");
+        for j in 0..more.cols() {
+            self.data
+                .extend((0..self.rows).map(|i| scale * more.get(i, j)));
+        }
+        self.cols += more.cols();
+    }
+
     pub(crate) fn col_major(&self) -> &[T] {
         &self.data
     }
