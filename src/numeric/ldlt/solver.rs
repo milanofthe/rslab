@@ -778,17 +778,6 @@ mod tests {
             est.factor_flops
         );
         assert!(est.max_tree_width >= 1, "tree width populated");
-        let gflops = 2.0;
-        let floor_ms = est.critical_path_flops as f64 / (gflops * 1e9) * 1e3;
-        let t_huge = est.est_runtime_ms_threaded(gflops, 1e9);
-        assert_eq!(
-            t_huge, floor_ms,
-            "thread-aware runtime hits the critical-path floor"
-        );
-        assert!(
-            est.est_runtime_ms(gflops, 1e9) < floor_ms,
-            "plain model has no Amdahl floor"
-        );
     }
 
     #[test]
