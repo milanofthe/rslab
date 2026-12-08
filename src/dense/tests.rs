@@ -298,10 +298,18 @@ fn a_zero_diagonal_is_pivoted() {
 fn a_pivot_at_the_floor_or_not_finite_ends_the_lu() {
     let singular = Mat::from_fn(20, 20, |i, j| ((i + 1) * (j + 1)) as f64);
     assert!(Lu::factor(singular, 0.0).is_none(), "a matrix of rank one");
-    let small = Mat::from_fn(3, 3, |i, j| if i == j { [1.0, 1e-3, 1.0][i] } else { 0.0 });
-    assert!(Lu::factor(small.clone(), 1e-4).is_some());
+    let smallest = 1e-3;
+    let diagonal = Mat::from_fn(
+        3,
+        3,
+        |i, j| if i == j { [1.0, smallest, 1.0][i] } else { 0.0 },
+    );
     assert!(
-        Lu::factor(small, 1e-3).is_none(),
+        Lu::factor(diagonal.clone(), smallest / 2.0).is_some(),
+        "a floor below every pivot"
+    );
+    assert!(
+        Lu::factor(diagonal, smallest).is_none(),
         "a pivot equal to the floor"
     );
     let mut not_finite: Mat<f64> = Mat::identity(3);
