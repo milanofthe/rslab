@@ -24,9 +24,9 @@
 //! use of the item beside it.
 
 pub use rspool::{
-    as_piece, chunks_mut, current, dispatch, enter, install, install_lent, is_lent, join, kept,
-    map, map_init, map_owned, ranges, scope, share_of, threads, width, Disjoint, Dispatch, Go,
-    Here, Lent, Piece, Place, Pool, Rate, Serial, Spawn, Task, Work, Workers,
+    as_piece, chunks_mut, current, dispatch, enter, held, hold, install, install_lent, is_lent,
+    join, kept, map, map_init, map_owned, ranges, scope, share_of, threads, width, Disjoint,
+    Dispatch, Go, Here, Lent, Piece, Place, Pool, Rate, Serial, Spawn, Task, Work, Workers,
 };
 
 use crate::constants::COMPLEX_OPS;
