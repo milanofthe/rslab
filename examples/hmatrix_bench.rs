@@ -196,7 +196,7 @@ fn main() {
         .then(|| -> Arc<dyn Pool> { Arc::new(Workers::new(threads).expect("the workers start")) });
     let timed = |f: &mut dyn FnMut()| {
         let t = Instant::now();
-        let probed = || {
+        let mut probed = || {
             let _on = ctx.enter();
             f()
         };
