@@ -182,16 +182,8 @@ impl<T: Scalar> HMatrix<T> {
     }
 }
 
-impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
-    fn n(&self) -> usize {
-        self.order.len()
-    }
-
-    fn apply(&self, x: &[T], y: &mut [T]) {
-        self.apply_block(x, y, 1);
-    }
-
-    fn apply_block(&self, x: &[T], y: &mut [T], s: usize) {
+impl<T: Scalar> HMatrix<T> {
+    fn multiplied(&self, x: &[T], y: &mut [T], s: usize) {
         let n = self.order.len();
         assert!(
             x.len() == n * s && y.len() == n * s,
@@ -206,5 +198,19 @@ impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
                 y[c * n + unknown] = product[(p, c)];
             }
         }
+    }
+}
+
+impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
+    fn n(&self) -> usize {
+        self.order.len()
+    }
+
+    fn apply(&self, x: &[T], y: &mut [T]) {
+        self.multiplied(x, y, 1);
+    }
+
+    fn apply_block(&self, x: &[T], y: &mut [T], s: usize) {
+        self.multiplied(x, y, s);
     }
 }
