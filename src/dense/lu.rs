@@ -9,6 +9,7 @@
 //! lower triangular and shares the storage of `U`; row `k` was exchanged
 //! with row `swaps[k]` in step `k`. A pivot whose magnitude is at most the
 //! caller's floor, or that is not finite, ends the factorization.
+//! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::constants::DENSE_LU_BLOCK;
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
