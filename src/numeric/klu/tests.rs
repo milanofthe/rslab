@@ -423,9 +423,7 @@ fn klu_estimate_bounds_the_symbolic_fill() {
 fn klu_parallel_replays_are_bit_identical_to_sequential() {
     let (a, b) = grid_cd(32);
     let seq = KluSettings::default().with_parallel(KluParallel::Off);
-    let par = (KluSettings::default())
-        .with_parallel(KluParallel::On)
-        .with_threads(crate::Threads::Ambient);
+    let par = (KluSettings::default()).with_parallel(KluParallel::On);
 
     let mut s_seq = KluSolver::factor(&a, &seq).unwrap();
     let mut s_par = KluSolver::factor(&a, &par).unwrap();
@@ -468,12 +466,8 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
         same(&s_par, "level by level");
     }
     s_par.factors.plan.forced = Some(Mode::Pipelined(4));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
     for _ in 0..2 {
-        pool.install(|| s_par.refactor(&a2)).unwrap();
+        crate::test_pool::on(4, || s_par.refactor(&a2)).unwrap();
         same(&s_par, "pipelined");
     }
     crate::parallel::install(lent, || s_par.refactor(&a2)).unwrap();

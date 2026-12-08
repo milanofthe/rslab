@@ -75,10 +75,9 @@ impl Supervariables {
         let entries = pattern.row_idx.len() as f64;
         let hashes = crate::parallel::Work::of(entries, &KEY_RATE);
         let keys: Vec<(usize, u64)> =
-            crate::parallel::map::<crate::parallel::Rayon, _>(n, hashes, key);
+            crate::parallel::map::<crate::parallel::Here, _>(n, hashes, key);
         let mut by_key: Vec<usize> = (0..n).collect();
-        let sort = crate::parallel::Work::of(n as f64, &SORT_RATE);
-        crate::parallel::sort_unstable_by_key(&mut by_key, sort, |&v| (keys[v], v));
+        by_key.sort_unstable_by_key(|&v| (keys[v], v));
 
         const NONE: usize = usize::MAX;
         let mut runs: Vec<&mut [usize]> = Vec::new();
@@ -175,7 +174,7 @@ impl Supervariables {
     pub fn compress(&self, pattern: &CscPattern<i32>) -> CscPattern<i32> {
         let n_groups = self.len();
         let work = crate::parallel::Work::of(pattern.row_idx.len() as f64, &COMPRESS_RATE);
-        let blocks = match work.go::<crate::parallel::Rayon>(n_groups) {
+        let blocks = match work.go::<crate::parallel::Here>(n_groups) {
             crate::parallel::Go::Wide(k) => {
                 crate::parallel::dispatch().ranges(work.time(), n_groups, k)
             }
@@ -205,7 +204,7 @@ impl Supervariables {
             (lens, rows)
         };
         let parts: Vec<(Vec<i32>, Vec<i32>)> =
-            crate::parallel::map::<crate::parallel::Rayon, _>(blocks, work, part);
+            crate::parallel::map::<crate::parallel::Here, _>(blocks, work, part);
         let mut col_ptr = Vec::with_capacity(n_groups + 1);
         col_ptr.push(0i32);
         let mut row_idx = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());

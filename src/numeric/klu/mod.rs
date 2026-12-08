@@ -136,7 +136,6 @@ impl BlockCaps {
 #[derive(Debug, Clone)]
 struct KluFactors<T> {
     interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    threads: crate::numeric::settings::Threads,
     n: usize,
     nnz_a: usize,
     block_ptr: Vec<usize>,
@@ -229,7 +228,6 @@ pub struct KluSolver<T> {
     diagnostics: crate::diagnostics::Diagnostics,
     solves: crate::diagnostics::SolveCounter,
     works: crate::numeric::direct::WorkPool<T>,
-    solve_threads: crate::numeric::settings::Threads,
 }
 
 fn pattern_mismatch() -> RslabError {

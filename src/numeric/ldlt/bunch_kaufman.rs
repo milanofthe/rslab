@@ -504,7 +504,7 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
                 .collect();
             let (d, d_subdiag, two_by_two) = (&*d, &*d_subdiag, &*two_by_two);
             let (deep_swaps, mult_snap) = (&*deep_swaps, &*mult_snap);
-            crate::parallel::ranges::<crate::parallel::Rayon>(
+            crate::parallel::ranges::<crate::parallel::Here>(
                 chunks.len(),
                 crate::parallel::Work::ns(f64::INFINITY),
                 |r| {

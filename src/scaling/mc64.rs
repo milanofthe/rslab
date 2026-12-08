@@ -102,7 +102,7 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
     let entries = a.values.len() as f64;
     let logs = crate::parallel::Work::of(entries, &LOG_RATE);
     let mut cost: Vec<f64> =
-        crate::parallel::map::<crate::parallel::Rayon, _>(a.values.len(), logs, |k| {
+        crate::parallel::map::<crate::parallel::Here, _>(a.values.len(), logs, |k| {
             let m = a.values[k].magnitude();
             if m == 0.0 || !m.is_finite() {
                 f64::NAN
@@ -119,7 +119,7 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
     }
     let scan = crate::parallel::Work::of(entries, &COLMAX_RATE);
     let cmax: Vec<f64> =
-        crate::parallel::map_owned::<crate::parallel::Rayon, _, _>(cols, scan, |col| {
+        crate::parallel::map_owned::<crate::parallel::Here, _, _>(cols, scan, |col| {
             let top = col
                 .iter()
                 .copied()

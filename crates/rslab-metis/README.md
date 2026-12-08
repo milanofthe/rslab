@@ -6,8 +6,8 @@ clean-room from the published METIS papers.
 
 - **License:** MIT
 - **Dependencies:** `rslab-ordering-core`, `rslab-amd` (used as the
-  small-leaf base case), `rayon` (the two sides of a bisection are
-  ordered in parallel).
+  small-leaf base case), `rspool` (the two sides of a bisection are
+  ordered in parallel on the pool the caller lends).
 - **MSRV:** stable Rust, edition 2021. No `unsafe`.
 
 ## What METIS does

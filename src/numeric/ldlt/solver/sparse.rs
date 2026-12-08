@@ -55,9 +55,7 @@ impl<T: Scalar> LdltSolver<T> {
     pub fn port_matrix(&self, b: &SparseRhs<T>) -> Result<Vec<T>, RslabError> {
         self.check_sparse(b.n())?;
         let _s = rsprobe::scope!("port matrix");
-        let z = self
-            .plan
-            .port_matrix(&self.factors, &self.scale, b, self.solve_threads)?;
+        let z = self.plan.port_matrix(&self.factors, &self.scale, b)?;
         crate::numeric::direct::record(self, b.ncols(), 0);
         Ok(z)
     }

@@ -1,53 +1,6 @@
-//! Threads and parallel granularity: worker pools, their stacks, and the
-//! gates from which a loop runs on the pool. Every value here changes time
-//! only; the results do not depend on the thread count.
-
-/// Stack of the thread a foreign rayon worker enters a pool through; it only
-/// waits (bytes).
-/// Used by: `numeric::settings::HopShared::start`.
-/// Why: the thread runs no solver code, so a small stack suffices.
-/// Contract: timing.
-pub const HOP_STACK: usize = 256 * 1024;
-
-/// Scoped pools a thread keeps, at most this many; the least recently used
-/// goes (pools).
-/// Used by: `numeric::settings::scoped_pool`.
-/// Why: a few worker counts and stack sizes in turn (factor, solve) stay
-/// warm without holding threads for every combination ever used.
-/// Contract: timing.
-pub const POOLS_KEPT: usize = 4;
-
-/// Native stack one level of the recursive tree factorization takes, as
-/// budgeted for the worker stack (bytes per supernode-tree level).
-/// Used by: `numeric::settings::stack_for_depth`.
-/// Why: about 6.7 KB measured per frame, with headroom.
-/// Contract: timing (a too small stack overflows, it never changes bits).
-pub const STACK_PER_LEVEL: usize = 32 * 1024;
-
-/// Smallest worker stack of a factorization (bytes).
-/// Used by: `numeric::settings::stack_for_depth`.
-/// Why: at least the rayon default; covers a tree depth of about 500.
-/// Contract: timing.
-pub const STACK_MIN: usize = 16 * 1024 * 1024;
-
-/// Largest worker stack of a factorization (bytes): 8 GiB on 64-bit
-/// targets (a tree depth of about 256k), 1 GiB on 32-bit ones (wasm32),
-/// where the 64-bit value would overflow `usize` at const evaluation.
-/// Used by: `numeric::settings::stack_for_depth`.
-/// Why: address space only; a stack is committed as the recursion descends.
-/// Contract: timing.
-pub const STACK_MAX: usize = if usize::BITS >= 64 { 8 << 30 } else { 1 << 30 };
-
-/// Default cap of the predicted worker count, `Threads::Auto { max }`
-/// (workers).
-/// Used by: `Threads::default`.
-/// Why: the strong-scaling efficiency knee is at about 4 to 6 threads, so 4
-/// is the best throughput per core and leaves room for concurrent solves
-/// (solver-in-the-loop). `Auto` still predicts fewer where more would
-/// regress. The ordering race assumes the same count
-/// ([`RACE_ASSUMED_WORKERS`](super::RACE_ASSUMED_WORKERS)).
-/// Contract: timing.
-pub const DEFAULT_MAX_THREADS: usize = 4;
+//! Parallel granularity: the gates from which a loop runs on the pool.
+//! Every value here changes time only; the results do not depend on the
+//! thread count.
 
 /// Units a supernode's update is cut into per worker (units per worker).
 /// Used by: `supernodal::unit_share` (the units of the updates in
@@ -68,7 +21,7 @@ pub const UPDATE_UNITS_PER_WORKER: usize = 4;
 /// Contract: timing.
 pub const FINE_PIECES_PER_WORKER: usize = 8;
 
-/// Fewest columns per block of a GEMM split on a lent pool (columns).
+/// Fewest columns per block of a GEMM split on the lent pool (columns).
 /// Used by: `dense::gemm_backend::gemm`.
 /// Why: narrower blocks lose the GEMM kernel's rate.
 /// Contract: timing (the per-entry sums do not depend on the blocking).
@@ -154,36 +107,3 @@ pub const ZERO_FILL_CHUNK: usize = 1 << 16;
 /// the worker it waits for on an oversubscribed machine.
 /// Contract: timing.
 pub const SPIN_YIELD_MASK: u32 = 0x3FF;
-
-/// The structural thread recommendation keeps at most two workers on
-/// patterns whose largest front has fewer rows than this ... (rows).
-/// Used by: `supernodal::analysis::recommend_threads_from`.
-/// Why: thin fronts offer no node parallelism to exploit.
-/// Contract: timing.
-pub const THIN_FRONT_MAX_ROWS: usize = 512;
-
-/// ... and whose widest tree level has fewer nodes than this (nodes).
-/// Used by: `supernodal::analysis::recommend_threads_from`.
-/// Why: a narrow, path-like tree offers no tree parallelism either.
-/// Contract: timing.
-pub const NARROW_TREE_MAX_WIDTH: usize = 128;
-
-/// Workers the structural recommendation keeps on such thin, narrow
-/// patterns (workers).
-/// Used by: `supernodal::analysis::recommend_threads_from`.
-/// Why: more only oversubscribe.
-/// Contract: timing.
-pub const THIN_PATTERN_THREADS: usize = 2;
-
-/// Below this predicted factor work the recommendation keeps at most
-/// [`SMALL_WORK_THREADS`] workers (flops).
-/// Used by: `supernodal::analysis::recommend_threads_from`.
-/// Why: parallel scheduling overhead dominates tiny factorizations.
-/// Contract: timing.
-pub const SMALL_WORK_MAX_FLOPS: u64 = 300_000_000;
-
-/// Workers the recommendation keeps on small work (workers).
-/// Used by: `supernodal::analysis::recommend_threads_from`.
-/// Why: see [`SMALL_WORK_MAX_FLOPS`].
-/// Contract: timing.
-pub const SMALL_WORK_THREADS: usize = 4;

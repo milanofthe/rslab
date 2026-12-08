@@ -4,13 +4,11 @@
 use super::bunch_kaufman::BkPools;
 use super::node::ll_factor_node;
 use super::pivots::LdltPivots;
-use crate::numeric::supernodal::analysis::{recommend_threads_for_sym, SupernodalAnalysis};
+use crate::numeric::supernodal::analysis::SupernodalAnalysis;
 
 use crate::error::RslabError;
 use crate::inertia::Inertia;
-use crate::numeric::settings::{
-    stack_for_depth, supernode_tree_depth, SolverSettings, ZeroPivotAction,
-};
+use crate::numeric::settings::{SolverSettings, ZeroPivotAction};
 use crate::numeric::supernodal::panel::{PanelArena, PanelFactor, PanelOut, PanelStorage};
 use crate::numeric::supernodal::{emit_refcount_offsets, Cells, Input, InputProgram, LlSchedule};
 use crate::refine::PivotFloor;
@@ -63,7 +61,6 @@ pub(crate) fn factor_numeric<T: Scalar>(
         Some(i) => i,
     };
     let sym = &inner.sym;
-    let stack = stack_for_depth(supernode_tree_depth(sym));
 
     let prog = inner.input.get_or_init(|| {
         let _s = rsprobe::scope!(DEBUG, "input program");
@@ -72,14 +69,10 @@ pub(crate) fn factor_numeric<T: Scalar>(
     let scale_elim: Option<Vec<f64>> = scale.map(|s| sym.perm.iter().map(|&i| s[i]).collect());
 
     let sched = inner.schedule();
-    opts.threads.run(
-        stack,
-        |cap| recommend_threads_for_sym(symb, cap),
-        || {
-            let inp = Input::new(prog, &a.values, scale_elim.as_deref().map(|s| (s, s)));
-            factor_left_looking(sym, sched, inp, scale, opts, storage, pools)
-        },
-    )
+    {
+        let inp = Input::new(prog, &a.values, scale_elim.as_deref().map(|s| (s, s)));
+        factor_left_looking(sym, sched, inp, scale, opts, storage, pools)
+    }
 }
 
 pub(super) struct LlEmitLdlt<T> {

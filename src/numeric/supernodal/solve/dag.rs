@@ -45,7 +45,7 @@ use super::{
 };
 use crate::constants::PANEL_BLOCK;
 use crate::numeric::supernodal::panel::Layout;
-use crate::parallel::Scope;
+use crate::parallel::Spawn;
 use crate::scalar::Scalar;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -84,27 +84,30 @@ impl DagWork {
 trait Dag: Sync {
     type Task: Copy + Send + Sync;
     /// Run `task`, handing every task it makes ready to `ready`.
-    fn step<'s>(&'s self, task: Self::Task, ready: &mut Ready<'_, '_, 's, Self>);
+    fn step<'s>(&'s self, task: Self::Task, ready: &mut Ready<'_, 's, Self>);
 }
 
-struct Ready<'r, 'b, 's, D: Dag + ?Sized> {
-    sc: &'r Scope<'b, 's>,
+struct Ready<'r, 's, D: Dag + ?Sized> {
+    sc: &'r dyn Spawn<'s>,
     dag: &'s D,
     next: Option<D::Task>,
 }
 
-impl<'s, D: Dag> Ready<'_, '_, 's, D> {
+impl<'s, D: Dag> Ready<'_, 's, D> {
     fn push(&mut self, t: D::Task) {
         if self.next.is_none() {
             self.next = Some(t);
         } else {
             let dag = self.dag;
-            self.sc.spawn(move |sc| run(dag, sc, t));
+            self.sc
+                .spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                    run(dag, sc, t)
+                }));
         }
     }
 }
 
-fn run<'s, D: Dag>(dag: &'s D, sc: &Scope<'_, 's>, task: D::Task) {
+fn run<'s, D: Dag>(dag: &'s D, sc: &dyn Spawn<'s>, task: D::Task) {
     let mut next = Some(task);
     while let Some(t) = next {
         let mut ready = Ready {
@@ -244,7 +247,7 @@ impl<T: Scalar> Fwd<'_, T> {
         ti: usize,
         nd: &FwdNode,
         c: usize,
-        ready: &mut Ready<'_, '_, 's, Self>,
+        ready: &mut Ready<'_, 's, Self>,
     ) {
         let p = self.plan.top_parent[ti];
         if p != NONE {
@@ -261,7 +264,7 @@ impl<T: Scalar> Fwd<'_, T> {
         }
     }
 
-    fn complete<'s>(&'s self, mut ti: usize, ready: &mut Ready<'_, '_, 's, Self>) {
+    fn complete<'s>(&'s self, mut ti: usize, ready: &mut Ready<'_, 's, Self>) {
         loop {
             let p = self.plan.top_parent[ti];
             if p == NONE {
@@ -291,7 +294,7 @@ impl<T: Scalar> Fwd<'_, T> {
 impl<T: Scalar> Dag for Fwd<'_, T> {
     type Task = FwdTask;
 
-    fn step<'s>(&'s self, task: FwdTask, ready: &mut Ready<'_, '_, 's, Self>) {
+    fn step<'s>(&'s self, task: FwdTask, ready: &mut Ready<'_, 's, Self>) {
         let (plan, nr, dag) = (self.plan, self.nr, self.dag);
         let ti = match task {
             FwdTask::Take(t, ..)
@@ -439,7 +442,7 @@ impl<T: Scalar> Bwd<'_, T> {
         (off, inner)
     }
 
-    fn stepped<'s>(&'s self, ti: usize, b: usize, ready: &mut Ready<'_, '_, 's, Self>) {
+    fn stepped<'s>(&'s self, ti: usize, b: usize, ready: &mut Ready<'_, 's, Self>) {
         let (_, w, _, m, _, _) = self.plan.node(self.plan.top[ti]);
         let (jb, je, _, _) = Layout::new(w, m).blocks().nth(b).unwrap_or((0, 0, 0, 0));
         let (_, inner) = self.chunks(w, m, jb, je);
@@ -455,7 +458,7 @@ impl<T: Scalar> Bwd<'_, T> {
 impl<T: Scalar> Dag for Bwd<'_, T> {
     type Task = BwdTask;
 
-    fn step<'s>(&'s self, task: BwdTask, ready: &mut Ready<'_, '_, 's, Self>) {
+    fn step<'s>(&'s self, task: BwdTask, ready: &mut Ready<'_, 's, Self>) {
         let (plan, nr, dag) = (self.plan, self.nr, self.dag);
         let ti = match task {
             BwdTask::Start(t) | BwdTask::Off(t, ..) | BwdTask::In(t, ..) | BwdTask::Tri(t, ..) => {
@@ -663,7 +666,9 @@ impl<T: Scalar> SolvePlan<T> {
         crate::parallel::scope(crate::parallel::Work::ns(f64::INFINITY), |sc| {
             for &(ti, b) in &fwd.dag.first {
                 let t = FwdTask::Take(ti, b);
-                sc.spawn(move |sc| run(fwd, sc, t));
+                sc.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                    run(fwd, sc, t)
+                }));
             }
         });
         assert!(
@@ -705,7 +710,9 @@ impl<T: Scalar> SolvePlan<T> {
         let bwd = &bwd;
         crate::parallel::scope(crate::parallel::Work::ns(f64::INFINITY), |sc| {
             for &r in &self.top_roots {
-                sc.spawn(move |sc| run(bwd, sc, BwdTask::Start(r)));
+                sc.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                    run(bwd, sc, BwdTask::Start(r))
+                }));
             }
         });
         assert!(

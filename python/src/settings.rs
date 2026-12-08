@@ -3,7 +3,7 @@
 //! `Interrupt` cancellation flag both can carry.
 //!
 //! Every knob is a keyword argument of the constructor; the same keywords are
-//! accepted by the factor functions (`rslab.ldlt(A, threads=2)`), which build
+//! accepted by the factor functions (`rslab.ldlt(A, ordering="metis")`), which build
 //! a `Settings` from them. Parsing strings into the core enums happens here
 //! and nowhere else.
 
@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use rslab::{
     AmalgamationStrategy, KluParallel, OrderingMethod, RelaxAmalgamation, ScalingStrategy,
-    SolverSettings, Threads, ZeroPivotAction,
+    SolverSettings, ZeroPivotAction,
 };
 
 /// A caller-owned cancellation flag for a running factorization.
@@ -221,7 +221,7 @@ plain_knobs! {
 /// Settings of the symmetric LDL^T and the unsymmetric LU factorizations.
 ///
 /// Wraps the core's ``SolverSettings``. Construct it from keyword arguments
-/// (``rslab.Settings(threads=2, ordering="metis")``) and pass it as
+/// (``rslab.Settings(ordering="metis", nemin=8)``) and pass it as
 /// ``settings=`` to :func:`rslab.ldlt` / :func:`rslab.lu` /
 /// :func:`rslab.analyze`, or give the same keywords to those functions
 /// directly. Unknown keywords raise ``TypeError``; invalid values ``ValueError``.
@@ -248,14 +248,6 @@ plain_knobs! {
 ///     Relaxed (fill-tolerant) amalgamation. ``True`` uses fronts up to 256
 ///     columns wide with at most 64 explicit-zero rows per merge, a pair
 ///     ``(max_width, max_extra_rows)`` sets them.
-/// threads : int or 'auto' or ('auto', int) or 'ambient', optional
-///     Worker budget of the scoped factorization pool. ``None`` (default) is
-///     the per-matrix predictor capped at 4 workers (or the calibrated pick
-///     after :func:`rslab.install_diagnose`); an ``int`` pins the count
-///     (``0`` = all logical cores); ``'auto'`` is the predictor without the
-///     cap, ``('auto', max)`` the predictor capped at ``max``; ``'ambient'``
-///     runs on the caller's rayon pool. The factor is bit-identical for
-///     every value.
 /// preconditioner : float, optional
 ///     Static-pivot floor: a pivot with magnitude below it is lifted to it,
 ///     so the factorization never fails and produces the factor of a nearby
@@ -374,8 +366,6 @@ plain_knobs! {
 #[derive(Clone, Default)]
 pub struct PySettings {
     pub inner: SolverSettings,
-    /// `threads=` was given: an explicit count beats the calibrated pick.
-    pub explicit_threads: bool,
     preconditioner: Option<f64>,
     force_accept: bool,
     interrupt: Option<PyInterrupt>,
@@ -390,10 +380,6 @@ impl PySettings {
         }
         let o = &mut self.inner;
         match key {
-            "threads" => {
-                self.explicit_threads = true;
-                o.threads = parse_threads(key, v)?;
-            }
             "preconditioner" => {
                 let floor: f64 = v.extract().map_err(|_| bad(key, "a float", v))?;
                 self.preconditioner = Some(floor);
@@ -475,38 +461,6 @@ impl PySettings {
         }
         o
     }
-
-    fn threads_value(&self, py: Python<'_>) -> PyObject {
-        threads_value(py, self.inner.threads, self.explicit_threads)
-    }
-}
-
-fn parse_threads(key: &str, v: &Bound<'_, PyAny>) -> PyResult<Threads> {
-    const EXPECTED: &str = "an int, 'auto', ('auto', max) or 'ambient'";
-    if let Ok(n) = v.extract::<usize>() {
-        return Ok(Threads::Fixed(n));
-    }
-    if let Ok((word, max)) = v.extract::<(String, usize)>() {
-        if word.to_lowercase() != "auto" {
-            return Err(bad(key, EXPECTED, v));
-        }
-        return Ok(Threads::Auto { max });
-    }
-    match lower(key, v)?.as_str() {
-        "auto" => Ok(Threads::Auto { max: usize::MAX }),
-        "ambient" => Ok(Threads::Ambient),
-        _ => Err(bad(key, EXPECTED, v)),
-    }
-}
-
-fn threads_value(py: Python<'_>, threads: Threads, explicit: bool) -> PyObject {
-    match threads {
-        Threads::Fixed(n) => n.into_py(py),
-        Threads::Auto { max } if max == usize::MAX => "auto".into_py(py),
-        Threads::Auto { max } if explicit => ("auto", max).into_py(py),
-        Threads::Auto { .. } => py.None(),
-        Threads::Ambient => "ambient".into_py(py),
-    }
 }
 
 #[pymethods]
@@ -531,7 +485,6 @@ impl PySettings {
     fn to_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
         let o = &self.inner;
         let d = PyDict::new_bound(py);
-        d.set_item("threads", self.threads_value(py))?;
         d.set_item("preconditioner", self.preconditioner)?;
         d.set_item("force_accept", self.force_accept)?;
         d.set_item("factor_dtype", self.factor_dtype.as_deref())?;
@@ -598,13 +551,6 @@ impl PySettings {
 /// par_min_ratio : float, optional
 ///     With it, the simultaneous work the structure must offer for a
 ///     parallel refactor. Default ``None``.
-/// threads : int or 'auto' or ('auto', int) or 'ambient', optional
-///     Workers of the analysis, the factor and its refactors, as for
-///     :class:`Settings`: ``None`` (default) up to 4, an ``int`` pins the
-///     count (``0`` = all logical cores), ``'auto'`` all cores, ``('auto',
-///     max)`` up to ``max``, ``'ambient'`` the caller's rayon pool. A factor
-///     or refactor with nothing worth a second thread runs on the calling
-///     thread.
 /// interrupt : Interrupt, optional
 ///     A cancellation flag polled by the numeric phase.
 #[pyclass(name = "KluSettings", module = "rslab")]
@@ -612,7 +558,6 @@ impl PySettings {
 pub struct PyKluSettings {
     pub inner: rslab::KluSettings,
     interrupt: Option<PyInterrupt>,
-    explicit_threads: bool,
 }
 
 impl PyKluSettings {
@@ -637,10 +582,6 @@ impl PyKluSettings {
             "matching" => o.with_matching(v.extract().map_err(|_| bad(key, "a bool", v))?),
             "row_scaling" => o.with_row_scaling(v.extract().map_err(|_| bad(key, "a bool", v))?),
             "btf" => o.with_btf(v.extract().map_err(|_| bad(key, "a bool", v))?),
-            "threads" => {
-                self.explicit_threads = true;
-                o.with_threads(parse_threads(key, v)?)
-            }
             "parallel" => o.with_parallel(match v.extract::<bool>() {
                 Ok(true) => KluParallel::On,
                 Ok(false) => KluParallel::Off,
@@ -670,7 +611,6 @@ impl PyKluSettings {
         let mut s = Self {
             inner: rslab::KluSettings::default(),
             interrupt: None,
-            explicit_threads: false,
         };
         if let Some(kw) = kwargs {
             for (k, v) in kw.iter() {
@@ -702,10 +642,6 @@ impl PyKluSettings {
         d.set_item("par_min_nnz", o.par_min_nnz)?;
         d.set_item("par_min_work", o.par_min_work)?;
         d.set_item("par_min_ratio", o.par_min_ratio)?;
-        d.set_item(
-            "threads",
-            threads_value(py, o.threads, self.explicit_threads),
-        )?;
         d.set_item("interrupt", self.interrupt.clone().map(|i| i.into_py(py)))?;
         Ok(d.into_any().unbind())
     }

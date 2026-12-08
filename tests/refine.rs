@@ -237,9 +237,7 @@ fn lu_perturbations_are_the_factored_matrix() {
     let a = GeneralCsc::<Z>::from_triplets(n, &r, &c, &v).unwrap();
     let b = rhs(n);
     for matching in [false, true] {
-        let opts = SolverSettings::preconditioner(FLOOR)
-            .with_matching(matching)
-            .with_threads(1);
+        let opts = SolverSettings::preconditioner(FLOOR).with_matching(matching);
         let s = LuSolver::factor(&a, &opts).unwrap();
         let floors = s.perturbations();
         assert!(!floors.is_empty(), "matching {matching}: no floor");

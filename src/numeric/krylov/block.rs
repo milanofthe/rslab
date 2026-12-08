@@ -291,7 +291,6 @@ pub struct BlockGmres<'a, T: Scalar, A: ?Sized, M: ?Sized> {
     max_iter: usize,
     reorth_eta: f64,
     chunk: usize,
-    ortho_threads: crate::Threads,
     bnorm: Vec<f64>,
     x: Vec<T>,
     out: Vec<T>,
@@ -383,7 +382,6 @@ where
             max_iter: settings.max_iter,
             reorth_eta: settings.reorth_eta,
             chunk,
-            ortho_threads: precond.solve_threads(),
             bnorm,
             out: x.clone(),
             x,
@@ -895,71 +893,46 @@ where
             }
             p.copy_from_slice(o);
         };
-        let threads = self.ortho_threads;
         if self.basis.flexible {
             let (op, pp) = (Disjoint::new(&mut self.out), Disjoint::new(&mut self.panel));
-            threads.run(
-                0,
-                |cap| cap,
-                || {
-                    column_chunks::<T>(k, n, chunk, n * depth, |a, r0, r1| {
-                        form((&op, &pp), a, r0, r1, None)
-                    })
-                },
-            );
+            column_chunks::<T>(k, n, chunk, n * depth, |a, r0, r1| {
+                form((&op, &pp), a, r0, r1, None)
+            });
         } else {
             let pp = Disjoint::new(&mut self.panel);
-            threads.run(
-                0,
-                |cap| cap,
-                || {
-                    column_chunks::<T>(k, n, chunk, n * depth, |a, r0, r1| {
-                        // SAFETY: piece (a, chunk) alone holds these rows of column `a`.
-                        let p = unsafe { pp.range(a * n + r0..a * n + r1) };
-                        p.iter_mut().for_each(|e| *e = T::zero());
-                        for i in 0..jds[a] {
-                            cols[chk[a]].v.axpy(i * n + r0, y[a * m + i], p);
-                        }
-                    })
-                },
-            );
+            column_chunks::<T>(k, n, chunk, n * depth, |a, r0, r1| {
+                // SAFETY: piece (a, chunk) alone holds these rows of column `a`.
+                let p = unsafe { pp.range(a * n + r0..a * n + r1) };
+                p.iter_mut().for_each(|e| *e = T::zero());
+                for i in 0..jds[a] {
+                    cols[chk[a]].v.axpy(i * n + r0, y[a * m + i], p);
+                }
+            });
             self.precond
                 .apply_block(&self.panel[..k * n], &mut self.z[..k * n], k, n)?;
             let z = &self.z;
             let (op, pp) = (Disjoint::new(&mut self.out), Disjoint::new(&mut self.panel));
-            threads.run(
-                0,
-                |cap| cap,
-                || {
-                    column_chunks::<T>(k, n, chunk, n * (kd + 2), |a, r0, r1| {
-                        form((&op, &pp), a, r0, r1, Some(z))
-                    })
-                },
-            );
+            column_chunks::<T>(k, n, chunk, n * (kd + 2), |a, r0, r1| {
+                form((&op, &pp), a, r0, r1, Some(z))
+            });
         }
         self.op
             .apply_block(&self.panel[..k * n], &mut self.w[..k * n], k);
         let nchunks = n.div_ceil(chunk);
         let (b, wp) = (self.b, Disjoint::new(&mut self.w));
         let sp = Disjoint::new(&mut self.norm_scratch[..k * nchunks]);
-        threads.run(
-            0,
-            |cap| cap,
-            || {
-                column_chunks::<T>(k, n, chunk, 2 * k * n, |a, r0, r1| {
-                    let cb = chk[a] * n;
-                    // SAFETY: piece (a, chunk) alone holds these rows of column `a` and its sum.
-                    let wa = unsafe { wp.range(a * n + r0..a * n + r1) };
-                    let mut rn = 0.0;
-                    for (wi, &bi) in wa.iter_mut().zip(&b[cb + r0..cb + r1]) {
-                        *wi = bi - *wi;
-                        rn += wi.magnitude_sq();
-                    }
-                    let c = a * nchunks + r0 / chunk;
-                    unsafe { sp.range(c..c + 1)[0] = rn };
-                })
-            },
-        );
+        column_chunks::<T>(k, n, chunk, 2 * k * n, |a, r0, r1| {
+            let cb = chk[a] * n;
+            // SAFETY: piece (a, chunk) alone holds these rows of column `a` and its sum.
+            let wa = unsafe { wp.range(a * n + r0..a * n + r1) };
+            let mut rn = 0.0;
+            for (wi, &bi) in wa.iter_mut().zip(&b[cb + r0..cb + r1]) {
+                *wi = bi - *wi;
+                rn += wi.magnitude_sq();
+            }
+            let c = a * nchunks + r0 / chunk;
+            unsafe { sp.range(c..c + 1)[0] = rn };
+        });
         for (a, &c) in self.chk.iter().enumerate() {
             let rn: f64 = self.norm_scratch[a * nchunks..(a + 1) * nchunks]
                 .iter()
@@ -1020,19 +993,13 @@ where
         {
             let (cols, act) = (&self.cols, &self.act);
             let pp = Disjoint::new(&mut self.panel[..sa * n]);
-            self.ortho_threads.run(
-                0,
-                |cap| cap,
-                || {
-                    column_chunks::<T>(sa, n, chunk, sa * n, |a, r0, r1| {
-                        let (c, j) = act[a];
-                        // SAFETY: piece (a, chunk) alone writes these rows of column `a`.
-                        cols[c]
-                            .v
-                            .read(j * n + r0, unsafe { pp.range(a * n + r0..a * n + r1) });
-                    })
-                },
-            );
+            column_chunks::<T>(sa, n, chunk, sa * n, |a, r0, r1| {
+                let (c, j) = act[a];
+                // SAFETY: piece (a, chunk) alone writes these rows of column `a`.
+                cols[c]
+                    .v
+                    .read(j * n + r0, unsafe { pp.range(a * n + r0..a * n + r1) });
+            });
         }
         for a in 0..sa {
             self.off[a + 1] = self.off[a] + 2 * self.act[a].1 + 2;
@@ -1050,7 +1017,6 @@ where
             w,
             proj,
             proj_scratch,
-            ortho_threads,
             rec,
             rproj,
             rscratch,
@@ -1063,25 +1029,13 @@ where
         let off = &off[..=sa];
         let (panel, z, w) = (&mut panel[..sa * n], &mut z[..sa * n], &mut w[..sa * n]);
         if let Some(rec) = &*rec {
-            ortho_threads.run(
-                0,
-                |cap| cap,
-                || panel_project(&rec.c, rec.k, w, sa, n, chunk, rproj, rscratch),
-            );
-            ortho_threads.run(
-                0,
-                |cap| cap,
-                || panel_subtract(&rec.c, rec.k, w, sa, n, chunk, rproj),
-            );
+            panel_project(&rec.c, rec.k, w, sa, n, chunk, rproj, rscratch);
+            panel_subtract(&rec.c, rec.k, w, sa, n, chunk, rproj);
         }
         {
             let (cols, act) = (&*cols, &*act);
             let layers = |a: usize| &cols[act[a].0].v;
-            ortho_threads.run(
-                0,
-                |cap| cap,
-                || delayed_project(&layers, off, panel, w, n, chunk, proj, proj_scratch),
-            );
+            delayed_project(&layers, off, panel, w, n, chunk, proj, proj_scratch);
         }
         let kd = rec.map_or(0, |r| r.k);
         delayed.clear();
@@ -1128,24 +1082,20 @@ where
         }
         {
             let delayed = &*delayed;
-            ortho_threads.run(
-                0,
-                |cap| cap,
-                // SAFETY: every column's rows reach its layers `k + 1` of `v` and `k` of
-                // `z` (just taken), and the columns of a step are distinct.
-                || unsafe {
-                    delayed_update(
-                        delayed,
-                        off,
-                        proj,
-                        (panel, z, w),
-                        n,
-                        chunk,
-                        norms,
-                        norm_scratch,
-                    )
-                },
-            );
+            // SAFETY: every column's rows reach its layers `k + 1` of `v` and `k` of
+            // `z` (just taken), and the columns of a step are distinct.
+            unsafe {
+                delayed_update(
+                    delayed,
+                    off,
+                    proj,
+                    (panel, z, w),
+                    n,
+                    chunk,
+                    norms,
+                    norm_scratch,
+                )
+            };
         }
         for a in 0..sa {
             let (c, k) = self.act[a];
@@ -1407,12 +1357,9 @@ pub(super) fn deflation_bytes<T>(n: usize, s: usize, m: usize, chunk: usize, k: 
 /// [`KrylovSettings::restart`] is capped to
 /// [`KrylovSettings::basis_budget_bytes`]; an explicit value is honoured exactly.
 ///
-/// **Threads:** the orthogonalization reductions run in a scoped pool derived
-/// from the preconditioner's [`Threads`](crate::Threads) policy
-/// ([`Preconditioner::solve_threads`]), so factor and solve share one
-/// concurrency budget; [`Threads::Ambient`](crate::Threads::Ambient) (or
-/// [`NoPreconditioner`]) leaves them on the caller's pool. The row-chunk fold is
-/// thread-count independent, so the result is too.
+/// **Threads:** the orthogonalization reductions run on the pool the caller
+/// lends, as wide as they are worth. The row-chunk fold is thread-count
+/// independent, so the result is too.
 ///
 /// **Orthogonalization:** delayed CGS2 (classical Gram-Schmidt with an
 /// unconditional second pass taken in the next step's pass over the basis, see

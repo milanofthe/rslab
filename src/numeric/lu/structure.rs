@@ -120,7 +120,7 @@ impl LuStructure {
             let seeds: Vec<_> = (level.iter())
                 .map(|&s| (s, std::mem::take(&mut ext[s])))
                 .collect();
-            let built = crate::parallel::map_owned::<crate::parallel::Rayon, _, _>(
+            let built = crate::parallel::map_owned::<crate::parallel::Here, _, _>(
                 seeds,
                 work,
                 |(s, (mut l, mut u))| {

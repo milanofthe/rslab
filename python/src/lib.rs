@@ -15,24 +15,9 @@ mod krylov;
 mod logging;
 mod settings;
 mod symbolic;
+mod threads;
 
 use pyo3::prelude::*;
-
-/// One-time machine calibration: measure this machine's factorization
-/// throughput and thread-speedup curve and cache them, so later factor calls
-/// pick their worker count from the measurement. Returns the measured values.
-#[pyfunction]
-fn install_diagnose(py: Python<'_>) -> PyResult<PyObject> {
-    let c = crate::logging::run(py, rslab::tuning::install_diagnose);
-    let d = pyo3::types::PyDict::new_bound(py);
-    d.set_item("gflops_f64", c.geom_gflops)?;
-    d.set_item("gflops_complex", c.geom_gflops_cplx)?;
-    d.set_item("speedup", c.speedup)?;
-    d.set_item("speedup_threads", c.speedup_threads)?;
-    d.set_item("speedup_at_4", c.speedup4)?;
-    d.set_item("timing_cv", c.time_cv)?;
-    Ok(d.into())
-}
 
 #[pymodule]
 fn _rslab(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -64,7 +49,9 @@ fn _rslab(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(krylov::gmres_block_plain, m)?)?;
     m.add_function(wrap_pyfunction!(krylov::cocg_plain, m)?)?;
     m.add_function(wrap_pyfunction!(krylov::cocr_plain, m)?)?;
-    m.add_function(wrap_pyfunction!(install_diagnose, m)?)?;
+    threads::init()?;
+    m.add_function(wrap_pyfunction!(threads::set_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(threads::threads, m)?)?;
     m.add_function(wrap_pyfunction!(logging::set_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(logging::log_level, m)?)?;
     m.add_function(wrap_pyfunction!(logging::set_log_sink, m)?)?;

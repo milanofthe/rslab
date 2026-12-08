@@ -27,7 +27,7 @@ SECTIONS = [
     ("Symbolic analysis", ["analyze", "AutoSymbolic", "LdltSymbolic", "LuSymbolic", "KluSymbolic"]),
     ("Configuration", ["Settings", "KluSettings", "Interrupt"]),
     ("Krylov solvers", ["gmres", "gmres_block", "cocg", "cocr", "KrylovResult", "Recycle"]),
-    ("Machine calibration and logging", ["install_diagnose", "set_log_level", "log_level", "set_log_sink"]),
+    ("Threads and logging", ["set_threads", "threads", "set_log_level", "log_level", "set_log_sink"]),
 ]
 
 

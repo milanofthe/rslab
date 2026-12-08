@@ -30,7 +30,7 @@ use crate::numeric::direct::{SolveCore, SolveWork};
 use crate::numeric::klu::{KluSettings, KluSolver, KluSymbolic};
 use crate::numeric::ldlt::{LdltSolver, LdltSymbolic};
 use crate::numeric::lu::{LuSolver, LuSymbolic};
-use crate::numeric::settings::{SolverSettings, Threads};
+use crate::numeric::settings::SolverSettings;
 use crate::pencil::Pencil;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
@@ -386,7 +386,6 @@ pub struct AutoSolver<'s, T> {
     prev: Vec<T>,
     member: Option<(u64, u64, T)>,
     member_extra: Vec<T>,
-    solve_threads: Threads,
     solves: crate::diagnostics::SolveCounter,
     works: crate::numeric::direct::WorkPool<T>,
     pinned: bool,
@@ -426,7 +425,6 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
             prev: Vec::new(),
             member: None,
             member_extra: Vec::new(),
-            solve_threads: Threads::Ambient,
             solves: Default::default(),
             works: Default::default(),
             pinned: false,
@@ -540,20 +538,6 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         self.member = None;
         let b = self.factor_values(settings)?;
         self.active = Some(b);
-        self.solve_threads = match b {
-            AutoBackend::Klu => self
-                .klu_factor()
-                .map(crate::Preconditioner::<T>::solve_threads),
-            AutoBackend::Ldlt => self
-                .ldlt
-                .as_ref()
-                .map(crate::Preconditioner::<T>::solve_threads),
-            AutoBackend::Lu => self
-                .lu
-                .as_ref()
-                .map(crate::Preconditioner::<T>::solve_threads),
-        }
-        .unwrap_or(Threads::Ambient);
         Ok(b)
     }
 

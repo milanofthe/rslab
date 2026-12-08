@@ -215,18 +215,13 @@ fn grid_unsym(k: usize) -> GeneralCsc<f64> {
 }
 
 #[test]
-fn klu_runs_on_the_workers_its_settings_set() {
+fn klu_runs_on_the_workers_it_is_lent() {
     let width = 2;
     let ctx = Context::builder().threshold(Level::INFO).build();
     let a = grid_unsym(120);
-    let s = (KluSettings::default())
-        .with_parallel(KluParallel::On)
-        .with_threads(width);
-    let wide = rayon::ThreadPoolBuilder::new()
-        .num_threads(4 * width)
-        .build()
-        .unwrap();
-    wide.install(|| {
+    let s = (KluSettings::default()).with_parallel(KluParallel::On);
+    let lent = rslab::parallel::Workers::new(width).expect("the workers start");
+    rslab::parallel::install(std::sync::Arc::new(lent), || {
         let _on = ctx.enter();
         let sym = KluSymbolic::analyze(&a, &s).unwrap();
         let mut f = sym.factor(&a, &s).unwrap();
@@ -252,10 +247,10 @@ fn a_budget_of_one_thread_opens_no_section() {
     let b = vec![1.0; sym.n];
     {
         let _on = ctx.enter();
-        let f = LdltSolver::factor(&sym, &SolverSettings::default().with_threads(1)).unwrap();
+        let f = LdltSolver::factor(&sym, &SolverSettings::default()).unwrap();
         f.solve(&b).unwrap();
         f.solve(&b).unwrap();
-        let s = KluSettings::default().with_threads(1);
+        let s = KluSettings::default();
         let mut k = KluSymbolic::analyze(&unsym, &s)
             .unwrap()
             .factor(&unsym, &s)
@@ -279,12 +274,9 @@ fn a_budget_of_one_thread_opens_no_section() {
 
 // https://github.com/milanofthe/rslab/issues/294
 #[test]
-fn ambient_work_below_the_section_threshold_enters_no_pool() {
-    let wide = rayon::ThreadPoolBuilder::new()
-        .num_threads(16)
-        .build()
-        .unwrap();
-    let ambient = SolverSettings::default().with_threads(rslab::Threads::Ambient);
+fn work_below_the_section_threshold_stays_off_the_lent_pool() {
+    let wide = std::sync::Arc::new(rslab::parallel::Workers::new(16).expect("the workers start"));
+    let ambient = SolverSettings::default();
     let one = GeneralCsc::from_triplets(1, &[0], &[0], &[2.0]).unwrap();
     let one_lower = CscMatrix::from_triplets(1, &[0], &[0], &[2.0]).unwrap();
     let run = || {
@@ -293,7 +285,7 @@ fn ambient_work_below_the_section_threshold_enters_no_pool() {
         let s = LdltSolver::factor(&one_lower, &ambient).unwrap();
         s.solve(&[1.0]).unwrap();
     };
-    let r = wide.install(|| {
+    let r = rslab::parallel::install(wide, || {
         run();
         let ctx = Context::builder().threshold(Level::TRACE).build();
         {

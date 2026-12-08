@@ -211,7 +211,8 @@ fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) 
         head[c] = v as i32;
     }
     let block = |(slot, touched): &mut (Vec<[i32; 2]>, Vec<i32>),
-                 (c0, c1, adj, wgt): (usize, usize, &mut [i32], &mut [i32])| {
+                 (c0, c1, adj, wgt): &mut (usize, usize, &mut [i32], &mut [i32])| {
+        let (c0, c1) = (*c0, *c1);
         let mut ends = Vec::with_capacity(c1 - c0);
         let mut len = 0;
         for (c, &first) in head.iter().enumerate().take(c1).skip(c0) {
@@ -247,8 +248,8 @@ fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) 
         (ends, len)
     };
 
-    let blocks = if fine.adjncy.len() >= parallel_min_edges && rayon::current_num_threads() > 1 {
-        (crate::constants::FINE_PIECES_PER_WORKER * rayon::current_num_threads()).min(cn)
+    let blocks = if fine.adjncy.len() >= parallel_min_edges && rspool::threads() > 1 {
+        (crate::constants::FINE_PIECES_PER_WORKER * rspool::threads()).min(cn)
     } else {
         1
     };
@@ -278,13 +279,15 @@ fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) 
         pieces.push((first(b), first(b + 1), adj, wgt));
     }
     let init = || (vec![[-1i32, 0]; cn], Vec::new());
-    let parts: Vec<(Vec<usize>, usize)> = if blocks <= 1 {
-        let mut state = init();
-        pieces.into_iter().map(|p| block(&mut state, p)).collect()
-    } else {
-        use rayon::prelude::*;
-        pieces.into_par_iter().map_init(init, block).collect()
-    };
+    let pieces: Vec<std::sync::Mutex<_>> = pieces.into_iter().map(std::sync::Mutex::new).collect();
+    let work = rspool::Work::ns(f64::INFINITY);
+    let parts: Vec<(Vec<usize>, usize)> =
+        rspool::map_init::<rspool::Here, _, _>(blocks, work, init, |state, b| {
+            block(
+                state,
+                &mut pieces[b].lock().unwrap_or_else(|e| e.into_inner()),
+            )
+        });
     let mut xadj: Vec<i32> = Vec::with_capacity(cn + 1);
     xadj.push(0);
     let (mut src, mut len) = (0, 0);
@@ -320,14 +323,12 @@ mod tests {
         let g = grid(500, 500);
         assert!(g.adjncy.len() >= 200_000);
         let level = |threads: usize| {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            pool.install(|| {
+            let run = || {
                 let mut rng = SplitMix::new(3);
                 coarsen_level(&g, &mut rng, 0.95, 200_000, &mut CoarsenCounters::default())
-            })
+            };
+            let workers = rspool::Workers::new(threads).expect("the workers start");
+            rspool::install(std::sync::Arc::new(workers), run)
         };
         let (a, b) = (level(1), level(4));
         assert_eq!(a.cmap, b.cmap);

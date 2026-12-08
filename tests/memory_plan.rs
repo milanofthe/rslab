@@ -7,8 +7,10 @@
 use num_complex::Complex64;
 use rslab::{
     CscMatrix, GeneralCsc, KluSettings, KluSymbolic, LdltSymbolic, LuSymbolic, MemoryPlan, Scalar,
-    SolverSettings, Threads,
+    SolverSettings,
 };
+
+pub mod common;
 
 fn grid<T: Scalar>(k: usize, full: bool) -> (usize, Vec<usize>, Vec<usize>, Vec<T>) {
     let n = k * k;
@@ -48,10 +50,7 @@ fn close(what: &str, predicted: u64, actual: u64, tol: f64) {
 }
 
 fn opts() -> SolverSettings {
-    SolverSettings {
-        threads: Threads::Fixed(4),
-        ..SolverSettings::default()
-    }
+    SolverSettings::default()
 }
 
 fn check_ldlt<T: Scalar>() {
@@ -102,21 +101,15 @@ fn check_klu<T: Scalar>() {
 }
 
 #[test]
-fn ldlt_plan_matches_the_built_factor() {
-    check_ldlt::<f64>();
-    check_ldlt::<Complex64>();
-}
-
-#[test]
-fn lu_plan_matches_the_built_factor() {
-    check_lu::<f64>();
-    check_lu::<Complex64>();
-}
-
-#[test]
-fn klu_plan_matches_the_built_factor() {
-    check_klu::<f64>();
-    check_klu::<Complex64>();
+fn plans_match_the_built_factors() {
+    common::on(4, || {
+        check_ldlt::<f64>();
+        check_ldlt::<Complex64>();
+        check_lu::<f64>();
+        check_lu::<Complex64>();
+        check_klu::<f64>();
+        check_klu::<Complex64>();
+    });
 }
 
 #[test]
@@ -124,13 +117,7 @@ fn scratch_grows_with_the_workers() {
     let (n, r, c, v) = grid::<f64>(60, false);
     let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
     let sym = LdltSymbolic::analyze(&a, &opts()).unwrap();
-    let at = |t: usize| {
-        let o = SolverSettings {
-            threads: Threads::Fixed(t),
-            ..SolverSettings::default()
-        };
-        sym.memory_plan::<f64>(&o, 1)
-    };
+    let at = |t: usize| common::on(t, || sym.memory_plan::<f64>(&opts(), 1));
     let (one, many) = (at(1), at(16));
     assert!(many.factor_peak_bytes > one.factor_peak_bytes);
     assert_eq!(many.factor_bytes, one.factor_bytes);

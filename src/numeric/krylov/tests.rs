@@ -605,16 +605,8 @@ fn gmres_block_dcgs2_bit_identical_across_thread_counts() {
         )
         .unwrap()
     };
-    let x1 = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap()
-        .install(solve);
-    let x8 = rayon::ThreadPoolBuilder::new()
-        .num_threads(8)
-        .build()
-        .unwrap()
-        .install(solve);
+    let x1 = crate::test_pool::on(1, solve);
+    let x8 = crate::test_pool::on(8, solve);
     assert_eq!(
         x1.iters, x8.iters,
         "iteration count must not depend on threads"
@@ -623,120 +615,6 @@ fn gmres_block_dcgs2_bit_identical_across_thread_counts() {
         x1.x == x8.x,
         "block solve must be bit-identical across thread counts"
     );
-}
-
-#[test]
-fn block_gmres_orthogonalization_respects_factor_thread_cap() {
-    use crate::numeric::lu::LuSolver;
-    use crate::numeric::settings::Threads;
-    let c = |re, im| Complex::new(re, im);
-    let a = unsym_grid(30);
-    let n = a.n;
-    let s = 4;
-    let mut bblk = vec![C::default(); n * s];
-    for k in 0..s {
-        for i in 0..n {
-            bblk[k * n + i] = c(((i + k) % 7) as f64 - 3.0, ((i + 2 * k) % 5) as f64 - 2.0);
-        }
-    }
-    let lu = LuSolver::factor(&a, &SolverSettings::default().with_threads(2)).unwrap();
-    assert_eq!(
-        Preconditioner::<C>::solve_threads(&lu),
-        Threads::Fixed(2),
-        "factor must carry its resolved solve-phase thread budget"
-    );
-    let policy = Preconditioner::<C>::solve_threads(&lu);
-    let seen = with_threads(8, || policy.run(0, |cap| cap, rayon::current_num_threads));
-    assert_eq!(
-        seen, 2,
-        "the ortho pool must cap to the factor's 2-worker budget"
-    );
-
-    let bare = gmres_block(
-        &a,
-        &bblk,
-        s,
-        &lu,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(300)
-            .with_restart(60),
-        None,
-        None,
-    )
-    .unwrap();
-    let in_wide = with_threads(8, || {
-        gmres_block(
-            &a,
-            &bblk,
-            s,
-            &lu,
-            &crate::KrylovSettings::default()
-                .with_tol(1e-10)
-                .with_max_iter(300)
-                .with_restart(60),
-            None,
-            None,
-        )
-        .unwrap()
-    });
-    assert!(bare.converged);
-    assert!(
-        bare.x == in_wide.x && bare.iters == in_wide.iters,
-        "capped ortho pool must not perturb the numeric result"
-    );
-}
-
-#[test]
-fn ambient_threads_factor_matches_default_and_runs_on_shared_pool() {
-    use crate::numeric::lu::LuSolver;
-    use crate::numeric::settings::Threads;
-    let c = |re, im| Complex::new(re, im);
-    let a = unsym_grid(24);
-    let n = a.n;
-    let b: Vec<C> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
-    let lu_default = LuSolver::factor(&a, &SolverSettings::default()).unwrap();
-    let opts_amb = SolverSettings::default().with_threads(Threads::Ambient);
-    let lu_amb = with_threads(2, || {
-        assert_eq!(rayon::current_num_threads(), 2);
-        LuSolver::factor(&a, &opts_amb).unwrap()
-    });
-    let x_def = gmres_block(
-        &a,
-        &b,
-        1,
-        &lu_default,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(200)
-            .with_restart(40),
-        None,
-        None,
-    )
-    .unwrap();
-    let x_amb = gmres_block(
-        &a,
-        &b,
-        1,
-        &lu_amb,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(200)
-            .with_restart(40),
-        None,
-        None,
-    )
-    .unwrap();
-    assert!(
-        x_def.x == x_amb.x,
-        "ambient-pool factor must be bit-identical to the default factor"
-    );
-}
-
-#[test]
-fn default_thread_policy_caps_at_four() {
-    use crate::numeric::settings::Threads;
-    assert_eq!(SolverSettings::default().threads, Threads::Auto { max: 4 });
 }
 
 #[test]
@@ -1407,14 +1285,6 @@ fn gmres_recycled_real_scalar_path() {
     assert!(r.converged, "real recycled solve did not converge");
     let (res, bound) = residual_bound(&a, &r.x, &b, settings.tol);
     assert!(res <= bound, "real recycled residual {res}");
-}
-
-fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .unwrap()
-        .install(f)
 }
 
 fn ladder_rhs(n: usize, s: usize) -> Vec<C> {

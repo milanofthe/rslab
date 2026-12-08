@@ -28,7 +28,8 @@ pub const RACE_ND_MIN_WORK: u64 = 1_250_000_000;
 
 /// Workers the race's time prediction assumes (workers).
 /// Used by: `RaceSettings::assumed_workers`.
-/// Why: the default worker cap, [`DEFAULT_MAX_THREADS`](super::DEFAULT_MAX_THREADS).
+/// Why: the worker count of a typical lent pool, where the strong-scaling
+/// efficiency of the factorizations has its knee (4 to 6 threads).
 /// Contract: results (moves the nested-dissection gate).
 pub const RACE_ASSUMED_WORKERS: usize = 4;
 

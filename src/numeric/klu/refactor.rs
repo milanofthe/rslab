@@ -4,7 +4,7 @@ use super::*;
 use crate::constants::{
     KLU_PAR_MIN_FMADDS, KLU_PAR_MIN_RATIO, KLU_REPLAY_NS_PER_WORK, PIPE_COL_WORK, PIPE_RUN,
 };
-use crate::parallel::{Dispatch, Go, Rayon, ScalarRates, Work};
+use crate::parallel::{Dispatch, Go, Here, ScalarRates, Work};
 
 static REPLAY_RATE: ScalarRates = ScalarRates::new(KLU_REPLAY_NS_PER_WORK);
 
@@ -184,20 +184,15 @@ impl<T: Scalar> KluSolver<T> {
     /// After an error the factorization is invalid; a subsequent successful
     /// `refactor` or a fresh `factor` makes it valid again.
     ///
-    /// Every refactor decides how its blocks replay on the workers of the
-    /// factorization's [`KluSettings::threads`] ([`KluSettings::parallel`]):
+    /// Every refactor decides how its blocks replay on the workers the caller
+    /// lends ([`KluSettings::parallel`]):
     /// sequentially, level by level, pipelined, or blocks side by side, as
     /// the replay work of the pivot-final pattern is worth there. A refactor
     /// none of whose replays can go side by side enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
         a.validate()?;
         let _s = rsprobe::scope!("refactor");
-        let threads = self.factors.threads;
-        if self.factors.plan.starts_wide() {
-            threads.run(0, |cap| cap, || self.replay(a))
-        } else {
-            threads.here(|| self.replay(a))
-        }
+        self.replay(a)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -266,7 +261,7 @@ impl<T: Scalar> KluSolver<T> {
         } else if decide.forced {
             decide.width(serial, pieces)
         } else {
-            match work.go::<Rayon>(pieces) {
+            match work.go::<Here>(pieces) {
                 Go::Wide(k) => k,
                 Go::Here => 1,
             }

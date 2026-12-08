@@ -47,7 +47,6 @@ use crate::constants::SOLVE_RHS_TILE;
 use crate::constants::{SOLVE_PAR_MIN_ENTRY_RHS, SOLVE_PORT_BLOCK};
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
-use crate::numeric::settings::Threads;
 use crate::parallel::Work;
 use crate::scalar::Scalar;
 use crate::sparse::rhs::SparseRhs;
@@ -254,8 +253,8 @@ impl<T: Scalar> SolvePlan<T> {
         }
     }
 
-    fn sparse_parallel(&self, nr: usize, threads: Threads) -> bool {
-        let budget = threads.resolve(|cap| cap);
+    fn sparse_parallel(&self, nr: usize) -> bool {
+        let budget = crate::parallel::threads();
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
         budget > 1
             && match self.cfg.par_min_work {
@@ -266,7 +265,6 @@ impl<T: Scalar> SolvePlan<T> {
 
     fn map_blocks<R: Send>(
         par: bool,
-        threads: Threads,
         n: usize,
         f: impl Fn(&mut ReachScratch<T>, usize) -> R + Sync + Send,
     ) -> Vec<R> {
@@ -274,8 +272,8 @@ impl<T: Scalar> SolvePlan<T> {
             let mut sc = ReachScratch::default();
             return (0..n).map(|i| f(&mut sc, i)).collect();
         }
-        Self::in_pool(true, threads, || {
-            crate::parallel::map_init::<crate::parallel::Rayon, _, _>(
+        Self::in_pool(true, || {
+            crate::parallel::map_init::<crate::parallel::Here, _, _>(
                 n,
                 Work::ns(f64::INFINITY),
                 ReachScratch::default,
@@ -301,20 +299,19 @@ impl<T: Scalar> SolvePlan<T> {
         f: &LdltPivots<T>,
         scale: &[f64],
         b: &SparseRhs<T>,
-        threads: Threads,
     ) -> Result<Vec<T>, RslabError> {
         let p = b.ncols();
         let maps = self.column_maps(&f.perm);
         let order = self.sparse_order(&maps, b);
         let groups: Vec<&[usize]> = order.chunks(SOLVE_PORT_BLOCK).collect();
-        let par = self.sparse_parallel(SOLVE_PORT_BLOCK.min(p), threads);
-        let blocks = Self::map_blocks(par, threads, groups.len(), |sc, i| {
+        let par = self.sparse_parallel(SOLVE_PORT_BLOCK.min(p));
+        let blocks = Self::map_blocks(par, groups.len(), |sc, i| {
             self.sparse_forward(&maps, scale, b, groups[i], sc)
         });
         let pairs: Vec<(usize, usize)> = (0..blocks.len())
             .flat_map(|i| (i..blocks.len()).map(move |j| (i, j)))
             .collect();
-        let products = Self::map_blocks(par, threads, pairs.len(), |sc, k| {
+        let products = Self::map_blocks(par, pairs.len(), |sc, k| {
             let (i, j) = pairs[k];
             self.block_product(f, &blocks[i], &blocks[j], &mut sc.t)
         })
@@ -425,7 +422,7 @@ mod tests {
     #[test]
     fn reach_holds_the_forward_sweep_and_compact_equals_full() {
         let a = grid(18);
-        let f = LdltSolver::factor(&a, &SolverSettings::default().with_threads(1)).unwrap();
+        let f = LdltSolver::factor(&a, &SolverSettings::default()).unwrap();
         let (plan, pv, scale) = f.parts();
         let maps = plan.column_maps(&pv.perm);
         let mut sc = ReachScratch::default();
@@ -435,9 +432,7 @@ mod tests {
             let mut y = vec![C::new(0.0, 0.0); a.n];
             y[maps.elim_of[row]] = C::new(1.0, 0.5) * scale[row];
             let mut work = PlanWork::default();
-            plan.sweep(&mut work, 1, Threads::Fixed(1), |w| {
-                plan.forward_block(1, &mut y, w)
-            });
+            plan.sweep(&mut work, 1, |w| plan.forward_block(1, &mut y, w));
             let mut covered = vec![false; a.n];
             for (&s, &base) in blk.nodes.iter().zip(&blk.offsets) {
                 let c0 = plan.sn_col[s as usize] as usize;

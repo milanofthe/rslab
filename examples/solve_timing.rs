@@ -32,35 +32,14 @@ fn grid3d(m: usize) -> CscMatrix<f64> {
     }
 }
 
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+#[path = "lent.rs"]
+mod lent;
 
 fn main() {
-    if std::env::var("QOS").is_ok() {
-        let n: usize = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .spawn_handler(|t| {
-                std::thread::Builder::new().spawn(move || {
-                    #[cfg(target_os = "macos")]
-                    unsafe {
-                        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-                    }
-                    t.run()
-                })?;
-                Ok(())
-            })
-            .build_global()
-            .unwrap();
-    }
+    rslab::parallel::install(lent::lend(None), run)
+}
+
+fn run() {
     let m: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -85,7 +64,7 @@ fn main() {
         "n={n} nnz(L)={} factor {:.2} s  threads={}",
         s.factor_nnz(),
         t.elapsed().as_secs_f64(),
-        rayon::current_num_threads()
+        rslab::parallel::threads()
     );
     let b: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
     let mut best = f64::INFINITY;

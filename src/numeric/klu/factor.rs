@@ -636,7 +636,7 @@ pub(super) fn factor_impl<T: Scalar>(
     } else {
         // https://github.com/milanofthe/rslab/issues/290
         let blocks: Vec<Result<BlockOut<T>, RslabError>> =
-            crate::parallel::map_init::<crate::parallel::Rayon, _, _>(
+            crate::parallel::map_init::<crate::parallel::Here, _, _>(
                 nblocks,
                 if forced {
                     Work::ns(f64::INFINITY)
@@ -784,7 +784,6 @@ pub(super) fn factor_impl<T: Scalar>(
 
     Ok(KluFactors {
         interrupt: settings.interrupt.clone(),
-        threads: settings.threads,
         n,
         nnz_a: sym.nnz,
         block_ptr: sym.block_ptr.clone(),

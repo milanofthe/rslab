@@ -7,7 +7,7 @@
 //! reproducible and lets a solver-in-the-loop scheduler decide *before* allocating
 //! whether a factorization fits the memory budget (fail-fast / pick approximation).
 
-use crate::constants::{GIGA, MEGA, MS_PER_S, RATE_FLOOR};
+use crate::constants::MEGA;
 use std::fmt;
 
 /// A-priori estimate of the memory a factorization will use, in bytes. All fields
@@ -34,16 +34,13 @@ pub struct MemoryEstimate {
     /// of the path's `memory_plan`. The number to compare against RAM.
     pub transient_peak_bytes: u64,
     /// Geometric factorization work proxy `sum nrow^2*ncol` over supernodes (type-
-    /// independent). Divide by a calibrated geometric-flops/s rate for a runtime
-    /// estimate - see [`est_runtime_ms`](Self::est_runtime_ms).
+    /// independent).
     pub factor_flops: u64,
     /// Critical-path geom-flops: the longest serial chain of front work from a
     /// leaf to a root of the assembly tree (`front_flops(s) + max child`). This is
     /// the Amdahl lower bound on parallel factor time --- even with unlimited
     /// workers the tree cannot factor below `critical_path_flops / rate`, since a
-    /// front depends on its children. The v2 thread-aware time model uses it to
-    /// decide the worker count (a memory-bound or critical-path-bound matrix gains
-    /// nothing, and may lose, from more threads). `0` until the tree pass fills it.
+    /// front depends on its children. `0` until the tree pass fills it.
     pub critical_path_flops: u64,
     /// Peak assembly-tree width: the most supernodes at any one level, i.e. the
     /// maximum node-level parallelism available. Caps the useful worker count.
@@ -60,32 +57,6 @@ impl MemoryEstimate {
     /// Does the estimated transient peak fit in `available` bytes?
     pub fn fits_in(&self, available_bytes: u64) -> bool {
         self.transient_peak_bytes <= available_bytes
-    }
-
-    /// Estimated factor wall-clock in ms: `factor_flops` divided by a calibrated
-    /// geometric-flops/s rate (`gflops` = giga-geom-flops/s on one thread) scaled by
-    /// the measured `parallel_speedup` at the chosen thread count. Both come from
-    /// the calibration (`tuning` feature); pass machine defaults otherwise.
-    pub fn est_runtime_ms(&self, gflops: f64, parallel_speedup: f64) -> f64 {
-        let rate = (gflops.max(RATE_FLOOR) * parallel_speedup.max(RATE_FLOOR)) * GIGA;
-        (self.factor_flops as f64 / rate) * MS_PER_S
-    }
-
-    /// Thread-aware runtime estimate (the v2 model): the parallel time cannot fall
-    /// below the **critical path** of the assembly tree (Amdahl), so it is the max
-    /// of the serial critical-path floor and the work divided by the achieved
-    /// parallel rate. `gflops` is the one-thread geom-flops/s rate and
-    /// `parallel_speedup` the achieved speedup at the chosen worker count (from the
-    /// calibration). Unlike [`est_runtime_ms`](Self::est_runtime_ms) this does not
-    /// let more threads drive the estimate below the tree's serial dependency, so
-    /// argmin over the worker count correctly stops adding threads once the
-    /// critical path (or, in the full v2 model, memory bandwidth) dominates.
-    pub fn est_runtime_ms_threaded(&self, gflops: f64, parallel_speedup: f64) -> f64 {
-        let one_thread_rate = gflops.max(RATE_FLOOR) * GIGA;
-        let serial_floor = self.critical_path_flops as f64 / one_thread_rate;
-        let parallel =
-            self.factor_flops as f64 / (one_thread_rate * parallel_speedup.max(RATE_FLOOR));
-        serial_floor.max(parallel) * MS_PER_S
     }
 }
 

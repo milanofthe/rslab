@@ -84,7 +84,7 @@ mod tests {
         let (a, b) = helmholtz(10);
         let solve = |s: &SolverSettings| LdltSolver::factor(&a, s).unwrap().solve(&b).unwrap();
 
-        let x_def = solve(&SolverSettings::default().with_threads(0));
+        let x_def = solve(&SolverSettings::default());
         let x_scalar = solve(&SolverSettings {
             kernels: KernelSettings {
                 scalar_gate: usize::MAX,
@@ -92,7 +92,7 @@ mod tests {
                 par_cdiv: usize::MAX,
                 ..Default::default()
             },
-            ..SolverSettings::default().with_threads(0)
+            ..SolverSettings::default()
         });
         let pool = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
         let x_par = crate::parallel::install(
@@ -106,7 +106,7 @@ mod tests {
                         fork_min_flops: 0,
                         ..Default::default()
                     },
-                    ..SolverSettings::default().with_threads(0)
+                    ..SolverSettings::default()
                 })
             },
         );

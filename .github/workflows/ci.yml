@@ -47,11 +47,11 @@ jobs:
       - name: python extension compiles (a crate outside the workspace)
         run: cargo check --locked --manifest-path python/Cargo.toml
 
-      - name: clippy (all targets, matgen and tuning)
-        run: cargo clippy --all-targets --features matgen,tuning -- -D warnings
+      - name: clippy (all targets, matgen)
+        run: cargo clippy --all-targets --features matgen -- -D warnings
 
       - name: rustdoc (broken links are errors)
-        run: cargo doc --no-deps --features matgen,tuning
+        run: cargo doc --no-deps --features matgen
         env:
           RUSTDOCFLAGS: -D warnings
 

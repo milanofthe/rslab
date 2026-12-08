@@ -17,7 +17,7 @@ use num_complex::Complex;
 use rslab::matgen::{bem, fem, stencil};
 use rslab::{
     GeneralCsc, KluSettings, KluSymbolic, LdltSymbolic, LuSymbolic, RefinePolicy, Scalar,
-    SolverSettings, Threads,
+    SolverSettings,
 };
 use std::time::Instant;
 
@@ -96,81 +96,91 @@ macro_rules! supernodal {
     }};
 }
 
+#[path = "lent.rs"]
+mod lent;
+
 fn main() {
     let arg = |i: usize| std::env::args().nth(i);
     let case = arg(1).expect("case");
     let size: usize = arg(2).and_then(|s| s.parse().ok()).unwrap_or(30);
     let threads: usize = arg(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-    let reps: usize = arg(4).and_then(|s| s.parse().ok()).unwrap_or(5);
-    let opts = SolverSettings::default().with_threads(Threads::Fixed(threads));
-    let level = match std::env::var("RSPROBE_LEVEL").as_deref() {
-        Ok("trace") => rsprobe::Level::TRACE,
-        Ok("debug") => rsprobe::Level::DEBUG,
-        _ => rsprobe::Level::INFO,
-    };
-    let ctx = rsprobe::Context::builder().threshold(level).build();
-    let grid = [size; 3];
-    let ((times, hash), n, nnz) = match case.as_str() {
-        "laplace3d" => {
-            let a = stencil::laplacian::<f64>(&grid, &Default::default());
-            let (n, nnz) = (a.n, a.row_idx.len());
-            (supernodal!(LdltSymbolic, a, opts, reps, ctx), n, nnz)
-        }
-        "helmholtz3d" => {
-            let k2 = C::new(0.05, 0.02);
-            let a = stencil::helmholtz(&grid, k2, &Default::default());
-            let (n, nnz) = (a.n, a.row_idx.len());
-            (supernodal!(LdltSymbolic, a, opts, reps, ctx), n, nnz)
-        }
-        "convdiff3d" => {
-            let a = fem::convection_diffusion::<f64>(&grid, 0.01, fem::Flow::Rotating, false);
-            let (n, nnz) = (a.n, a.row_idx.len());
-            (supernodal!(LuSymbolic, a, opts, reps, ctx), n, nnz)
-        }
-        "mom" => {
-            let cutoff = (2.0 * (NEAR_ENTRIES_PER_COL / size as f64).sqrt()).min(NEAR_MAX_CUTOFF);
-            let bem = bem::BemOpts {
-                cutoff,
-                ..Default::default()
-            };
-            let a: GeneralCsc<C> = bem::kernel(size, &bem);
-            let (n, nnz) = (a.n, a.row_idx.len());
-            (supernodal!(LuSymbolic, a, opts, reps, ctx), n, nnz)
-        }
-        "convdiff2d-klu" => {
-            let a =
-                fem::convection_diffusion::<f64>(&[size, size], 0.01, fem::Flow::Rotating, true);
-            let (n, nnz) = (a.n, a.row_idx.len());
-            let s = KluSettings::default().with_threads(threads);
-            let (mut times, mut hash) = (Times::default(), 0);
-            for run in 0..=reps {
-                let keep = run > 0;
-                let _on = keep.then(|| ctx.enter());
-                let sym = times.time(keep, "analyze", || KluSymbolic::analyze(&a, &s).unwrap());
-                let mut k = times.time(keep, "factor", || sym.factor(&a, &s).unwrap());
-                times.time(keep, "refactor", || k.refactor(&a).unwrap());
-                let b = rhs(n, BLOCK_RHS);
-                let x = times.time(keep, "solve", || k.solve(&b[..n]).unwrap());
-                times.time(keep, "solve8", || k.solve_many(&b, BLOCK_RHS).unwrap());
-                let policy = RefinePolicy::steps(REFINE_STEPS);
-                times.time(keep, "refine", || {
-                    k.solve_refined(&a, &b[..n], &policy).unwrap()
-                });
-                hash = fnv1a_bits(&x);
+    rslab::parallel::install(lent::lend(Some(threads)), || {
+        let reps: usize = arg(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+        let opts = SolverSettings::default();
+        let level = match std::env::var("RSPROBE_LEVEL").as_deref() {
+            Ok("trace") => rsprobe::Level::TRACE,
+            Ok("debug") => rsprobe::Level::DEBUG,
+            _ => rsprobe::Level::INFO,
+        };
+        let ctx = rsprobe::Context::builder().threshold(level).build();
+        let grid = [size; 3];
+        let ((times, hash), n, nnz) = match case.as_str() {
+            "laplace3d" => {
+                let a = stencil::laplacian::<f64>(&grid, &Default::default());
+                let (n, nnz) = (a.n, a.row_idx.len());
+                (supernodal!(LdltSymbolic, a, opts, reps, ctx), n, nnz)
             }
-            ((times, hash), n, nnz)
-        }
-        other => panic!("unknown case {other}"),
-    };
-    println!(
+            "helmholtz3d" => {
+                let k2 = C::new(0.05, 0.02);
+                let a = stencil::helmholtz(&grid, k2, &Default::default());
+                let (n, nnz) = (a.n, a.row_idx.len());
+                (supernodal!(LdltSymbolic, a, opts, reps, ctx), n, nnz)
+            }
+            "convdiff3d" => {
+                let a = fem::convection_diffusion::<f64>(&grid, 0.01, fem::Flow::Rotating, false);
+                let (n, nnz) = (a.n, a.row_idx.len());
+                (supernodal!(LuSymbolic, a, opts, reps, ctx), n, nnz)
+            }
+            "mom" => {
+                let cutoff =
+                    (2.0 * (NEAR_ENTRIES_PER_COL / size as f64).sqrt()).min(NEAR_MAX_CUTOFF);
+                let bem = bem::BemOpts {
+                    cutoff,
+                    ..Default::default()
+                };
+                let a: GeneralCsc<C> = bem::kernel(size, &bem);
+                let (n, nnz) = (a.n, a.row_idx.len());
+                (supernodal!(LuSymbolic, a, opts, reps, ctx), n, nnz)
+            }
+            "convdiff2d-klu" => {
+                let a = fem::convection_diffusion::<f64>(
+                    &[size, size],
+                    0.01,
+                    fem::Flow::Rotating,
+                    true,
+                );
+                let (n, nnz) = (a.n, a.row_idx.len());
+                let s = KluSettings::default();
+                let (mut times, mut hash) = (Times::default(), 0);
+                for run in 0..=reps {
+                    let keep = run > 0;
+                    let _on = keep.then(|| ctx.enter());
+                    let sym = times.time(keep, "analyze", || KluSymbolic::analyze(&a, &s).unwrap());
+                    let mut k = times.time(keep, "factor", || sym.factor(&a, &s).unwrap());
+                    times.time(keep, "refactor", || k.refactor(&a).unwrap());
+                    let b = rhs(n, BLOCK_RHS);
+                    let x = times.time(keep, "solve", || k.solve(&b[..n]).unwrap());
+                    times.time(keep, "solve8", || k.solve_many(&b, BLOCK_RHS).unwrap());
+                    let policy = RefinePolicy::steps(REFINE_STEPS);
+                    times.time(keep, "refine", || {
+                        k.solve_refined(&a, &b[..n], &policy).unwrap()
+                    });
+                    hash = fnv1a_bits(&x);
+                }
+                ((times, hash), n, nnz)
+            }
+            other => panic!("unknown case {other}"),
+        };
+        println!(
         "{{\"case\": \"{case}\", \"n\": {n}, \"nnz\": {nnz}, \"threads\": {threads}, \"reps\": {reps}, {}, \"bits\": \"{hash:016x}\"}}",
         times.medians()
     );
-    ctx.param("case", case.as_str());
-    ctx.param("n", n);
-    ctx.param("nnz", nnz);
-    ctx.param("threads", threads);
-    if let Some(path) = std::env::var_os("RSPROBE_RECORD") {
-        std::fs::write(path, ctx.record().to_string()).expect("writing the record");
-    }
+        ctx.param("case", case.as_str());
+        ctx.param("n", n);
+        ctx.param("nnz", nnz);
+        ctx.param("threads", threads);
+        if let Some(path) = std::env::var_os("RSPROBE_RECORD") {
+            std::fs::write(path, ctx.record().to_string()).expect("writing the record");
+        }
+    })
 }

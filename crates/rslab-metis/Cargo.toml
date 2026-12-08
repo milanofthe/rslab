@@ -15,7 +15,8 @@ categories = ["mathematics", "science"]
 name = "rslab_metis"
 
 [dependencies]
-rayon = "1.10"
+# The workers the caller lends, and how wide a section goes on them.
+rspool = { git = "https://github.com/milanofthe/rspool", rev = "55a412a", version = "0.1.0" }
 rslab-ordering-core = { path = "../rslab-ordering-core", version = "1.0" }
 rslab-amd = { path = "../rslab-amd", version = "1.0" }
 

@@ -45,7 +45,7 @@ pub(crate) fn ll_forest(
         let up = sched.updaters(s);
         debug_assert!(up.windows(2).all(|w| w[0] < w[1]));
         if up.len() >= crate::constants::FREE_PAR_MIN_UPDATERS {
-            crate::parallel::ranges::<crate::parallel::Rayon>(
+            crate::parallel::ranges::<crate::parallel::Here>(
                 up.len(),
                 crate::parallel::Work::ns(f64::INFINITY),
                 |r| r.for_each(|i| free(up[i] as usize)),
@@ -71,7 +71,7 @@ pub(crate) fn ll_forest(
     } else {
         // https://github.com/milanofthe/rslab/issues/289
         fn run<'s>(
-            scope: &crate::parallel::Scope<'_, 's>,
+            scope: &dyn crate::parallel::Spawn<'s>,
             s: usize,
             node: &'s (dyn Fn(usize) -> bool + Sync),
             parent: &'s [usize],
@@ -82,7 +82,9 @@ pub(crate) fn ll_forest(
             }
             let p = parent[s];
             if p != NONE && pending[p].fetch_sub(1, Ordering::AcqRel) == 1 {
-                scope.spawn(move |sc| run(sc, p, node, parent, pending));
+                scope.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                    run(sc, p, node, parent, pending)
+                }));
             }
         }
         let pending: Vec<AtomicUsize> = sym
@@ -94,7 +96,9 @@ pub(crate) fn ll_forest(
         let (parent, pending) = (&sched.parent[..], &pending[..]);
         crate::parallel::scope(crate::parallel::Work::ns(f64::INFINITY), |sc| {
             for &leaf in &sched.leaves {
-                sc.spawn(move |sc| run(sc, leaf, node, parent, pending));
+                sc.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                    run(sc, leaf, node, parent, pending)
+                }));
             }
         });
     }

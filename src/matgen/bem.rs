@@ -164,7 +164,7 @@ pub fn near_field<T: Scalar>(n: usize, per_col: usize, spread: f64, seed: u64) -
     };
     let all = crate::parallel::Work::ns(f64::INFINITY);
     let counts =
-        crate::parallel::map_init::<crate::parallel::Rayon, _, _>(n, all, Vec::new, |buf, j| {
+        crate::parallel::map_init::<crate::parallel::Here, _, _>(n, all, Vec::new, |buf, j| {
             near(j, buf);
             buf.len()
         });

@@ -143,27 +143,31 @@ fn try_augment(
     match_b: &mut [i32],
     visited: &mut [bool],
 ) -> bool {
-    fn dfs(
-        u: i32,
-        adj: &[Vec<i32>],
-        match_a: &mut [i32],
-        match_b: &mut [i32],
-        visited: &mut [bool],
-    ) -> bool {
-        for &v in &adj[u as usize] {
-            if visited[v as usize] {
-                continue;
-            }
-            visited[v as usize] = true;
-            if match_b[v as usize] < 0 || dfs(match_b[v as usize], adj, match_a, match_b, visited) {
-                match_a[u as usize] = v;
-                match_b[v as usize] = u;
-                return true;
-            }
+    let mut path: Vec<(i32, usize)> = vec![(start, 0)];
+    while let Some(top) = path.last_mut() {
+        let (u, next) = (top.0 as usize, top.1);
+        let Some(&v) = adj[u].get(next) else {
+            path.pop();
+            continue;
+        };
+        top.1 += 1;
+        if visited[v as usize] {
+            continue;
         }
-        false
+        visited[v as usize] = true;
+        let w = match_b[v as usize];
+        if w >= 0 {
+            path.push((w, 0));
+            continue;
+        }
+        for &(u, taken) in &path {
+            let v = adj[u as usize][taken - 1];
+            match_a[u as usize] = v;
+            match_b[v as usize] = u;
+        }
+        return true;
     }
-    dfs(start, adj, match_a, match_b, visited)
+    false
 }
 
 /// Verify that labels form a valid node separator: no edge connects a

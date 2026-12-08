@@ -1,5 +1,5 @@
-//! Every path on a lent pool (`rslab::parallel::install`) computes what it
-//! computes on rayon, bit for bit: on a pool running its pieces in order,
+//! Every path computes the same bits on every lent pool of a thread count
+//! (`rslab::parallel::install`): on a pool running its pieces in order,
 //! in reverse order (nothing waits for a piece that has not started), and on
 //! threads of its own.
 
@@ -115,8 +115,12 @@ fn bits<T: Copy>(x: &[T]) -> Vec<u8> {
 }
 
 fn same_on_every_pool<T: Copy>(what: &str, solve: impl Fn() -> Vec<T>) {
-    let reference = bits(&solve());
-    for (name, pool) in pools() {
+    let mut pools = pools().into_iter();
+    let Some((_, first)) = pools.next() else {
+        return;
+    };
+    let reference = bits(&install(first, &solve));
+    for (name, pool) in pools {
         let x = install(pool, &solve);
         assert!(bits(&x) == reference, "{what} differs on the {name} pool");
     }
@@ -128,7 +132,7 @@ const K: usize = if cfg!(debug_assertions) { 12 } else { 20 };
 fn ldlt_on_a_lent_pool() {
     let a = grid3d(K);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = SolverSettings::default().with_threads(8);
+    let s = SolverSettings::default();
     same_on_every_pool("LDLT", || {
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -148,7 +152,7 @@ fn ldlt_on_a_lent_pool() {
 fn lu_on_a_lent_pool() {
     let a = grid3d_conv(K);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = SolverSettings::default().with_threads(8);
+    let s = SolverSettings::default();
     same_on_every_pool("LU", || {
         LuSolver::<f64>::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -204,7 +208,7 @@ fn dense(n: usize, lower: bool) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
 fn dense_fronts_on_a_lent_pool() {
     let n = 600;
     let b: Vec<f64> = (0..n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    let s = SolverSettings::default().with_threads(8);
+    let s = SolverSettings::default();
     let (r, c, v) = dense(n, true);
     let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
     same_on_every_pool("dense LDLT", || {

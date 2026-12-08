@@ -453,11 +453,7 @@ mod tests {
                 ar
             };
             let ar = run();
-            let four = rayon::ThreadPoolBuilder::new()
-                .num_threads(4)
-                .build()
-                .unwrap()
-                .install(run);
+            let four = crate::test_pool::on(4, run);
             assert_eq!(ar.basis(), four.basis(), "p {p}: thread count");
             orthonormal(ar.basis(), n, 1e-12);
             relation(&ar, &a, n, p, 1e-10);

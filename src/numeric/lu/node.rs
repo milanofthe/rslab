@@ -132,7 +132,7 @@ pub(super) fn deep_update<T: Scalar>(
     if par {
         let top = AtomicU64::new(0);
         let work = row_pass::<T>(x.len() * u.len().max(1));
-        crate::parallel::chunks_mut::<crate::parallel::Rayon, _>(x, run, work, |i, xs| {
+        crate::parallel::chunks_mut::<crate::parallel::Here, _>(x, run, work, |i, xs| {
             let top_of_run = apply(i * run, xs);
             debug_assert!(top_of_run.is_sign_positive());
             top.fetch_max(top_of_run.to_bits(), Ordering::Relaxed);
@@ -146,7 +146,7 @@ pub(super) fn deep_update<T: Scalar>(
 pub(super) fn deep_scale<T: Scalar>(x: &mut [T], pinv: T, par: bool) {
     if par {
         let work = row_pass::<T>(x.len());
-        crate::parallel::chunks_mut::<crate::parallel::Rayon, _>(x, 1, work, |_, xs| {
+        crate::parallel::chunks_mut::<crate::parallel::Here, _>(x, 1, work, |_, xs| {
             xs.iter_mut().for_each(|v| *v = *v * pinv)
         });
     } else {
@@ -774,7 +774,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             let runs: Vec<(usize, usize)> = (parts.iter())
                 .flat_map(|&(p0, p1)| (p0..p1).step_by(run).map(move |t| (t, (t + run).min(p1))))
                 .collect();
-            crate::parallel::ranges::<crate::parallel::Rayon>(
+            crate::parallel::ranges::<crate::parallel::Here>(
                 runs.len(),
                 row_pass::<T>((nrow_u - ke) * pw * pw / 2),
                 |r| r.for_each(|q| trsm(runs[q].0, runs[q].1)),

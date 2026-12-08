@@ -18,7 +18,7 @@ use num_complex::Complex;
 use rslab::matgen::fem::curl_curl;
 use rslab::matgen::stencil::{helmholtz, StencilOpts};
 use rslab::matgen::Rng;
-use rslab::{LdltSolver, SolverSettings, SparseRhs, Threads};
+use rslab::{LdltSolver, SolverSettings, SparseRhs};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -63,74 +63,79 @@ fn show([m, lo, hi]: [f64; 3]) -> String {
     format!("{m:.4} ({lo:.4}-{hi:.4}) s")
 }
 
+#[path = "lent.rs"]
+mod lent;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let case = args.get(1).map_or("helmholtz", String::as_str);
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let p = arg(3, 200);
     let threads = arg(4, 1);
-    let reps = arg(5, 5);
-    let clustered = args.get(6).is_some_and(|s| s == "clustered");
-    let window = |n: usize| if clustered { (n / 2, n / 100) } else { (0, n) };
-    let (a, b) = match case {
-        "curl-curl" => {
-            let m = arg(2, 20);
-            let a = curl_curl(&[m, m, m], 1.0, 0.1);
-            let n = a.n;
-            (a, ports(n, p, window(n), |i, k| i + k))
+    rslab::parallel::install(lent::lend(Some(threads)), || {
+        let reps = arg(5, 5);
+        let clustered = args.get(6).is_some_and(|s| s == "clustered");
+        let window = |n: usize| if clustered { (n / 2, n / 100) } else { (0, n) };
+        let (a, b) = match case {
+            "curl-curl" => {
+                let m = arg(2, 20);
+                let a = curl_curl(&[m, m, m], 1.0, 0.1);
+                let n = a.n;
+                (a, ports(n, p, window(n), |i, k| i + k))
+            }
+            _ => {
+                let m = arg(2, 400);
+                let a = helmholtz(&[m, m], C::new(0.3, 0.006), &StencilOpts::default());
+                let n = a.n;
+                (
+                    a,
+                    ports(n, p, window(n), move |i, k| i + (k % 3) + (k / 3) * m),
+                )
+            }
+        };
+        let n = a.n;
+        let s = SolverSettings::default();
+        let t = Instant::now();
+        let f = LdltSolver::factor(&a, &s).unwrap();
+        println!(
+            "{case}: n {n}, nnz(L) {}, {p} ports, {threads} threads, factor {:.3} s",
+            f.factor_nnz(),
+            t.elapsed().as_secs_f64()
+        );
+        let (tz, z) = median_min_max(reps, || f.port_matrix(&b).unwrap());
+        if std::env::var_os("PORT_ONLY").is_some() {
+            println!("port_matrix {}", show(tz));
+            return;
         }
-        _ => {
-            let m = arg(2, 400);
-            let a = helmholtz(&[m, m], C::new(0.3, 0.006), &StencilOpts::default());
-            let n = a.n;
-            (
-                a,
-                ports(n, p, window(n), move |i, k| i + (k % 3) + (k / 3) * m),
-            )
+        let dense = b.to_dense();
+        let (td, zd) = median_min_max(reps, || {
+            let x = f.solve_many(&dense, p).unwrap();
+            b.transpose_times(&x, p).unwrap()
+        });
+        if let Some(path) = args.get(7) {
+            let bytes: Vec<u8> = z
+                .iter()
+                .flat_map(|v| [v.re.to_le_bytes(), v.im.to_le_bytes()])
+                .flatten()
+                .collect();
+            std::fs::write(path, bytes).unwrap();
         }
-    };
-    let n = a.n;
-    let s = SolverSettings::default().with_threads(Threads::Fixed(threads));
-    let t = Instant::now();
-    let f = LdltSolver::factor(&a, &s).unwrap();
-    println!(
-        "{case}: n {n}, nnz(L) {}, {p} ports, {threads} threads, factor {:.3} s",
-        f.factor_nnz(),
-        t.elapsed().as_secs_f64()
-    );
-    let (tz, z) = median_min_max(reps, || f.port_matrix(&b).unwrap());
-    if std::env::var_os("PORT_ONLY").is_some() {
-        println!("port_matrix {}", show(tz));
-        return;
-    }
-    let dense = b.to_dense();
-    let (td, zd) = median_min_max(reps, || {
-        let x = f.solve_many(&dense, p).unwrap();
-        b.transpose_times(&x, p).unwrap()
-    });
-    if let Some(path) = args.get(7) {
-        let bytes: Vec<u8> = z
-            .iter()
-            .flat_map(|v| [v.re.to_le_bytes(), v.im.to_le_bytes()])
-            .flatten()
+        let scale = zd.iter().map(|v| v.norm()).fold(0.0, f64::max);
+        let diff = (z.iter().zip(&zd))
+            .map(|(x, y)| (x - y).norm())
+            .fold(0.0, f64::max);
+        let reach: Vec<_> = (0..p)
+            .map(|c| f.sparse_reach(b.column(c).0).unwrap())
             .collect();
-        std::fs::write(path, bytes).unwrap();
-    }
-    let scale = zd.iter().map(|v| v.norm()).fold(0.0, f64::max);
-    let diff = (z.iter().zip(&zd))
-        .map(|(x, y)| (x - y).norm())
-        .fold(0.0, f64::max);
-    let reach: Vec<_> = (0..p)
-        .map(|c| f.sparse_reach(b.column(c).0).unwrap())
-        .collect();
-    let mean = reach.iter().map(|r| r.panel_entries as f64).sum::<f64>() / p.max(1) as f64;
-    println!(
-        "port_matrix {} | {p} dense solves + B^T X {} ({:.1}x by medians) | \
+        let mean = reach.iter().map(|r| r.panel_entries as f64).sum::<f64>() / p.max(1) as f64;
+        println!(
+            "port_matrix {} | {p} dense solves + B^T X {} ({:.1}x by medians) | \
          max|dZ|/max|Z| {:.1e} | mean reach {:.1}% of the factor",
-        show(tz),
-        show(td),
-        td[0] / tz[0],
-        diff / scale,
-        100.0 * mean / reach.first().map_or(1, |r| r.total_panel_entries) as f64
-    );
+            show(tz),
+            show(td),
+            td[0] / tz[0],
+            diff / scale,
+            100.0 * mean / reach.first().map_or(1, |r| r.total_panel_entries) as f64
+        );
+    })
 }

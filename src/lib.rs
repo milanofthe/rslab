@@ -116,15 +116,11 @@
 //!
 //! ## Threads
 //!
-//! A factorization runs in a scoped pool of its own. The default
-//! [`Threads::Auto`] predicts the worker count from the analysis (from the
-//! calibrated cost model once the one-time install diagnosis of feature
-//! `tuning` has run), capped at 4 so concurrent solves coexist;
-//! [`Threads::Fixed`] pins it and [`Threads::Ambient`] runs on the
-//! surrounding rayon pool, which keeps a factorization and the solves after
-//! it on one pool. The KLU path takes the same policy
-//! ([`KluSettings::threads`]) and enters its pool only for a factor or
-//! refactor with work worth a second thread. A caller-owned flag ([`SolverSettings::with_interrupt`])
+//! Every parallel section runs on the workers a host lends through
+//! [`parallel::install`] (a pool of `rspool`, which other libraries of the
+//! host share), as wide as its work is worth there; where nothing is lent,
+//! everything runs on the calling thread. The result does not depend on the
+//! thread count. A caller-owned flag ([`SolverSettings::with_interrupt`])
 //! cancels a running factorization at the next supernode or panel boundary.
 //!
 //! ## Tuning
@@ -203,11 +199,11 @@ pub mod test_grid;
 #[path = "../tests/common/lcg.rs"]
 pub mod test_lcg;
 #[cfg(test)]
+#[path = "../tests/common/pool.rs"]
+pub mod test_pool;
+#[cfg(test)]
 #[path = "../tests/common/xorshift.rs"]
 pub mod test_xorshift;
-#[cfg(feature = "tuning")]
-#[doc(hidden)]
-pub mod tuning;
 
 pub use diagnostics::{Decisions, Diagnostics, MemoryEstimate, NumericReport, SolveStats};
 pub use error::RslabError;
@@ -233,8 +229,7 @@ pub use numeric::ldlt::{LdltSolver, LdltSymbolic};
 pub use numeric::lu::{LuSolver, LuSymbolic};
 pub use numeric::settings::{
     AmalgamationSettings, AmdOptions, AmfOptions, KernelSettings, MatchingSettings, MetisOptions,
-    OrderingSettings, PivotSettings, RaceSettings, SolveSettings, SolverSettings, Threads,
-    ZeroPivotAction,
+    OrderingSettings, PivotSettings, RaceSettings, SolveSettings, SolverSettings, ZeroPivotAction,
 };
 pub use numeric::supernodal::solve::SparseReach;
 pub use pencil::{EntryRows, Pencil};
