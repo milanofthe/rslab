@@ -9,7 +9,7 @@ use num_complex::Complex;
 use crate::constants::JACOBI_SWEEPS;
 use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, norm, Mat};
-use crate::dense::qr::Qr;
+use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::jacobi_svd;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
@@ -242,7 +242,7 @@ fn pivoted_qr_to_a_tolerance<T: Sample>() {
     let largest_column = (0..n).map(|j| norm(a.col(j))).fold(0.0, f64::max);
     let rounding = LAPACK_THRESHOLD * m as f64 * T::UNIT_ROUNDOFF * frobenius(&a);
     for tol in [1e-1, 1e-3] {
-        let qr = Qr::pivoted(a.clone(), tol);
+        let qr = Qr::pivoted(a.clone(), Bound::Relative(tol));
         let (q, r) = (q_of(&qr), qr.r());
         assert!(qr.rank() < n, "tolerance {tol:e} keeps every column");
         assert!(
@@ -262,7 +262,7 @@ fn pivoted_qr_to_a_tolerance<T: Sample>() {
             "tolerance {tol:e}: |Q^H Q - I| ratio {orthogonality}"
         );
     }
-    let all = Qr::pivoted(a.clone(), 0.0);
+    let all = Qr::pivoted(a.clone(), Bound::Relative(0.0));
     let error = distance(&triple_sum(&q_of(&all), &all.r()), &a);
     assert!(
         error <= rounding,

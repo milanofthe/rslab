@@ -4,8 +4,10 @@
 use num_complex::Complex;
 
 use super::plan::{Op, Plan};
+use super::sum::Sum;
 use super::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use crate::dense::mat::Mat;
+use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_sum, Sample};
 use crate::error::RslabError;
@@ -552,6 +554,47 @@ fn preconditioned_gmres<T: Sample>() {
 #[test]
 fn the_lu_preconditions_gmres() {
     on_every_scalar!(preconditioned_gmres);
+}
+
+fn weak_half_of_a_sum<T: Sample>() {
+    let mut rng = Rng(53);
+    let (m, one) = (12, T::one());
+    let (tol, weak) = (T::UNIT_ROUNDOFF.sqrt().sqrt(), T::UNIT_ROUNDOFF.sqrt());
+    let strong: [Mat<T>; 2] = [random(m, 1, &mut rng), random(m, 1, &mut rng)];
+    let direction: Mat<T> = random(m, 1, &mut rng);
+    let faint = [
+        Mat::from_fn(m, 1, |i, _| direction[(i, 0)] * T::from_real(weak)),
+        random(m, 1, &mut rng),
+    ];
+    let of_the_weak_half = Bound::Absolute(tol * weak);
+    let mut whole = Sum::<T>::zero(2 * m, 2 * m);
+    for (at, [u, v]) in [((0, 0), &strong), ((m, m), &faint)] {
+        whole
+            .add(one, at, u.as_ref(), v.as_ref(), of_the_weak_half)
+            .expect("finite factors");
+    }
+    whole.settle(of_the_weak_half).expect("finite factors");
+    let mut half = Sum::<T>::zero(m, m);
+    half.add_part_of(&whole, (m, m), of_the_weak_half)
+        .expect("finite factors");
+    let passed_down = match &half {
+        Sum::Factored { terms, .. } => dense(terms),
+        Sum::Dense(entries) => entries.clone(),
+    };
+    let exact = triple_sum(&faint[0], &faint[1].as_ref().t().to_mat());
+    let rounding_of_the_whole =
+        LAPACK_THRESHOLD * T::UNIT_ROUNDOFF * frobenius(&strong[0]) * frobenius(&strong[1]);
+    let error = distance(&passed_down, &exact);
+    assert!(
+        error <= tol * weak + rounding_of_the_whole,
+        "the weak half is off by {error:e} of {:e}",
+        frobenius(&exact)
+    );
+}
+
+#[test]
+fn a_sum_passes_a_weak_half_down_at_the_bound_of_that_half() {
+    on_every_scalar!(weak_half_of_a_sum);
 }
 
 fn factors_of_the_lower_field<T: Sample>() {

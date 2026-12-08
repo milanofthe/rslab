@@ -6,8 +6,8 @@
 //! [`Qr::of`] takes all `r = min(m, k)` steps in the order of the columns.
 //! [`Qr::pivoted`] takes the column of the largest remaining norm in each
 //! step and ends once the Frobenius norm of what remains is at most a
-//! tolerance times the largest column norm of the matrix, or at the
-//! rounding of the matrix. Its `R` is in the order of the columns of the
+//! [`Bound`], which is a tolerance times the largest column norm of the
+//! matrix or a number of its own, or at the rounding of the matrix. Its `R` is in the order of the columns of the
 //! matrix, so `Q R` is the matrix up to that remainder
 //! ([`Qr::remainder`]).
 //!
@@ -18,6 +18,28 @@
 
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::scalar::Scalar;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Bound {
+    Relative(f64),
+    Absolute(f64),
+}
+
+impl Bound {
+    pub(crate) fn at(self, largest: f64) -> f64 {
+        match self {
+            Bound::Relative(tol) => tol * largest,
+            Bound::Absolute(bound) => bound,
+        }
+    }
+
+    pub(crate) fn halved(self) -> Self {
+        match self {
+            Bound::Relative(tol) => Bound::Relative(tol / 2.0),
+            Bound::Absolute(bound) => Bound::Absolute(bound / 2.0),
+        }
+    }
+}
 
 pub(crate) struct Qr<T> {
     reduced: Mat<T>,
@@ -48,18 +70,18 @@ impl<T: Scalar> Qr<T> {
         Self::reduce(a, None)
     }
 
-    pub(crate) fn pivoted(a: Mat<T>, tol: f64) -> Self {
-        Self::reduce(a, Some(tol))
+    pub(crate) fn pivoted(a: Mat<T>, bound: Bound) -> Self {
+        Self::reduce(a, Some(bound))
     }
 
-    fn reduce(mut reduced: Mat<T>, pivoting: Option<f64>) -> Self {
+    fn reduce(mut reduced: Mat<T>, pivoting: Option<Bound>) -> Self {
         let (m, k) = (reduced.rows(), reduced.cols());
         let mut order: Vec<usize> = (0..k).collect();
         let mut partial: Vec<f64> = (0..k).map(|c| norm(reduced.col(c))).collect();
         let mut reference = partial.clone();
         let largest = partial.iter().copied().fold(0.0, f64::max);
         let rounding = T::EPSILON * norm(&partial);
-        let floor = pivoting.map(|tol| (tol * largest).max(rounding));
+        let floor = pivoting.map(|bound| bound.at(largest).max(rounding));
         let (mut gammas, mut diagonal) = (Vec::new(), Vec::new());
         for j in 0..m.min(k) {
             if let Some(floor) = floor {
