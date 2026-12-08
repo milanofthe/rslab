@@ -17,6 +17,8 @@ use crate::numeric::krylov::{
 };
 use crate::parallel::{install, Workers};
 use crate::scalar::Scalar;
+use crate::scaling::Transversal;
+use crate::sparse::general::GeneralCsc;
 use crate::test_constants::{LAPACK_THRESHOLD, U64};
 use crate::test_xorshift::Rng;
 
@@ -178,6 +180,8 @@ struct Points<T> {
     tol: Option<f64>,
     on_the_diagonal: f64,
     rows_swapped_in_pairs: bool,
+    rows_from_far_away: Option<Vec<usize>>,
+    matched: Option<Transversal>,
     scalar: std::marker::PhantomData<T>,
 }
 
@@ -206,6 +210,8 @@ impl<T: Sample> Points<T> {
             tol,
             on_the_diagonal: 0.0,
             rows_swapped_in_pairs: false,
+            rows_from_far_away: None,
+            matched: None,
             scalar: std::marker::PhantomData,
         }
     }
@@ -258,11 +264,38 @@ impl<T: Sample> Points<T> {
         }
     }
 
+    fn displaced_and_scaled(self) -> Self {
+        let (n, order) = (self.n(), self.tree.order());
+        let mut from = vec![0; n];
+        for (p, &unknown) in order.iter().enumerate() {
+            from[unknown] = order[(p + n / 2) % n];
+        }
+        Points {
+            rows_from_far_away: Some(from),
+            ..self
+        }
+    }
+
     fn n(&self) -> usize {
         self.at.len()
     }
 
     fn entry(&self, i: usize, j: usize) -> T {
+        match &self.matched {
+            Some(by) => self.unmatched(by.row_of(i), j) * T::from_real(by.scale(i, j)),
+            None => self.unmatched(i, j),
+        }
+    }
+
+    fn unmatched(&self, i: usize, j: usize) -> T {
+        if let Some(from) = &self.rows_from_far_away {
+            let scale = 2f64.powi(2 * (i % 3) as i32 - (j % 2) as i32);
+            return self.of_the_points(from[i], j) * T::from_real(scale);
+        }
+        self.of_the_points(i, j)
+    }
+
+    fn of_the_points(&self, i: usize, j: usize) -> T {
         let row = if self.rows_swapped_in_pairs { i ^ 1 } else { i };
         if self.rows_swapped_in_pairs && row != j && row / 2 == j / 2 {
             return T::zero();
@@ -464,9 +497,13 @@ fn residual<T: Sample>(h: &HMatrix<T>, lu: &impl Preconditioner<T>) -> f64 {
 }
 
 fn rounding_of_a_solve<T: Sample>(h: &HMatrix<T>) -> f64 {
-    let singular = jacobi_svd(applied(h).as_ref()).expect("a finite matrix").s;
+    rounding_of_a_solve_with(&applied(h))
+}
+
+fn rounding_of_a_solve_with<T: Sample>(a: &Mat<T>) -> f64 {
+    let singular = jacobi_svd(a.as_ref()).expect("a finite matrix").s;
     let condition = singular[0] / singular[singular.len() - 1];
-    LAPACK_THRESHOLD * h.n() as f64 * T::UNIT_ROUNDOFF * condition
+    LAPACK_THRESHOLD * a.rows() as f64 * T::UNIT_ROUNDOFF * condition
 }
 
 fn lu_without_truncation<T: Sample>() {
@@ -495,6 +532,55 @@ fn lu_without_truncation<T: Sample>() {
 #[test]
 fn the_lu_without_truncation_solves_to_rounding_also_with_a_zero_diagonal() {
     on_every_scalar!(lu_without_truncation);
+}
+
+fn matched_lu<T: Sample>() {
+    let points = Points::<T>::in_pairs(Some(T::UNIT_ROUNDOFF)).displaced_and_scaled();
+    let n = points.n();
+    let a = points.exact();
+    let (rows, cols): (Vec<usize>, Vec<usize>) = (0..n * n).map(|e| (e % n, e / n)).unzip();
+    let entries = GeneralCsc::from_triplets(n, &rows, &cols, a.col_major())
+        .expect("the entries of a square matrix");
+    let transversal = Transversal::of(&entries).expect("an entry in every row and column");
+    let from = points.rows_from_far_away.as_ref();
+    for k in 0..n {
+        assert_eq!(
+            from.map(|from| from[transversal.row_of(k)]),
+            Some(k),
+            "the dominant entry of column {k} is the diagonal one of the points"
+        );
+    }
+    let scales_differ = |of: &dyn Fn(usize) -> f64| (1..n).any(|k| of(k) != of(0));
+    assert!(
+        scales_differ(&|i| transversal.scale(i, 0)) && scales_differ(&|j| transversal.scale(0, j)),
+        "the rows and the columns are scaled"
+    );
+    let matched = Points {
+        matched: Some(transversal.clone()),
+        ..points
+    };
+    let h =
+        HMatrix::build(&matched.tree, &matched).expect("factors of the sizes of their clusters");
+    assert!(h.max_rank() > 0, "the factorization meets low-rank blocks");
+    let factors = h.lu(0.0).expect("a pivot in every leaf");
+    let solve = transversal.around(factors);
+    let columns = 3;
+    let b: Mat<T> = random(n, columns, &mut Rng(43));
+    let mut x = vec![T::zero(); n * columns];
+    solve
+        .apply_block(b.col_major(), &mut x, columns, n)
+        .expect("right-hand sides of the order of the matrix");
+    let ax = triple_sum(&a, &Mat::from_col_major(n, columns, x));
+    let (error, bound) = (
+        distance(&ax, &b) / frobenius(&b),
+        rounding_of_a_solve_with(&a),
+    );
+    assert!(error <= bound, "{error:e} above {bound:e}");
+}
+
+#[test]
+fn the_lu_of_the_matched_form_solves_an_operator_with_displaced_rows() {
+    on_every_scalar!(matched_lu);
 }
 
 fn residual_against_tolerance<T: Sample>() {

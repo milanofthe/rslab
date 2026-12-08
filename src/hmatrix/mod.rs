@@ -14,6 +14,10 @@
 //! [`HLu`] is its LU factorization at a truncation tolerance
 //! ([`HMatrix::lu`]), a [`Preconditioner`](crate::Preconditioner) that holds
 //! the far interactions of the operator as well as the near ones.
+//!
+//! The LU pivots within a diagonal leaf alone. An operator whose large
+//! entries lie outside the diagonal leaves is factored in its matched form
+//! ([`Transversal`](crate::Transversal)), which has them on the diagonal.
 
 mod low_rank;
 mod lu;

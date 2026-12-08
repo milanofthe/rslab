@@ -30,7 +30,7 @@ fn finish_matching<T: Scalar>(fac: &mut LuNumeric<T>, lusym: &LuSymbolic) {
         for f in fac.floors.iter_mut() {
             f.row = m.row_of[f.row];
         }
-        fac.d_row = m.r.clone();
+        fac.d_row = m.row_scale.clone();
     }
 }
 
@@ -357,7 +357,10 @@ pub(crate) fn factor_general_lu_numeric<T: Scalar>(
         .ok_or_else(|| RslabError::InvalidInput("internal: empty symbolic".to_string()))?;
 
     let (d_row, d_col): (Vec<f64>, Vec<f64>) = match &lusym.matching {
-        Some(m) => ((0..n).map(|i| m.r[m.row_of[i]]).collect(), m.c.clone()),
+        Some(m) => (
+            (0..n).map(|i| m.row_scale[m.row_of[i]]).collect(),
+            m.col_scale.clone(),
+        ),
         None => {
             let _s = rsprobe::scope!("scale");
             // https://github.com/milanofthe/rslab/issues/288

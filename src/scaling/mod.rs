@@ -36,12 +36,13 @@
 //!
 //! ## Unsymmetric matching (LU)
 //!
-//! `mc64::compute_matching_general` computes a maximum-product
-//! transversal of a general square matrix (Hungarian kernel in
-//! `hungarian.rs`), and `mc64::unsymmetric_scaling` turns its dual
-//! variables into row and column scalings. The LU path uses the matching
-//! as a row permutation that puts large entries on the diagonal, together
-//! with those scalings; the BTF analysis uses it as the transversal.
+//! [`Transversal`] is the maximum-product transversal of a general square
+//! matrix (Hungarian kernel in `hungarian.rs`) with the row and column
+//! scalings of its dual variables. The LU path uses the matching as a row
+//! permutation that puts large entries on the diagonal, together with
+//! those scalings; the BTF analysis uses it as the transversal; and
+//! [`Matched`] makes the factors of the matched form of any operator a
+//! preconditioner of the operator.
 
 use crate::error::RslabError;
 use crate::sparse::csc::CscMatrix;
@@ -49,7 +50,10 @@ use crate::sparse::csc::CscMatrix;
 mod hungarian;
 mod infnorm;
 pub(crate) mod mc64;
+mod transversal;
 mod twosided;
+
+pub use transversal::{Matched, Transversal};
 
 pub(crate) use twosided::equilibrate_general;
 
