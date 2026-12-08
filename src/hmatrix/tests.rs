@@ -10,8 +10,11 @@ use crate::dense::svd::jacobi_svd;
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_sum, Sample};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::numeric::krylov::{gmres, KrylovSettings, NoPreconditioner, Preconditioner};
+use crate::numeric::krylov::{
+    gmres, KrylovSettings, MixedPrecision, NoPreconditioner, Preconditioner,
+};
 use crate::parallel::{install, Workers};
+use crate::scalar::Scalar;
 use crate::test_constants::{LAPACK_THRESHOLD, U64};
 use crate::test_xorshift::Rng;
 
@@ -549,6 +552,29 @@ fn preconditioned_gmres<T: Sample>() {
 #[test]
 fn the_lu_preconditions_gmres() {
     on_every_scalar!(preconditioned_gmres);
+}
+
+fn factors_of_the_lower_field<T: Sample>() {
+    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF));
+    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+    let rounding_of_the_factors = <T::Low as Scalar>::EPSILON;
+    let factors = h
+        .demoted()
+        .lu(rounding_of_the_factors.sqrt())
+        .expect("a pivot in every leaf");
+    let lu = MixedPrecision::new(factors);
+    let b: Vec<T> = (0..h.n())
+        .map(|i| T::of(1.0, i as f64 / h.n() as f64))
+        .collect();
+    let near_the_rounding_of_the_solve = LAPACK_THRESHOLD * h.n() as f64 * T::UNIT_ROUNDOFF;
+    let settings = KrylovSettings::default().with_tol(near_the_rounding_of_the_solve);
+    let solved = gmres(&h, &b, &lu, &settings, None).expect("vectors of the order of the matrix");
+    assert!(solved.converged, "residual {:e}", solved.final_res);
+}
+
+#[test]
+fn factors_of_the_lower_field_precondition_a_solve_in_the_higher() {
+    on_every_scalar!(factors_of_the_lower_field);
 }
 
 fn solved_on<T: Sample>(threads: usize) -> Vec<T> {

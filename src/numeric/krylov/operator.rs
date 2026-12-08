@@ -124,7 +124,9 @@ impl<T: Scalar> Preconditioner<T> for NoPreconditioner {
 /// A factor computed in a lower-precision field, applied inside an iteration
 /// in the higher one: `F` factors `A` demoted to its twin [`H::Low`](Scalar::Low)
 /// and every solve demotes its right-hand side, solves and promotes the
-/// result. The factor takes half the memory and its kernels run in single
+/// result. As a [`Preconditioner`] it wraps any preconditioner of the lower
+/// field, such as the LU of a demoted hierarchical matrix
+/// ([`HMatrix::demoted`](crate::hmatrix::HMatrix::demoted)). The factor takes half the memory and its kernels run in single
 /// precision; the Krylov method (or [`solve_refined`](Factorization::solve_refined)
 /// against the full-precision matrix) recovers the accuracy of `H`, the
 /// standard mixed-precision preconditioner for large MoM and FEM systems.
@@ -173,13 +175,17 @@ fn through_low<H: Scalar>(
     Ok(solve(&low)?.into_iter().map(H::promote).collect())
 }
 
-impl<H: Scalar, F: Factorization<H::Low>> Preconditioner<H> for MixedPrecision<F> {
+impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<F> {
     fn apply(&self, r: &[H], z: &mut [H]) -> Result<(), RslabError> {
-        z.copy_from_slice(&through_low(r, |r| self.factor.solve(r))?);
-        Ok(())
+        self.apply_block(r, z, 1, r.len())
     }
     fn apply_block(&self, r: &[H], z: &mut [H], s: usize, n: usize) -> Result<(), RslabError> {
-        z[..n * s].copy_from_slice(&through_low(&r[..n * s], |r| self.factor.solve_many(r, s))?);
+        let solved = through_low(&r[..n * s], |r| {
+            let mut z = vec![H::Low::zero(); r.len()];
+            self.factor.apply_block(r, &mut z, s, n)?;
+            Ok(z)
+        })?;
+        z[..n * s].copy_from_slice(&solved);
         Ok(())
     }
 }

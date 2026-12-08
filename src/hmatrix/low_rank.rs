@@ -73,6 +73,14 @@ impl<T: Scalar> LowRank<T> {
         }
     }
 
+    /// This block in the lower-precision field.
+    pub fn demoted(&self) -> LowRank<T::Low> {
+        LowRank {
+            u: self.u.demoted(),
+            v: self.v.demoted(),
+        }
+    }
+
     /// The rows `m`.
     pub fn rows(&self) -> usize {
         self.u.rows()
