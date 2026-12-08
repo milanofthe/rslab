@@ -73,19 +73,6 @@ impl<T: Scalar> LowRank<T> {
         }
     }
 
-    /// Scales the block to `D_r U V^T D_c` with the diagonals
-    /// `rows(i)` and `cols(j)`.
-    pub fn scale(&mut self, rows: impl Fn(usize) -> f64, cols: impl Fn(usize) -> f64) {
-        for c in 0..self.rank() {
-            for (i, entry) in self.u.col_mut(c).iter_mut().enumerate() {
-                *entry = *entry * T::from_real(rows(i));
-            }
-            for (j, entry) in self.v.col_mut(c).iter_mut().enumerate() {
-                *entry = *entry * T::from_real(cols(j));
-            }
-        }
-    }
-
     /// This block in the lower-precision field.
     pub fn demoted(&self) -> LowRank<T::Low> {
         LowRank {

@@ -5,7 +5,7 @@ use num_complex::Complex;
 
 use super::plan::{Op, Plan};
 use super::sum::Sum;
-use super::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank, MatchedBlocks};
+use super::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
@@ -181,6 +181,7 @@ struct Points<T> {
     on_the_diagonal: f64,
     rows_swapped_in_pairs: bool,
     rows_from_far_away: Option<Vec<usize>>,
+    matched: Option<Transversal>,
     scalar: std::marker::PhantomData<T>,
 }
 
@@ -210,6 +211,7 @@ impl<T: Sample> Points<T> {
             on_the_diagonal: 0.0,
             rows_swapped_in_pairs: false,
             rows_from_far_away: None,
+            matched: None,
             scalar: std::marker::PhantomData,
         }
     }
@@ -279,6 +281,13 @@ impl<T: Sample> Points<T> {
     }
 
     fn entry(&self, i: usize, j: usize) -> T {
+        match &self.matched {
+            Some(by) => self.unmatched(by.row_of(i), j) * T::from_real(by.scale(i, j)),
+            None => self.unmatched(i, j),
+        }
+    }
+
+    fn unmatched(&self, i: usize, j: usize) -> T {
         if let Some(from) = &self.rows_from_far_away {
             let scale = 2f64.powi(2 * (i % 3) as i32 - (j % 2) as i32);
             return self.of_the_points(from[i], j) * T::from_real(scale);
@@ -546,8 +555,12 @@ fn matched_lu<T: Sample>() {
         scales_differ(&|i| transversal.scale(i, 0)) && scales_differ(&|j| transversal.scale(0, j)),
         "the rows and the columns are scaled"
     );
-    let matched = MatchedBlocks::new(&points, &transversal);
-    let h = HMatrix::build(&points.tree, &matched).expect("factors of the sizes of their clusters");
+    let matched = Points {
+        matched: Some(transversal.clone()),
+        ..points
+    };
+    let h =
+        HMatrix::build(&matched.tree, &matched).expect("factors of the sizes of their clusters");
     assert!(h.max_rank() > 0, "the factorization meets low-rank blocks");
     let factors = h.lu(0.0).expect("a pivot in every leaf");
     let solve = transversal.around(factors);

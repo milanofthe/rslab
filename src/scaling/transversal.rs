@@ -23,6 +23,12 @@ use crate::sparse::general::GeneralCsc;
 /// diagonal leaf) factors this form where the large entries of `A` lie off
 /// its diagonal, as they do in saddle-point systems.
 ///
+/// A caller that holds `A` as an operator forms `B` entry by entry from
+/// [`row_of`](Self::row_of) and [`scale`](Self::scale), and compresses the
+/// blocks of `B` itself: a block of `A` that is compressed to a tolerance
+/// and scaled afterwards is not accurate to that tolerance, because the
+/// scales differ from row to row.
+///
 /// ```
 /// # fn main() -> Result<(), rslab::RslabError> {
 /// use rslab::{GeneralCsc, Transversal};
