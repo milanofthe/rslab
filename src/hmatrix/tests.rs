@@ -4,8 +4,10 @@
 use num_complex::Complex;
 
 use super::plan::{Op, Plan};
+use super::sum::Sum;
 use super::{dense_block, BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
 use crate::dense::mat::Mat;
+use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_sum, Sample};
 use crate::error::RslabError;
@@ -176,7 +178,6 @@ struct Points<T> {
     tol: Option<f64>,
     on_the_diagonal: f64,
     rows_swapped_in_pairs: bool,
-    weight_of_the_right_half: f64,
     scalar: std::marker::PhantomData<T>,
 }
 
@@ -205,7 +206,6 @@ impl<T: Sample> Points<T> {
             tol,
             on_the_diagonal: 0.0,
             rows_swapped_in_pairs: false,
-            weight_of_the_right_half: 1.0,
             scalar: std::marker::PhantomData,
         }
     }
@@ -270,19 +270,10 @@ impl<T: Sample> Points<T> {
         let (p, q) = (self.at[row], self.at[j]);
         let near = 1.0 / (1.0 + 40.0 * (p[0] - q[0]).hypot(p[1] - q[1]));
         let shift = if row == j { self.on_the_diagonal } else { 0.0 };
-        let weights = self.weight(row) * self.weight(j);
         T::of(
-            weights * ((1.0 + 0.5 * p[0]) * near + shift),
-            weights * 0.3 * p[0] * (1.0 - q[0]) * near,
+            (1.0 + 0.5 * p[0]) * near + shift,
+            0.3 * p[0] * (1.0 - q[0]) * near,
         )
-    }
-
-    fn weight(&self, i: usize) -> f64 {
-        if self.at[i][0] < 0.5 {
-            1.0
-        } else {
-            self.weight_of_the_right_half
-        }
     }
 
     fn exact(&self) -> Mat<T> {
@@ -565,45 +556,45 @@ fn the_lu_preconditions_gmres() {
     on_every_scalar!(preconditioned_gmres);
 }
 
-fn weighted_residual<T: Sample>(points: &Points<T>, tol: f64) -> f64 {
-    let h = HMatrix::build(&points.tree, points).expect("factors of the sizes of their clusters");
-    let lu = h.lu(tol).expect("a pivot in every leaf");
-    let n = h.n();
-    let unweighted: Mat<T> = random(n, 1, &mut Rng(47));
-    let b: Vec<T> = (0..n)
-        .map(|i| unweighted[(i, 0)] * T::from_real(points.weight(i)))
-        .collect();
-    let mut x = vec![T::zero(); n];
-    lu.apply(&b, &mut x)
-        .expect("a right-hand side of the order of the matrix");
-    let mut hx = vec![T::zero(); n];
-    h.apply(&x, &mut hx);
-    let off = Mat::from_fn(n, 1, |i, _| {
-        (hx[i] - b[i]) * T::from_real(1.0 / points.weight(i))
-    });
-    frobenius(&off) / frobenius(&unweighted)
-}
-
-fn unknowns_scaled_apart<T: Sample>() {
-    let tol = T::UNIT_ROUNDOFF.sqrt().sqrt();
-    let as_it_is = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF));
-    let scaled_apart = Points::<T> {
-        weight_of_the_right_half: tol,
-        ..Points::on_a_grid(Some(T::UNIT_ROUNDOFF))
+fn weak_half_of_a_sum<T: Sample>() {
+    let mut rng = Rng(53);
+    let (m, one) = (12, T::one());
+    let (tol, weak) = (T::UNIT_ROUNDOFF.sqrt().sqrt(), T::UNIT_ROUNDOFF.sqrt());
+    let strong: [Mat<T>; 2] = [random(m, 1, &mut rng), random(m, 1, &mut rng)];
+    let direction: Mat<T> = random(m, 1, &mut rng);
+    let faint = [
+        Mat::from_fn(m, 1, |i, _| direction[(i, 0)] * T::from_real(weak)),
+        random(m, 1, &mut rng),
+    ];
+    let of_the_weak_half = Bound::Absolute(tol * weak);
+    let mut whole = Sum::<T>::zero(2 * m, 2 * m);
+    for (at, [u, v]) in [((0, 0), &strong), ((m, m), &faint)] {
+        whole
+            .add(one, at, u.as_ref(), v.as_ref(), of_the_weak_half)
+            .expect("finite factors");
+    }
+    whole.settle(of_the_weak_half).expect("finite factors");
+    let mut half = Sum::<T>::zero(m, m);
+    half.add_part_of(&whole, (m, m), of_the_weak_half)
+        .expect("finite factors");
+    let passed_down = match &half {
+        Sum::Factored { terms, .. } => dense(terms),
+        Sum::Dense(entries) => entries.clone(),
     };
-    let (plain, weighted) = (
-        weighted_residual(&as_it_is, tol),
-        weighted_residual(&scaled_apart, tol),
-    );
+    let exact = triple_sum(&faint[0], &faint[1].as_ref().t().to_mat());
+    let rounding_of_the_whole =
+        LAPACK_THRESHOLD * T::UNIT_ROUNDOFF * frobenius(&strong[0]) * frobenius(&strong[1]);
+    let error = distance(&passed_down, &exact);
     assert!(
-        weighted <= LAPACK_THRESHOLD * plain,
-        "residual {weighted:e} with half of the unknowns weighted by {tol:e}, {plain:e} without"
+        error <= tol * weak + rounding_of_the_whole,
+        "the weak half is off by {error:e} of {:e}",
+        frobenius(&exact)
     );
 }
 
 #[test]
-fn the_factors_are_as_accurate_where_the_unknowns_are_scaled_apart() {
-    on_every_scalar!(unknowns_scaled_apart);
+fn a_sum_passes_a_weak_half_down_at_the_bound_of_that_half() {
+    on_every_scalar!(weak_half_of_a_sum);
 }
 
 fn factors_of_the_lower_field<T: Sample>() {
