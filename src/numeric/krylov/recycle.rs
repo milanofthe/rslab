@@ -485,6 +485,7 @@ where
                 op.apply(&pmat[i * n..i * n + n], &mut cmat[i * n..i * n + n]);
             }
             ncur = orthonormalize_recycle(&mut cmat, &mut pmat, &mut u, n, ncur);
+            u.truncate(ncur * n);
             for i in 0..ncur {
                 let di = dotc(&cmat[i * n..i * n + n], &r);
                 for kk in 0..n {
@@ -625,6 +626,11 @@ where
         }
     }
 
+    debug_assert_eq!(
+        u.len(),
+        ncur * n,
+        "the recycle space holds its valid columns only"
+    );
     recycle.u = u;
     recycle.kc = ncur;
     recycle.n = n;

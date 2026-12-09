@@ -103,12 +103,7 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
     let logs = crate::parallel::Work::of(entries, &LOG_RATE);
     let mut cost: Vec<f64> =
         crate::parallel::map::<crate::parallel::Here, _>(a.values.len(), logs, |k| {
-            let m = a.values[k].magnitude();
-            if m == 0.0 || !m.is_finite() {
-                f64::NAN
-            } else {
-                m.ln()
-            }
+            log_magnitude(a.values[k].magnitude()).unwrap_or(f64::NAN)
         });
     let mut cols: Vec<&mut [f64]> = Vec::with_capacity(n);
     let mut rest: &mut [f64] = &mut cost;
@@ -259,6 +254,10 @@ pub(crate) fn scaling_from_cache(cache: &Mc64Cache) -> (Vec<f64>, ScalingInfo) {
     (scaling, info)
 }
 
+fn log_magnitude(m: f64) -> Option<f64> {
+    (m != 0.0 && m.is_finite()).then(|| m.ln())
+}
+
 fn build_cost_graph(matrix: &CscMatrix) -> Result<(CostGraph<'static>, Vec<f64>), RslabError> {
     let n = matrix.n;
 
@@ -266,8 +265,7 @@ fn build_cost_graph(matrix: &CscMatrix) -> Result<(CostGraph<'static>, Vec<f64>)
     for j in 0..n {
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
             let i = matrix.row_idx[k];
-            let val = matrix.values[k];
-            if val == 0.0 {
+            if log_magnitude(matrix.values[k].abs()).is_none() {
                 continue;
             }
             col_counts[j] += 1;
@@ -290,11 +288,9 @@ fn build_cost_graph(matrix: &CscMatrix) -> Result<(CostGraph<'static>, Vec<f64>)
     for j in 0..n {
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
             let i = matrix.row_idx[k];
-            let val = matrix.values[k];
-            if val == 0.0 {
+            let Some(logabs) = log_magnitude(matrix.values[k].abs()) else {
                 continue;
-            }
-            let logabs = val.abs().ln();
+            };
             let p = offsets[j];
             row_idx[p] = i;
             cost[p] = logabs;
