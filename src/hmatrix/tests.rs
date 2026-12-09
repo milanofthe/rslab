@@ -759,6 +759,8 @@ fn factors_of_the_lower_field_precondition_a_solve_in_the_higher() {
     on_every_scalar!(factors_of_the_lower_field);
 }
 
+const THREADS: [usize; 3] = [2, 4, 7];
+
 fn solved_on<T: Sample>(threads: usize) -> Vec<T> {
     let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
     let solved = || {
@@ -781,12 +783,49 @@ fn solved_on<T: Sample>(threads: usize) -> Vec<T> {
 
 fn same_on_any_threads<T: Sample>() {
     let alone = solved_on::<T>(1);
-    for threads in [2, 4, 7] {
+    for threads in THREADS {
         assert!(
             solved_on::<T>(threads) == alone,
             "{threads} threads give other factors than one"
         );
     }
+}
+
+fn a_block_on<T: Sample>(threads: usize) -> Vec<T> {
+    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
+    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+    let (n, columns) = (h.n(), 2 * crate::constants::SWEEP_GROUP_COLS + 1);
+    let lu = h
+        .into_lu(T::UNIT_ROUNDOFF.sqrt(), 0.0)
+        .expect("a pivot in every leaf");
+    let b: Mat<T> = random(n, columns, &mut Rng(47));
+    let mut x = vec![T::zero(); n * columns];
+    let mut solved = || {
+        lu.apply_block(b.col_major(), &mut x, columns, n)
+            .expect("right-hand sides of the order of the matrix")
+    };
+    if threads < 2 {
+        solved();
+    } else {
+        let workers = Workers::new(threads).expect("the workers start");
+        install(std::sync::Arc::new(workers), solved);
+    }
+    x
+}
+
+fn a_block_on_any_threads<T: Sample>() {
+    let alone = a_block_on::<T>(1);
+    for threads in THREADS {
+        assert!(
+            a_block_on::<T>(threads) == alone,
+            "{threads} threads solve a block to other bits than one"
+        );
+    }
+}
+
+#[test]
+fn a_block_of_right_hand_sides_solves_the_same_on_any_threads() {
+    on_every_scalar!(a_block_on_any_threads);
 }
 
 fn factors_of_a_taken_matrix<T: Sample>() {

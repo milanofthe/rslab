@@ -9,21 +9,34 @@
 //! The elimination runs the operations of its [`Plan`] on the current
 //! workers ([`crate::parallel`]), each once the operations it waits for
 //! have run, so the factors are the same on any number of threads.
+//!
+//! A solve passes through the diagonal blocks one after the other, each
+//! waiting for the products with the blocks before it. The products of a
+//! large block run side by side on its halves. A diagonal block whose
+//! factors hold at most
+//! [`SWEEP_GROUP_SCALARS`](crate::constants::SWEEP_GROUP_SCALARS) takes a
+//! block of right-hand sides in groups of
+//! [`SWEEP_GROUP_COLS`](crate::constants::SWEEP_GROUP_COLS) columns, each
+//! group passing through it on its own and the groups side by side. The
+//! groups are the same on any number of threads, and so is the result.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use crate::constants::{SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::{map, threads, Here, Ordered, Work};
+use crate::parallel::{join, map, threads, Here, Ordered, Work};
 use crate::scalar::Scalar;
 
-use super::matrix::{in_the_order_of, Blocks, HMatrix, Kind, Leaf, Leaves, Node, COPY_RATE};
+use super::matrix::{
+    in_the_order_of, Blocks, HMatrix, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
+};
 use super::plan::{Op, Plan, Side};
 use super::sum::Sum;
 
@@ -41,6 +54,7 @@ enum Sweep {
 struct Factors<'a, T, L: ?Sized> {
     blocks: Blocks<'a, L>,
     pivots: &'a [OnceLock<Lu<T>>],
+    grouped: bool,
 }
 
 impl<T, L: ?Sized> Clone for Factors<'_, T, L> {
@@ -51,7 +65,36 @@ impl<T, L: ?Sized> Clone for Factors<'_, T, L> {
 impl<T, L: ?Sized> Copy for Factors<'_, T, L> {}
 
 impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
+    fn side_by_side(
+        self,
+        at: usize,
+        pass: Sweep,
+        x: MatMut<'_, T>,
+        group: usize,
+    ) -> Result<(), RslabError> {
+        if x.cols() <= group {
+            let alone = Factors {
+                grouped: false,
+                ..self
+            };
+            return alone.sweep(at, pass, x);
+        }
+        let flops = (self.blocks.nodes[at].stored * x.cols()) as f64;
+        let halfway = (x.cols() / 2).div_ceil(group) * group;
+        let (left, right) = x.split_cols(halfway);
+        let (first, second) = join(
+            Work::of(flops, APPLY_RATE.of::<T>()),
+            || self.side_by_side(at, pass, left, group),
+            || self.side_by_side(at, pass, right, group),
+        );
+        first.and(second)
+    }
+
     fn sweep(self, at: usize, pass: Sweep, x: MatMut<'_, T>) -> Result<(), RslabError> {
+        let small = self.blocks.nodes[at].stored <= SWEEP_GROUP_SCALARS;
+        if self.grouped && small && x.cols() > SWEEP_GROUP_COLS {
+            return self.side_by_side(at, pass, x, SWEEP_GROUP_COLS);
+        }
         let kids = match self.blocks.nodes[at].kind {
             Kind::Leaf(leaf) => {
                 let lu = self.pivots[leaf].get().ok_or_else(|| {
@@ -240,6 +283,7 @@ impl<T: Scalar> Elimination<'_, T> {
                 let factors = Factors {
                     blocks: self.blocks(),
                     pivots: &self.pivots[..],
+                    grouped: false,
                 };
                 let _s = rsprobe::scope!(DEBUG, "sweep");
                 match (held, side) {
@@ -456,6 +500,7 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
                 leaves: &self.leaves[..],
             },
             pivots: &self.pivots[..],
+            grouped: true,
         };
         let solved = |x: &mut Mat<T>| {
             factors.sweep(0, Sweep::Forward, x.as_mut())?;

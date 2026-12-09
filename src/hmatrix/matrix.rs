@@ -44,7 +44,7 @@ pub trait BlockSource<T: Scalar>: Sync {
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
 }
 
-static APPLY_RATE: ScalarRates = ScalarRates::new(GEMM_NS_PER_FLOP);
+pub(super) static APPLY_RATE: ScalarRates = ScalarRates::new(GEMM_NS_PER_FLOP);
 pub(super) static COPY_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
 
 #[derive(Clone, Debug)]
