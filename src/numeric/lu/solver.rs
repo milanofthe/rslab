@@ -201,7 +201,7 @@ impl LuSymbolic {
             solves: Default::default(),
             works: Default::default(),
             factored: true,
-            pools: super::node::LuPools::new(),
+            pools,
         })
     }
 

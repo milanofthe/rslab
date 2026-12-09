@@ -205,7 +205,7 @@ fn factor_lu_left_looking<T: Scalar>(
 ) -> Result<Option<LuNumeric<T>>, RslabError> {
     let n = sym.n;
     let ns = sym.supernodes.len();
-    let mut records = pools.pivots.take();
+    let mut records = pools.pivots.lock().unwrap_or_else(|e| e.into_inner());
     let emit = LlEmit::<T>::new(
         sym,
         sched,

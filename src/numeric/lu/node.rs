@@ -68,7 +68,7 @@ pub(super) struct LuPools<T> {
     pub(super) node: ScratchPool<LuScratch<T>>,
     pub(super) slab: ScratchPool<Vec<T>>,
     pub(super) finish: ScratchPool<PanelScratch<T>>,
-    pub(super) pivots: ScratchPool<Cells<NodePivots<T>>>,
+    pub(super) pivots: std::sync::Mutex<Cells<NodePivots<T>>>,
 }
 
 /// A copy of a factor starts with scratch of its own, grown by its first
@@ -85,7 +85,7 @@ impl<T> LuPools<T> {
             node: ScratchPool::new(),
             slab: ScratchPool::new(),
             finish: ScratchPool::new(),
-            pivots: ScratchPool::new(),
+            pivots: Default::default(),
         }
     }
 }
