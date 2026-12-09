@@ -186,8 +186,7 @@ dependencies = [
 [[package]]
 name = "gemm-common"
 version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88027625910cc9b1085aaaa1c4bc46bb3a36aad323452b33c25b5e4e7c8e2a3e"
+source = "git+https://github.com/milanofthe/gemm?rev=1d5f11cc6d2d17d7a20b0fb7d1df67a1c739d6b3#1d5f11cc6d2d17d7a20b0fb7d1df67a1c739d6b3"
 dependencies = [
  "bytemuck",
  "dyn-stack",

@@ -24,6 +24,13 @@ error), the vendored crates taking each other by path too. Its source is a check
 it next to rslab where that holds the revision, else a clone of its
 repository.
 
+A crate that upstream patches from git in `[patch.crates-io]` is vendored
+along the same way and patched by path in the trimmed manifest. Where the
+crate is a member of its repository's workspace, it is taken from its
+directory there, with the dependencies it inherits from the workspace
+spelled out. A `[patch]` applies only in the workspace that builds, so the
+consumer patches the crate to the vendored copy in its own manifest.
+
 A file the vendored sources of rslab take by `#[path]` (a test module of the
 shared test code under tests/) is vendored along at REV, so that rustfmt,
 which resolves every module whatever its cfg, finds it in the consumer.
@@ -65,6 +72,35 @@ def git_deps(dependencies):
     return out
 
 
+WS_DEP = re.compile(r"^(?P<name>[\w-]+)\s*=\s*\{(?P<body>[^}\n]*\bworkspace\s*=\s*true[^}\n]*)\}", re.M)
+
+
+def keys_of(table):
+    """The `key = value` pairs of an inline table's body, in order."""
+    pairs = [k.strip() for k in re.split(r",(?![^\[]*\])", table) if k.strip()]
+    return [tuple(x.strip() for x in k.split("=", 1)) for k in pairs]
+
+
+def inherited(crate, workspace):
+    """`crate` with every dependency it inherits from the workspace
+    (`workspace = true`) spelled out from `[workspace.dependencies]` of
+    `workspace`, its own keys added and its features joined to the
+    workspace's."""
+    table = section(workspace, "workspace.dependencies")
+
+    def sub(m):
+        spec = re.search(rf'^{re.escape(m["name"])}\s*=\s*(.+)$', table, re.M).group(1).strip()
+        keys = dict(keys_of(spec[1:-1]) if spec.startswith("{") else [("version", spec)])
+        for k, v in keys_of(m["body"]):
+            if k == "features" and k in keys:
+                v = f"[{keys[k][1:-1].rstrip(', ')}, {v[1:-1]}]"
+            if k != "workspace":
+                keys[k] = v
+        return f'{m["name"]} = {{ {", ".join(f"{k} = {v}" for k, v in keys.items())} }}'
+
+    return WS_DEP.sub(sub, crate)
+
+
 def by_path(dependencies, names, crates="crates"):
     """`dependencies` with the git source of each of `names` replaced by its
     vendored path under `crates`."""
@@ -92,12 +128,24 @@ def vendor_git_dep(dest, name, url, rev):
             subprocess.run(["git", "clone", "--quiet", url, str(src)], check=True)
         short = git("rev-parse", "--short", f"{rev}^{{commit}}", cwd=src).decode().strip()
         top = git("ls-tree", "--name-only", rev, cwd=src).decode().split()
-        keep = [f for f in top if f in ("src", "Cargo.toml", "README.md") or f.startswith("LICENSE")]
+        member = name if f"{name}/Cargo.toml" in git("ls-tree", "-r", "--name-only", rev, name, cwd=src).decode().split() else None
+        licenses = [f for f in top if f.startswith("LICENSE")]
+        if member:
+            keep = [f"{member}/src", f"{member}/Cargo.toml", *licenses]
+            workspace = git("show", f"{rev}:Cargo.toml", cwd=src).decode()
+        else:
+            keep = [f for f in top if f in ("src", "Cargo.toml", "README.md")] + licenses
         tar = git("archive", "--format=tar", rev, *keep, cwd=src)
     target = dest / "crates" / name
     with tarfile.open(fileobj=io.BytesIO(tar)) as t:
         t.extractall(target, filter="data")
+    if member:
+        for f in (target / member).iterdir():
+            f.rename(target / f.name)
+        (target / member).rmdir()
     crate = (target / "Cargo.toml").read_text(encoding="utf-8")
+    if member:
+        crate = re.sub(r'^readme\s*=\s*"\.\./.*\n', "", inherited(crate, workspace), flags=re.M)
     # https://github.com/milanofthe/rslab/issues/292
     crate = re.sub(r"^\[(dev-dependencies|workspace)\]\n.*?(?=^\[|\Z)", "", crate, flags=re.M | re.S)
     deps = git_deps(section(crate, "dependencies"))
@@ -158,13 +206,13 @@ def field(package, key):
     return m.group(1).strip()
 
 
-def manifest(upstream, rev, vendored):
+def manifest(upstream, rev, vendored, patched):
     package = section(upstream, "package")
     fields = "\n".join(
         f"{k} = {field(package, k)}"
         for k in ("name", "version", "edition", "license", "description", "authors", "repository")
     )
-    members = ",\n".join(f'    "{m}"' for m in ["."] + [f"crates/{c}" for c in CRATES + vendored])
+    members = ",\n".join(f'    "{m}"' for m in ["."] + [f"crates/{c}" for c in CRATES + vendored + patched])
     return f"""# Vendored copy of rslab ({field(package, 'repository').strip('"')}) at commit
 # {rev}, written by rslab's tools/vendor.py (see VENDOR.md). The upstream
 # manifest trimmed to the library: its features and dependencies, no
@@ -188,7 +236,8 @@ path = "src/lib.rs"
 
 [dependencies]
 {by_path(section(upstream, "dependencies"), vendored)}
-"""
+""" + ("\n[patch.crates-io]\n" + "\n".join(f'{n} = {{ path = "crates/{n}" }}' for n in patched) + "\n"
+       if patched else "")
 
 
 def vendor_md(rev, subject, version, dest_rel, along):
@@ -253,11 +302,17 @@ def main():
         (dest / "crates" / c / "Cargo.toml").write_text(crate, encoding="utf-8")
     version = field(section(upstream, "package"), "version").strip('"')
     deps = vendor_git_deps(dest, git_deps(section(upstream, "dependencies")))
+    patches = vendor_git_deps(dest, git_deps(section(upstream, "patch.crates-io")))
     along = "".join(
         f"\n- Vendored along: `crates/{name}` from {url} at commit `{short}`, taken by path."
         for name, url, short in deps
+    ) + "".join(
+        f"\n- Vendored along: `crates/{name}` from {url} at commit `{short}`, which upstream"
+        f" patches over crates.io's `{name}`; the consumer patches `{name}` to it in its own manifest."
+        for name, url, short in patches
     )
-    (dest / "Cargo.toml").write_text(manifest(upstream, rev, [d[0] for d in deps]), encoding="utf-8")
+    manifest_text = manifest(upstream, rev, [d[0] for d in deps], [d[0] for d in patches])
+    (dest / "Cargo.toml").write_text(manifest_text, encoding="utf-8")
     try:
         dest_rel = dest.relative_to(pathlib.Path.cwd()).as_posix()
     except ValueError:
