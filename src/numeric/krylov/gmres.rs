@@ -46,7 +46,7 @@ where
             got: b.len(),
         });
     }
-    let (tol, max_iter, reorth_eta) = (settings.tol, settings.max_iter, settings.reorth_eta);
+    let (tol, max_iter, reorth_eta) = (settings.tol, settings.max_iter, settings.tuning.reorth_eta);
     let flexible_bases = 2;
     let m = settings.restart_for(n, 1, std::mem::size_of::<T>(), flexible_bases);
     let bnorm = norm2(b);

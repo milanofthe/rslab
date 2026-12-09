@@ -9,8 +9,8 @@ use crate::stored::{single_for, Stored};
 
 /// Settings of [`gmres`](super::gmres), [`gmres_block`](super::gmres_block),
 /// [`gmres_recycled`](super::gmres_recycled), [`cocg`](super::cocg) and
-/// [`cocr`](super::cocr). [`BlockArnoldi`](super::BlockArnoldi) reads
-/// [`reorth_eta`](Self::reorth_eta) and [`ortho_chunk`](Self::ortho_chunk) only.
+/// [`cocr`](super::cocr). [`BlockArnoldi`](super::BlockArnoldi) reads none of
+/// its fields.
 ///
 /// ```
 /// use rslab::KrylovSettings;
@@ -26,25 +26,12 @@ pub struct KrylovSettings {
     /// every [`BlockGmres::solve`](super::BlockGmres::solve) call. Default `400`.
     pub max_iter: usize,
     /// GMRES restart length (ignored by COCG and COCR). `None` (default)
-    /// takes the largest length in `restart_min..=restart_max` whose Krylov
-    /// bases fit [`basis_budget_bytes`](Self::basis_budget_bytes).
+    /// takes the largest length within the bounds of `constants::krylov` whose
+    /// Krylov bases fit [`basis_budget_bytes`](Self::basis_budget_bytes).
     pub restart: Option<usize>,
     /// Memory cap of the Krylov bases for the default restart length.
     /// Default 1 GiB.
     pub basis_budget_bytes: usize,
-    /// Shortest default restart length. Default `20`.
-    pub restart_min: usize,
-    /// Longest default restart length. Default `80`.
-    pub restart_max: usize,
-    /// A new basis vector is orthogonalized a second time when the first
-    /// pass keeps less than this fraction of its norm (the DGKS criterion).
-    /// Default `1/sqrt(2)`.
-    pub reorth_eta: f64,
-    /// Rows per chunk of the parallel orthogonalization sums of block GMRES and
-    /// block Arnoldi.
-    /// The chunks are summed in a fixed order, so the result depends on this
-    /// value but not on the thread count. Default `2048`.
-    pub ortho_chunk: usize,
     /// The preconditioner may differ from step to step (flexible GMRES): every
     /// column of a block GMRES keeps its preconditioned basis `Z = M^-1 V`
     /// beside `V` and forms its solution `x0 + Z y` from it. `false`, for a
@@ -93,6 +80,30 @@ pub struct KrylovSettings {
     /// `flexible` then means: keep `Z` while it fits. [`block_bytes`](Self::block_bytes)
     /// plans the bases a solve ends in. Default `false`: the bases stay as set.
     pub downgrade: bool,
+    #[doc(hidden)]
+    pub tuning: KrylovTuning,
+}
+
+/// The values of `constants::krylov` that the solvers read, which tests set
+/// to reach their paths on small inputs.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct KrylovTuning {
+    pub restart_min: usize,
+    pub restart_max: usize,
+    pub reorth_eta: f64,
+    pub ortho_chunk: usize,
+}
+
+impl Default for KrylovTuning {
+    fn default() -> Self {
+        Self {
+            restart_min: KRYLOV_RESTART_MIN,
+            restart_max: KRYLOV_RESTART_MAX,
+            reorth_eta: KRYLOV_REORTH_ETA,
+            ortho_chunk: KRYLOV_ORTHO_CHUNK,
+        }
+    }
 }
 
 /// How a block GMRES stores its bases: with the preconditioned basis `Z` beside `V`
@@ -161,14 +172,11 @@ impl Default for KrylovSettings {
             max_iter: KRYLOV_MAX_ITER,
             restart: None,
             basis_budget_bytes: KRYLOV_BASIS_BUDGET_BYTES,
-            restart_min: KRYLOV_RESTART_MIN,
-            restart_max: KRYLOV_RESTART_MAX,
-            reorth_eta: KRYLOV_REORTH_ETA,
-            ortho_chunk: KRYLOV_ORTHO_CHUNK,
             flexible: true,
             basis_single: false,
             room_bytes: None,
             downgrade: false,
+            tuning: KrylovTuning::default(),
         }
     }
 }
@@ -242,7 +250,7 @@ impl KrylovSettings {
         let m = self.block_restart::<T>(n, s);
         let plan = |b: BlockBasis, d: usize| {
             let stored = Stored::<T>::scalar_bytes(b.single);
-            super::block::block_bytes::<T>(n, s, m, self.ortho_chunk, d, b.flexible, stored)
+            super::block::block_bytes::<T>(n, s, m, self.tuning.ortho_chunk, d, b.flexible, stored)
         };
         let depth = depth.min(m + 1);
         let mut basis = self.basis();
@@ -268,7 +276,7 @@ impl KrylovSettings {
     /// components on it per step, and a panel's projections.
     pub fn deflation_bytes<T: Scalar>(&self, n: usize, s: usize, k: usize) -> u64 {
         let m = self.block_restart::<T>(n, s);
-        super::block::deflation_bytes::<T>(n, s, m, self.ortho_chunk, k)
+        super::block::deflation_bytes::<T>(n, s, m, self.tuning.ortho_chunk, k)
     }
 
     pub(crate) fn restart_for(
@@ -285,13 +293,13 @@ impl KrylovSettings {
             .saturating_mul(columns)
             .saturating_mul(scalar_bytes)
             .saturating_mul(bases);
-        let max = self.restart_max.max(1);
+        let max = self.tuning.restart_max.max(1);
         if per_vector == 0 {
             return max;
         }
         (self.basis_budget_bytes / per_vector)
             .saturating_sub(1)
-            .clamp(self.restart_min.clamp(1, max), max)
+            .clamp(self.tuning.restart_min.clamp(1, max), max)
     }
 }
 

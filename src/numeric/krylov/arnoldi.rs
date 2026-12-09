@@ -9,11 +9,11 @@
 //! Orthogonalization, per new column: classical Gram-Schmidt against the basis
 //! (the whole block at once, one panel product that reads the basis once) and
 //! against the block's columns accepted before it, a second pass (CGS2) where
-//! the first kept less than [`KrylovSettings::reorth_eta`] of the column's norm
+//! the first kept less than `KRYLOV_REORTH_ETA` of the column's norm
 //! (DGKS). A column reduced to the rounding of its Gram-Schmidt (at most `k` units
 //! of roundoff of its norm before, `k` the columns it was projected against, the
 //! type's own unit roundoff) is dependent: it is replaced by the first unit vector
-//! `e_i` that keeps at least `reorth_eta` of its norm against the basis, with a
+//! `e_i` that keeps at least `KRYLOV_REORTH_ETA` of its norm against the basis, with a
 //! zero subdiagonal entry, so the other columns of the block go on and the
 //! Arnoldi relation holds; [`BlockArnoldi::ranks`] reports how many columns of
 //! each block were independent. A block without any is the end: the space is
@@ -21,9 +21,8 @@
 //!
 //! The basis, `H` and the scratch are allocated once, for `max_steps` steps, and a
 //! step allocates nothing. The panel sweeps run in row chunks of
-//! [`KrylovSettings::ortho_chunk`] on the caller's current rayon pool (or the pool
-//! lent to rslab, [`crate::parallel`]), summed in a fixed order, so the basis does
-//! not depend on the thread count.
+//! `KRYLOV_ORTHO_CHUNK` on the pool lent to rslab ([`crate::parallel`]),
+//! summed in a fixed order, so the basis does not depend on the thread count.
 
 use super::util::{norm2, panel_project, panel_subtract};
 use super::{KrylovSettings, LinearOperator};
@@ -108,7 +107,7 @@ impl<T: Scalar> BlockArnoldi<T> {
                 got: r.len(),
             });
         }
-        let chunk = settings.ortho_chunk.max(1);
+        let chunk = settings.tuning.ortho_chunk.max(1);
         let cols_max = (max_steps + 1) * p;
         let mut basis = Vec::with_capacity(n * cols_max);
         basis.extend_from_slice(r);
@@ -117,7 +116,7 @@ impl<T: Scalar> BlockArnoldi<T> {
             p,
             max_steps,
             chunk,
-            reorth_eta: settings.reorth_eta,
+            reorth_eta: settings.tuning.reorth_eta,
             basis,
             h: Vec::with_capacity(Self::h_len(p, max_steps)),
             start: vec![T::zero(); p * p],
@@ -151,7 +150,7 @@ impl<T: Scalar> BlockArnoldi<T> {
     /// admission.
     pub fn bytes(n: usize, p: usize, max_steps: usize, settings: &KrylovSettings) -> usize {
         let cols_max = (max_steps + 1) * p;
-        let chunk = settings.ortho_chunk.max(1);
+        let chunk = settings.tuning.ortho_chunk.max(1);
         let scalars = n * cols_max
             + Self::h_len(p, max_steps)
             + cols_max * p
@@ -437,10 +436,8 @@ mod tests {
     fn the_arnoldi_relation_holds() {
         let n = 300;
         let a = random(n * n, 7);
-        let settings = KrylovSettings {
-            ortho_chunk: 64,
-            ..KrylovSettings::default()
-        };
+        let mut settings = KrylovSettings::default();
+        settings.tuning.ortho_chunk = 64;
         for p in [1usize, 3] {
             let r = random(n * p, 9);
             let run = || {
