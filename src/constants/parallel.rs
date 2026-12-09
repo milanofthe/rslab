@@ -41,6 +41,31 @@ pub const COMPLEX_OPS: f32 = 4.0;
 /// Contract: timing.
 pub const GEMM_NS_PER_FLOP: f32 = 0.05;
 
+/// Most scalars in the factors of a diagonal block of a hierarchical LU
+/// that takes its right-hand sides in groups of columns (scalars).
+/// Used by: `hmatrix::lu` (the solves with a block of right-hand sides).
+/// Why: the factors of such a block stay in the caches while the groups
+/// pass over them one after the other or side by side, so the groups do
+/// not multiply the memory traffic. A larger block is swept as one, with
+/// its products side by side.
+/// Machine: measured on a machine of 32 hardware threads with 64 right-hand sides in
+/// single precision and groups of 8 columns. A solve of 36864 unknowns
+/// takes 1.04 s against 0.99 s on one thread, 0.41 s against 0.52 s on 4
+/// and 0.30 s against 0.45 s on 16; at 3e6 scalars it takes 1.07 s on one
+/// thread and 0.28 s on 16.
+/// Contract: timing (the groups do not depend on the thread count).
+pub const SWEEP_GROUP_SCALARS: usize = 1_000_000;
+
+/// Columns of a group of right-hand sides in such a block (columns).
+/// Used by: `hmatrix::lu`.
+/// Why: a group keeps the rate of a product with several columns, and a
+/// block of right-hand sides gives several groups to run side by side.
+/// Machine: as [`SWEEP_GROUP_SCALARS`]; groups of 16 columns take 1.01 s
+/// on one thread and 0.32 s on 16.
+/// Contract: bits (the products of a group depend on its width), not on
+/// the thread count.
+pub const SWEEP_GROUP_COLS: usize = 8;
+
 /// ns per entry of a pass over a pattern or a vector (a scan, a copy, a
 /// transpose, a fill, a comparison), in ns per entry.
 /// Used by: the analysis passes (`ordering::amd`, `scaling::mc64`,
