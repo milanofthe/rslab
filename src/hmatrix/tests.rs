@@ -771,7 +771,7 @@ fn same_on_any_threads<T: Sample>() {
     }
 }
 
-fn factors_in_the_memory_of_the_matrix<T: Sample>() {
+fn factors_of_a_taken_matrix<T: Sample>() {
     let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
     let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
     let b: Mat<T> = random(h.n(), 1, &mut Rng(61));
@@ -789,7 +789,7 @@ fn factors_in_the_memory_of_the_matrix<T: Sample>() {
 
 #[test]
 fn the_lu_in_the_memory_of_the_matrix_gives_the_same_factors() {
-    on_every_scalar!(factors_in_the_memory_of_the_matrix);
+    on_every_scalar!(factors_of_a_taken_matrix);
 }
 
 #[test]
