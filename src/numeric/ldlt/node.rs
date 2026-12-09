@@ -40,7 +40,6 @@ pub(super) fn ll_factor_node<T: Scalar>(
 ) -> Result<(), RslabError> {
     kt.interrupted()?;
     let ll_gemm_gate = kt.k.scalar_gate;
-    let ll_gemm_par = kt.k.par_gemm;
     let snode = &sym.supernodes[s];
     let (first, ncol) = (snode.first_col, snode.ncol);
     let nrow = sched.rows(s).len();
@@ -74,7 +73,6 @@ pub(super) fn ll_factor_node<T: Scalar>(
     {
         let _cmod = rsprobe::scope!(TRACE, "cmod");
         let (spans, tiled) = (&plan.spans, plan.forks);
-        let seq_gemm_par = if plan.forks { ll_gemm_par } else { usize::MAX };
         if tiled {
             let nb = PANEL_BLOCK;
             let ncb = ncol.div_ceil(nb);
@@ -339,6 +337,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
                 // https://github.com/milanofthe/rslab/issues/288
                 let mrows = nok - p0;
                 crate::memory::grow(u_buf, mrows * npk);
+                // https://github.com/milanofthe/rslab/issues/295
                 // SAFETY: lhs (`pk` off-diag block from row p0, read), rhs
                 // (`vd_buf`, read), dst (`u_buf`, write) are pairwise-disjoint;
                 // strides in bounds.
@@ -352,7 +351,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
                         nok as isize,
                         vd_buf.as_ptr(),
                         npk as isize,
-                        seq_gemm_par,
+                        usize::MAX,
                         &kt.k,
                     )
                 };
@@ -431,8 +430,7 @@ pub(super) fn ll_node_scratch<T: Scalar>(
                 vd = grown(vd, npk * nck);
                 u = grown(u, (ok.len() - p0) * npk);
                 if T::COMPLEX {
-                    let par = if plan.forks { k.par_gemm } else { usize::MAX };
-                    planes = planes.max(lower_tile_planes(ok.len() - p0, npk, nck, par, k));
+                    planes = planes.max(lower_tile_planes(ok.len() - p0, npk, nck, usize::MAX, k));
                 }
             }
         }
