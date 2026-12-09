@@ -363,7 +363,7 @@ where
             None => vec![T::zero(); n * s],
         };
         let m = settings.block_restart::<T>(n, s);
-        let chunk = settings.ortho_chunk.max(1);
+        let chunk = settings.tuning.ortho_chunk.max(1);
         let bnorm: Vec<f64> = (0..s).map(|c| norm2(&b[c * n..c * n + n])).collect();
         let mut res = vec![None; s];
         for c in 0..s {
@@ -380,7 +380,7 @@ where
             s,
             m,
             max_iter: settings.max_iter,
-            reorth_eta: settings.reorth_eta,
+            reorth_eta: settings.tuning.reorth_eta,
             chunk,
             bnorm,
             out: x.clone(),
