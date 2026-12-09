@@ -1,14 +1,15 @@
 //! The hierarchical matrix of a kernel on stacked planes of points through
 //! its phases: the build, the LU factorization at a truncation tolerance, a
 //! product, a solve with the factors (the fastest of five), and GMRES with
-//! the factors as the preconditioner. One JSON line
-//! with the wall times, the scalars and ranks of the matrix and the factors
-//! and the iterations. The timed phases record into an rsprobe context,
+//! the factors as the preconditioner. One JSON line with the wall times,
+//! the scalars and ranks of the matrix and the factors and the iterations.
+//! The product and the solve take a block of right-hand sides (8 unless
+//! given). The timed phases record into an rsprobe context,
 //! written to the path in `RSPROBE_RECORD` for `python -m rsprobe report`
 //! (with `--features rsprobe/on` only), at the level of `RSPROBE_LEVEL`
 //! (`debug` shows the truncations and products below the phases).
 //!
-//! `cargo run --release --example hmatrix_bench -- [edge] [planes] [leaf] [tol] [threads]`
+//! `cargo run --release --example hmatrix_bench -- [edge] [planes] [leaf] [tol] [threads] [double|single] [right-hand sides]`
 //!
 //! The points are `planes` square grids of `edge x edge` points, stacked at
 //! twice the grid spacing, so that a leaf has near neighbours in its plane
@@ -28,7 +29,6 @@ type C = Complex<f64>;
 
 const WAVE_NUMBER: f64 = 2.0;
 const DIAGONAL: f64 = 4.0;
-const RIGHT_HAND_SIDES: usize = 8;
 const SOLVES_TIMED: usize = 5;
 
 struct Planes {
@@ -169,6 +169,7 @@ fn main() {
     let tol: f64 = arg(4).and_then(|s| s.parse().ok()).unwrap_or(1e-5);
     let threads: usize = arg(5).and_then(|s| s.parse().ok()).unwrap_or(1);
     let single = arg(6).as_deref() == Some("single");
+    let right_hand_sides: usize = arg(7).and_then(|s| s.parse().ok()).unwrap_or(8);
     let spacing = 1.0 / edge as f64;
     let at: Vec<[f64; 3]> = (0..planes * edge * edge)
         .map(|p| {
@@ -223,14 +224,14 @@ fn main() {
             double = Some(h.lu(tol).expect("a pivot in every leaf"));
         }
     });
-    let x: Vec<C> = (0..n * RIGHT_HAND_SIDES)
+    let x: Vec<C> = (0..n * right_hand_sides)
         .map(|k| C::new((k as f64 * 0.37).sin(), (k as f64 * 0.11).cos()))
         .collect();
-    let mut y = vec![C::new(0.0, 0.0); n * RIGHT_HAND_SIDES];
-    let apply_s = timed(&mut || h.apply_block(&x, &mut y, RIGHT_HAND_SIDES));
-    let mut solved = vec![C::new(0.0, 0.0); n * RIGHT_HAND_SIDES];
+    let mut y = vec![C::new(0.0, 0.0); n * right_hand_sides];
+    let apply_s = timed(&mut || h.apply_block(&x, &mut y, right_hand_sides));
+    let mut solved = vec![C::new(0.0, 0.0); n * right_hand_sides];
     let mut solve = |f: &dyn Preconditioner<C>| {
-        f.apply_block(&x, &mut solved, RIGHT_HAND_SIDES, n)
+        f.apply_block(&x, &mut solved, right_hand_sides, n)
             .expect("right-hand sides of the order of the matrix")
     };
     let solve_s = (0..SOLVES_TIMED)
@@ -267,7 +268,7 @@ fn main() {
         "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"build_s\": {build_s:.3}, \
          \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
          \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {factor_scalars}, \
-         \"factor_rank\": {factor_rank}, \"single\": {single}}}",
+         \"factor_rank\": {factor_rank}, \"single\": {single}, \"right_hand_sides\": {right_hand_sides}}}",
         h.stored(),
         h.max_rank(),
     );
