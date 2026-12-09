@@ -1,12 +1,12 @@
 //! The Newton loop's contract: once a factorization exists and a
 //! `SolveWork` has served one solve, refactoring (KLU) and solving into the
 //! caller's buffers (all three direct solvers, one right-hand side plain and
-//! transposed; KLU also several) allocate nothing on the calling thread and
-//! give the bits of the allocating entry points. The supernodal solvers' block
-//! solves of several right-hand sides take their nodes' products as GEMMs,
-//! whose packing buffers the `gemm` crate allocates per product. The pool's
-//! path is held to the bits of the calling thread's: its tasks allocate on
-//! the workers they run on.
+//! transposed, and several) allocate nothing on the calling thread and give
+//! the bits of the allocating entry points. The block solves of the
+//! supernodal solvers take their nodes' products as GEMMs, whose scratch the
+//! patched `gemm-common` keeps per thread. The pool's path is held to the
+//! bits of the calling thread's: its tasks allocate on the workers they run
+//! on.
 //!
 //! The counts are the `allocs` of an rsprobe scope around the runs, in a
 //! context of the test's own (`rsprobe::Alloc`, feature `rsprobe/alloc`), at
@@ -62,7 +62,7 @@ fn five_point_grid(m: usize, lower_only: bool) -> (usize, Vec<usize>, Vec<usize>
 }
 
 macro_rules! check_solves {
-    ($what:expr, $s:expr, $n:expr, $level:expr, $limit:expr, $many_free:expr) => {{
+    ($what:expr, $s:expr, $n:expr, $level:expr, $limit:expr) => {{
         let (s, n) = (&$s, $n);
         let nrhs = 3;
         let b: Vec<f64> = (0..n * nrhs).map(|i| 1.0 + (i % 7) as f64).collect();
@@ -97,7 +97,7 @@ macro_rules! check_solves {
             s.solve_many_into(&b, nrhs, &mut x, &mut work).unwrap()
         });
         assert!(
-            !$many_free || many <= $limit,
+            many <= $limit,
             "{}: solve_many_into allocates {many}",
             $what
         );
@@ -121,13 +121,13 @@ fn a_warm_newton_loop_allocates_nothing() {
         let mut klu = KluSolver::factor(&a, &settings).unwrap();
         let refactor = allocs(Level::INFO, || klu.refactor(&a).unwrap());
         assert_eq!(refactor, 0, "KLU refactor allocates (n = {n})");
-        check_solves!(format!("KLU n={n}"), klu, n, Level::INFO, 0, true);
+        check_solves!(format!("KLU n={n}"), klu, n, Level::INFO, 0);
 
         let lu = LuSymbolic::analyze(&a, &opts)
             .unwrap()
             .factor(&a, &opts)
             .unwrap();
-        check_solves!(format!("LU n={n}"), lu, n, Level::INFO, 0, false);
+        check_solves!(format!("LU n={n}"), lu, n, Level::INFO, 0);
 
         let (n, r, c, v) = five_point_grid(m, true);
         let s = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
@@ -135,7 +135,7 @@ fn a_warm_newton_loop_allocates_nothing() {
             .unwrap()
             .factor(&s, &opts)
             .unwrap();
-        check_solves!(format!("LDLT n={n}"), ldlt, n, Level::INFO, 0, false);
+        check_solves!(format!("LDLT n={n}"), ldlt, n, Level::INFO, 0);
 
         let mut par = opts.clone();
         par.tuning.solve.par_min_work = Some(0);
@@ -148,21 +148,13 @@ fn a_warm_newton_loop_allocates_nothing() {
             .factor(&s, &par)
             .unwrap();
         common::on(4, || {
-            check_solves!(
-                format!("LU n={n}, pool"),
-                lu_par,
-                n,
-                Level::INFO,
-                u64::MAX,
-                false
-            );
+            check_solves!(format!("LU n={n}, pool"), lu_par, n, Level::INFO, u64::MAX);
             check_solves!(
                 format!("LDLT n={n}, pool"),
                 ldlt_par,
                 n,
                 Level::INFO,
-                u64::MAX,
-                false
+                u64::MAX
             );
         });
         let b: Vec<f64> = (0..n).map(|i| 1.0 - (i % 5) as f64).collect();

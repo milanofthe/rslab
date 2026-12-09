@@ -126,6 +126,12 @@ required-features = ["matgen"]
 [profile.release]
 debug = true
 
+# The products of `gemm` take their packing buffer and flags from a cache of
+# the calling thread instead of allocating them per product (#313). The fork
+# carries that change until sarah-quinones/gemm releases it.
+[patch.crates-io]
+gemm-common = { git = "https://github.com/milanofthe/gemm", rev = "1d5f11cc6d2d17d7a20b0fb7d1df67a1c739d6b3" }
+
 [[example]]
 name = "mtx_bench"
 
