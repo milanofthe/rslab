@@ -2,7 +2,8 @@
 //! as its reflectors ([`Qr`]): `A = Q R` of an `m x k` matrix, `Q` of `r`
 //! orthonormal columns ([`Qr::q_times`] is its product with a matrix) and `R` an `r x k` upper triangle
 //! ([`Qr::r`]) whose diagonal is complex for a complex matrix. A reflector
-//! `w` is held at the norm `sqrt(2)`, so that `I - w w^H` reflects and no
+//! `w` is held at the norm `sqrt(2)`, so that `I - w w^H` reflects, and a
+//! factor that the scalar cannot hold is taken as two that it can, so no
 //! step depends on the scale of the matrix.
 //!
 //! [`Qr::of`] takes all `r = min(m, k)` steps in the order of the columns.
@@ -60,6 +61,11 @@ fn reflect<T: Scalar>(w: MatRef<'_, T>, x: MatMut<'_, T>) {
     gemm(x, true, w, w_h_x.as_ref(), -T::one());
 }
 
+fn times<T: Scalar>(x: T, factor: f64) -> T {
+    let root = factor.sqrt();
+    x * T::from_real(root) * T::from_real(factor / root)
+}
+
 fn swap_cols<T: Scalar>(a: &mut Mat<T>, i: usize, j: usize) {
     if i != j {
         let (x, y) = a.two_cols_mut(i.min(j), i.max(j));
@@ -100,16 +106,16 @@ impl<T: Scalar> Qr<T> {
             let length = norm(x);
             let head = x[0].magnitude();
             let phase = if head > 0.0 {
-                x[0] * T::from_real(1.0 / head)
+                times(x[0], 1.0 / head)
             } else {
                 T::one()
             };
             let on_diagonal = -(phase * T::from_real(length));
             if length > 0.0 {
                 x[0] = x[0] - on_diagonal;
-                let to_norm_sqrt_two = T::from_real(1.0 / (length * (length + head)).sqrt());
+                let to_norm_sqrt_two = 1.0 / (length * (length + head)).sqrt();
                 x.iter_mut()
-                    .for_each(|entry| *entry = *entry * to_norm_sqrt_two);
+                    .for_each(|entry| *entry = times(*entry, to_norm_sqrt_two));
             }
             reflects.push(length > 0.0);
             diagonal.push(on_diagonal);
