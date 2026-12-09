@@ -218,10 +218,10 @@ fn main() {
     let h = h.expect("the matrix is built");
     let lu_s = timed(&mut || {
         if single {
-            let factors = h.demoted().lu(tol).expect("a pivot in every leaf");
+            let factors = h.demoted().lu(tol, 0.0).expect("a pivot in every leaf");
             low = Some(MixedPrecision::new(factors));
         } else {
-            double = Some(h.lu(tol).expect("a pivot in every leaf"));
+            double = Some(h.lu(tol, 0.0).expect("a pivot in every leaf"));
         }
     });
     let x: Vec<C> = (0..n * right_hand_sides)

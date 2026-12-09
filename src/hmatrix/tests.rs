@@ -574,7 +574,7 @@ fn lu_without_truncation<T: Sample>() {
         let h =
             HMatrix::build(&points.tree, &points).expect("factors of the sizes of their clusters");
         assert!(h.max_rank() > 0, "the factorization meets low-rank blocks");
-        let lu = h.lu(0.0).expect("a pivot in every leaf");
+        let lu = h.lu(0.0, 0.0).expect("a pivot in every leaf");
         let (error, bound) = (residual(&h, &lu), rounding_of_a_solve(&h));
         assert!(error <= bound, "{case}: {error:e} above {bound:e}");
     }
@@ -613,7 +613,7 @@ fn matched_lu<T: Sample>() {
     let h =
         HMatrix::build(&matched.tree, &matched).expect("factors of the sizes of their clusters");
     assert!(h.max_rank() > 0, "the factorization meets low-rank blocks");
-    let factors = h.lu(0.0).expect("a pivot in every leaf");
+    let factors = h.lu(0.0, 0.0).expect("a pivot in every leaf");
     let solve = transversal.around(factors);
     let columns = 3;
     let b: Mat<T> = random(n, columns, &mut Rng(43));
@@ -645,7 +645,7 @@ fn residual_against_tolerance<T: Sample>() {
         let tols = [1e-1, 1e-3, 1e-5];
         let residuals: Vec<f64> = tols
             .iter()
-            .map(|&tol| residual(&h, &h.lu(tol).expect("a pivot in every leaf")))
+            .map(|&tol| residual(&h, &h.lu(tol, 0.0).expect("a pivot in every leaf")))
             .collect();
         for k in 1..tols.len() {
             let half_the_order = (tols[k] / tols[k - 1]).sqrt();
@@ -655,8 +655,10 @@ fn residual_against_tolerance<T: Sample>() {
                 "tolerances {tols:?}: residuals {residuals:?}"
             );
         }
-        let coarse = h.lu(tols[0]).expect("a pivot in every leaf");
-        let fine = h.lu(tols[tols.len() - 1]).expect("a pivot in every leaf");
+        let coarse = h.lu(tols[0], 0.0).expect("a pivot in every leaf");
+        let fine = h
+            .lu(tols[tols.len() - 1], 0.0)
+            .expect("a pivot in every leaf");
         assert!(coarse.stored() <= fine.stored() && coarse.max_rank() <= fine.max_rank());
     }
 }
@@ -670,7 +672,7 @@ fn preconditioned_gmres<T: Sample>() {
     let line = Points::<T>::scattered(Some(T::UNIT_ROUNDOFF.sqrt()));
     let h = HMatrix::build(&line.tree, &line).expect("factors of the sizes of their clusters");
     let lu = h
-        .lu(T::UNIT_ROUNDOFF.sqrt())
+        .lu(T::UNIT_ROUNDOFF.sqrt(), 0.0)
         .expect("a pivot in every leaf");
     let b: Vec<T> = (0..h.n())
         .map(|i| T::of(1.0, i as f64 / h.n() as f64))
@@ -740,7 +742,7 @@ fn factors_of_the_lower_field<T: Sample>() {
     let rounding_of_the_factors = <T::Low as Scalar>::EPSILON;
     let factors = h
         .demoted()
-        .lu(rounding_of_the_factors.sqrt())
+        .lu(rounding_of_the_factors.sqrt(), 0.0)
         .expect("a pivot in every leaf");
     let lu = MixedPrecision::new(factors);
     let b: Vec<T> = (0..h.n())
@@ -762,7 +764,7 @@ fn solved_on<T: Sample>(threads: usize) -> Vec<T> {
     let solved = || {
         let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
         let lu = h
-            .lu(T::UNIT_ROUNDOFF.sqrt())
+            .lu(T::UNIT_ROUNDOFF.sqrt(), 0.0)
             .expect("a pivot in every leaf");
         let b: Mat<T> = random(h.n(), 1, &mut Rng(43));
         let mut x = vec![T::zero(); h.n()];
@@ -798,8 +800,8 @@ fn factors_of_a_taken_matrix<T: Sample>() {
         x
     };
     let tol = T::UNIT_ROUNDOFF.sqrt();
-    let kept = solved(h.lu(tol).expect("a pivot in every leaf"));
-    let taken = solved(h.into_lu(tol).expect("a pivot in every leaf"));
+    let kept = solved(h.lu(tol, 0.0).expect("a pivot in every leaf"));
+    let taken = solved(h.into_lu(tol, 0.0).expect("a pivot in every leaf"));
     assert!(kept == taken, "other factors where the matrix is taken");
 }
 
@@ -843,22 +845,34 @@ fn a_factorization_that_cannot_be_is_reported() {
         rows_of_factors: None,
     });
     assert!(matches!(
-        rank_one.lu(0.0),
+        rank_one.lu(0.0, 0.0),
         Err(RslabError::NumericallyRankDeficient)
     ));
+    let floor = f64::EPSILON.sqrt();
+    let raised = rank_one.lu(0.0, floor).expect("pivots raised to the floor");
+    assert!(raised.raised() > 0);
+    let n = line.n();
+    let mut solved = vec![0.0; n];
+    raised
+        .apply(&vec![1.0; n], &mut solved)
+        .expect("a right-hand side of the order");
+    assert!(solved.iter().all(|x| x.is_finite()));
+    let regular = HMatrix::build(&line.tree, &line).expect("dense leaves");
+    let factors = regular.lu(0.0, floor).expect("a pivot in every leaf");
+    assert_eq!(factors.raised(), 0);
     let no_dense_block = build(&Constant {
         entry: 1.0,
         every_block_admissible: true,
         rows_of_factors: None,
     });
     assert!(matches!(
-        no_dense_block.lu(0.0),
+        no_dense_block.lu(0.0, 0.0),
         Err(RslabError::InvalidInput(_))
     ));
     let wrong_order = line.n() + 1;
     let lu = HMatrix::build(&line.tree, &line)
         .expect("dense leaves")
-        .lu(0.0)
+        .lu(0.0, 0.0)
         .expect("a pivot in every leaf");
     let mut z = vec![0.0; wrong_order];
     let mismatch = lu.apply_block(&vec![0.0; wrong_order], &mut z, 1, wrong_order);
