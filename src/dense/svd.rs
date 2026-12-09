@@ -3,8 +3,11 @@
 //! the singular values `s` descending, `U` of `m x r` and `V` of `n x r`,
 //! `r = min(m, n)`. The columns of `V` are orthonormal, and so are the
 //! columns of `U` to nonzero singular values. A singular value at the
-//! rounding of the matrix is zero, with a zero column in `U`. A matrix with
-//! entries that are not finite ends in [`RslabError::NotConverged`].
+//! rounding of the matrix is zero, with a zero column in `U`. The rotations
+//! run on the matrix times the power of two that brings its Frobenius norm
+//! to one, so the product of two of its entries neither underflows nor
+//! overflows in the scalar. A matrix with entries that are not finite ends
+//! in [`RslabError::NotConverged`].
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::constants::JACOBI_SWEEPS;
@@ -35,6 +38,16 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
         return Ok(Svd { u: v, s, v: u });
     }
     let mut g = a.to_mat();
+    let size = norm(g.col_major());
+    let exponent = if size > 0.0 && size.is_finite() {
+        -(size.log2().round() as i32)
+    } else {
+        0
+    };
+    let halves = [exponent / 2, exponent - exponent / 2].map(|half| T::from_real(2f64.powi(half)));
+    g.col_major_mut()
+        .iter_mut()
+        .for_each(|entry| *entry = *entry * halves[0] * halves[1]);
     let mut v = Mat::<T>::identity(n);
     let rounding_of_the_matrix = T::EPSILON * norm(g.col_major());
     let rounding_of_a_product = m as f64 * T::EPSILON;
@@ -82,10 +95,13 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
     let norms: Vec<f64> = (0..n).map(|j| norm(g.col(j))).collect();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&p, &q| norms[q].total_cmp(&norms[p]));
-    let s: Vec<f64> = order.iter().map(|&j| norms[j]).collect();
+    let s: Vec<f64> = order
+        .iter()
+        .map(|&j| norms[j] * 2f64.powi(-exponent))
+        .collect();
     let u = Mat::from_fn(m, n, |i, c| {
         if s[c] > 0.0 {
-            g[(i, order[c])] * T::from_real(1.0 / s[c])
+            g[(i, order[c])] * T::from_real(1.0 / norms[order[c]])
         } else {
             T::zero()
         }

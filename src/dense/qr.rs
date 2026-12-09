@@ -1,7 +1,9 @@
 //! The QR factorization of a dense matrix by Householder reflections, held
 //! as its reflectors ([`Qr`]): `A = Q R` of an `m x k` matrix, `Q` of `r`
 //! orthonormal columns ([`Qr::q_times`] is its product with a matrix) and `R` an `r x k` upper triangle
-//! ([`Qr::r`]) whose diagonal is complex for a complex matrix.
+//! ([`Qr::r`]) whose diagonal is complex for a complex matrix. A reflector
+//! `w` is held at the norm `sqrt(2)`, so that `I - w w^H` reflects and no
+//! step depends on the scale of the matrix.
 //!
 //! [`Qr::of`] takes all `r = min(m, k)` steps in the order of the columns.
 //! [`Qr::pivoted`] takes the column of the largest remaining norm in each
@@ -43,19 +45,19 @@ impl Bound {
 
 pub(crate) struct Qr<T> {
     reduced: Mat<T>,
-    gammas: Vec<f64>,
+    reflects: Vec<bool>,
     diagonal: Vec<T>,
     order: Vec<usize>,
     remainder: f64,
 }
 
-fn reflect<T: Scalar>(w: MatRef<'_, T>, gamma: f64, x: MatMut<'_, T>) {
-    if x.cols() == 0 || gamma == 0.0 {
+fn reflect<T: Scalar>(w: MatRef<'_, T>, x: MatMut<'_, T>) {
+    if x.cols() == 0 {
         return;
     }
     let mut w_h_x = Mat::zeros(1, x.cols());
     gemm_conj(w_h_x.as_mut(), false, w.t(), x.rb(), T::one());
-    gemm(x, true, w, w_h_x.as_ref(), T::from_real(-gamma));
+    gemm(x, true, w, w_h_x.as_ref(), -T::one());
 }
 
 fn swap_cols<T: Scalar>(a: &mut Mat<T>, i: usize, j: usize) {
@@ -82,7 +84,7 @@ impl<T: Scalar> Qr<T> {
         let largest = partial.iter().copied().fold(0.0, f64::max);
         let rounding = T::EPSILON * norm(&partial);
         let floor = pivoting.map(|bound| bound.at(largest).max(rounding));
-        let (mut gammas, mut diagonal) = (Vec::new(), Vec::new());
+        let (mut reflects, mut diagonal) = (Vec::new(), Vec::new());
         for j in 0..m.min(k) {
             if let Some(floor) = floor {
                 if norm(&partial[j..]) <= floor {
@@ -103,20 +105,21 @@ impl<T: Scalar> Qr<T> {
                 T::one()
             };
             let on_diagonal = -(phase * T::from_real(length));
-            let gamma = if length > 0.0 {
+            if length > 0.0 {
                 x[0] = x[0] - on_diagonal;
-                1.0 / (length * (length + head))
-            } else {
-                0.0
-            };
-            gammas.push(gamma);
+                let to_norm_sqrt_two = T::from_real(1.0 / (length * (length + head)).sqrt());
+                x.iter_mut()
+                    .for_each(|entry| *entry = *entry * to_norm_sqrt_two);
+            }
+            reflects.push(length > 0.0);
             diagonal.push(on_diagonal);
-            let (left, right) = reduced.as_mut().split_cols(j + 1);
-            reflect(
-                left.rb().sub(j, m - j, j, 1),
-                gamma,
-                right.sub(j, m - j, 0, k - j - 1),
-            );
+            if length > 0.0 {
+                let (left, right) = reduced.as_mut().split_cols(j + 1);
+                reflect(
+                    left.rb().sub(j, m - j, j, 1),
+                    right.sub(j, m - j, 0, k - j - 1),
+                );
+            }
             if floor.is_none() {
                 continue;
             }
@@ -136,12 +139,12 @@ impl<T: Scalar> Qr<T> {
             }
         }
         let remainder = match floor {
-            Some(_) => norm(&partial[gammas.len()..]),
+            Some(_) => norm(&partial[reflects.len()..]),
             None => 0.0,
         };
         Qr {
             reduced,
-            gammas,
+            reflects,
             diagonal,
             order,
             remainder,
@@ -149,7 +152,7 @@ impl<T: Scalar> Qr<T> {
     }
 
     pub(crate) fn rank(&self) -> usize {
-        self.gammas.len()
+        self.reflects.len()
     }
 
     pub(crate) fn remainder(&self) -> f64 {
@@ -180,10 +183,9 @@ impl<T: Scalar> Qr<T> {
                 T::zero()
             }
         });
-        for j in (0..self.rank()).rev() {
+        for j in (0..self.rank()).rev().filter(|&j| self.reflects[j]) {
             reflect(
                 self.reduced.as_ref().sub(j, m - j, j, 1),
-                self.gammas[j],
                 product.as_mut().sub(j, m - j, 0, x.cols()),
             );
         }
