@@ -279,7 +279,8 @@ impl<T: Scalar> HMatrix<T> {
     ///
     /// The elimination runs on the current workers ([`crate::parallel`]),
     /// and its factors do not depend on their number. The matrix itself is
-    /// kept, so the factors take their memory beside it.
+    /// kept, so the factors take their memory beside it; [`into_lu`] gives
+    /// the same factors in the memory of the matrix.
     ///
     /// Fails with [`RslabError::NumericallyRankDeficient`] where a diagonal
     /// leaf has no pivot above zero for one of its columns, with
@@ -288,25 +289,44 @@ impl<T: Scalar> HMatrix<T> {
     /// truncation meets entries that are not finite.
     ///
     /// [`LowRank::truncate`]: super::LowRank::truncate
+    /// [`into_lu`]: Self::into_lu
     pub fn lu(&self, tol: f64) -> Result<HLu<T>, RslabError> {
         let _s = rsprobe::scope!("hlu");
-        let plan = {
-            let _s = rsprobe::scope!(DEBUG, "plan");
-            Plan::new(&self.nodes)?
-        };
-        let copy = {
+        let leaves = {
             let _s = rsprobe::scope!(DEBUG, "copy");
             let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
             map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].clone())
         };
+        eliminated(self.order.clone(), self.nodes.clone(), leaves, tol)
+    }
+
+    /// The LU factorization of [`lu`](Self::lu) in the memory of the
+    /// matrix, which it takes: no block is held twice.
+    pub fn into_lu(self, tol: f64) -> Result<HLu<T>, RslabError> {
+        let _s = rsprobe::scope!("hlu");
+        eliminated(self.order, self.nodes, self.leaves, tol)
+    }
+}
+
+fn eliminated<T: Scalar>(
+    order: Vec<usize>,
+    nodes: Vec<Node>,
+    leaves: Vec<Leaf<T>>,
+    tol: f64,
+) -> Result<HLu<T>, RslabError> {
+    let (leaves, pivots) = {
+        let plan = {
+            let _s = rsprobe::scope!(DEBUG, "plan");
+            Plan::new(&nodes)?
+        };
         let bounds = {
             let _s = rsprobe::scope!(DEBUG, "scales");
-            let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
-            let of_leaves =
-                map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].scale());
+            let stored = nodes.first().map_or(0, |root| root.stored);
+            let entries = Work::of(stored as f64, COPY_RATE.of::<T>());
+            let of_leaves = map::<Here, _>(leaves.len(), entries, |leaf| leaves[leaf].scale());
             let mut scales = vec![f64::INFINITY; plan.spots.len()];
-            for at in (0..self.nodes.len()).rev() {
-                scales[at] = match self.nodes[at].kind {
+            for at in (0..nodes.len()).rev() {
+                scales[at] = match nodes[at].kind {
                     Kind::Leaf(leaf) => of_leaves[leaf],
                     Kind::Split(kids) => kids
                         .iter()
@@ -326,8 +346,8 @@ impl<T: Scalar> HMatrix<T> {
         };
         let work = Elimination {
             plan: &plan,
-            leaves: Ordered::new(copy),
-            pivots: self.leaves.iter().map(|_| OnceLock::new()).collect(),
+            pivots: leaves.iter().map(|_| OnceLock::new()).collect(),
+            leaves: Ordered::new(leaves),
             sums: plan
                 .spots
                 .iter()
@@ -373,13 +393,14 @@ impl<T: Scalar> HMatrix<T> {
                 return Err(e);
             }
         }
-        Ok(HLu {
-            order: self.order.clone(),
-            nodes: self.nodes.clone(),
-            leaves: work.leaves.into_inner(),
-            pivots: work.pivots,
-        })
-    }
+        (work.leaves.into_inner(), work.pivots)
+    };
+    Ok(HLu {
+        order,
+        nodes,
+        leaves,
+        pivots,
+    })
 }
 
 impl<T: Scalar> HLu<T> {
