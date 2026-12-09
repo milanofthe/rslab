@@ -103,6 +103,45 @@ fn a_truncation_errs_by_its_tolerance_at_most() {
     on_every_scalar!(truncation_error);
 }
 
+fn truncation_of_a_scaled_block<T: Sample>() {
+    let mut rng = Rng(59);
+    let (m, n, k, tol) = (36, 28, 10, 1e-4);
+    let u: Mat<T> = random(m, k, &mut rng);
+    let u = Mat::from_fn(m, k, |i, j| {
+        u[(i, j)] * T::from_real(10f64.powi(-(j as i32)))
+    });
+    let v: Mat<T> = random(n, k, &mut rng);
+    let mut unscaled = of_factors(&u, &v);
+    unscaled.truncate(tol).expect("finite factors");
+    let exact = dense(&unscaled);
+    let times = |a: &Mat<T>, factor: f64| {
+        Mat::from_fn(a.rows(), a.cols(), |i, j| a[(i, j)] * T::from_real(factor))
+    };
+    for exponent in [-70, -35, 30] {
+        let scale = 2f64.powi(exponent);
+        for (u, v) in [(times(&u, scale), v.clone()), (u.clone(), times(&v, scale))] {
+            let mut block = of_factors(&u, &v);
+            block.truncate(tol).expect("finite factors");
+            assert_eq!(
+                block.rank(),
+                unscaled.rank(),
+                "the rank of the block times 2^{exponent}"
+            );
+            let error = distance(&times(&dense(&block), 1.0 / scale), &exact);
+            let bound = rounding_over_the_norm::<T>(m, n) * frobenius(&exact);
+            assert!(
+                error <= bound,
+                "the block times 2^{exponent}: {error:e} above {bound:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_truncation_does_not_depend_on_the_scale_of_the_block() {
+    on_every_scalar!(truncation_of_a_scaled_block);
+}
+
 fn apply_add_as_dense<T: Sample>() {
     let mut rng = Rng(31);
     let (m, n, k, s) = (17, 21, 5, 3);
