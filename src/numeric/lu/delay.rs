@@ -74,26 +74,6 @@ impl<T> Default for NodePivots<T> {
     }
 }
 
-impl<T> crate::memory::HeapBytes for crate::numeric::supernodal::Cells<NodePivots<T>> {
-    fn heap_bytes(&self) -> u64 {
-        use crate::memory::vec_bytes as b;
-        let records = (self.len() * std::mem::size_of::<NodePivots<T>>()) as u64;
-        // SAFETY: called on a pool's own object, no factorization fills it.
-        records
-            + (0..self.len())
-                .map(|s| {
-                    let p = unsafe { self.get(s) };
-                    b(&p.rows)
-                        + b(&p.cols)
-                        + b(&p.off_l)
-                        + b(&p.off_u)
-                        + b(&p.passed_cols)
-                        + b(&p.passed_rows)
-                })
-                .sum::<u64>()
-    }
-}
-
 impl<T> NodePivots<T> {
     #[inline]
     pub(super) fn passed(&self) -> usize {
