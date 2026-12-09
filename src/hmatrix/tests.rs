@@ -5,7 +5,7 @@ use num_complex::Complex;
 
 use super::plan::{Op, Plan};
 use super::sum::Sum;
-use super::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
+use super::{BlockSource, Cluster, ClusterTree, HLu, HMatrix, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
@@ -769,6 +769,27 @@ fn same_on_any_threads<T: Sample>() {
             "{threads} threads give other factors than one"
         );
     }
+}
+
+fn factors_of_a_taken_matrix<T: Sample>() {
+    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
+    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+    let b: Mat<T> = random(h.n(), 1, &mut Rng(61));
+    let solved = |lu: HLu<T>| {
+        let mut x = vec![T::zero(); b.rows()];
+        lu.apply(b.col_major(), &mut x)
+            .expect("a right-hand side of the order of the matrix");
+        x
+    };
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let kept = solved(h.lu(tol).expect("a pivot in every leaf"));
+    let taken = solved(h.into_lu(tol).expect("a pivot in every leaf"));
+    assert!(kept == taken, "other factors where the matrix is taken");
+}
+
+#[test]
+fn the_lu_in_the_memory_of_the_matrix_gives_the_same_factors() {
+    on_every_scalar!(factors_of_a_taken_matrix);
 }
 
 #[test]
