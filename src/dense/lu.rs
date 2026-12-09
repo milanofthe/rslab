@@ -12,8 +12,11 @@
 //! A solve with an upper triangle is the solve with the lower triangle that
 //! its rows and columns make in reverse.
 //! lower triangular and shares the storage of `U`; row `k` was exchanged
-//! with row `swaps[k]` in step `k`. A pivot whose magnitude is at most the
-//! caller's floor, or that is not finite, ends the factorization.
+//! with row `swaps[k]` in step `k`. A pivot that is not finite ends the
+//! factorization. A pivot whose magnitude is at most the caller's floor ends
+//! it as well ([`Lu::factor`]), or is raised to the floor in its own
+//! direction ([`Lu::factor_raising`]), which gives the factors of a matrix
+//! perturbed in that pivot.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use crate::constants::DENSE_LU_BLOCK;
@@ -23,6 +26,33 @@ use crate::scalar::Scalar;
 pub(crate) struct Lu<T> {
     packed: Mat<T>,
     swaps: Vec<usize>,
+}
+
+struct Small {
+    floor: f64,
+    raise: bool,
+    raised: usize,
+}
+
+impl Small {
+    fn pivot<T: Scalar>(&mut self, diagonal: T) -> Option<T> {
+        let magnitude = diagonal.magnitude();
+        if !diagonal.is_finite() {
+            return None;
+        }
+        if magnitude > self.floor {
+            return Some(diagonal);
+        }
+        if !self.raise || self.floor == 0.0 {
+            return None;
+        }
+        self.raised += 1;
+        Some(if magnitude > 0.0 {
+            diagonal * T::from_real(self.floor / magnitude)
+        } else {
+            T::from_real(self.floor)
+        })
+    }
 }
 
 fn exchange<T: Scalar>(x: &mut MatMut<'_, T>, i: usize, j: usize) {
@@ -45,7 +75,7 @@ fn swap_rows<T: Scalar>(mut x: MatMut<'_, T>, swaps: &[usize], backwards: bool) 
     }
 }
 
-fn reduce_columns<T: Scalar>(mut a: MatMut<'_, T>, swaps: &mut [usize], floor: f64) -> bool {
+fn reduce_columns<T: Scalar>(mut a: MatMut<'_, T>, swaps: &mut [usize], small: &mut Small) -> bool {
     let (m, n) = (a.rows(), a.cols());
     for (k, swap) in swaps.iter_mut().enumerate() {
         let mut pivot = k;
@@ -56,10 +86,10 @@ fn reduce_columns<T: Scalar>(mut a: MatMut<'_, T>, swaps: &mut [usize], floor: f
         }
         *swap = pivot;
         exchange(&mut a, k, pivot);
-        let diagonal = a.get(k, k);
-        if !(diagonal.magnitude() > floor && diagonal.is_finite()) {
+        let Some(diagonal) = small.pivot(a.get(k, k)) else {
             return false;
-        }
+        };
+        a.set(k, k, diagonal);
         for i in k + 1..m {
             a.set(i, k, a.get(i, k) / diagonal);
         }
@@ -73,14 +103,14 @@ fn reduce_columns<T: Scalar>(mut a: MatMut<'_, T>, swaps: &mut [usize], floor: f
     true
 }
 
-fn reduce<T: Scalar>(a: MatMut<'_, T>, swaps: &mut [usize], floor: f64) -> bool {
+fn reduce<T: Scalar>(a: MatMut<'_, T>, swaps: &mut [usize], small: &mut Small) -> bool {
     let n = a.cols();
     if n <= DENSE_LU_BLOCK {
-        return reduce_columns(a, swaps, floor);
+        return reduce_columns(a, swaps, small);
     }
     let first = n / 2;
     let (mut left, mut right) = a.split_cols(first);
-    if !reduce(left.rb_mut(), &mut swaps[..first], floor) {
+    if !reduce(left.rb_mut(), &mut swaps[..first], small) {
         return false;
     }
     swap_rows(right.rb_mut(), &swaps[..first], false);
@@ -88,7 +118,7 @@ fn reduce<T: Scalar>(a: MatMut<'_, T>, swaps: &mut [usize], floor: f64) -> bool 
     let (mut a12, mut a22) = right.split_rows(first);
     lower(l11, true, a12.rb_mut());
     gemm(a22.rb_mut(), true, l21, a12.rb(), -T::one());
-    if !reduce(a22, &mut swaps[first..], floor) {
+    if !reduce(a22, &mut swaps[first..], small) {
         return false;
     }
     let (_, l21) = left.split_rows(first);
@@ -126,10 +156,29 @@ fn upper<T: Scalar>(u: MatRef<'_, T>, unit: bool, x: MatMut<'_, T>) {
 }
 
 impl<T: Scalar> Lu<T> {
-    pub(crate) fn factor(mut a: Mat<T>, floor: f64) -> Option<Self> {
+    fn reduced(mut a: Mat<T>, mut small: Small) -> Option<(Self, usize)> {
         assert_eq!(a.rows(), a.cols(), "the LU of a square matrix");
         let mut swaps = vec![0; a.rows()];
-        reduce(a.as_mut(), &mut swaps, floor).then_some(Lu { packed: a, swaps })
+        reduce(a.as_mut(), &mut swaps, &mut small)
+            .then_some((Lu { packed: a, swaps }, small.raised))
+    }
+
+    pub(crate) fn factor(a: Mat<T>, floor: f64) -> Option<Self> {
+        let ends = Small {
+            floor,
+            raise: false,
+            raised: 0,
+        };
+        Self::reduced(a, ends).map(|(lu, _)| lu)
+    }
+
+    pub(crate) fn factor_raising(a: Mat<T>, floor: f64) -> Option<(Self, usize)> {
+        let raises = Small {
+            floor,
+            raise: true,
+            raised: 0,
+        };
+        Self::reduced(a, raises)
     }
 
     pub(crate) fn n(&self) -> usize {

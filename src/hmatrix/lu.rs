@@ -11,7 +11,7 @@
 //! have run, so the factors are the same on any number of threads.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -90,6 +90,8 @@ struct Elimination<'a, T> {
     sums: Vec<Mutex<Sum<T>>>,
     bounds: Vec<Bound>,
     tol: f64,
+    floor: f64,
+    raised: AtomicUsize,
 }
 
 impl<T: Scalar> Elimination<'_, T> {
@@ -218,7 +220,9 @@ impl<T: Scalar> Elimination<'_, T> {
                         ))
                     }
                 };
-                let lu = Lu::factor(entries, 0.0).ok_or(RslabError::NumericallyRankDeficient)?;
+                let (lu, raised) = Lu::factor_raising(entries, self.floor)
+                    .ok_or(RslabError::NumericallyRankDeficient)?;
+                self.raised.fetch_add(raised, Ordering::Relaxed);
                 self.pivots[leaf].get_or_init(|| lu);
                 Ok(())
             }
@@ -265,6 +269,7 @@ pub struct HLu<T> {
     nodes: Vec<Node>,
     leaves: Vec<Leaf<T>>,
     pivots: Vec<OnceLock<Lu<T>>>,
+    raised: usize,
 }
 
 impl<T: Scalar> HMatrix<T> {
@@ -282,29 +287,35 @@ impl<T: Scalar> HMatrix<T> {
     /// kept, so the factors take their memory beside it; [`into_lu`] gives
     /// the same factors in the memory of the matrix.
     ///
+    /// A pivot of a diagonal leaf whose magnitude is at most `floor` is
+    /// raised to `floor` in its own direction, which gives the factors of a
+    /// matrix perturbed in that pivot ([`HLu::raised`] counts them). The
+    /// floor is on the scale of the entries of the matrix; one of zero
+    /// raises nothing.
+    ///
     /// Fails with [`RslabError::NumericallyRankDeficient`] where a diagonal
-    /// leaf has no pivot above zero for one of its columns, with
+    /// leaf has a pivot that is zero under a floor of zero, with
     /// [`RslabError::InvalidInput`] where the block of a cluster with itself
     /// is of low rank, and with [`RslabError::NotConverged`] where a
     /// truncation meets entries that are not finite.
     ///
     /// [`LowRank::truncate`]: super::LowRank::truncate
     /// [`into_lu`]: Self::into_lu
-    pub fn lu(&self, tol: f64) -> Result<HLu<T>, RslabError> {
+    pub fn lu(&self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
         let _s = rsprobe::scope!("hlu");
         let leaves = {
             let _s = rsprobe::scope!(DEBUG, "copy");
             let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
             map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].clone())
         };
-        eliminated(self.order.clone(), self.nodes.clone(), leaves, tol)
+        eliminated(self.order.clone(), self.nodes.clone(), leaves, tol, floor)
     }
 
     /// The LU factorization of [`lu`](Self::lu) in the memory of the
     /// matrix, which it takes: no block is held twice.
-    pub fn into_lu(self, tol: f64) -> Result<HLu<T>, RslabError> {
+    pub fn into_lu(self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
         let _s = rsprobe::scope!("hlu");
-        eliminated(self.order, self.nodes, self.leaves, tol)
+        eliminated(self.order, self.nodes, self.leaves, tol, floor)
     }
 }
 
@@ -313,8 +324,9 @@ fn eliminated<T: Scalar>(
     nodes: Vec<Node>,
     leaves: Vec<Leaf<T>>,
     tol: f64,
+    floor: f64,
 ) -> Result<HLu<T>, RslabError> {
-    let (leaves, pivots) = {
+    let (leaves, pivots, raised) = {
         let plan = {
             let _s = rsprobe::scope!(DEBUG, "plan");
             Plan::new(&nodes)?
@@ -355,6 +367,8 @@ fn eliminated<T: Scalar>(
                 .collect(),
             bounds,
             tol,
+            floor,
+            raised: AtomicUsize::new(0),
         };
         if threads() == 1 {
             plan.ops.iter().try_for_each(|&op| work.run(op))?;
@@ -393,13 +407,15 @@ fn eliminated<T: Scalar>(
                 return Err(e);
             }
         }
-        (work.leaves.into_inner(), work.pivots)
+        let raised = work.raised.into_inner();
+        (work.leaves.into_inner(), work.pivots, raised)
     };
     Ok(HLu {
         order,
         nodes,
         leaves,
         pivots,
+        raised,
     })
 }
 
@@ -409,6 +425,11 @@ impl<T: Scalar> HLu<T> {
         let pivots = self.pivots.iter().filter_map(OnceLock::get);
         self.leaves.iter().map(Leaf::stored).sum::<usize>()
             + pivots.map(|lu| lu.n() * lu.n()).sum::<usize>()
+    }
+
+    /// The pivots that the factorization raised to its floor.
+    pub fn raised(&self) -> usize {
+        self.raised
     }
 
     /// The largest rank of a low-rank block of the factors.

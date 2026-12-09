@@ -365,5 +365,25 @@ fn a_pivot_at_the_floor_or_not_finite_ends_the_lu() {
     );
     let mut not_finite: Mat<f64> = Mat::identity(3);
     not_finite[(1, 1)] = f64::NAN;
-    assert!(Lu::factor(not_finite, 0.0).is_none());
+    assert!(Lu::factor(not_finite.clone(), 0.0).is_none());
+    assert!(Lu::factor_raising(not_finite, smallest).is_none());
+}
+
+#[test]
+fn a_pivot_below_the_floor_is_raised() {
+    let floor = 0.5;
+    let diagonal =
+        |entries: [f64; 3]| Mat::from_fn(3, 3, |i, j| if i == j { entries[i] } else { 0.0 });
+    let (lu, raised) =
+        Lu::factor_raising(diagonal([2.0, 0.0, -0.25]), floor).expect("raised pivots");
+    assert_eq!(raised, 2);
+    let mut x = Mat::from_fn(3, 1, |_, _| 1.0);
+    lu.solve(x.as_mut());
+    assert_eq!(x.col_major(), [0.5, 1.0 / floor, -1.0 / floor]);
+    let (_, raised) = Lu::factor_raising(diagonal([2.0, 1.0, -1.0]), floor).expect("regular");
+    assert_eq!(raised, 0);
+    assert!(
+        Lu::factor_raising(diagonal([2.0, 0.0, 1.0]), 0.0).is_none(),
+        "no floor to raise to"
+    );
 }
