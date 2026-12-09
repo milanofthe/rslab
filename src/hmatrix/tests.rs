@@ -788,7 +788,7 @@ fn factors_in_the_memory_of_the_matrix<T: Sample>() {
 }
 
 #[test]
-fn the_lu_that_takes_the_matrix_gives_the_factors_of_the_one_that_keeps_it() {
+fn the_lu_in_the_memory_of_the_matrix_gives_the_same_factors() {
     on_every_scalar!(factors_in_the_memory_of_the_matrix);
 }
 
