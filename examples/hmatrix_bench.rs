@@ -1,6 +1,7 @@
 //! The hierarchical matrix of a kernel on stacked planes of points through
 //! its phases: the build, the LU factorization at a truncation tolerance, a
-//! product, and GMRES with the factors as the preconditioner. One JSON line
+//! product, a solve with the factors (the fastest of five), and GMRES with
+//! the factors as the preconditioner. One JSON line
 //! with the wall times, the scalars and ranks of the matrix and the factors
 //! and the iterations. The timed phases record into an rsprobe context,
 //! written to the path in `RSPROBE_RECORD` for `python -m rsprobe report`
@@ -28,6 +29,7 @@ type C = Complex<f64>;
 const WAVE_NUMBER: f64 = 2.0;
 const DIAGONAL: f64 = 4.0;
 const RIGHT_HAND_SIDES: usize = 8;
+const SOLVES_TIMED: usize = 5;
 
 struct Planes {
     at: Vec<[f64; 3]>,
@@ -226,6 +228,20 @@ fn main() {
         .collect();
     let mut y = vec![C::new(0.0, 0.0); n * RIGHT_HAND_SIDES];
     let apply_s = timed(&mut || h.apply_block(&x, &mut y, RIGHT_HAND_SIDES));
+    let mut solved = vec![C::new(0.0, 0.0); n * RIGHT_HAND_SIDES];
+    let mut solve = |f: &dyn Preconditioner<C>| {
+        f.apply_block(&x, &mut solved, RIGHT_HAND_SIDES, n)
+            .expect("right-hand sides of the order of the matrix")
+    };
+    let solve_s = (0..SOLVES_TIMED)
+        .map(|_| {
+            timed(&mut || match (&double, &low) {
+                (Some(lu), _) => solve(lu),
+                (_, Some(lu)) => solve(lu),
+                _ => {}
+            })
+        })
+        .fold(f64::INFINITY, f64::min);
     let mut iterations = 0;
     let settings = KrylovSettings::default().with_tol(1e-8);
     let gmres_s = timed(&mut || {
@@ -249,7 +265,7 @@ fn main() {
         .map_or(0, |kb| kb / 1024);
     println!(
         "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"build_s\": {build_s:.3}, \
-         \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
+         \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
          \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {factor_scalars}, \
          \"factor_rank\": {factor_rank}, \"single\": {single}}}",
         h.stored(),
