@@ -153,7 +153,7 @@ impl<T: Scalar> Sum<T> {
         }
     }
 
-    pub(super) fn add_to(self, leaf: &mut Leaf<T>, tol: f64) -> Result<(), RslabError> {
+    pub(super) fn add_to(self, leaf: &mut Leaf<T>, bound: Bound) -> Result<(), RslabError> {
         match (&mut *leaf, self) {
             (_, Sum::Factored { terms, .. }) if terms.rank() == 0 => {}
             (Leaf::Dense(entries), Sum::Factored { terms, .. }) => {
@@ -166,7 +166,7 @@ impl<T: Scalar> Sum<T> {
             (Leaf::LowRank(block), Sum::Factored { terms, .. }) => {
                 let (u, v) = terms.factors();
                 block.append(T::one(), (0, 0), u, v);
-                block.truncate(tol)?;
+                block.truncate_to(bound)?;
                 if dense_is_smaller(block.rows(), block.cols(), block.rank()) {
                     *leaf = Leaf::Dense(entries_of(block));
                 }
@@ -174,7 +174,7 @@ impl<T: Scalar> Sum<T> {
             (Leaf::LowRank(block), Sum::Dense(mut entries)) => {
                 let (u, v) = block.factors();
                 gemm(entries.as_mut(), true, u, v.t(), T::one());
-                let compressed = LowRank::compressed(entries.clone(), Bound::Relative(tol))?;
+                let compressed = LowRank::compressed(entries.clone(), bound)?;
                 let (rows, cols) = (entries.rows(), entries.cols());
                 *leaf = if dense_is_smaller(rows, cols, compressed.rank()) {
                     Leaf::Dense(entries)

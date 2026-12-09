@@ -186,15 +186,11 @@ impl<T: Scalar> Leaf<T> {
         }
     }
 
-    pub(super) fn scale(&self) -> f64 {
-        let (norm, rank) = match self {
-            Leaf::Dense(entries) => (
-                norm(entries.col_major()),
-                entries.rows().min(entries.cols()),
-            ),
-            Leaf::LowRank(block) => (block.frobenius(), block.rank()),
-        };
-        norm / (rank.max(1) as f64).sqrt()
+    pub(super) fn frobenius(&self) -> f64 {
+        match self {
+            Leaf::Dense(entries) => norm(entries.col_major()),
+            Leaf::LowRank(block) => block.frobenius(),
+        }
     }
 }
 
