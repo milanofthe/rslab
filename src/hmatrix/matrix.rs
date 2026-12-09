@@ -97,15 +97,15 @@ impl<L: ?Sized> Copy for Blocks<'_, L> {}
 
 type Clusters = (usize, usize, bool);
 
-fn shape<T: Scalar>(
+fn shape(
     tree: &ClusterTree,
-    source: &impl BlockSource<T>,
+    admissible: &impl Fn(usize, usize) -> bool,
     (rows, cols): (usize, usize),
     nodes: &mut Vec<Node>,
     places: &mut Vec<Clusters>,
 ) -> usize {
     let clusters = tree.clusters();
-    let admissible = source.admissible(rows, cols);
+    let is_admissible = admissible(rows, cols);
     let at = nodes.len();
     nodes.push(Node {
         rows: clusters[rows].len,
@@ -114,12 +114,12 @@ fn shape<T: Scalar>(
         stored: 0,
     });
     match clusters[rows].children.zip(clusters[cols].children) {
-        Some(((r0, r1), (c0, c1))) if !admissible => {
+        Some(((r0, r1), (c0, c1))) if !is_admissible => {
             let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)]
-                .map(|halves| shape(tree, source, halves, nodes, places));
+                .map(|halves| shape(tree, admissible, halves, nodes, places));
             nodes[at].kind = Kind::Split(kids);
         }
-        _ => places.push((rows, cols, admissible)),
+        _ => places.push((rows, cols, is_admissible)),
     }
     at
 }
@@ -149,6 +149,17 @@ fn leaf<T: Scalar>(
             source.dense(rows, cols, entries.col_major_mut());
             Ok(Leaf::Dense(entries))
         }
+    }
+}
+
+impl ClusterTree {
+    /// The blocks that an [`HMatrix`] on this tree holds, each as its two
+    /// clusters `(rows, cols)` and whether `admissible` holds for them: what
+    /// the matrix of an operator takes before any of its entries is formed.
+    pub fn blocks(&self, admissible: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, bool)> {
+        let (mut nodes, mut places) = (Vec::new(), Vec::new());
+        shape(self, &admissible, (0, 0), &mut nodes, &mut places);
+        places
     }
 }
 
@@ -264,7 +275,8 @@ impl<T: Scalar> HMatrix<T> {
     /// block do not have the sizes of its clusters.
     pub fn build(tree: &ClusterTree, source: &impl BlockSource<T>) -> Result<Self, RslabError> {
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
-        shape(tree, source, (0, 0), &mut nodes, &mut places);
+        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
+        shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
         let leaves = map::<Here, _>(places.len(), Work::ns(f64::INFINITY), |at| {
             leaf(tree, source, places[at])
         });

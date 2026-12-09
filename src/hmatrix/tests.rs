@@ -3,6 +3,7 @@
 
 use num_complex::Complex;
 
+use super::matrix::Leaf;
 use super::plan::{Op, Plan};
 use super::sum::Sum;
 use super::{BlockSource, Cluster, ClusterTree, HLu, HMatrix, LowRank};
@@ -427,6 +428,21 @@ fn dense_leaves_alone<T: Sample>() {
 #[test]
 fn blocks_that_do_not_compress_make_the_dense_matrix() {
     on_every_scalar!(dense_leaves_alone);
+}
+
+#[test]
+fn the_blocks_of_a_tree_are_its_matrix() {
+    let line = Points::<f64>::scattered(Some(1e-4));
+    let (n, clusters) = (line.n(), line.tree.clusters());
+    let blocks = line.tree.blocks(|rows, cols| line.admissible(rows, cols));
+    let h = HMatrix::build(&line.tree, &line).expect("factors of the sizes of their clusters");
+    assert_eq!(blocks.len(), h.leaves.len());
+    let entries = |&(rows, cols, _): &(usize, usize, bool)| clusters[rows].len * clusters[cols].len;
+    assert_eq!(blocks.iter().map(entries).sum::<usize>(), n * n);
+    for (&(rows, cols, admissible), leaf) in blocks.iter().zip(&h.leaves) {
+        assert_eq!(admissible, line.admissible(rows, cols));
+        assert_eq!(admissible, matches!(leaf, Leaf::LowRank(_)));
+    }
 }
 
 #[test]
