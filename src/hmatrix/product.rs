@@ -57,14 +57,15 @@ enum Part {
 
 enum Piece<'a, T> {
     Lent(MatRef<'a, T>),
-    Widened(Mat<T>),
+    Widened(Mat<T>, bool),
 }
 
 impl<T: Scalar> Piece<'_, T> {
     fn as_ref(&self) -> MatRef<'_, T> {
         match self {
             Piece::Lent(view) => *view,
-            Piece::Widened(copy) => copy.as_ref(),
+            Piece::Widened(copy, true) => copy.as_ref().t(),
+            Piece::Widened(copy, false) => copy.as_ref(),
         }
     }
 }
@@ -73,28 +74,48 @@ fn rows<S: Scalar>(of: MatRef<'_, S>, within: usize, len: usize) -> MatRef<'_, S
     of.sub(within, len, 0, of.cols())
 }
 
-fn part<S: Scalar>(leaf: &Leaf<S>, transposed: bool, part: Part) -> Option<MatRef<'_, S>> {
-    match (leaf, part) {
-        (Leaf::Dense(entries), Part::Entries(within, len)) if transposed => {
-            Some(rows(entries.as_ref().t(), within, len))
-        }
-        (Leaf::Dense(entries), Part::Entries(within, len)) => {
-            Some(rows(entries.as_ref(), within, len))
-        }
-        (Leaf::LowRank(block), Part::Left(within, len)) if transposed => {
-            Some(rows(block.factors().1, within, len))
-        }
-        (Leaf::LowRank(block), Part::Left(within, len)) => {
-            Some(rows(block.factors().0, within, len))
-        }
-        (Leaf::LowRank(block), Part::Right) if transposed => Some(block.factors().0),
-        (Leaf::LowRank(block), Part::Right) => Some(block.factors().1),
-        _ => None,
+fn cols<S: Scalar>(of: MatRef<'_, S>, within: usize, len: usize) -> MatRef<'_, S> {
+    of.sub(0, of.rows(), within, len)
+}
+
+fn turned<S: Scalar>(view: MatRef<'_, S>, turn: bool) -> MatRef<'_, S> {
+    if turn {
+        view.t()
+    } else {
+        view
     }
 }
 
+fn part<S: Scalar>(leaf: &Leaf<S>, transposed: bool, part: Part) -> Option<(MatRef<'_, S>, bool)> {
+    Some(match (leaf, part) {
+        (Leaf::Dense(entries), Part::Entries(within, len)) if transposed => {
+            (cols(entries.as_ref(), within, len), true)
+        }
+        (Leaf::Dense(entries), Part::Entries(within, len)) => {
+            (rows(entries.as_ref(), within, len), false)
+        }
+        (Leaf::LowRank(block), Part::Left(within, len)) if transposed => {
+            (rows(block.factors().1, within, len), false)
+        }
+        (Leaf::LowRank(block), Part::Left(within, len)) => {
+            (rows(block.factors().0, within, len), false)
+        }
+        (Leaf::LowRank(block), Part::Right) if transposed => (block.factors().0, false),
+        (Leaf::LowRank(block), Part::Right) => (block.factors().1, false),
+        _ => return None,
+    })
+}
+
 fn widened<T: Scalar>(low: MatRef<'_, T::Low>) -> Mat<T> {
-    Mat::from_fn(low.rows(), low.cols(), |i, j| T::promote(low.get(i, j)))
+    let (rows, cols) = (low.rows(), low.cols());
+    let mut wide = Vec::with_capacity(rows * cols);
+    for j in 0..cols {
+        match low.col(j) {
+            Some(column) => wide.extend(column.iter().map(|&entry| T::promote(entry))),
+            None => wide.extend((0..rows).map(|i| T::promote(low.get(i, j)))),
+        }
+    }
+    Mat::from_col_major(rows, cols, wide)
 }
 
 impl<T: Scalar> Blocks<'_, T> {
@@ -116,10 +137,11 @@ impl<T: Scalar> Blocks<'_, T> {
 
     fn piece(&self, apply: Apply, of: Part) -> Option<Piece<'_, T>> {
         match &self.leaves[apply.leaf] {
-            Held::Full(leaf) => part(leaf, apply.transposed, of).map(Piece::Lent),
-            Held::Low(leaf) => {
-                part(leaf, apply.transposed, of).map(|low| Piece::Widened(widened(low)))
+            Held::Full(leaf) => {
+                part(leaf, apply.transposed, of).map(|(view, turn)| Piece::Lent(turned(view, turn)))
             }
+            Held::Low(leaf) => part(leaf, apply.transposed, of)
+                .map(|(low, turn)| Piece::Widened(widened(low), turn)),
         }
     }
 
