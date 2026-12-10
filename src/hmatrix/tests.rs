@@ -1117,3 +1117,34 @@ fn a_block_of_full_rank<T: Sample>() {
 fn a_block_that_does_not_compress_has_no_factors() {
     on_every_scalar!(a_block_of_full_rank);
 }
+
+fn a_product_on<T: Sample>(threads: usize) -> Vec<T> {
+    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
+    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+    let (n, columns) = (h.n(), 3);
+    let x: Mat<T> = random(n, columns, &mut Rng(67));
+    let mut y = vec![T::zero(); n * columns];
+    let mut multiplied = || h.apply_block(x.col_major(), &mut y, columns);
+    if threads < 2 {
+        multiplied();
+    } else {
+        let workers = Workers::new(threads).expect("the workers start");
+        install(std::sync::Arc::new(workers), multiplied);
+    }
+    y
+}
+
+fn a_product_on_any_threads<T: Sample>() {
+    let alone = a_product_on::<T>(1);
+    for threads in THREADS {
+        assert!(
+            a_product_on::<T>(threads) == alone,
+            "{threads} threads multiply to other bits than one"
+        );
+    }
+}
+
+#[test]
+fn a_product_with_vectors_is_the_same_on_any_threads() {
+    on_every_scalar!(a_product_on_any_threads);
+}

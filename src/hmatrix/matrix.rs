@@ -11,6 +11,7 @@ use crate::parallel::{join, map, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
 use super::low_rank::LowRank;
+use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
 
 /// What the caller knows of its operator: which blocks are of low rank, its
@@ -190,6 +191,13 @@ impl<T: Scalar> Leaf<T> {
         }
     }
 
+    pub(super) fn rows(&self) -> usize {
+        match self {
+            Leaf::Dense(entries) => entries.rows(),
+            Leaf::LowRank(block) => block.rows(),
+        }
+    }
+
     pub(super) fn stored(&self) -> usize {
         match self {
             Leaf::Dense(entries) => entries.rows() * entries.cols(),
@@ -264,6 +272,8 @@ pub struct HMatrix<T> {
     pub(super) order: Vec<usize>,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Leaf<T>>,
+    places: Vec<Place>,
+    schedule: Schedule,
 }
 
 impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
@@ -301,10 +311,20 @@ impl<T: Scalar> HMatrix<T> {
                 Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
             };
         }
+        let start = |cluster: usize| tree.clusters()[cluster].start;
+        let places: Vec<Place> = places
+            .iter()
+            .map(|&(rows, cols, _)| Place {
+                row: start(rows),
+                col: start(cols),
+            })
+            .collect();
         Ok(HMatrix {
             order: tree.order().to_vec(),
+            schedule: Schedule::new(tree.n(), &places, &leaves),
             nodes,
             leaves,
+            places,
         })
     }
 
@@ -324,6 +344,8 @@ impl<T: Scalar> HMatrix<T> {
             order: self.order.clone(),
             nodes: self.nodes.clone(),
             leaves,
+            places: self.places.clone(),
+            schedule: self.schedule.clone(),
         }
     }
 
@@ -364,13 +386,11 @@ pub(super) fn in_the_order_of<T: Scalar>(
 
 impl<T: Scalar> HMatrix<T> {
     fn multiplied(&self, x: &[T], y: &mut [T], s: usize) {
-        let blocks = Blocks {
-            nodes: &self.nodes,
-            leaves: &self.leaves[..],
-        };
         let product = |columns: &mut Mat<T>| {
             let mut product = Mat::zeros(columns.rows(), s);
-            blocks.apply_add(0, false, T::one(), columns.as_ref(), product.as_mut());
+            let (places, leaves) = (&self.places, &self.leaves);
+            self.schedule
+                .apply_add(places, leaves, columns.as_ref(), product.as_mut());
             *columns = product;
             Ok(())
         };
