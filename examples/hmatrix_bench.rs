@@ -17,10 +17,10 @@
 //! have. The kernel is a retarded potential `exp(-i k r) / (r + h)` with a
 //! heavier diagonal. The tree is bisected at the median or at the middle
 //! of a cluster, a block of clusters is admissible where the smaller
-//! diameter is at most the distance, and its factors come from a cross
-//! approximation with partial pivoting.
+//! diameter is at most the distance, and its factors come from the cross
+//! approximation of the library.
 use num_complex::Complex;
-use rslab::hmatrix::{BlockSource, Bounds, ClusterTree, HMatrix, Halving, LowRank};
+use rslab::hmatrix::{cross, BlockSource, Bounds, ClusterTree, HMatrix, Halving, LowRank};
 use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use std::sync::Arc;
@@ -56,59 +56,7 @@ impl BlockSource<C> for Planes {
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
-        let (m, n) = (rows.len(), cols.len());
-        let (mut u, mut v): (Vec<C>, Vec<C>) = (Vec::new(), Vec::new());
-        let (mut k, mut norm2, mut row) = (0usize, 0.0f64, 0usize);
-        let mut used = vec![false; m];
-        while k < m.min(n) {
-            used[row] = true;
-            let mut r: Vec<C> = cols.iter().map(|&j| self.entry(rows[row], j)).collect();
-            for t in 0..k {
-                let scale = u[t * m + row];
-                r.iter_mut()
-                    .zip(&v[t * n..(t + 1) * n])
-                    .for_each(|(x, y)| *x -= scale * y);
-            }
-            let col = (0..n)
-                .max_by(|&a, &b| r[a].norm_sqr().total_cmp(&r[b].norm_sqr()))
-                .unwrap_or(0);
-            if r[col].norm_sqr() == 0.0 {
-                match used.iter().position(|&x| !x) {
-                    Some(next) => {
-                        row = next;
-                        continue;
-                    }
-                    None => break,
-                }
-            }
-            let pivot = r[col];
-            let mut c: Vec<C> = rows
-                .iter()
-                .map(|&i| self.entry(i, cols[col]) / pivot)
-                .collect();
-            for t in 0..k {
-                let scale = v[t * n + col] / pivot;
-                c.iter_mut()
-                    .zip(&u[t * m..(t + 1) * m])
-                    .for_each(|(x, y)| *x -= scale * y);
-            }
-            let term2 = c.iter().map(|x| x.norm_sqr()).sum::<f64>()
-                * r.iter().map(|x| x.norm_sqr()).sum::<f64>();
-            norm2 += term2;
-            row = (0..m)
-                .filter(|&i| !used[i])
-                .max_by(|&a, &b| c[a].norm_sqr().total_cmp(&c[b].norm_sqr()))
-                .unwrap_or(0);
-            u.extend(c);
-            v.extend(r);
-            k += 1;
-            if term2 <= (self.tol / 10.0).powi(2) * norm2 || used.iter().all(|&x| x) {
-                break;
-            }
-        }
-        let mut block = LowRank::new(m, n, k, u, v).ok()?;
-        block.truncate(self.tol).ok()?;
-        Some(block)
+        cross(self, rows, cols, self.tol)
     }
 }
 
