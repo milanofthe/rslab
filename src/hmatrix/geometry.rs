@@ -179,6 +179,12 @@ fn bisected<G: AsRef<[usize]>>(
             "a group holds unknown {outside} of {n}"
         )));
     }
+    let held = members().count();
+    if held != n {
+        return Err(RslabError::InvalidInput(format!(
+            "the groups hold {held} unknowns, and the supports are those of {n}"
+        )));
+    }
     if groups.iter().any(|group| group.as_ref().is_empty()) || groups.is_empty() {
         return Err(RslabError::InvalidInput(
             "a tree needs at least one group, and a group at least one unknown".into(),
