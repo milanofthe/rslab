@@ -132,3 +132,15 @@ pub const ZERO_FILL_CHUNK: usize = 1 << 16;
 /// the worker it waits for on an oversubscribed machine.
 /// Contract: timing.
 pub const SPIN_YIELD_MASK: u32 = 0x3FF;
+
+/// Slabs of about equal work that the product of a hierarchical matrix
+/// cuts its output into, each written by one task (1).
+/// Used by: `hmatrix::product`.
+/// Why: the slabs fix the order of the sums of an output entry, so their
+/// number is fixed and no function of the thread count, and the product
+/// has the same bits on any machine. More slabs balance the tasks better
+/// at the end of a pass and cut more blocks of low rank, each of which is
+/// then projected ahead and held at its rank times the vectors.
+/// Machine: MACHINE
+/// Contract: rounding (the order of the sums of a product).
+pub const PRODUCT_SLABS: usize = 48;

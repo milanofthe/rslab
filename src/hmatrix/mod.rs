@@ -28,6 +28,7 @@ mod low_rank;
 mod lu;
 mod matrix;
 mod plan;
+mod product;
 mod sum;
 #[cfg(test)]
 mod tests;
