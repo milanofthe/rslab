@@ -38,7 +38,7 @@ fn rslab_contract_constants() {
     assert_eq!(c::SUM_DENSE_GAIN, 4);
     assert_eq!(c::CROSS_PROBE_ENTRIES, 48);
     assert_eq!(c::CROSS_CHECK_ENTRIES, 12);
-    assert_eq!(c::CROSS_CHECK_MISFIT, 1e-2);
+    assert_eq!(c::CROSS_CHECK_MISFIT.to_bits(), 0x3f847ae147ae147b);
     assert_eq!(c::CROSS_FIRST_ROWS, 5);
     assert_eq!(c::QR_ITER_PER_DIM, 30);
     assert_eq!(c::QR_EXCEPTIONAL_PERIOD, 10);
