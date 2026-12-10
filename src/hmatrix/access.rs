@@ -11,13 +11,12 @@ use super::product::Place;
 
 #[derive(Clone, Debug)]
 pub(super) struct Index {
-    row_at: Vec<usize>,
     col_at: Option<Vec<usize>>,
     bands: Vec<usize>,
     across: Vec<Vec<(usize, usize)>>,
 }
 
-fn inverse(order: &[usize]) -> Vec<usize> {
+pub(super) fn inverse(order: &[usize]) -> Vec<usize> {
     let mut at = vec![0; order.len()];
     for (position, &unknown) in order.iter().enumerate() {
         at[unknown] = position;
@@ -38,7 +37,6 @@ fn at<S: Scalar, T: Scalar>(leaf: &Leaf<S>, row: usize, col: usize, wide: impl F
 
 impl Index {
     pub(super) fn new<T: Scalar>(
-        order: &[usize],
         columns: Option<&[usize]>,
         places: &[Place],
         leaves: &[Held<T>],
@@ -57,7 +55,6 @@ impl Index {
         }
         across.iter_mut().for_each(|band| band.sort_unstable());
         Index {
-            row_at: inverse(order),
             col_at: columns.map(inverse),
             bands,
             across,
@@ -82,12 +79,10 @@ impl Index {
         &self,
         places: &[Place],
         leaves: &[Held<T>],
+        position: &[usize],
         (i, j): (usize, usize),
     ) -> T {
-        let positions = (
-            self.row_at[i],
-            self.col_at.as_ref().unwrap_or(&self.row_at)[j],
-        );
+        let positions = (position[i], self.col_at.as_deref().unwrap_or(position)[j]);
         let found = |(row, col): (usize, usize)| {
             let leaf = self.leaf(leaves, row, col)?;
             let (row, col) = (row - places[leaf].row, col - places[leaf].col);
