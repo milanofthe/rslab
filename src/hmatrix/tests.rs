@@ -6,7 +6,9 @@ use num_complex::Complex;
 use super::matrix::{Held, Leaf};
 use super::plan::{Op, Plan};
 use super::sum::Sum;
-use super::{cross, BlockSource, Bounds, Cluster, ClusterTree, HLu, HMatrix, Halving, LowRank};
+use super::{
+    cross, BlockSource, Bounds, Cluster, ClusterTree, Entries, HLu, HMatrix, Halving, LowRank,
+};
 use crate::dense::mat::Mat;
 use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
@@ -347,6 +349,15 @@ impl<T: Sample> Points<T> {
     }
 }
 
+impl<T: Sample> Entries<T> for Points<T> {
+    fn entry(&self, i: usize, j: usize) -> T {
+        match &self.matched {
+            Some(by) => self.unmatched(by.row_of(i), j) * T::from_real(by.scale(i, j)),
+            None => self.unmatched(i, j),
+        }
+    }
+}
+
 impl<T: Sample> BlockSource<T> for Points<T> {
     fn admissible(&self, rows: usize, cols: usize) -> bool {
         let ((a0, a1), (b0, b1)) = (self.boxes[rows], self.boxes[cols]);
@@ -354,13 +365,6 @@ impl<T: Sample> BlockSource<T> for Points<T> {
         let across = |lo: Point, hi: Point| (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
         let apart = gap(0).hypot(gap(1));
         apart > 0.0 && across(a0, a1).min(across(b0, b1)) <= apart
-    }
-
-    fn entry(&self, i: usize, j: usize) -> T {
-        match &self.matched {
-            Some(by) => self.unmatched(by.row_of(i), j) * T::from_real(by.scale(i, j)),
-            None => self.unmatched(i, j),
-        }
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
@@ -507,13 +511,17 @@ struct Constant {
     rows_of_factors: Option<usize>,
 }
 
+impl Entries<f64> for Constant {
+    fn entry(&self, _: usize, _: usize) -> f64 {
+        self.entry
+    }
+}
+
 impl BlockSource<f64> for Constant {
     fn admissible(&self, rows: usize, cols: usize) -> bool {
         self.every_block_admissible || rows != cols
     }
-    fn entry(&self, _: usize, _: usize) -> f64 {
-        self.entry
-    }
+
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<f64>> {
         Some(LowRank::zero(
             self.rows_of_factors.unwrap_or(rows.len()),
@@ -1002,6 +1010,61 @@ fn the_unknowns_of_a_group_stay_in_one_leaf() {
 }
 
 #[test]
+fn no_cluster_below_the_top_holds_two_parts() {
+    let supports = scattered_supports(300);
+    let part_of = |unknown: usize| unknown % 3;
+    let parts: Vec<Vec<Vec<usize>>> = (0..3)
+        .map(|part| {
+            (0..300)
+                .filter(|&u| part_of(u) == part)
+                .map(|u| vec![u])
+                .collect()
+        })
+        .collect();
+    let parts: Vec<&[Vec<usize>]> = parts.iter().map(Vec::as_slice).collect();
+    let tree = ClusterTree::bisected_in_parts(&supports, &parts, 8, Halving::Middle)
+        .expect("a tree over three parts");
+    let mixed = (0..tree.clusters().len()).filter(|&at| {
+        let unknowns = tree.unknowns(at);
+        unknowns.iter().any(|&u| part_of(u) != part_of(unknowns[0]))
+    });
+    assert_eq!(mixed.collect::<Vec<_>>().len(), parts.len() - 1);
+    assert!(leaves(&tree).all(|leaf| tree.unknowns(leaf).len() <= 8));
+    let rejected = |parts: &[&[Vec<usize>]]| {
+        let tree = ClusterTree::bisected_in_parts(&supports[..2], parts, 8, Halving::Middle);
+        matches!(tree, Err(RslabError::InvalidInput(_)))
+    };
+    assert!(rejected(&[&[vec![0]], &[vec![0], vec![1]]]));
+    assert!(rejected(&[&[vec![0], vec![1], vec![]]]));
+    let one_part = ClusterTree::bisected_in_parts(
+        &supports[..2],
+        &[&[vec![0], vec![1]], &[]],
+        8,
+        Halving::Middle,
+    );
+    assert_eq!(
+        one_part.expect("a tree over one part and an empty one").n(),
+        2
+    );
+}
+
+#[test]
+fn an_operator_on_no_unknowns_is_empty() {
+    let tree = ClusterTree::bisected(&[], 8, Halving::Middle).expect("the tree over no unknowns");
+    assert_eq!((tree.n(), tree.clusters().len()), (0, 1));
+    let source = Crossed(|_: usize, _: usize| 1.0, CROSS_TOL);
+    for h in [
+        HMatrix::build(&tree, &source),
+        HMatrix::build_symmetric(&tree, &source),
+    ] {
+        let h = h.expect("the matrix on no unknowns");
+        let mut y: Vec<f64> = Vec::new();
+        h.product(&[], &mut y, 3).expect("a product of no entries");
+        assert_eq!((h.stored(), h.diagonal().len()), (0, 0));
+    }
+}
+
+#[test]
 fn the_box_of_a_cluster_holds_the_supports_of_its_unknowns() {
     let supports = scattered_supports(120);
     let tree =
@@ -1027,15 +1090,19 @@ fn two_boxes_lie_apart_by_their_diameters_and_their_gap() {
     assert!(!unit.apart(&at(1.0), 100.0));
 }
 
-struct Entries<F>(F, f64);
+struct Crossed<F>(F, f64);
 
-impl<T: Sample, F: Fn(usize, usize) -> T + Sync> BlockSource<T> for Entries<F> {
-    fn admissible(&self, _: usize, _: usize) -> bool {
-        true
-    }
+impl<T: Sample, F: Fn(usize, usize) -> T + Sync> Entries<T> for Crossed<F> {
     fn entry(&self, i: usize, j: usize) -> T {
         (self.0)(i, j)
     }
+}
+
+impl<T: Sample, F: Fn(usize, usize) -> T + Sync> BlockSource<T> for Crossed<F> {
+    fn admissible(&self, _: usize, _: usize) -> bool {
+        true
+    }
+
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
         cross(self, rows, cols, self.1)
     }
@@ -1049,7 +1116,7 @@ fn crossed<T: Sample>(
 ) -> Option<(usize, f64)> {
     let exact = Mat::from_fn(m, n, &entry);
     let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..m).collect(), (0..n).collect());
-    let block = Entries(entry, CROSS_TOL).low_rank(&rows, &cols)?;
+    let block = Crossed(entry, CROSS_TOL).low_rank(&rows, &cols)?;
     Some((
         block.rank(),
         distance(&dense(&block), &exact) / frobenius(&exact).max(f64::MIN_POSITIVE),
@@ -1139,15 +1206,19 @@ impl Symmetric {
     }
 }
 
-impl<T: Sample> BlockSource<T> for Symmetric {
-    fn admissible(&self, rows: usize, cols: usize) -> bool {
-        self.boxes[rows].apart(&self.boxes[cols], 1.0)
-    }
+impl<T: Sample> Entries<T> for Symmetric {
     fn entry(&self, i: usize, j: usize) -> T {
         let r = Bounds::point(self.at[i]).gap(&Bounds::point(self.at[j]));
         let near = if i == j { 8.0 } else { 0.0 };
         T::of(near + (r + 0.1).recip(), r.sin() / (r + 0.1))
     }
+}
+
+impl<T: Sample> BlockSource<T> for Symmetric {
+    fn admissible(&self, rows: usize, cols: usize) -> bool {
+        self.boxes[rows].apart(&self.boxes[cols], 1.0)
+    }
+
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
         cross(self, rows, cols, self.tol)
     }
@@ -1248,14 +1319,18 @@ impl Between {
     }
 }
 
-impl<T: Sample> BlockSource<T> for Between {
-    fn admissible(&self, rows: usize, cols: usize) -> bool {
-        self.boxes.0[rows].apart(&self.boxes.1[cols], 1.0)
-    }
+impl<T: Sample> Entries<T> for Between {
     fn entry(&self, i: usize, j: usize) -> T {
         let r = Bounds::point(self.at.0[i]).gap(&Bounds::point(self.at.1[j]));
         T::of((r + 0.1).recip(), r.sin() / (r + 0.1))
     }
+}
+
+impl<T: Sample> BlockSource<T> for Between {
+    fn admissible(&self, rows: usize, cols: usize) -> bool {
+        self.boxes.0[rows].apart(&self.boxes.1[cols], 1.0)
+    }
+
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
         cross(self, rows, cols, self.tol)
     }

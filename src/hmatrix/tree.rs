@@ -28,8 +28,10 @@ impl ClusterTree {
     /// the unknown at position `p`, and `clusters[0]` is the root. A cluster
     /// stands before its halves in `clusters`.
     ///
+    /// The tree over no unknowns is the root alone, an empty cluster.
+    ///
     /// Fails with [`RslabError::InvalidInput`] unless `order` is a
-    /// permutation of `0..n` with `n > 0`, the root covers all positions,
+    /// permutation of `0..n`, the root covers all positions,
     /// every other cluster is a half of exactly one cluster, and the halves
     /// of a cluster are not empty and cover it in sequence.
     pub fn new(order: Vec<usize>, clusters: Vec<Cluster>) -> Result<Self, RslabError> {
@@ -42,7 +44,7 @@ impl ClusterTree {
                 )));
             }
         }
-        if clusters.first().map(|root| (root.start, root.len)) != Some((0, n)) || n == 0 {
+        if clusters.first().map(|root| (root.start, root.len)) != Some((0, n)) {
             return Err(RslabError::InvalidInput(format!(
                 "the first cluster is not the root over the {n} positions"
             )));

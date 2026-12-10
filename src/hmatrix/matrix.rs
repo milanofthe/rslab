@@ -15,16 +15,10 @@ use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
 
-/// What the caller knows of its operator: which blocks are of low rank, its
-/// entries, and the factors of a block. The unknowns are numbered as the
-/// caller numbers them (the `order` of the tree maps positions to them), and
-/// the clusters are indices into [`ClusterTree::clusters`].
-pub trait BlockSource<T: Scalar>: Sync {
-    /// Whether the block of the clusters `rows x cols` is admissible: of low
-    /// rank at the accuracy the caller wants, as a rule because the two
-    /// clusters lie apart.
-    fn admissible(&self, rows: usize, cols: usize) -> bool;
-
+/// The entries of an operator: one by one, a row or a column of a block,
+/// or a whole block. The unknowns are numbered as the caller numbers them.
+/// A closure `Fn(usize, usize) -> T` gives its entries one by one.
+pub trait Entries<T: Scalar>: Sync {
     /// The entry of the operator in the row of the unknown `i` and the
     /// column of the unknown `j`.
     fn entry(&self, i: usize, j: usize) -> T;
@@ -39,7 +33,7 @@ pub trait BlockSource<T: Scalar>: Sync {
     }
 
     /// Writes the entries of the column of the unknown `j` in the rows of
-    /// the unknowns `rows` to `out`, as [`BlockSource::row`] does for a row.
+    /// the unknowns `rows` to `out`, as [`Entries::row`] does for a row.
     fn col(&self, j: usize, rows: &[usize], out: &mut [T]) {
         for (entry, &i) in out.iter_mut().zip(rows) {
             *entry = self.entry(i, j);
@@ -47,20 +41,34 @@ pub trait BlockSource<T: Scalar>: Sync {
     }
 
     /// Writes the entries of the block of the unknowns `rows x cols` to
-    /// `out`, column-major: entry by entry, unless the source fills a block
-    /// in a faster way of its own.
+    /// `out`, column-major: column by column ([`Entries::col`]), unless the
+    /// source fills a block in a faster way of its own.
     fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
-        for (c, &j) in cols.iter().enumerate() {
-            for (r, &i) in rows.iter().enumerate() {
-                out[c * rows.len() + r] = self.entry(i, j);
-            }
+        for (column, &j) in out.chunks_exact_mut(rows.len().max(1)).zip(cols) {
+            self.col(j, rows, column);
         }
     }
+}
+
+impl<T: Scalar, F: Fn(usize, usize) -> T + Sync> Entries<T> for F {
+    fn entry(&self, i: usize, j: usize) -> T {
+        self(i, j)
+    }
+}
+
+/// What the caller knows of its operator beside its entries: which blocks
+/// are of low rank, and the factors of such a block. The clusters are
+/// indices into [`ClusterTree::clusters`].
+pub trait BlockSource<T: Scalar>: Entries<T> {
+    /// Whether the block of the clusters `rows x cols` is admissible: of low
+    /// rank at the accuracy the caller wants, as a rule because the two
+    /// clusters lie apart.
+    fn admissible(&self, rows: usize, cols: usize) -> bool;
 
     /// The factors of the admissible block of the unknowns `rows x cols`,
     /// or `None` where the block does not compress and is to be stored
-    /// dense. A source that knows its entries alone returns
-    /// [`cross`](super::cross) at its tolerance.
+    /// dense ([`Entries::dense`]). A source that knows its entries alone
+    /// returns [`cross`](super::cross) at its tolerance.
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
 }
 
@@ -125,7 +133,8 @@ fn shape(
     places: &mut Vec<Clusters>,
 ) -> usize {
     let clusters = tree.clusters();
-    let is_admissible = admissible(rows, cols);
+    let empty = clusters[rows].len == 0 || clusters[cols].len == 0;
+    let is_admissible = !empty && admissible(rows, cols);
     let at = nodes.len();
     nodes.push(Node {
         rows: clusters[rows].len,
@@ -151,7 +160,8 @@ fn between(
     triangle: bool,
     places: &mut Vec<Clusters>,
 ) {
-    let is_admissible = admissible(rows, cols);
+    let empty = trees.0.clusters()[rows].len == 0 || trees.1.clusters()[cols].len == 0;
+    let is_admissible = !empty && admissible(rows, cols);
     let halves = |tree: &ClusterTree, cluster: usize| tree.clusters()[cluster].children;
     let on_the_diagonal = triangle && rows == cols;
     let mut block =
@@ -178,6 +188,9 @@ fn leaf<T: Scalar>(
     (rows, cols, admissible): Clusters,
 ) -> Result<Leaf<T>, RslabError> {
     let (rows, cols) = (trees.0.unknowns(rows), trees.1.unknowns(cols));
+    if rows.is_empty() || cols.is_empty() {
+        return Ok(Leaf::Dense(Mat::zeros(rows.len(), cols.len())));
+    }
     let factors = if admissible {
         source.low_rank(rows, cols)
     } else {
@@ -427,8 +440,9 @@ impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
 
 impl<T: Scalar> HMatrix<T> {
     /// The matrix of `source` on `tree`. The blocks are filled side by
-    /// side on the current workers ([`crate::parallel`]), each by one call
-    /// of [`BlockSource::dense`] or [`BlockSource::low_rank`].
+    /// side on the current workers ([`crate::parallel`]), the largest
+    /// first, each by one call of [`Entries::dense`] or
+    /// [`BlockSource::low_rank`].
     ///
     /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
     /// block do not have the sizes of its clusters.
@@ -497,11 +511,20 @@ impl<T: Scalar> HMatrix<T> {
         clusters: &[Clusters],
         mirrored: bool,
     ) -> Result<Self, RslabError> {
-        let leaves = map::<Here, _>(clusters.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(trees, source, clusters[at])
+        let size = |at: &usize| {
+            let (rows, cols, _) = clusters[*at];
+            trees.0.clusters()[rows].len * trees.1.clusters()[cols].len
+        };
+        let mut order: Vec<usize> = (0..clusters.len()).collect();
+        order.sort_by_key(|at| std::cmp::Reverse(size(at)));
+        let filled = map::<Here, _>(order.len(), Work::ns(f64::INFINITY), |at| {
+            leaf(trees, source, clusters[order[at]])
         });
-        let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
-        let leaves: Vec<Held<T>> = leaves.into_iter().map(Held::Full).collect();
+        let mut leaves: Vec<Option<Held<T>>> = (0..clusters.len()).map(|_| None).collect();
+        for (at, filled) in order.into_iter().zip(filled) {
+            leaves[at] = Some(Held::Full(filled?));
+        }
+        let leaves: Vec<Held<T>> = leaves.into_iter().flatten().collect();
         let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {
