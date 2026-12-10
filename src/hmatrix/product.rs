@@ -56,21 +56,6 @@ enum Part {
     Right,
 }
 
-enum Piece<'a, T> {
-    Lent(MatRef<'a, T>),
-    Widened(Mat<T>, bool),
-}
-
-impl<T: Scalar> Piece<'_, T> {
-    fn as_ref(&self) -> MatRef<'_, T> {
-        match self {
-            Piece::Lent(view) => *view,
-            Piece::Widened(copy, true) => copy.as_ref().t(),
-            Piece::Widened(copy, false) => copy.as_ref(),
-        }
-    }
-}
-
 fn rows<S: Scalar>(of: MatRef<'_, S>, within: usize, len: usize) -> MatRef<'_, S> {
     of.sub(within, len, 0, of.cols())
 }
@@ -107,16 +92,28 @@ fn part<S: Scalar>(leaf: &Leaf<S>, transposed: bool, part: Part) -> Option<(MatR
     })
 }
 
-fn widened<T: Scalar>(low: MatRef<'_, T::Low>) -> Mat<T> {
-    let (rows, cols) = (low.rows(), low.cols());
-    let mut wide = Vec::with_capacity(rows * cols);
-    for j in 0..cols {
+fn widen<T: Scalar>(low: MatRef<'_, T::Low>, wide: &mut Vec<T>) {
+    wide.clear();
+    for j in 0..low.cols() {
         match low.col(j) {
             Some(column) => wide.extend(column.iter().map(|&entry| T::promote(entry))),
-            None => wide.extend((0..rows).map(|i| T::promote(low.get(i, j)))),
+            None => wide.extend((0..low.rows()).map(|i| T::promote(low.get(i, j)))),
         }
     }
-    Mat::from_col_major(rows, cols, wide)
+}
+
+struct Scratch<T> {
+    wide: Vec<T>,
+    inner: Vec<T>,
+}
+
+impl<T> Scratch<T> {
+    fn new() -> Self {
+        Scratch {
+            wide: Vec::new(),
+            inner: Vec::new(),
+        }
+    }
 }
 
 impl<T: Scalar> Blocks<'_, T> {
@@ -136,24 +133,43 @@ impl<T: Scalar> Blocks<'_, T> {
         })
     }
 
-    fn piece(&self, apply: Apply, of: Part) -> Option<Piece<'_, T>> {
+    fn lent<'s>(&'s self, apply: Apply, of: Part, wide: &'s mut Vec<T>) -> Option<MatRef<'s, T>> {
         match &self.leaves[apply.leaf] {
             Held::Full(leaf) => {
-                part(leaf, apply.transposed, of).map(|(view, turn)| Piece::Lent(turned(view, turn)))
+                part(leaf, apply.transposed, of).map(|(view, turn)| turned(view, turn))
             }
-            Held::Low(leaf) => part(leaf, apply.transposed, of)
-                .map(|(low, turn)| Piece::Widened(widened(low), turn)),
+            Held::Low(leaf) => {
+                let (low, turn) = part(leaf, apply.transposed, of)?;
+                widen(low, wide);
+                Some(turned(
+                    MatRef::from_col_major(wide, low.rows(), low.cols()),
+                    turn,
+                ))
+            }
         }
     }
 
-    fn projected(&self, apply: Apply, x: MatRef<'_, T>) -> Mat<T> {
-        let mut inner = Mat::zeros(self.leaves[apply.leaf].rank(), x.cols());
-        if let Some(right) = self.piece(apply, Part::Right) {
+    fn project(&self, apply: Apply, x: MatRef<'_, T>, wide: &mut Vec<T>, inner: &mut Vec<T>) {
+        let (rank, columns) = (self.leaves[apply.leaf].rank(), x.cols());
+        inner.clear();
+        inner.resize(rank * columns, T::zero());
+        if let Some(right) = self.lent(apply, Part::Right, wide) {
             let (start, len) = self.from(apply);
-            let from = x.sub(start, len, 0, x.cols());
-            gemm(inner.as_mut(), false, right.as_ref().t(), from, T::one());
+            let onto = MatMut::from_col_major(inner, rank, columns);
+            gemm(
+                onto,
+                false,
+                right.t(),
+                x.sub(start, len, 0, columns),
+                T::one(),
+            );
         }
-        inner
+    }
+
+    fn projected(&self, apply: Apply, x: MatRef<'_, T>, wide: &mut Vec<T>) -> Mat<T> {
+        let mut inner = Vec::new();
+        self.project(apply, x, wide, &mut inner);
+        Mat::from_col_major(self.leaves[apply.leaf].rank(), x.cols(), inner)
     }
 
     fn apply_add(
@@ -163,22 +179,30 @@ impl<T: Scalar> Blocks<'_, T> {
         projection: Option<&Mat<T>>,
         x: MatRef<'_, T>,
         onto: MatMut<'_, T>,
+        scratch: &mut Scratch<T>,
     ) {
-        if let Some(entries) = self.piece(apply, Part::Entries(within, len)) {
+        let Scratch { wide, inner } = scratch;
+        if let Some(entries) = self.lent(apply, Part::Entries(within, len), wide) {
             let (start, columns) = self.from(apply);
-            let from = x.sub(start, columns, 0, x.cols());
-            gemm(onto, true, entries.as_ref(), from, T::one());
-        } else if let Some(left) = self.piece(apply, Part::Left(within, len)) {
-            match projection {
-                Some(inner) => gemm(onto, true, left.as_ref(), inner.as_ref(), T::one()),
-                None => gemm(
-                    onto,
-                    true,
-                    left.as_ref(),
-                    self.projected(apply, x).as_ref(),
-                    T::one(),
-                ),
+            gemm(
+                onto,
+                true,
+                entries,
+                x.sub(start, columns, 0, x.cols()),
+                T::one(),
+            );
+            return;
+        }
+        let rank = self.leaves[apply.leaf].rank();
+        let held = match projection {
+            Some(held) => held.as_ref(),
+            None => {
+                self.project(apply, x, wide, inner);
+                MatRef::from_col_major(inner, rank, x.cols())
             }
+        };
+        if let Some(left) = self.lent(apply, Part::Left(within, len), wide) {
+            gemm(onto, true, left, held, T::one());
         }
     }
 }
@@ -245,12 +269,11 @@ impl Schedule {
             let (start, len) = blocks.onto(apply);
             let first = cuts.partition_point(|&cut| cut <= start) - 1;
             let last = cuts.partition_point(|&cut| cut < start + len) - 1;
-            let projected =
-                (first < last && blocks.piece(apply, Part::Left(0, 0)).is_some()).then(|| {
-                    work_ahead += (leaves[apply.leaf].rank() * blocks.from(apply).1) as f64;
-                    ahead.push(apply);
-                    ahead.len() - 1
-                });
+            let projected = (first < last && leaves[apply.leaf].factored()).then(|| {
+                work_ahead += (leaves[apply.leaf].rank() * blocks.from(apply).1) as f64;
+                ahead.push(apply);
+                ahead.len() - 1
+            });
             work += stored(&apply);
             for slab in &mut slabs[first..=last] {
                 slab.applies.push((apply, projected));
@@ -284,8 +307,9 @@ impl Schedule {
         let mut ahead: Vec<Mat<T>> = self.ahead.iter().map(|_| Mat::zeros(0, 0)).collect();
         let flops = self.work_ahead * columns as f64;
         chunks_mut::<Here, _>(&mut ahead, 1, Work::of(flops, rate), |first, part| {
+            let mut wide = Vec::new();
             for (inner, &apply) in part.iter_mut().zip(&self.ahead[first..]) {
-                *inner = blocks.projected(apply, x);
+                *inner = blocks.projected(apply, x, &mut wide);
             }
         });
         let mut outputs = Vec::with_capacity(self.slabs.len());
@@ -297,6 +321,7 @@ impl Schedule {
         }
         let flops = self.work * columns as f64;
         chunks_mut::<Here, _>(&mut outputs, 1, Work::of(flops, rate), |first, part| {
+            let mut scratch = Scratch::new();
             for (output, slab) in part.iter_mut().zip(&self.slabs[first..]) {
                 for &(apply, projection) in &slab.applies {
                     let (start, len) = blocks.onto(apply);
@@ -306,7 +331,7 @@ impl Schedule {
                     );
                     let onto = output.rb_mut().sub(lo - slab.start, hi - lo, 0, columns);
                     let held = projection.map(|at| &ahead[at]);
-                    blocks.apply_add(apply, (lo - start, hi - lo), held, x, onto);
+                    blocks.apply_add(apply, (lo - start, hi - lo), held, x, onto, &mut scratch);
                 }
             }
         });

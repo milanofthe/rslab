@@ -270,6 +270,13 @@ impl<T: Scalar> Held<T> {
         }
     }
 
+    pub(super) fn factored(&self) -> bool {
+        matches!(
+            self,
+            Held::Full(Leaf::LowRank(_)) | Held::Low(Leaf::LowRank(_))
+        )
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Held::Full(leaf) => leaf.stored() * std::mem::size_of::<T>(),
