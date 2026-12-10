@@ -12,7 +12,7 @@ use crate::scalar::Scalar;
 use rslab_metis::rng::SplitMix;
 
 use super::low_rank::LowRank;
-use super::matrix::BlockSource;
+use super::matrix::Entries;
 
 struct Factors<T> {
     m: usize,
@@ -85,7 +85,7 @@ struct Block<'a, S: ?Sized> {
 impl<S: ?Sized> Block<'_, S> {
     fn row<T: Scalar>(&self, i: usize) -> Vec<T>
     where
-        S: BlockSource<T>,
+        S: Entries<T>,
     {
         let mut row = vec![T::zero(); self.cols.len()];
         self.source.row(self.rows[i], self.cols, &mut row);
@@ -94,7 +94,7 @@ impl<S: ?Sized> Block<'_, S> {
 
     fn misfit<T: Scalar>(&self, factors: &Factors<T>, i: usize, j: usize) -> (f64, f64)
     where
-        S: BlockSource<T>,
+        S: Entries<T>,
     {
         let entry = self.source.entry(self.rows[i], self.cols[j]);
         (
@@ -105,7 +105,7 @@ impl<S: ?Sized> Block<'_, S> {
 
     fn first_row<T: Scalar>(&self) -> (usize, Vec<T>)
     where
-        S: BlockSource<T>,
+        S: Entries<T>,
     {
         let mut best = (0, Vec::new(), 0.0);
         for candidate in first_rows(self.rows.len()) {
@@ -131,7 +131,7 @@ impl<S: ?Sized> Block<'_, S> {
         norm_sq: f64,
     ) -> Option<usize>
     where
-        S: BlockSource<T>,
+        S: Entries<T>,
     {
         let (m, n) = (factors.m, factors.n);
         if used_rows.iter().all(|&used| used) {
@@ -156,7 +156,7 @@ impl<S: ?Sized> Block<'_, S> {
 
     fn follows<T: Scalar>(&self, factors: &Factors<T>) -> bool
     where
-        S: BlockSource<T>,
+        S: Entries<T>,
     {
         let (m, n) = (factors.m, factors.n);
         let mut pick = SplitMix::new((m + n) as u64);
@@ -175,7 +175,7 @@ impl<S: ?Sized> Block<'_, S> {
         cap: usize,
     ) -> (Factors<T>, bool)
     where
-        S: BlockSource<T>,
+        S: Entries<T>,
     {
         let (m, n) = (self.rows.len(), self.cols.len());
         let mut factors = Factors {
@@ -237,7 +237,7 @@ impl<S: ?Sized> Block<'_, S> {
 /// factors hold as many scalars as the block.
 ///
 /// The approximation reads whole rows and columns
-/// ([`BlockSource::row`], [`BlockSource::col`]) and single entries. It ends
+/// ([`Entries::row`], [`Entries::col`]) and single entries. It ends
 /// where a term falls below the tolerance, and it is then checked on
 /// entries drawn from the rows it has not read: where they are not
 /// explained to the tolerance, it goes on from the worst of them. Factors
@@ -246,9 +246,9 @@ impl<S: ?Sized> Block<'_, S> {
 /// follow it. The factors are truncated to the tolerance at the end
 /// ([`LowRank::truncate`]).
 ///
-/// This is what [`BlockSource::low_rank`] of a source that knows its
+/// This is what [`BlockSource::low_rank`](super::BlockSource::low_rank) of a source that knows its
 /// entries alone returns.
-pub fn cross<T: Scalar, S: BlockSource<T> + ?Sized>(
+pub fn cross<T: Scalar, S: Entries<T> + ?Sized>(
     source: &S,
     rows: &[usize],
     cols: &[usize],

@@ -39,5 +39,5 @@ pub use cross::cross;
 pub use geometry::{Bounds, Halving};
 pub use low_rank::LowRank;
 pub use lu::HLu;
-pub use matrix::{BlockSource, HMatrix};
+pub use matrix::{BlockSource, Entries, HMatrix};
 pub use tree::{Cluster, ClusterTree};

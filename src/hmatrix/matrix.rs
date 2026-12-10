@@ -15,16 +15,10 @@ use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
 
-/// What the caller knows of its operator: which blocks are of low rank, its
-/// entries, and the factors of a block. The unknowns are numbered as the
-/// caller numbers them (the `order` of the tree maps positions to them), and
-/// the clusters are indices into [`ClusterTree::clusters`].
-pub trait BlockSource<T: Scalar>: Sync {
-    /// Whether the block of the clusters `rows x cols` is admissible: of low
-    /// rank at the accuracy the caller wants, as a rule because the two
-    /// clusters lie apart.
-    fn admissible(&self, rows: usize, cols: usize) -> bool;
-
+/// The entries of an operator: one by one, a row or a column of a block,
+/// or a whole block. The unknowns are numbered as the caller numbers them.
+/// A closure `Fn(usize, usize) -> T` gives its entries one by one.
+pub trait Entries<T: Scalar>: Sync {
     /// The entry of the operator in the row of the unknown `i` and the
     /// column of the unknown `j`.
     fn entry(&self, i: usize, j: usize) -> T;
@@ -39,7 +33,7 @@ pub trait BlockSource<T: Scalar>: Sync {
     }
 
     /// Writes the entries of the column of the unknown `j` in the rows of
-    /// the unknowns `rows` to `out`, as [`BlockSource::row`] does for a row.
+    /// the unknowns `rows` to `out`, as [`Entries::row`] does for a row.
     fn col(&self, j: usize, rows: &[usize], out: &mut [T]) {
         for (entry, &i) in out.iter_mut().zip(rows) {
             *entry = self.entry(i, j);
@@ -47,20 +41,34 @@ pub trait BlockSource<T: Scalar>: Sync {
     }
 
     /// Writes the entries of the block of the unknowns `rows x cols` to
-    /// `out`, column-major: entry by entry, unless the source fills a block
-    /// in a faster way of its own.
+    /// `out`, column-major: column by column ([`Entries::col`]), unless the
+    /// source fills a block in a faster way of its own.
     fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
-        for (c, &j) in cols.iter().enumerate() {
-            for (r, &i) in rows.iter().enumerate() {
-                out[c * rows.len() + r] = self.entry(i, j);
-            }
+        for (column, &j) in out.chunks_exact_mut(rows.len().max(1)).zip(cols) {
+            self.col(j, rows, column);
         }
     }
+}
+
+impl<T: Scalar, F: Fn(usize, usize) -> T + Sync> Entries<T> for F {
+    fn entry(&self, i: usize, j: usize) -> T {
+        self(i, j)
+    }
+}
+
+/// What the caller knows of its operator beside its entries: which blocks
+/// are of low rank, and the factors of such a block. The clusters are
+/// indices into [`ClusterTree::clusters`].
+pub trait BlockSource<T: Scalar>: Entries<T> {
+    /// Whether the block of the clusters `rows x cols` is admissible: of low
+    /// rank at the accuracy the caller wants, as a rule because the two
+    /// clusters lie apart.
+    fn admissible(&self, rows: usize, cols: usize) -> bool;
 
     /// The factors of the admissible block of the unknowns `rows x cols`,
     /// or `None` where the block does not compress and is to be stored
-    /// dense. A source that knows its entries alone returns
-    /// [`cross`](super::cross) at its tolerance.
+    /// dense ([`Entries::dense`]). A source that knows its entries alone
+    /// returns [`cross`](super::cross) at its tolerance.
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
 }
 

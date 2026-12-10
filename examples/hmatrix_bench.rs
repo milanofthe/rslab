@@ -24,7 +24,7 @@
 //! diameter is at most the distance, and its factors come from the cross
 //! approximation of the library.
 use num_complex::Complex;
-use rslab::hmatrix::{cross, BlockSource, Bounds, ClusterTree, HMatrix, Halving, LowRank};
+use rslab::hmatrix::{cross, BlockSource, Bounds, ClusterTree, Entries, HMatrix, Halving, LowRank};
 use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use std::sync::Arc;
@@ -44,11 +44,7 @@ struct Planes {
     tol: f64,
 }
 
-impl BlockSource<C> for Planes {
-    fn admissible(&self, rows: usize, cols: usize) -> bool {
-        self.boxes[rows].apart(&self.boxes[cols], 1.0)
-    }
-
+impl Entries<C> for Planes {
     fn entry(&self, i: usize, j: usize) -> C {
         if i == j {
             return C::new(DIAGONAL / self.spacing, 0.0);
@@ -58,6 +54,12 @@ impl BlockSource<C> for Planes {
             .sum::<f64>()
             .sqrt();
         C::from_polar(1.0 / (r + self.spacing), -WAVE_NUMBER * r)
+    }
+}
+
+impl BlockSource<C> for Planes {
+    fn admissible(&self, rows: usize, cols: usize) -> bool {
+        self.boxes[rows].apart(&self.boxes[cols], 1.0)
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
@@ -71,13 +73,15 @@ struct Halves<'a> {
     boxes: (Vec<Bounds>, Vec<Bounds>),
 }
 
+impl Entries<C> for Halves<'_> {
+    fn entry(&self, i: usize, j: usize) -> C {
+        self.planes.entry(i, self.first_column + j)
+    }
+}
+
 impl BlockSource<C> for Halves<'_> {
     fn admissible(&self, rows: usize, cols: usize) -> bool {
         self.boxes.0[rows].apart(&self.boxes.1[cols], 1.0)
-    }
-
-    fn entry(&self, i: usize, j: usize) -> C {
-        self.planes.entry(i, self.first_column + j)
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
