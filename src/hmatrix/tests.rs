@@ -1118,37 +1118,6 @@ fn a_block_that_does_not_compress_has_no_factors() {
     on_every_scalar!(a_block_of_full_rank);
 }
 
-fn a_product_on<T: Sample>(threads: usize) -> Vec<T> {
-    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
-    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
-    let (n, columns) = (h.n(), 3);
-    let x: Mat<T> = random(n, columns, &mut Rng(67));
-    let mut y = vec![T::zero(); n * columns];
-    let mut multiplied = || h.apply_block(x.col_major(), &mut y, columns);
-    if threads < 2 {
-        multiplied();
-    } else {
-        let workers = Workers::new(threads).expect("the workers start");
-        install(std::sync::Arc::new(workers), multiplied);
-    }
-    y
-}
-
-fn a_product_on_any_threads<T: Sample>() {
-    let alone = a_product_on::<T>(1);
-    for threads in THREADS {
-        assert!(
-            a_product_on::<T>(threads) == alone,
-            "{threads} threads multiply to other bits than one"
-        );
-    }
-}
-
-#[test]
-fn a_product_with_vectors_is_the_same_on_any_threads() {
-    on_every_scalar!(a_product_on_any_threads);
-}
-
 struct Symmetric {
     at: Vec<[f64; 3]>,
     tree: ClusterTree,
@@ -1210,12 +1179,9 @@ fn a_symmetric_matrix_is_the_operator_from_the_blocks_of_a_triangle() {
     on_every_scalar!(a_triangle_of_blocks);
 }
 
-fn a_symmetric_product_on<T: Sample>(threads: usize) -> Vec<T> {
-    let source = Symmetric::scattered(T::UNIT_ROUNDOFF.sqrt());
-    let h: HMatrix<T> =
-        HMatrix::build_symmetric(&source.tree, &source).expect("blocks of their clusters");
+fn multiplied_on<T: Sample>(h: &HMatrix<T>, threads: usize) -> Vec<T> {
     let (n, columns) = (h.n(), 3);
-    let x: Mat<T> = random(n, columns, &mut Rng(71));
+    let x: Mat<T> = random(n, columns, &mut Rng(67));
     let mut y = vec![T::zero(); n * columns];
     let mut multiplied = || h.apply_block(x.col_major(), &mut y, columns);
     if threads < 2 {
@@ -1227,17 +1193,24 @@ fn a_symmetric_product_on<T: Sample>(threads: usize) -> Vec<T> {
     y
 }
 
-fn a_symmetric_product_on_any_threads<T: Sample>() {
-    let alone = a_symmetric_product_on::<T>(1);
-    for threads in THREADS {
-        assert!(
-            a_symmetric_product_on::<T>(threads) == alone,
-            "{threads} threads multiply to other bits than one"
-        );
+fn products_on_any_threads<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let (grid, scattered) = (Points::<T>::on_a_grid(Some(tol)), Symmetric::scattered(tol));
+    let full = HMatrix::build(&grid.tree, &grid).expect("blocks of their clusters");
+    let half: HMatrix<T> =
+        HMatrix::build_symmetric(&scattered.tree, &scattered).expect("blocks of their clusters");
+    for h in [&full, &half] {
+        let alone = multiplied_on(h, 1);
+        for threads in THREADS {
+            assert!(
+                multiplied_on(h, threads) == alone,
+                "{threads} threads multiply to other bits than one"
+            );
+        }
     }
 }
 
 #[test]
-fn a_symmetric_product_is_the_same_on_any_threads() {
-    on_every_scalar!(a_symmetric_product_on_any_threads);
+fn a_product_with_vectors_is_the_same_on_any_threads() {
+    on_every_scalar!(products_on_any_threads);
 }
