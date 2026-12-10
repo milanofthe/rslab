@@ -150,3 +150,13 @@ pub const SPIN_YIELD_MASK: u32 = 0x3FF;
 /// 1.2 M.
 /// Contract: rounding (the order of the sums of a product).
 pub const PRODUCT_SLAB_SCALARS: usize = 5_000_000;
+
+/// Slabs that the product of a hierarchical matrix cuts its output into at
+/// the least (1).
+/// Used by: `hmatrix::product`.
+/// Why: a matrix of fewer scalars than this many slabs of
+/// [`PRODUCT_SLAB_SCALARS`] would be written by fewer tasks than the
+/// machine has threads.
+/// Machine: MACHINE
+/// Contract: rounding (the order of the sums of a product).
+pub const PRODUCT_SLABS_MIN: usize = 48;
