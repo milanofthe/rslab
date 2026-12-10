@@ -106,8 +106,6 @@ impl Index {
     }
 }
 
-// A row or a column of a block as a pair of its index in the block and its
-// position in the order of the tree or its offset in a leaf.
 type At = (usize, usize);
 
 pub(super) struct Part {
