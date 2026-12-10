@@ -640,9 +640,6 @@ impl<T: Scalar> HMatrix<T> {
     /// The block of the unknowns `rows x cols` as factors: the parts of the
     /// leaves that hold it, those of the dense leaves compressed, truncated
     /// to `tol` times its largest singular value ([`LowRank::truncate`]).
-    /// At `tol = 0` the block is exact: the factors of the low-rank leaves
-    /// as they are and a dense part at its full rank, for a caller that
-    /// scales or combines the block before it truncates it.
     ///
     /// Fails as [`dense_block`](Self::dense_block) does, and with
     /// [`RslabError::NotConverged`] where an SVD does not converge.
@@ -671,9 +668,7 @@ impl<T: Scalar> HMatrix<T> {
             let (u, v) = (spread(&u, &part.rows, m), spread(&v, &part.cols, n));
             block.append(T::one(), (0, 0), u.as_ref(), v.as_ref());
         }
-        if tol > 0.0 {
-            block.truncate(tol)?;
-        }
+        block.truncate(tol)?;
         Ok(block)
     }
 

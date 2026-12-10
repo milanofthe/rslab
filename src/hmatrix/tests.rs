@@ -1525,14 +1525,6 @@ fn read_on_rows_and_columns<T: Sample>(h: &HMatrix<T>, rows: &[usize], cols: &[u
     let mut product = Mat::zeros(m, n);
     let (u, v) = block.factors();
     crate::dense::mat::gemm(product.as_mut(), false, u, v.t(), T::one());
-    let unchanged = h
-        .low_rank_block(rows, cols, 0.0)
-        .expect("a block of unknowns of the matrix");
-    let mut whole = Mat::zeros(m, n);
-    let (u, v) = unchanged.factors();
-    crate::dense::mat::gemm(whole.as_mut(), false, u, v.t(), T::one());
-    let error = distance(&whole, &read);
-    assert!(error <= rounding, "{error:e} off the exact factors");
     let parts = (h.leaves.len() + 1) as f64;
     let bound = parts * tol * (m.min(n) as f64).sqrt() * frobenius(&exact) + rounding;
     let error = distance(&product, &exact);
