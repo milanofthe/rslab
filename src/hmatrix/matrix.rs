@@ -10,6 +10,7 @@ use crate::numeric::krylov::LinearOperator;
 use crate::parallel::{join, map, map_owned, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
+use super::access::Index;
 use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -223,6 +224,30 @@ impl ClusterTree {
         shape(self, &admissible, (0, 0), &mut nodes, &mut places);
         places
     }
+
+    /// The blocks that a matrix in symmetric storage holds on this tree
+    /// ([`HMatrix::build_symmetric`]), as [`blocks`](Self::blocks) gives
+    /// those of a full one.
+    pub fn blocks_of_a_triangle(
+        &self,
+        admissible: impl Fn(usize, usize) -> bool,
+    ) -> Vec<(usize, usize, bool)> {
+        let mut places = Vec::new();
+        upper(self, &admissible, (0, 0), &mut places);
+        places
+    }
+
+    /// The blocks that a matrix between this tree of its rows and the tree
+    /// `cols` of its columns holds ([`HMatrix::build_between`]).
+    pub fn blocks_between(
+        &self,
+        cols: &ClusterTree,
+        admissible: impl Fn(usize, usize) -> bool,
+    ) -> Vec<(usize, usize, bool)> {
+        let mut places = Vec::new();
+        between((self, cols), &admissible, (0, 0), &mut places);
+        places
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +415,7 @@ pub struct HMatrix<T: Scalar> {
     pub(super) leaves: Vec<Held<T>>,
     places: Vec<Place>,
     schedule: Schedule,
+    index: std::sync::OnceLock<Index>,
 }
 
 impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
@@ -494,6 +520,7 @@ impl<T: Scalar> HMatrix<T> {
             order: trees.0.order().to_vec(),
             columns: None,
             schedule: Schedule::new(trees.0.n(), &places, &leaves, mirrored),
+            index: std::sync::OnceLock::new(),
             nodes: Vec::new(),
             leaves,
             places,
@@ -516,6 +543,7 @@ impl<T: Scalar> HMatrix<T> {
             leaves,
             places: self.places.clone(),
             schedule: self.schedule.clone(),
+            index: std::sync::OnceLock::new(),
         }
     }
 
@@ -529,6 +557,60 @@ impl<T: Scalar> HMatrix<T> {
     /// precision ([`rounded`](Self::rounded)).
     pub fn bytes(&self) -> usize {
         self.leaves.iter().map(Held::bytes).sum()
+    }
+
+    /// The bytes that a product with `s` vectors takes beside the matrix:
+    /// the vectors in the order of the trees, the product, and the
+    /// projections of the blocks of low rank that are held ahead.
+    pub fn product_bytes(&self, s: usize) -> usize {
+        let columns = self.columns.as_ref().map_or(self.order.len(), Vec::len);
+        let scalars = self.order.len() + columns + self.schedule.ahead(&self.leaves);
+        scalars * s * std::mem::size_of::<T>()
+    }
+
+    /// The entry of the matrix in the row of the unknown `i` and the column
+    /// of the unknown `j`, from the block that holds it. The first call
+    /// builds an index of the blocks.
+    ///
+    /// Panics where `i` or `j` is no unknown of the rows or the columns.
+    pub fn entry(&self, i: usize, j: usize) -> T {
+        let index = self.index.get_or_init(|| {
+            Index::new(
+                &self.order,
+                self.columns.as_deref(),
+                &self.places,
+                &self.leaves,
+            )
+        });
+        index.entry(&self.places, &self.leaves, (i, j))
+    }
+
+    /// The diagonal of a square matrix, entry by entry
+    /// ([`entry`](Self::entry)).
+    pub fn diagonal(&self) -> Vec<T> {
+        (0..self.order.len()).map(|i| self.entry(i, i)).collect()
+    }
+
+    /// Appends the scalars of every block to `out`, little-endian, each in
+    /// the precision it is held in: the content of the matrix, for a hash
+    /// of it.
+    pub fn le_bytes(&self, out: &mut Vec<u8>) {
+        fn scalars<S: Scalar>(leaf: &Leaf<S>, out: &mut Vec<u8>) {
+            let parts = match leaf {
+                Leaf::Dense(entries) => [entries.col_major(), &[]],
+                Leaf::LowRank(block) => [block.u(), block.v()],
+            };
+            parts
+                .iter()
+                .flat_map(|part| part.iter())
+                .for_each(|scalar| scalar.le_bytes(out));
+        }
+        for held in &self.leaves {
+            match held {
+                Held::Full(leaf) => scalars(leaf, out),
+                Held::Low(leaf) => scalars(leaf, out),
+            }
+        }
     }
 
     /// The largest rank of a low-rank block.

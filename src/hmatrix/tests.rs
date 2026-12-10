@@ -1326,3 +1326,59 @@ fn blocks_in_the_lower_precision<T: Sample>() {
 fn a_rounded_matrix_holds_its_blocks_in_the_precision_of_the_tolerance() {
     on_every_scalar!(blocks_in_the_lower_precision);
 }
+
+fn entries_of_the_blocks<T: Sample>() {
+    let tol = CROSS_TOL;
+    let source = Symmetric::scattered(tol);
+    let n = source.at.len();
+    let exact: Mat<T> = Mat::from_fn(n, n, |i, j| source.entry(i, j));
+    let full: HMatrix<T> = HMatrix::build(&source.tree, &source).expect("blocks of their clusters");
+    let half: HMatrix<T> =
+        HMatrix::build_symmetric(&source.tree, &source).expect("blocks of their clusters");
+    let rounded = half.clone().rounded(1.0);
+    for h in [&full, &half, &rounded] {
+        let read = Mat::from_fn(n, n, |i, j| h.entry(i, j));
+        let (error, rounding) = (
+            distance(&read, &applied(h)),
+            rounding_over_the_norm::<T>(n, n),
+        );
+        assert!(
+            error <= rounding * frobenius(&read),
+            "{error:e} off the products with unit vectors"
+        );
+        let diagonal: Vec<T> = (0..n).map(|i| read[(i, i)]).collect();
+        assert!(h.diagonal() == diagonal);
+        let mut bytes = Vec::new();
+        h.le_bytes(&mut bytes);
+        assert_eq!(bytes.len(), h.bytes());
+        assert!(h.product_bytes(3) >= 2 * n * 3 * std::mem::size_of::<T>());
+    }
+    let of_the_truncated_blocks = (n as f64).sqrt() * tol * frobenius(&exact);
+    let bound = of_the_truncated_blocks + rounding_over_the_norm::<T>(n, n) * frobenius(&exact);
+    let read = Mat::from_fn(n, n, |i, j| half.entry(i, j));
+    let error = distance(&read, &exact);
+    assert!(error <= bound, "{error:e} above {bound:e}");
+    let apart = |rows: usize, cols: usize| BlockSource::<T>::admissible(&source, rows, cols);
+    assert_eq!(
+        source.tree.blocks_of_a_triangle(apart).len(),
+        half.leaves.len()
+    );
+    let between = Between::scattered(tol);
+    let (m, k) = (between.at.0.len(), between.at.1.len());
+    let h: HMatrix<T> = HMatrix::build_between(&between.trees.0, &between.trees.1, &between)
+        .expect("blocks of their clusters");
+    let mut product = vec![T::zero(); m * k];
+    h.product(Mat::<T>::identity(k).col_major(), &mut product, k)
+        .expect("vectors of the columns and the rows of the matrix");
+    let read = Mat::from_fn(m, k, |i, j| h.entry(i, j));
+    let error = distance(&read, &Mat::from_col_major(m, k, product));
+    assert!(error <= rounding_over_the_norm::<T>(m, k) * frobenius(&read));
+    let apart = |rows: usize, cols: usize| BlockSource::<T>::admissible(&between, rows, cols);
+    let blocks = between.trees.0.blocks_between(&between.trees.1, apart);
+    assert_eq!(blocks.len(), h.leaves.len());
+}
+
+#[test]
+fn an_entry_of_a_matrix_is_read_from_the_block_that_holds_it() {
+    on_every_scalar!(entries_of_the_blocks);
+}
