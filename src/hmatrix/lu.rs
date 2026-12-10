@@ -343,11 +343,13 @@ impl<T: Scalar> HMatrix<T> {
     /// Fails with [`RslabError::NumericallyRankDeficient`] where a diagonal
     /// leaf has a pivot that is zero under a floor of zero, with
     /// [`RslabError::InvalidInput`] where the block of a cluster with itself
-    /// is of low rank, and with [`RslabError::NotConverged`] where a
-    /// truncation meets entries that are not finite.
+    /// is of low rank or the matrix holds a triangle alone
+    /// ([`HMatrix::build_symmetric`]), and with [`RslabError::NotConverged`]
+    /// where a truncation meets entries that are not finite.
     ///
     /// [`into_lu`]: Self::into_lu
     pub fn lu(&self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
+        self.holds_every_block()?;
         let _s = rsprobe::scope!("hlu");
         let leaves = {
             let _s = rsprobe::scope!(DEBUG, "copy");
@@ -360,8 +362,21 @@ impl<T: Scalar> HMatrix<T> {
     /// The LU factorization of [`lu`](Self::lu) in the memory of the
     /// matrix, which it takes: no block is held twice.
     pub fn into_lu(self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
+        self.holds_every_block()?;
         let _s = rsprobe::scope!("hlu");
         eliminated(self.order, self.nodes, self.leaves, tol, floor)
+    }
+}
+
+impl<T: Scalar> HMatrix<T> {
+    fn holds_every_block(&self) -> Result<(), RslabError> {
+        if self.nodes.is_empty() {
+            return Err(RslabError::InvalidInput(
+                "the LU takes a matrix that holds every block, and this one holds a triangle"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 

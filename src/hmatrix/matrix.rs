@@ -143,6 +143,27 @@ fn shape(
     at
 }
 
+fn upper(
+    tree: &ClusterTree,
+    admissible: &impl Fn(usize, usize) -> bool,
+    (rows, cols): (usize, usize),
+    places: &mut Vec<Clusters>,
+) {
+    let clusters = tree.clusters();
+    let is_admissible = admissible(rows, cols);
+    match clusters[rows].children.zip(clusters[cols].children) {
+        Some(((r0, r1), (c0, c1))) if !is_admissible => {
+            upper(tree, admissible, (r0, c0), places);
+            upper(tree, admissible, (r0, c1), places);
+            if rows != cols {
+                upper(tree, admissible, (r1, c0), places);
+            }
+            upper(tree, admissible, (r1, c1), places);
+        }
+        _ => places.push((rows, cols, is_admissible)),
+    }
+}
+
 fn leaf<T: Scalar>(
     tree: &ClusterTree,
     source: &impl BlockSource<T>,
@@ -195,6 +216,13 @@ impl<T: Scalar> Leaf<T> {
         match self {
             Leaf::Dense(entries) => entries.rows(),
             Leaf::LowRank(block) => block.rows(),
+        }
+    }
+
+    pub(super) fn cols(&self) -> usize {
+        match self {
+            Leaf::Dense(entries) => entries.cols(),
+            Leaf::LowRank(block) => block.cols(),
         }
     }
 
@@ -301,18 +329,49 @@ impl<T: Scalar> HMatrix<T> {
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
         shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
-        let leaves = map::<Here, _>(places.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(tree, source, places[at])
-        });
-        let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
+        let mut matrix = Self::filled(tree, source, &places, false)?;
         for at in (0..nodes.len()).rev() {
             nodes[at].stored = match nodes[at].kind {
-                Kind::Leaf(leaf) => leaves[leaf].stored(),
+                Kind::Leaf(leaf) => matrix.leaves[leaf].stored(),
                 Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
             };
         }
+        matrix.nodes = nodes;
+        Ok(matrix)
+    }
+
+    /// The matrix of a symmetric `source` on `tree`, `A = A^T` without a
+    /// conjugation, in half the memory: it holds the blocks on and above
+    /// the diagonal of the block tree, and its product applies a block
+    /// above the diagonal a second time, transposed. The source is asked
+    /// for those blocks alone.
+    ///
+    /// The matrix is a [`LinearOperator`]. [`lu`](Self::lu) takes a matrix
+    /// that holds every block and fails on this one.
+    ///
+    /// Fails as [`build`](Self::build) does.
+    pub fn build_symmetric(
+        tree: &ClusterTree,
+        source: &impl BlockSource<T>,
+    ) -> Result<Self, RslabError> {
+        let mut places = Vec::new();
+        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
+        upper(tree, &admissible, (0, 0), &mut places);
+        Self::filled(tree, source, &places, true)
+    }
+
+    fn filled(
+        tree: &ClusterTree,
+        source: &impl BlockSource<T>,
+        clusters: &[Clusters],
+        mirrored: bool,
+    ) -> Result<Self, RslabError> {
+        let leaves = map::<Here, _>(clusters.len(), Work::ns(f64::INFINITY), |at| {
+            leaf(tree, source, clusters[at])
+        });
+        let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
         let start = |cluster: usize| tree.clusters()[cluster].start;
-        let places: Vec<Place> = places
+        let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {
                 row: start(rows),
@@ -321,8 +380,8 @@ impl<T: Scalar> HMatrix<T> {
             .collect();
         Ok(HMatrix {
             order: tree.order().to_vec(),
-            schedule: Schedule::new(tree.n(), &places, &leaves),
-            nodes,
+            schedule: Schedule::new(tree.n(), &places, &leaves, mirrored),
+            nodes: Vec::new(),
             leaves,
             places,
         })
@@ -352,7 +411,7 @@ impl<T: Scalar> HMatrix<T> {
     /// The scalars the blocks hold: the entries of the dense blocks and of
     /// the factors of the low-rank ones.
     pub fn stored(&self) -> usize {
-        self.nodes[0].stored
+        self.leaves.iter().map(Leaf::stored).sum()
     }
 
     /// The largest rank of a low-rank block.
