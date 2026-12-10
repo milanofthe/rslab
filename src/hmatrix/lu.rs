@@ -343,8 +343,9 @@ impl<T: Scalar> HMatrix<T> {
     /// Fails with [`RslabError::NumericallyRankDeficient`] where a diagonal
     /// leaf has a pivot that is zero under a floor of zero, with
     /// [`RslabError::InvalidInput`] where the block of a cluster with itself
-    /// is of low rank or the matrix holds a triangle alone
-    /// ([`HMatrix::build_symmetric`]), and with [`RslabError::NotConverged`]
+    /// is of low rank or the matrix holds a triangle alone or lies between
+    /// two trees ([`HMatrix::build_symmetric`], [`HMatrix::build_between`]),
+    /// and with [`RslabError::NotConverged`]
     /// where a truncation meets entries that are not finite.
     ///
     /// [`into_lu`]: Self::into_lu
@@ -372,8 +373,7 @@ impl<T: Scalar> HMatrix<T> {
     fn holds_every_block(&self) -> Result<(), RslabError> {
         if self.nodes.is_empty() {
             return Err(RslabError::InvalidInput(
-                "the LU takes a matrix that holds every block, and this one holds a triangle"
-                    .into(),
+                "the LU takes a square matrix on one tree that holds every block".into(),
             ));
         }
         Ok(())

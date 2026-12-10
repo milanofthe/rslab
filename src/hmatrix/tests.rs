@@ -1179,11 +1179,14 @@ fn a_symmetric_matrix_is_the_operator_from_the_blocks_of_a_triangle() {
     on_every_scalar!(a_triangle_of_blocks);
 }
 
-fn multiplied_on<T: Sample>(h: &HMatrix<T>, threads: usize) -> Vec<T> {
-    let (n, columns) = (h.n(), 3);
-    let x: Mat<T> = random(n, columns, &mut Rng(67));
-    let mut y = vec![T::zero(); n * columns];
-    let mut multiplied = || h.apply_block(x.col_major(), &mut y, columns);
+fn multiplied_on<T: Sample>(h: &HMatrix<T>, from: usize, threads: usize) -> Vec<T> {
+    let columns = 3;
+    let x: Mat<T> = random(from, columns, &mut Rng(67));
+    let mut y = vec![T::zero(); h.n() * columns];
+    let mut multiplied = || {
+        h.product(x.col_major(), &mut y, columns)
+            .expect("vectors of the columns and the rows of the matrix")
+    };
     if threads < 2 {
         multiplied();
     } else {
@@ -1199,15 +1202,94 @@ fn products_on_any_threads<T: Sample>() {
     let full = HMatrix::build(&grid.tree, &grid).expect("blocks of their clusters");
     let half: HMatrix<T> =
         HMatrix::build_symmetric(&scattered.tree, &scattered).expect("blocks of their clusters");
-    for h in [&full, &half] {
-        let alone = multiplied_on(h, 1);
+    let apart = Between::scattered(tol);
+    let between: HMatrix<T> = HMatrix::build_between(&apart.trees.0, &apart.trees.1, &apart)
+        .expect("blocks of their clusters");
+    for (h, from) in [
+        (&full, full.n()),
+        (&half, half.n()),
+        (&between, apart.at.1.len()),
+    ] {
+        let alone = multiplied_on(h, from, 1);
         for threads in THREADS {
             assert!(
-                multiplied_on(h, threads) == alone,
+                multiplied_on(h, from, threads) == alone,
                 "{threads} threads multiply to other bits than one"
             );
         }
     }
+}
+
+struct Between {
+    at: (Vec<[f64; 3]>, Vec<[f64; 3]>),
+    trees: (ClusterTree, ClusterTree),
+    boxes: (Vec<Bounds>, Vec<Bounds>),
+    tol: f64,
+}
+
+impl Between {
+    fn scattered(tol: f64) -> Self {
+        let supports = scattered_supports(370);
+        let (rows, cols) = supports.split_at(150);
+        let tree = |of: &[Bounds], leaf| {
+            ClusterTree::bisected(of, leaf, Halving::Median).expect("a tree over the unknowns")
+        };
+        let trees = (tree(rows, 48), tree(cols, 8));
+        Between {
+            at: (
+                rows.iter().map(Bounds::centre).collect(),
+                cols.iter().map(Bounds::centre).collect(),
+            ),
+            boxes: (
+                trees.0.bounds(|unknown| rows[unknown]),
+                trees.1.bounds(|unknown| cols[unknown]),
+            ),
+            trees,
+            tol,
+        }
+    }
+}
+
+impl<T: Sample> BlockSource<T> for Between {
+    fn admissible(&self, rows: usize, cols: usize) -> bool {
+        self.boxes.0[rows].apart(&self.boxes.1[cols], 1.0)
+    }
+    fn entry(&self, i: usize, j: usize) -> T {
+        let r = Bounds::point(self.at.0[i]).gap(&Bounds::point(self.at.1[j]));
+        T::of((r + 0.1).recip(), r.sin() / (r + 0.1))
+    }
+    fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
+        cross(self, rows, cols, self.tol)
+    }
+}
+
+fn a_matrix_between_two_trees<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let source = Between::scattered(tol);
+    let (m, n) = (source.at.0.len(), source.at.1.len());
+    let exact: Mat<T> = Mat::from_fn(m, n, |i, j| source.entry(i, j));
+    let h: HMatrix<T> = HMatrix::build_between(&source.trees.0, &source.trees.1, &source)
+        .expect("blocks of their clusters");
+    let identity = Mat::<T>::identity(n);
+    let mut product = vec![T::zero(); m * n];
+    h.product(identity.col_major(), &mut product, n)
+        .expect("vectors of the columns and the rows of the matrix");
+    let error = distance(&Mat::from_col_major(m, n, product), &exact);
+    let of_the_truncated_blocks = (m.max(n) as f64).sqrt() * tol * frobenius(&exact);
+    let bound = of_the_truncated_blocks + rounding_over_the_norm::<T>(m, n) * frobenius(&exact);
+    assert!(error <= bound, "{error:e} above {bound:e}");
+    assert!(h.stored() < m * n, "no block of the matrix is of low rank");
+    let mut short = vec![T::zero(); m];
+    assert!(matches!(
+        h.product(&short.clone(), &mut short, 1),
+        Err(RslabError::DimensionMismatch { .. })
+    ));
+    assert!(matches!(h.lu(tol, 0.0), Err(RslabError::InvalidInput(_))));
+}
+
+#[test]
+fn a_matrix_between_two_trees_is_the_operator_between_their_unknowns() {
+    on_every_scalar!(a_matrix_between_two_trees);
 }
 
 #[test]
