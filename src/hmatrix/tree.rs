@@ -102,4 +102,98 @@ impl ClusterTree {
         let c = self.clusters[cluster];
         &self.order[c.start..c.start + c.len]
     }
+
+    /// The tree of the unknowns that `local` keeps, numbered as `local`
+    /// numbers them: every cluster holds the kept unknowns of its cluster in
+    /// this tree, a cluster that keeps none is dropped, and a cluster whose
+    /// halves keep unknowns of one half alone is that half. The blocks of
+    /// two clusters of the restriction are parts of the blocks of their
+    /// clusters in this tree, so that a matrix of a part of the unknowns
+    /// lines up with a matrix of all of them.
+    ///
+    /// Fails with [`RslabError::InvalidInput`] unless `local` numbers the
+    /// kept unknowns `0..m`, each once.
+    pub fn restricted(&self, local: impl Fn(usize) -> Option<usize>) -> Result<Self, RslabError> {
+        let kept: Vec<Option<usize>> = self.order.iter().map(|&unknown| local(unknown)).collect();
+        let mut before = vec![0; kept.len() + 1];
+        for (at, k) in kept.iter().enumerate() {
+            before[at + 1] = before[at] + usize::from(k.is_some());
+        }
+        let count = |c: &Cluster| before[c.start + c.len] - before[c.start];
+        let mut out = (Vec::new(), Vec::new());
+        if count(&self.clusters[0]) == 0 {
+            out.1.push(Cluster {
+                start: 0,
+                len: 0,
+                children: None,
+            });
+        } else {
+            self.keep(0, &count, &kept, &mut out);
+        }
+        ClusterTree::new(out.0, out.1)
+    }
+
+    fn keep(
+        &self,
+        at: usize,
+        count: &impl Fn(&Cluster) -> usize,
+        kept: &[Option<usize>],
+        out: &mut (Vec<usize>, Vec<Cluster>),
+    ) -> usize {
+        let c = self.clusters[at];
+        if let Some((first, second)) = c.children {
+            match (count(&self.clusters[first]), count(&self.clusters[second])) {
+                (_, 0) => return self.keep(first, count, kept, out),
+                (0, _) => return self.keep(second, count, kept, out),
+                _ => {}
+            }
+            let me = out.1.len();
+            out.1.push(Cluster {
+                start: out.0.len(),
+                len: count(&c),
+                children: None,
+            });
+            let halves = (
+                self.keep(first, count, kept, out),
+                self.keep(second, count, kept, out),
+            );
+            out.1[me].children = Some(halves);
+            return me;
+        }
+        let me = out.1.len();
+        out.1.push(Cluster {
+            start: out.0.len(),
+            len: count(&c),
+            children: None,
+        });
+        out.0
+            .extend(kept[c.start..c.start + c.len].iter().flatten());
+        me
+    }
+
+    /// The tree whose leaves are the clusters of this tree of at most `leaf`
+    /// unknowns, in the order of this tree, with the same clusters above
+    /// them, so that the blocks of a matrix on the cut tree are unions of
+    /// the blocks of a matrix on this one.
+    pub fn cut(&self, leaf: usize) -> Self {
+        fn copy(tree: &ClusterTree, at: usize, leaf: usize, out: &mut Vec<Cluster>) -> usize {
+            let c = tree.clusters[at];
+            let me = out.len();
+            out.push(Cluster {
+                children: None,
+                ..c
+            });
+            if let Some((first, second)) = c.children.filter(|_| c.len > leaf) {
+                let halves = (copy(tree, first, leaf, out), copy(tree, second, leaf, out));
+                out[me].children = Some(halves);
+            }
+            me
+        }
+        let mut clusters = Vec::new();
+        copy(self, 0, leaf, &mut clusters);
+        ClusterTree {
+            order: self.order.clone(),
+            clusters,
+        }
+    }
 }
