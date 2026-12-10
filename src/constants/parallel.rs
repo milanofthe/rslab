@@ -150,3 +150,18 @@ pub const SPIN_YIELD_MASK: u32 = 0x3FF;
 /// 1.2 M.
 /// Contract: rounding (the order of the sums of a product).
 pub const PRODUCT_SLAB_SCALARS: usize = 5_000_000;
+
+/// Slabs that the product of a hierarchical matrix cuts its output into at
+/// the least (1).
+/// Used by: `hmatrix::product`.
+/// Why: a matrix of fewer scalars than this many slabs of
+/// [`PRODUCT_SLAB_SCALARS`] would be written by fewer tasks than the
+/// machine has threads.
+/// Machine: measured on 16 threads with 32 vectors on symmetric matrices of
+/// a method-of-moments operator with leaves of 32, rounded to single
+/// precision. A product of 15 M scalars (24901 unknowns) takes 0.025 s in
+/// 3 slabs and 0.014 s in 48, and one of 56 M scalars (82710 unknowns)
+/// takes 0.062 s in 11 slabs and 0.054 s in 48. A matrix of 118 M scalars
+/// takes the same time in 24, 48 and 96 slabs with 64 vectors.
+/// Contract: rounding (the order of the sums of a product).
+pub const PRODUCT_SLABS_MIN: usize = 48;

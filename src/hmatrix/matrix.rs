@@ -7,10 +7,10 @@ use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{join, map, map_owned, Here, Ordered, ScalarRates, Work};
+use crate::parallel::{chunks_mut, join, map, map_owned, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
-use super::access::Index;
+use super::access::{inverse, Index};
 use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -144,44 +144,29 @@ fn shape(
     at
 }
 
-fn upper(
-    tree: &ClusterTree,
-    admissible: &impl Fn(usize, usize) -> bool,
-    (rows, cols): (usize, usize),
-    places: &mut Vec<Clusters>,
-) {
-    let clusters = tree.clusters();
-    let is_admissible = admissible(rows, cols);
-    match clusters[rows].children.zip(clusters[cols].children) {
-        Some(((r0, r1), (c0, c1))) if !is_admissible => {
-            upper(tree, admissible, (r0, c0), places);
-            upper(tree, admissible, (r0, c1), places);
-            if rows != cols {
-                upper(tree, admissible, (r1, c0), places);
-            }
-            upper(tree, admissible, (r1, c1), places);
-        }
-        _ => places.push((rows, cols, is_admissible)),
-    }
-}
-
 fn between(
     trees: (&ClusterTree, &ClusterTree),
     admissible: &impl Fn(usize, usize) -> bool,
     (rows, cols): (usize, usize),
+    triangle: bool,
     places: &mut Vec<Clusters>,
 ) {
     let is_admissible = admissible(rows, cols);
     let halves = |tree: &ClusterTree, cluster: usize| tree.clusters()[cluster].children;
-    let mut block = |rows: usize, cols: usize| between(trees, admissible, (rows, cols), places);
+    let on_the_diagonal = triangle && rows == cols;
+    let mut block =
+        |rows: usize, cols: usize| between(trees, admissible, (rows, cols), triangle, places);
     match (halves(trees.0, rows), halves(trees.1, cols)) {
         _ if is_admissible => places.push((rows, cols, true)),
         (None, None) => places.push((rows, cols, false)),
         (Some((r0, r1)), None) => [r0, r1].into_iter().for_each(|rows| block(rows, cols)),
         (None, Some((c0, c1))) => [c0, c1].into_iter().for_each(|cols| block(rows, cols)),
         (Some((r0, r1)), Some((c0, c1))) => {
-            for (rows, cols) in [(r0, c0), (r0, c1), (r1, c0), (r1, c1)] {
-                block(rows, cols);
+            let below = (r1, c0);
+            for (rows, cols) in [(r0, c0), (r0, c1), below, (r1, c1)] {
+                if !(on_the_diagonal && (rows, cols) == below) {
+                    block(rows, cols);
+                }
             }
         }
     }
@@ -233,7 +218,7 @@ impl ClusterTree {
         admissible: impl Fn(usize, usize) -> bool,
     ) -> Vec<(usize, usize, bool)> {
         let mut places = Vec::new();
-        upper(self, &admissible, (0, 0), &mut places);
+        between((self, self), &admissible, (0, 0), true, &mut places);
         places
     }
 
@@ -245,7 +230,7 @@ impl ClusterTree {
         admissible: impl Fn(usize, usize) -> bool,
     ) -> Vec<(usize, usize, bool)> {
         let mut places = Vec::new();
-        between((self, cols), &admissible, (0, 0), &mut places);
+        between((self, cols), &admissible, (0, 0), false, &mut places);
         places
     }
 }
@@ -283,6 +268,13 @@ impl<T: Scalar> Held<T> {
             Held::Full(leaf) => leaf.rank(),
             Held::Low(leaf) => leaf.rank(),
         }
+    }
+
+    pub(super) fn factored(&self) -> bool {
+        matches!(
+            self,
+            Held::Full(Leaf::LowRank(_)) | Held::Low(Leaf::LowRank(_))
+        )
     }
 
     fn bytes(&self) -> usize {
@@ -410,6 +402,7 @@ impl<L: ?Sized> Blocks<'_, L> {
 #[derive(Clone, Debug)]
 pub struct HMatrix<T: Scalar> {
     pub(super) order: Vec<usize>,
+    position: Vec<usize>,
     columns: Option<Vec<usize>>,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Held<T>>,
@@ -470,7 +463,7 @@ impl<T: Scalar> HMatrix<T> {
     ) -> Result<Self, RslabError> {
         let mut places = Vec::new();
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        upper(tree, &admissible, (0, 0), &mut places);
+        between((tree, tree), &admissible, (0, 0), true, &mut places);
         Self::filled((tree, tree), source, &places, true)
     }
 
@@ -492,7 +485,7 @@ impl<T: Scalar> HMatrix<T> {
     ) -> Result<Self, RslabError> {
         let mut places = Vec::new();
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        between((rows, cols), &admissible, (0, 0), &mut places);
+        between((rows, cols), &admissible, (0, 0), false, &mut places);
         let mut matrix = Self::filled((rows, cols), source, &places, false)?;
         matrix.columns = Some(cols.order().to_vec());
         Ok(matrix)
@@ -518,6 +511,7 @@ impl<T: Scalar> HMatrix<T> {
             .collect();
         Ok(HMatrix {
             order: trees.0.order().to_vec(),
+            position: inverse(trees.0.order()),
             columns: None,
             schedule: Schedule::new(trees.0.n(), &places, &leaves, mirrored),
             index: std::sync::OnceLock::new(),
@@ -538,6 +532,7 @@ impl<T: Scalar> HMatrix<T> {
         });
         HMatrix {
             order: self.order.clone(),
+            position: self.position.clone(),
             columns: self.columns.clone(),
             nodes: self.nodes.clone(),
             leaves,
@@ -564,7 +559,7 @@ impl<T: Scalar> HMatrix<T> {
     /// projections of the blocks of low rank that are held ahead.
     pub fn product_bytes(&self, s: usize) -> usize {
         let columns = self.columns.as_ref().map_or(self.order.len(), Vec::len);
-        let scalars = self.order.len() + columns + self.schedule.ahead(&self.leaves);
+        let scalars = self.order.len() + columns + self.schedule.ahead();
         scalars * s * std::mem::size_of::<T>()
     }
 
@@ -574,15 +569,10 @@ impl<T: Scalar> HMatrix<T> {
     ///
     /// Panics where `i` or `j` is no unknown of the rows or the columns.
     pub fn entry(&self, i: usize, j: usize) -> T {
-        let index = self.index.get_or_init(|| {
-            Index::new(
-                &self.order,
-                self.columns.as_deref(),
-                &self.places,
-                &self.leaves,
-            )
-        });
-        index.entry(&self.places, &self.leaves, (i, j))
+        let index = self
+            .index
+            .get_or_init(|| Index::new(self.columns.as_deref(), &self.places, &self.leaves));
+        index.entry(&self.places, &self.leaves, &self.position, (i, j))
     }
 
     /// The diagonal of a square matrix, entry by entry
@@ -689,16 +679,23 @@ impl<T: Scalar> HMatrix<T> {
                 return Err(RslabError::DimensionMismatch { expected, got });
             }
         }
-        let columns = Mat::from_fn(n, s, |p, c| x[c * n + from[p]]);
+        let moved = |entries: usize| Work::of(entries as f64, COPY_RATE.of::<T>());
+        let mut columns = Mat::zeros(n, s);
+        chunks_mut::<Here, _>(columns.col_major_mut(), 1, moved(n * s), |first, part| {
+            for (at, entry) in (first..).zip(part) {
+                *entry = x[at - at % n + from[at % n]];
+            }
+        });
         let mut product = Mat::zeros(m, s);
         let (places, leaves) = (&self.places, &self.leaves);
         self.schedule
             .apply_add(places, leaves, columns.as_ref(), product.as_mut());
-        for (c, column) in y.chunks_exact_mut(m.max(1)).enumerate() {
-            for (p, &unknown) in self.order.iter().enumerate() {
-                column[unknown] = product[(p, c)];
+        let (product, position) = (product.col_major(), &self.position);
+        chunks_mut::<Here, _>(y, 1, moved(m * s), |first, part| {
+            for (at, entry) in (first..).zip(part) {
+                *entry = product[at - at % m + position[at % m]];
             }
-        }
+        });
         Ok(())
     }
 
