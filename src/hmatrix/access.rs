@@ -241,8 +241,7 @@ impl Index {
             .saturating_sub(1);
         let last = self.bands.partition_point(|&start| start <= bottom);
         let mut found: Vec<usize> = Vec::new();
-        for band in first..last {
-            let across = &self.across[band];
+        for across in &self.across[first..last] {
             let reach = across.partition_point(|&(start, _)| start <= right);
             found.extend(
                 across[..reach]
