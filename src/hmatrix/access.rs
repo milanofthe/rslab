@@ -25,13 +25,13 @@ fn inverse(order: &[usize]) -> Vec<usize> {
     at
 }
 
-fn at<S: Scalar>(leaf: &Leaf<S>, row: usize, col: usize) -> S {
+fn at<S: Scalar, T: Scalar>(leaf: &Leaf<S>, row: usize, col: usize, wide: impl Fn(S) -> T) -> T {
     match leaf {
-        Leaf::Dense(entries) => entries[(row, col)],
+        Leaf::Dense(entries) => wide(entries[(row, col)]),
         Leaf::LowRank(block) => {
             let (u, v) = block.factors();
-            let terms = (0..block.rank()).map(|k| u.get(row, k) * v.get(col, k));
-            terms.fold(S::zero(), |sum, term| sum + term)
+            let terms = (0..block.rank()).map(|k| wide(u.get(row, k)) * wide(v.get(col, k)));
+            terms.fold(T::zero(), |sum, term| sum + term)
         }
     }
 }
@@ -92,8 +92,8 @@ impl Index {
             let leaf = self.leaf(leaves, row, col)?;
             let (row, col) = (row - places[leaf].row, col - places[leaf].col);
             Some(match &leaves[leaf] {
-                Held::Full(leaf) => at(leaf, row, col),
-                Held::Low(leaf) => T::promote(at(leaf, row, col)),
+                Held::Full(leaf) => at(leaf, row, col, |entry| entry),
+                Held::Low(leaf) => at(leaf, row, col, T::promote),
             })
         };
         found(positions)
