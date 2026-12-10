@@ -211,11 +211,23 @@ fn bisected<G: AsRef<[usize]>>(
             "the groups do not hold each of the {n} unknowns once"
         )));
     }
-    let empty = |part: &&[G]| part.is_empty() || part.iter().any(|group| group.as_ref().is_empty());
-    if parts.is_empty() || parts.iter().any(empty) {
-        return Err(RslabError::InvalidInput(
-            "a tree needs at least one part, a part at least one group, and a group at least one unknown".into(),
-        ));
+    if groups.iter().any(|group| group.as_ref().is_empty()) {
+        return Err(RslabError::InvalidInput("a group holds no unknown".into()));
+    }
+    let parts: Vec<&[G]> = parts
+        .iter()
+        .copied()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return ClusterTree::new(
+            Vec::new(),
+            vec![Cluster {
+                start: 0,
+                len: 0,
+                children: None,
+            }],
+        );
     }
     let centres = groups
         .iter()
@@ -248,7 +260,7 @@ impl ClusterTree {
     /// of the box of the centres of its supports, at the place `halving`
     /// names.
     ///
-    /// Fails with [`RslabError::InvalidInput`] without unknowns.
+    /// The tree over no unknowns is one empty cluster.
     pub fn bisected(
         supports: &[Bounds],
         leaf: usize,
@@ -282,8 +294,10 @@ impl ClusterTree {
     /// between two, for an operator whose parts differ in kind or in scale,
     /// or that couples two parts alone.
     ///
+    /// A part without groups adds nothing to the tree.
+    ///
     /// Fails with [`RslabError::InvalidInput`] unless every unknown is in
-    /// exactly one group and every part holds a group.
+    /// exactly one group.
     pub fn bisected_in_parts(
         supports: &[Bounds],
         parts: &[&[Vec<usize>]],

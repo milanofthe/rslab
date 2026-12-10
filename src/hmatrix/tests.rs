@@ -1034,8 +1034,34 @@ fn no_cluster_below_the_top_holds_two_parts() {
         let tree = ClusterTree::bisected_in_parts(&supports[..2], parts, 8, Halving::Middle);
         matches!(tree, Err(RslabError::InvalidInput(_)))
     };
-    assert!(rejected(&[&[vec![0], vec![1]], &[]]));
     assert!(rejected(&[&[vec![0]], &[vec![0], vec![1]]]));
+    assert!(rejected(&[&[vec![0], vec![1], vec![]]]));
+    let one_part = ClusterTree::bisected_in_parts(
+        &supports[..2],
+        &[&[vec![0], vec![1]], &[]],
+        8,
+        Halving::Middle,
+    );
+    assert_eq!(
+        one_part.expect("a tree over one part and an empty one").n(),
+        2
+    );
+}
+
+#[test]
+fn an_operator_on_no_unknowns_is_empty() {
+    let tree = ClusterTree::bisected(&[], 8, Halving::Middle).expect("the tree over no unknowns");
+    assert_eq!((tree.n(), tree.clusters().len()), (0, 1));
+    let source = Crossed(|_: usize, _: usize| 1.0, CROSS_TOL);
+    for h in [
+        HMatrix::build(&tree, &source),
+        HMatrix::build_symmetric(&tree, &source),
+    ] {
+        let h = h.expect("the matrix on no unknowns");
+        let mut y: Vec<f64> = Vec::new();
+        h.product(&[], &mut y, 3).expect("a product of no entries");
+        assert_eq!((h.stored(), h.diagonal().len()), (0, 0));
+    }
 }
 
 #[test]

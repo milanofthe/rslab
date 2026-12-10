@@ -133,7 +133,8 @@ fn shape(
     places: &mut Vec<Clusters>,
 ) -> usize {
     let clusters = tree.clusters();
-    let is_admissible = admissible(rows, cols);
+    let empty = clusters[rows].len == 0 || clusters[cols].len == 0;
+    let is_admissible = !empty && admissible(rows, cols);
     let at = nodes.len();
     nodes.push(Node {
         rows: clusters[rows].len,
@@ -159,7 +160,8 @@ fn between(
     triangle: bool,
     places: &mut Vec<Clusters>,
 ) {
-    let is_admissible = admissible(rows, cols);
+    let empty = trees.0.clusters()[rows].len == 0 || trees.1.clusters()[cols].len == 0;
+    let is_admissible = !empty && admissible(rows, cols);
     let halves = |tree: &ClusterTree, cluster: usize| tree.clusters()[cluster].children;
     let on_the_diagonal = triangle && rows == cols;
     let mut block =
@@ -186,6 +188,9 @@ fn leaf<T: Scalar>(
     (rows, cols, admissible): Clusters,
 ) -> Result<Leaf<T>, RslabError> {
     let (rows, cols) = (trees.0.unknowns(rows), trees.1.unknowns(cols));
+    if rows.is_empty() || cols.is_empty() {
+        return Ok(Leaf::Dense(Mat::zeros(rows.len(), cols.len())));
+    }
     let factors = if admissible {
         source.low_rank(rows, cols)
     } else {
