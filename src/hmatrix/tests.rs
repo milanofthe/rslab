@@ -1065,6 +1065,57 @@ fn an_operator_on_no_unknowns_is_empty() {
 }
 
 #[test]
+fn a_restriction_and_a_cut_keep_the_clusters_of_the_tree() {
+    let supports = scattered_supports(300);
+    let tree =
+        ClusterTree::bisected(&supports, 8, Halving::Middle).expect("a tree over 300 unknowns");
+    let sets: Vec<Vec<usize>> = (0..tree.clusters().len())
+        .map(|at| {
+            let mut set = tree.unknowns(at).to_vec();
+            set.sort_unstable();
+            set
+        })
+        .collect();
+    let kept = |u: usize| (u % 3 == 1).then_some(u / 3);
+    let restricted = tree
+        .restricted(kept)
+        .expect("the restriction to every third unknown");
+    assert_eq!(restricted.n(), 100);
+    for at in 0..restricted.clusters().len() {
+        let mut back: Vec<usize> = restricted.unknowns(at).iter().map(|&k| 3 * k + 1).collect();
+        back.sort_unstable();
+        let within = |set: &Vec<usize>| {
+            set.iter()
+                .copied()
+                .filter(|&u| kept(u).is_some())
+                .collect::<Vec<_>>()
+        };
+        assert!(!back.is_empty() && sets.iter().any(|set| within(set) == back));
+    }
+    let none = tree
+        .restricted(|_| None)
+        .expect("the restriction to no unknown");
+    assert_eq!((none.n(), none.clusters().len()), (0, 1));
+    let cut = tree.cut(40);
+    assert_eq!(cut.order(), tree.order());
+    for at in 0..cut.clusters().len() {
+        let mut set = cut.unknowns(at).to_vec();
+        set.sort_unstable();
+        assert!(sets.contains(&set));
+        if cut.clusters()[at].children.is_none() {
+            assert!(
+                set.len() <= 40
+                    || tree
+                        .clusters()
+                        .iter()
+                        .all(|c| c.len != set.len() || c.children.is_none())
+            );
+        }
+    }
+    assert!(leaves(&cut).all(|leaf| cut.unknowns(leaf).len() <= 40));
+}
+
+#[test]
 fn the_box_of_a_cluster_holds_the_supports_of_its_unknowns() {
     let supports = scattered_supports(120);
     let tree =
@@ -1474,6 +1525,14 @@ fn read_on_rows_and_columns<T: Sample>(h: &HMatrix<T>, rows: &[usize], cols: &[u
     let mut product = Mat::zeros(m, n);
     let (u, v) = block.factors();
     crate::dense::mat::gemm(product.as_mut(), false, u, v.t(), T::one());
+    let unchanged = h
+        .low_rank_block(rows, cols, 0.0)
+        .expect("a block of unknowns of the matrix");
+    let mut whole = Mat::zeros(m, n);
+    let (u, v) = unchanged.factors();
+    crate::dense::mat::gemm(whole.as_mut(), false, u, v.t(), T::one());
+    let error = distance(&whole, &read);
+    assert!(error <= rounding, "{error:e} off the exact factors");
     let parts = (h.leaves.len() + 1) as f64;
     let bound = parts * tol * (m.min(n) as f64).sqrt() * frobenius(&exact) + rounding;
     let error = distance(&product, &exact);

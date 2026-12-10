@@ -185,6 +185,13 @@ impl Part {
         wide: impl Fn(S) -> T + Copy,
     ) -> Result<(Mat<T>, Mat<T>), RslabError> {
         Ok(match leaf {
+            Leaf::Dense(entries) if tol == 0.0 => {
+                let entries = self.entries(entries, wide);
+                match entries.rows() <= entries.cols() {
+                    true => (Mat::identity(entries.rows()), entries.as_ref().t().to_mat()),
+                    false => (entries, Mat::identity(self.cols.len())),
+                }
+            }
             Leaf::Dense(entries) => {
                 let compressed =
                     LowRank::compressed(self.entries(entries, wide), Bound::Relative(tol))?;
