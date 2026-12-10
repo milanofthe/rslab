@@ -1457,3 +1457,62 @@ fn entries_of_the_blocks<T: Sample>() {
 fn an_entry_of_a_matrix_is_read_from_the_block_that_holds_it() {
     on_every_scalar!(entries_of_the_blocks);
 }
+
+fn read_on_rows_and_columns<T: Sample>(h: &HMatrix<T>, rows: &[usize], cols: &[usize], tol: f64) {
+    let (m, n) = (rows.len(), cols.len());
+    let exact = Mat::from_fn(m, n, |i, j| h.entry(rows[i], cols[j]));
+    let mut read = vec![T::zero(); m * n];
+    h.dense_block(rows, cols, &mut read)
+        .expect("a block of unknowns of the matrix");
+    let read = Mat::from_col_major(m, n, read);
+    let rounding = rounding_over_the_norm::<T>(m, n) * frobenius(&exact);
+    let error = distance(&read, &exact);
+    assert!(error <= rounding, "{error:e} off the entries");
+    let block = h
+        .low_rank_block(rows, cols, tol)
+        .expect("a block of unknowns of the matrix");
+    let mut product = Mat::zeros(m, n);
+    let (u, v) = block.factors();
+    crate::dense::mat::gemm(product.as_mut(), false, u, v.t(), T::one());
+    let parts = (h.leaves.len() + 1) as f64;
+    let bound = parts * tol * (m.min(n) as f64).sqrt() * frobenius(&exact) + rounding;
+    let error = distance(&product, &exact);
+    assert!(
+        error <= bound,
+        "{error:e} above {bound:e} in factors of rank {}",
+        block.rank()
+    );
+}
+
+fn blocks_of_any_rows_and_columns<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let source = Symmetric::scattered(CROSS_TOL);
+    let n = source.at.len();
+    let rows: Vec<usize> = (0..n).rev().step_by(7).collect();
+    let cols: Vec<usize> = (0..n).filter(|j| j % 5 == 2 || *j < 20).collect();
+    let full: HMatrix<T> = HMatrix::build(&source.tree, &source).expect("blocks of their clusters");
+    let half: HMatrix<T> =
+        HMatrix::build_symmetric(&source.tree, &source).expect("blocks of their clusters");
+    let rounded = half.clone().rounded(1.0);
+    for h in [&full, &half, &rounded] {
+        read_on_rows_and_columns(h, &rows, &cols, tol);
+        read_on_rows_and_columns(h, &cols, &rows, tol);
+        read_on_rows_and_columns(h, &rows[..1], &rows[..1], tol);
+    }
+    let between = Between::scattered(CROSS_TOL);
+    let h: HMatrix<T> = HMatrix::build_between(&between.trees.0, &between.trees.1, &between)
+        .expect("blocks of their clusters");
+    let (m, k) = (between.at.0.len(), between.at.1.len());
+    let rows: Vec<usize> = (0..m).step_by(3).collect();
+    let cols: Vec<usize> = (0..k).rev().step_by(2).collect();
+    read_on_rows_and_columns(&h, &rows, &cols, tol);
+    read_on_rows_and_columns(&h, &[], &cols, tol);
+    let mut short = vec![T::zero(); 1];
+    assert!(h.dense_block(&rows, &cols, &mut short).is_err());
+    assert!(h.low_rank_block(&[m], &cols, tol).is_err());
+}
+
+#[test]
+fn a_block_of_any_rows_and_columns_is_read_from_the_leaves() {
+    on_every_scalar!(blocks_of_any_rows_and_columns);
+}

@@ -1,11 +1,20 @@
-//! Single entries of a hierarchical matrix. The leaves tile the matrix, so
-//! an entry lies in the one leaf that holds its row and its column. The
-//! rows are cut into bands at the row ranges of the leaves, and a band
-//! lists the leaves that cross it by their first column.
+//! Single entries and blocks of a hierarchical matrix. The leaves tile the
+//! matrix, so an entry lies in the one leaf that holds its row and its
+//! column. The rows are cut into bands at the row ranges of the leaves, and
+//! a band lists the leaves that cross it by their first column. A block of
+//! any rows and columns is read from the parts of the leaves that the bands
+//! of its rows and the range of its columns meet. A part names the rows
+//! and the columns of the block that a leaf holds, each with its index in
+//! the block and its offset in the leaf, and a leaf above the diagonal of
+//! a matrix in symmetric storage holds its part transposed.
 //! <https://github.com/milanofthe/rslab/issues/341>
 
+use crate::dense::mat::{gemm, Mat, MatRef};
+use crate::dense::qr::Bound;
+use crate::error::RslabError;
 use crate::scalar::Scalar;
 
+use super::low_rank::LowRank;
 use super::matrix::{Held, Leaf};
 use super::product::Place;
 
@@ -94,5 +103,180 @@ impl Index {
         found(positions)
             .or_else(|| found((positions.1, positions.0)))
             .unwrap_or_else(T::zero)
+    }
+}
+
+type At = (usize, usize);
+
+pub(super) struct Part {
+    pub(super) leaf: usize,
+    transposed: bool,
+    pub(super) rows: Vec<At>,
+    pub(super) cols: Vec<At>,
+}
+
+fn within(sorted: &[At], start: usize, len: usize) -> &[At] {
+    let first = sorted.partition_point(|&(at, _)| at < start);
+    let last = sorted.partition_point(|&(at, _)| at < start + len);
+    &sorted[first..last]
+}
+
+impl Part {
+    fn gathered<S: Scalar, T: Scalar>(
+        of: MatRef<'_, S>,
+        at: &[At],
+        wide: impl Fn(S) -> T,
+    ) -> Mat<T> {
+        Mat::from_fn(at.len(), of.cols(), |i, k| wide(of.get(at[i].1, k)))
+    }
+
+    fn entries<S: Scalar, T: Scalar>(&self, entries: &Mat<S>, wide: impl Fn(S) -> T) -> Mat<T> {
+        Mat::from_fn(self.rows.len(), self.cols.len(), |i, j| {
+            let (row, col) = (self.rows[i].1, self.cols[j].1);
+            wide(match self.transposed {
+                true => entries[(col, row)],
+                false => entries[(row, col)],
+            })
+        })
+    }
+
+    fn sides<'a, S>(&self, block: &'a LowRank<S>) -> (MatRef<'a, S>, MatRef<'a, S>)
+    where
+        S: Scalar,
+    {
+        let (u, v) = block.factors();
+        match self.transposed {
+            true => (v, u),
+            false => (u, v),
+        }
+    }
+
+    pub(super) fn write<S: Scalar, T: Scalar>(
+        &self,
+        leaf: &Leaf<S>,
+        m: usize,
+        out: &mut [T],
+        wide: impl Fn(S) -> T + Copy,
+    ) {
+        let part = match leaf {
+            Leaf::Dense(entries) => self.entries(entries, wide),
+            Leaf::LowRank(block) => {
+                let (u, v) = self.sides(block);
+                let (u, v) = (
+                    Self::gathered(u, &self.rows, wide),
+                    Self::gathered(v, &self.cols, wide),
+                );
+                let mut part = Mat::zeros(self.rows.len(), self.cols.len());
+                gemm(part.as_mut(), false, u.as_ref(), v.as_ref().t(), T::one());
+                part
+            }
+        };
+        for (j, &(col, _)) in self.cols.iter().enumerate() {
+            for (i, &(row, _)) in self.rows.iter().enumerate() {
+                out[col * m + row] = part[(i, j)];
+            }
+        }
+    }
+
+    pub(super) fn factors<S: Scalar, T: Scalar>(
+        &self,
+        leaf: &Leaf<S>,
+        tol: f64,
+        wide: impl Fn(S) -> T + Copy,
+    ) -> Result<(Mat<T>, Mat<T>), RslabError> {
+        Ok(match leaf {
+            Leaf::Dense(entries) => {
+                let compressed =
+                    LowRank::compressed(self.entries(entries, wide), Bound::Relative(tol))?;
+                let (u, v) = compressed.factors();
+                (u.to_mat(), v.to_mat())
+            }
+            Leaf::LowRank(block) => {
+                let (u, v) = self.sides(block);
+                (
+                    Self::gathered(u, &self.rows, wide),
+                    Self::gathered(v, &self.cols, wide),
+                )
+            }
+        })
+    }
+}
+
+impl Index {
+    pub(super) fn sorted(
+        &self,
+        position: &[usize],
+        rows: &[usize],
+        cols: &[usize],
+    ) -> (Vec<At>, Vec<At>) {
+        let at = |of: &[usize], unknowns: &[usize]| {
+            let mut sorted: Vec<At> = (unknowns.iter().enumerate())
+                .map(|(k, &unknown)| (of[unknown], k))
+                .collect();
+            sorted.sort_unstable();
+            sorted
+        };
+        (
+            at(position, rows),
+            at(self.col_at.as_deref().unwrap_or(position), cols),
+        )
+    }
+
+    pub(super) fn parts<T: Scalar>(
+        &self,
+        places: &[Place],
+        leaves: &[Held<T>],
+        (rows, cols): (&[At], &[At]),
+        transposed: bool,
+    ) -> Vec<Part> {
+        let (Some(&(top, _)), Some(&(bottom, _))) = (rows.first(), rows.last()) else {
+            return Vec::new();
+        };
+        let (Some(&(left, _)), Some(&(right, _))) = (cols.first(), cols.last()) else {
+            return Vec::new();
+        };
+        let first = self
+            .bands
+            .partition_point(|&start| start <= top)
+            .saturating_sub(1);
+        let last = self.bands.partition_point(|&start| start <= bottom);
+        let mut found: Vec<usize> = Vec::new();
+        for across in &self.across[first..last] {
+            let reach = across.partition_point(|&(start, _)| start <= right);
+            found.extend(
+                across[..reach]
+                    .iter()
+                    .filter(|&&(start, leaf)| start + leaves[leaf].cols() > left)
+                    .map(|&(_, leaf)| leaf),
+            );
+        }
+        found.sort_unstable();
+        found.dedup();
+        let offsets = |hits: &[At], start: usize| -> Vec<At> {
+            hits.iter().map(|&(at, k)| (k, at - start)).collect()
+        };
+        found
+            .into_iter()
+            .filter_map(|leaf| {
+                let (place, held) = (places[leaf], &leaves[leaf]);
+                let down = within(rows, place.row, held.rows());
+                let across = within(cols, place.col, held.cols());
+                if down.is_empty() || across.is_empty() {
+                    return None;
+                }
+                let (down, across) = (offsets(down, place.row), offsets(across, place.col));
+                let (rows, cols) = if transposed {
+                    (across, down)
+                } else {
+                    (down, across)
+                };
+                Some(Part {
+                    leaf,
+                    transposed,
+                    rows,
+                    cols,
+                })
+            })
+            .collect()
     }
 }

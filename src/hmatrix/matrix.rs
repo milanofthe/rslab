@@ -10,7 +10,7 @@ use crate::numeric::krylov::LinearOperator;
 use crate::parallel::{chunks_mut, join, map, map_owned, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
-use super::access::{inverse, Index};
+use super::access::{inverse, Index, Part};
 use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -417,6 +417,7 @@ pub struct HMatrix<T: Scalar> {
     pub(super) order: Vec<usize>,
     position: Vec<usize>,
     columns: Option<Vec<usize>>,
+    mirrored: bool,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Held<T>>,
     places: Vec<Place>,
@@ -536,6 +537,7 @@ impl<T: Scalar> HMatrix<T> {
             order: trees.0.order().to_vec(),
             position: inverse(trees.0.order()),
             columns: None,
+            mirrored,
             schedule: Schedule::new(trees.0.n(), &places, &leaves, mirrored),
             index: std::sync::OnceLock::new(),
             nodes: Vec::new(),
@@ -557,6 +559,7 @@ impl<T: Scalar> HMatrix<T> {
             order: self.order.clone(),
             position: self.position.clone(),
             columns: self.columns.clone(),
+            mirrored: self.mirrored,
             nodes: self.nodes.clone(),
             leaves,
             places: self.places.clone(),
@@ -592,10 +595,101 @@ impl<T: Scalar> HMatrix<T> {
     ///
     /// Panics where `i` or `j` is no unknown of the rows or the columns.
     pub fn entry(&self, i: usize, j: usize) -> T {
-        let index = self
-            .index
-            .get_or_init(|| Index::new(self.columns.as_deref(), &self.places, &self.leaves));
-        index.entry(&self.places, &self.leaves, &self.position, (i, j))
+        self.index()
+            .entry(&self.places, &self.leaves, &self.position, (i, j))
+    }
+
+    fn index(&self) -> &Index {
+        self.index
+            .get_or_init(|| Index::new(self.columns.as_deref(), &self.places, &self.leaves))
+    }
+
+    /// Writes the entries of the block of the unknowns `rows x cols` to
+    /// `out`, column-major, from the parts of the leaves that hold them:
+    /// the block of any rows and columns, read on another block structure
+    /// than the one of the matrix. The first call builds an index of the
+    /// blocks ([`entry`](Self::entry)).
+    ///
+    /// Fails with [`RslabError::DimensionMismatch`] where `out` does not
+    /// hold `rows.len() * cols.len()` entries, and with
+    /// [`RslabError::InvalidInput`] where a row or a column is no unknown of
+    /// the matrix.
+    pub fn dense_block(
+        &self,
+        rows: &[usize],
+        cols: &[usize],
+        out: &mut [T],
+    ) -> Result<(), RslabError> {
+        let expected = rows.len() * cols.len();
+        if out.len() != expected {
+            return Err(RslabError::DimensionMismatch {
+                expected,
+                got: out.len(),
+            });
+        }
+        out.fill(T::zero());
+        for part in self.parts(rows, cols)? {
+            match &self.leaves[part.leaf] {
+                Held::Full(leaf) => part.write(leaf, rows.len(), out, |entry| entry),
+                Held::Low(leaf) => part.write(leaf, rows.len(), out, T::promote),
+            }
+        }
+        Ok(())
+    }
+
+    /// The block of the unknowns `rows x cols` as factors: the parts of the
+    /// leaves that hold it, those of the dense leaves compressed, truncated
+    /// to `tol` times its largest singular value ([`LowRank::truncate`]).
+    ///
+    /// Fails as [`dense_block`](Self::dense_block) does, and with
+    /// [`RslabError::NotConverged`] where an SVD does not converge.
+    pub fn low_rank_block(
+        &self,
+        rows: &[usize],
+        cols: &[usize],
+        tol: f64,
+    ) -> Result<LowRank<T>, RslabError> {
+        let (m, n) = (rows.len(), cols.len());
+        let mut block = LowRank::zero(m, n);
+        for part in self.parts(rows, cols)? {
+            let (u, v) = match &self.leaves[part.leaf] {
+                Held::Full(leaf) => part.factors(leaf, tol, |entry| entry)?,
+                Held::Low(leaf) => part.factors(leaf, tol, T::promote)?,
+            };
+            let spread = |of: &Mat<T>, at: &[(usize, usize)], len: usize| {
+                let mut full = Mat::zeros(len, of.cols());
+                for (i, &(k, _)) in at.iter().enumerate() {
+                    for c in 0..of.cols() {
+                        full[(k, c)] = of[(i, c)];
+                    }
+                }
+                full
+            };
+            let (u, v) = (spread(&u, &part.rows, m), spread(&v, &part.cols, n));
+            block.append(T::one(), (0, 0), u.as_ref(), v.as_ref());
+        }
+        block.truncate(tol)?;
+        Ok(block)
+    }
+
+    fn parts(&self, rows: &[usize], cols: &[usize]) -> Result<Vec<Part>, RslabError> {
+        let index = self.index();
+        let n = self.columns.as_ref().map_or(self.order.len(), Vec::len);
+        for (unknowns, len) in [(rows, self.order.len()), (cols, n)] {
+            if let Some(&outside) = unknowns.iter().find(|&&unknown| unknown >= len) {
+                return Err(RslabError::InvalidInput(format!(
+                    "unknown {outside} of {len}"
+                )));
+            }
+        }
+        let (rows, cols) = index.sorted(&self.position, rows, cols);
+        let mut parts = index.parts(&self.places, &self.leaves, (&rows, &cols), false);
+        if self.mirrored {
+            let mirror = index.parts(&self.places, &self.leaves, (&cols, &rows), true);
+            let above = |part: &Part| self.places[part.leaf].row != self.places[part.leaf].col;
+            parts.extend(mirror.into_iter().filter(above));
+        }
+        Ok(parts)
     }
 
     /// The diagonal of a square matrix, entry by entry

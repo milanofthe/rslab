@@ -80,9 +80,21 @@ impl Transversal {
     }
 
     /// The factor of the entry in row `k` and column `j` of the matched
-    /// form: `r[row_of(k)] * c[j]`.
+    /// form: `r[row_of(k)] * c[j]`, the product of
+    /// [`row_scale`](Self::row_scale) and [`col_scale`](Self::col_scale).
     pub fn scale(&self, k: usize, j: usize) -> f64 {
-        self.row_scale[self.row_of[k]] * self.col_scale[j]
+        self.row_scale(k) * self.col_scale(j)
+    }
+
+    /// The factor of row `k` of the matched form, `r[row_of(k)]`: what
+    /// scales the rows of a factor of a block of the matched form.
+    pub fn row_scale(&self, k: usize) -> f64 {
+        self.row_scale[self.row_of[k]]
+    }
+
+    /// The factor of column `j` of the matched form, `c[j]`.
+    pub fn col_scale(&self, j: usize) -> f64 {
+        self.col_scale[j]
     }
 
     pub(crate) fn row_map(&self) -> Vec<usize> {
