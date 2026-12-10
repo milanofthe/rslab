@@ -12,7 +12,9 @@
 //! [`Bound`], which is a tolerance times the largest column norm of the
 //! matrix or a number of its own, or at the rounding of the matrix. Its `R` is in the order of the columns of the
 //! matrix, so `Q R` is the matrix up to that remainder
-//! ([`Qr::remainder`]).
+//! ([`Qr::remainder`]). [`Qr::least_squares`] minimizes `|A x - b|` with
+//! `Q^H b` and the triangle in the order of the pivots, zero at the columns
+//! past the rank.
 //!
 //! The norms of the remaining columns are updated from step to step and
 //! computed anew where the update has lost half of its digits (Drmac and
@@ -177,6 +179,28 @@ impl<T: Scalar> Qr<T> {
             }
         }
         upper
+    }
+
+    pub(crate) fn least_squares(&self, b: MatRef<'_, T>) -> Mat<T> {
+        let (m, k, rank) = (self.reduced.rows(), self.reduced.cols(), self.rank());
+        assert_eq!(b.rows(), m, "a row for each row of the matrix");
+        let mut z = b.to_mat();
+        for j in (0..rank).filter(|&j| self.reflects[j]) {
+            reflect(
+                self.reduced.as_ref().sub(j, m - j, j, 1),
+                z.as_mut().sub(j, m - j, 0, b.cols()),
+            );
+        }
+        let mut x = Mat::zeros(k, b.cols());
+        for c in 0..b.cols() {
+            for i in (0..rank).rev() {
+                let rest =
+                    (i + 1..rank).fold(z[(i, c)], |sum, l| sum - self.reduced[(i, l)] * z[(l, c)]);
+                z[(i, c)] = rest / self.diagonal[i];
+                x[(self.order[i], c)] = z[(i, c)];
+            }
+        }
+        x
     }
 
     pub(crate) fn q_times(&self, x: MatRef<'_, T>) -> Mat<T> {
