@@ -8,9 +8,10 @@ use num_complex::Complex;
 
 use crate::constants::JACOBI_SWEEPS;
 use crate::dense::lu::Lu;
-use crate::dense::mat::{gemm, norm, Mat};
+use crate::dense::mat::{gemm, norm, Mat, MatRef};
 use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::jacobi_svd;
+use crate::dense::{least_squares, qr_triangle, svd, Svd};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use crate::test_constants::{LAPACK_THRESHOLD, U32, U64};
@@ -386,4 +387,172 @@ fn a_pivot_below_the_floor_is_raised() {
         Lu::factor_raising(diagonal([2.0, 0.0, 1.0]), 0.0).is_none(),
         "no floor to raise to"
     );
+}
+
+fn flat<T: Scalar>(a: &Mat<T>) -> Vec<T> {
+    a.as_ref().t().to_mat().col_major().to_vec()
+}
+
+fn unflat<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Mat<T> {
+    MatRef::from_col_major(a, cols, rows).t().to_mat()
+}
+
+fn triangle_ratios<T: Sample>() {
+    let mut rng = Rng(41);
+    for (m, k) in [(40, 12), (12, 12), (9, 20)] {
+        let a: Mat<T> = random(m, k, &mut rng);
+        let rank = m.min(k);
+        let r = unflat(
+            &qr_triangle(&flat(&a), m, k).expect("an m x k matrix"),
+            rank,
+            k,
+        );
+        let below_the_diagonal = (0..k).flat_map(|j| (j + 1..rank).map(move |i| (i, j)));
+        assert!(
+            below_the_diagonal.into_iter().all(|at| r[at] == T::zero()),
+            "R is upper triangular"
+        );
+        let scale = m as f64 * T::UNIT_ROUNDOFF * frobenius(&a) * frobenius(&a);
+        let gram = distance(&triple_sum(&adjoint(&r), &r), &triple_sum(&adjoint(&a), &a)) / scale;
+        assert!(
+            gram <= LAPACK_THRESHOLD,
+            "{m} x {k}: |R^H R - A^H A| ratio {gram}"
+        );
+    }
+}
+
+#[test]
+fn the_triangle_of_the_qr_has_the_gram_matrix_of_the_matrix() {
+    on_every_scalar!(triangle_ratios);
+}
+
+fn normal_equations_ratio<T: Sample>(a: &Mat<T>, x: &Mat<T>, b: &Mat<T>) -> f64 {
+    let ax = triple_sum(a, x);
+    let residual = Mat::from_fn(b.rows(), b.cols(), |i, j| b[(i, j)] - ax[(i, j)]);
+    let dim = a.rows().max(a.cols()) as f64;
+    frobenius(&triple_sum(&adjoint(a), &residual))
+        / (dim * T::UNIT_ROUNDOFF * frobenius(a) * (frobenius(a) * frobenius(x) + frobenius(b)))
+}
+
+fn least_squares_ratios<T: Sample>() {
+    let mut rng = Rng(43);
+    for (m, k) in [(40, 12), (12, 12)] {
+        let (a, b): (Mat<T>, Mat<T>) = (random(m, k, &mut rng), random(m, 3, &mut rng));
+        let x = unflat(
+            &least_squares(&flat(&a), m, k, &flat(&b), 3).expect("an m x k system"),
+            k,
+            3,
+        );
+        let ratio = normal_equations_ratio(&a, &x, &b);
+        assert!(
+            ratio <= LAPACK_THRESHOLD,
+            "{m} x {k}: |A^H (B - A X)| ratio {ratio}"
+        );
+    }
+}
+
+#[test]
+fn the_least_squares_solution_solves_the_normal_equations() {
+    on_every_scalar!(least_squares_ratios);
+}
+
+fn least_norm_ratios<T: Sample>() {
+    let mut rng = Rng(47);
+    let (m, k, zero) = (30, 8, 5);
+    let full: Mat<T> = random(m, k, &mut rng);
+    let a = Mat::from_fn(m, k + 1, |i, j| match j.cmp(&zero) {
+        std::cmp::Ordering::Less => full[(i, j)],
+        std::cmp::Ordering::Equal => T::zero(),
+        std::cmp::Ordering::Greater => full[(i, j - 1)],
+    });
+    let b: Mat<T> = random(m, 2, &mut rng);
+    let x = unflat(
+        &least_squares(&flat(&a), m, k + 1, &flat(&b), 2).expect("a system with a zero column"),
+        k + 1,
+        2,
+    );
+    let without = unflat(
+        &least_squares(&flat(&full), m, k, &flat(&b), 2).expect("a full rank system"),
+        k,
+        2,
+    );
+    assert!(
+        (0..2).all(|c| x[(zero, c)] == T::zero()),
+        "nothing at the zero column"
+    );
+    let rest = Mat::from_fn(k, 2, |i, c| x[(if i < zero { i } else { i + 1 }, c)]);
+    let scale = m as f64 * T::UNIT_ROUNDOFF * frobenius(&without);
+    let condition = {
+        let s = jacobi_svd(full.as_ref()).expect("a finite matrix").s;
+        s[0] / s[k - 1]
+    };
+    let difference = distance(&rest, &without) / (scale * condition);
+    assert!(
+        difference <= LAPACK_THRESHOLD,
+        "the least norm solution differs from that without the zero column by a ratio {difference}"
+    );
+    let (wide, rhs): (Mat<T>, Mat<T>) = (random(6, 15, &mut rng), random(6, 1, &mut rng));
+    let x = unflat(
+        &least_squares(&flat(&wide), 6, 15, &flat(&rhs), 1).expect("a wide system"),
+        15,
+        1,
+    );
+    let ratio = normal_equations_ratio(
+        &adjoint(&wide),
+        &unflat(
+            &least_squares(&flat(&adjoint(&wide)), 15, 6, &flat(&x), 1).expect("its adjoint"),
+            6,
+            1,
+        ),
+        &x,
+    );
+    assert!(
+        ratio <= LAPACK_THRESHOLD,
+        "the solution of a wide system lies in the range of the adjoint: ratio {ratio}"
+    );
+}
+
+#[test]
+fn a_rank_deficient_system_has_the_solution_of_least_norm() {
+    on_every_scalar!(least_norm_ratios);
+}
+
+fn row_major_svd<T: Sample>() {
+    let mut rng = Rng(53);
+    for (m, n) in [(14, 6), (5, 9)] {
+        let a: Mat<T> = random(m, n, &mut rng);
+        let r = m.min(n);
+        let Svd { u, s, v } = svd(&flat(&a), m, n).expect("a finite matrix");
+        let (u, v) = (unflat(&u, m, r), unflat(&v, n, r));
+        let scaled = Mat::from_fn(m, r, |i, j| u[(i, j)] * T::from_real(s[j]));
+        let residual = distance(&triple_sum(&scaled, &adjoint(&v)), &a)
+            / (m.max(n) as f64 * T::UNIT_ROUNDOFF * frobenius(&a));
+        assert!(
+            residual <= LAPACK_THRESHOLD,
+            "{m} x {n}: |A - U S V^H| ratio {residual}"
+        );
+    }
+}
+
+#[test]
+fn the_row_major_svd_reproduces_the_matrix() {
+    on_every_scalar!(row_major_svd);
+}
+
+#[test]
+fn a_general_matrix_of_another_size_is_refused() {
+    let refused = |result: Result<(), RslabError>| {
+        matches!(
+            result,
+            Err(RslabError::DimensionMismatch {
+                expected: 6,
+                got: 5
+            })
+        )
+    };
+    assert!(refused(qr_triangle(&[1.0; 5], 2, 3).map(drop)));
+    assert!(refused(svd(&[1.0; 5], 3, 2).map(drop)));
+    assert!(refused(
+        least_squares(&[1.0; 5], 3, 2, &[1.0; 3], 1).map(drop)
+    ));
 }

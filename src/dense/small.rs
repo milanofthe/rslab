@@ -10,7 +10,7 @@ use num_complex::Complex;
 
 type C = Complex<f64>;
 
-fn check(len: usize, expected: usize) -> Result<(), RslabError> {
+pub(super) fn check(len: usize, expected: usize) -> Result<(), RslabError> {
     if len == expected {
         Ok(())
     } else {
