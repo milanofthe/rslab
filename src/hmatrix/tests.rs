@@ -1002,6 +1002,35 @@ fn the_unknowns_of_a_group_stay_in_one_leaf() {
 }
 
 #[test]
+fn no_cluster_below_the_top_holds_two_parts() {
+    let supports = scattered_supports(300);
+    let part_of = |unknown: usize| unknown % 3;
+    let parts: Vec<Vec<Vec<usize>>> = (0..3)
+        .map(|part| {
+            (0..300)
+                .filter(|&u| part_of(u) == part)
+                .map(|u| vec![u])
+                .collect()
+        })
+        .collect();
+    let parts: Vec<&[Vec<usize>]> = parts.iter().map(Vec::as_slice).collect();
+    let tree = ClusterTree::bisected_in_parts(&supports, &parts, 8, Halving::Middle)
+        .expect("a tree over three parts");
+    let mixed = (0..tree.clusters().len()).filter(|&at| {
+        let unknowns = tree.unknowns(at);
+        unknowns.iter().any(|&u| part_of(u) != part_of(unknowns[0]))
+    });
+    assert_eq!(mixed.collect::<Vec<_>>().len(), parts.len() - 1);
+    assert!(leaves(&tree).all(|leaf| tree.unknowns(leaf).len() <= 8));
+    let rejected = |parts: &[&[Vec<usize>]]| {
+        let tree = ClusterTree::bisected_in_parts(&supports[..2], parts, 8, Halving::Middle);
+        matches!(tree, Err(RslabError::InvalidInput(_)))
+    };
+    assert!(rejected(&[&[vec![0], vec![1]], &[]]));
+    assert!(rejected(&[&[vec![0]], &[vec![0], vec![1]]]));
+}
+
+#[test]
 fn the_box_of_a_cluster_holds_the_supports_of_its_unknowns() {
     let supports = scattered_supports(120);
     let tree =

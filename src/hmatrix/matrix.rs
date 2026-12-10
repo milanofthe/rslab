@@ -427,8 +427,9 @@ impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
 
 impl<T: Scalar> HMatrix<T> {
     /// The matrix of `source` on `tree`. The blocks are filled side by
-    /// side on the current workers ([`crate::parallel`]), each by one call
-    /// of [`BlockSource::dense`] or [`BlockSource::low_rank`].
+    /// side on the current workers ([`crate::parallel`]), the largest
+    /// first, each by one call of [`BlockSource::dense`] or
+    /// [`BlockSource::low_rank`].
     ///
     /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
     /// block do not have the sizes of its clusters.
@@ -497,11 +498,20 @@ impl<T: Scalar> HMatrix<T> {
         clusters: &[Clusters],
         mirrored: bool,
     ) -> Result<Self, RslabError> {
-        let leaves = map::<Here, _>(clusters.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(trees, source, clusters[at])
+        let size = |at: &usize| {
+            let (rows, cols, _) = clusters[*at];
+            trees.0.clusters()[rows].len * trees.1.clusters()[cols].len
+        };
+        let mut order: Vec<usize> = (0..clusters.len()).collect();
+        order.sort_by_key(|at| std::cmp::Reverse(size(at)));
+        let filled = map::<Here, _>(order.len(), Work::ns(f64::INFINITY), |at| {
+            leaf(trees, source, clusters[order[at]])
         });
-        let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
-        let leaves: Vec<Held<T>> = leaves.into_iter().map(Held::Full).collect();
+        let mut leaves: Vec<Option<Held<T>>> = (0..clusters.len()).map(|_| None).collect();
+        for (at, filled) in order.into_iter().zip(filled) {
+            leaves[at] = Some(Held::Full(filled?));
+        }
+        let leaves: Vec<Held<T>> = leaves.into_iter().flatten().collect();
         let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {

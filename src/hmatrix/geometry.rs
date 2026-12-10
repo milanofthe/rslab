@@ -162,15 +162,38 @@ impl<G: AsRef<[usize]>> Bisection<'_, G> {
         }
         at
     }
+
+    fn apart(
+        &self,
+        parts: &[std::ops::Range<usize>],
+        out: &mut (Vec<usize>, Vec<Cluster>),
+    ) -> usize {
+        if let [part] = parts {
+            let mut items: Vec<usize> = part.clone().collect();
+            return self.halve(&mut items, out);
+        }
+        let (at, start) = (out.1.len(), out.0.len());
+        out.1.push(Cluster {
+            start,
+            len: 0,
+            children: None,
+        });
+        let (first, second) = parts.split_at(parts.len() / 2);
+        let halves = (self.apart(first, out), self.apart(second, out));
+        out.1[at].len = out.0.len() - start;
+        out.1[at].children = Some(halves);
+        at
+    }
 }
 
 fn bisected<G: AsRef<[usize]>>(
     supports: &[Bounds],
-    groups: &[G],
+    parts: &[&[G]],
     leaf: usize,
     halving: Halving,
 ) -> Result<ClusterTree, RslabError> {
     let n = supports.len();
+    let groups: Vec<&G> = parts.iter().flat_map(|part| part.iter()).collect();
     let members = || {
         groups
             .iter()
@@ -181,15 +204,17 @@ fn bisected<G: AsRef<[usize]>>(
             "a group holds unknown {outside} of {n}"
         )));
     }
-    let held = members().count();
-    if held != n {
+    let mut held = vec![false; n];
+    if members().any(|unknown| std::mem::replace(&mut held[unknown], true)) || held.contains(&false)
+    {
         return Err(RslabError::InvalidInput(format!(
-            "the groups hold {held} unknowns, and the supports are those of {n}"
+            "the groups do not hold each of the {n} unknowns once"
         )));
     }
-    if groups.iter().any(|group| group.as_ref().is_empty()) || groups.is_empty() {
+    let empty = |part: &&[G]| part.is_empty() || part.iter().any(|group| group.as_ref().is_empty());
+    if parts.is_empty() || parts.iter().any(empty) {
         return Err(RslabError::InvalidInput(
-            "a tree needs at least one group, and a group at least one unknown".into(),
+            "a tree needs at least one part, a part at least one group, and a group at least one unknown".into(),
         ));
     }
     let centres = groups
@@ -198,15 +223,22 @@ fn bisected<G: AsRef<[usize]>>(
             Bounds::around(group.as_ref().iter().map(|&unknown| supports[unknown])).centre()
         })
         .collect();
+    let mut first = 0;
+    let ranges: Vec<std::ops::Range<usize>> = parts
+        .iter()
+        .map(|part| {
+            first += part.len();
+            first - part.len()..first
+        })
+        .collect();
     let bisection = Bisection {
-        groups,
+        groups: &groups,
         centres,
         leaf,
         halving,
     };
-    let mut items: Vec<usize> = (0..groups.len()).collect();
     let mut out = (Vec::with_capacity(n), Vec::new());
-    bisection.halve(&mut items, &mut out);
+    bisection.apart(&ranges, &mut out);
     ClusterTree::new(out.0, out.1)
 }
 
@@ -223,7 +255,7 @@ impl ClusterTree {
         halving: Halving,
     ) -> Result<Self, RslabError> {
         let singles: Vec<[usize; 1]> = (0..supports.len()).map(|unknown| [unknown]).collect();
-        bisected(supports, &singles, leaf, halving)
+        bisected(supports, &[&singles], leaf, halving)
     }
 
     /// The tree of [`ClusterTree::bisected`] in which the unknowns of a
@@ -239,7 +271,26 @@ impl ClusterTree {
         leaf: usize,
         halving: Halving,
     ) -> Result<Self, RslabError> {
-        bisected(supports, groups, leaf, halving)
+        bisected(supports, &[groups], leaf, halving)
+    }
+
+    /// The tree of [`ClusterTree::bisected_in_groups`] over unknowns in
+    /// parts, each a list of groups, in which no cluster below the root
+    /// holds unknowns of two parts: the top of the tree halves the list of
+    /// the parts until a cluster holds one part, which is then bisected on
+    /// its own. A block of two such clusters lies within one part or
+    /// between two, for an operator whose parts differ in kind or in scale,
+    /// or that couples two parts alone.
+    ///
+    /// Fails with [`RslabError::InvalidInput`] unless every unknown is in
+    /// exactly one group and every part holds a group.
+    pub fn bisected_in_parts(
+        supports: &[Bounds],
+        parts: &[&[Vec<usize>]],
+        leaf: usize,
+        halving: Halving,
+    ) -> Result<Self, RslabError> {
+        bisected(supports, parts, leaf, halving)
     }
 
     /// The box of every cluster, as the box around the supports of its
