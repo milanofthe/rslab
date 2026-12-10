@@ -261,6 +261,13 @@ impl Schedule {
         }
     }
 
+    pub(super) fn ahead<T: Scalar>(&self, leaves: &[Held<T>]) -> usize {
+        self.ahead
+            .iter()
+            .map(|apply| leaves[apply.leaf].rank())
+            .sum()
+    }
+
     pub(super) fn apply_add<T: Scalar>(
         &self,
         places: &[Place],

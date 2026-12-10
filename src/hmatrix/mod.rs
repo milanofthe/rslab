@@ -22,6 +22,7 @@
 //! entries lie outside the diagonal leaves is factored in its matched form
 //! ([`Transversal`](crate::Transversal)), which has them on the diagonal.
 
+mod access;
 mod cross;
 mod geometry;
 mod low_rank;
