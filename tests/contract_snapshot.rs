@@ -40,7 +40,7 @@ fn rslab_contract_constants() {
     assert_eq!(c::CROSS_CHECK_ENTRIES, 12);
     assert_eq!(c::CROSS_CHECK_MISFIT.to_bits(), 0x3f847ae147ae147b);
     assert_eq!(c::CROSS_FIRST_ROWS, 5);
-    assert_eq!(c::PRODUCT_SLABS, 96);
+    assert_eq!(c::PRODUCT_SLAB_SCALARS, 5_000_000);
     assert_eq!(c::QR_ITER_PER_DIM, 30);
     assert_eq!(c::QR_EXCEPTIONAL_PERIOD, 10);
     assert_eq!(c::QR_EXCEPTIONAL_SHIFT.to_bits(), 0.75f64.to_bits());

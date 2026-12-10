@@ -133,18 +133,14 @@ pub const ZERO_FILL_CHUNK: usize = 1 << 16;
 /// Contract: timing.
 pub const SPIN_YIELD_MASK: u32 = 0x3FF;
 
-/// Slabs of about equal work that the product of a hierarchical matrix
-/// cuts its output into, each written by one task (1).
+/// Scalars of the blocks that one slab of the product of a hierarchical
+/// matrix reads (scalars). The output is cut into slabs of this work, each
+/// written by one task.
 /// Used by: `hmatrix::product`.
-/// Why: the slabs fix the order of the sums of an output entry, so their
-/// number is fixed and no function of the thread count, and the product
-/// has the same bits on any machine. More slabs balance the tasks better
-/// at the end of a pass and cut more blocks of low rank, each of which is
-/// then projected ahead and held at its rank times the vectors.
-/// Machine: measured on a machine of 32 hardware threads in single
-/// precision with 64 vectors. A product of 147456 unknowns on 16 threads
-/// takes 0.48 s with 24 slabs, 0.35 s with 48, 0.31 s with 96 and 0.30 s
-/// with 192, and on 32 threads 0.29, 0.28, 0.24 and 0.23 s. A product of
-/// 36864 unknowns takes 0.07 s on 16 threads with any of the four.
+/// Why: the slabs follow from the matrix alone and from no thread count,
+/// so the product has the same bits on any machine. Smaller slabs balance
+/// the tasks better at the end of a pass and cut more blocks of low rank
+/// into pieces, each of which is a product of its own.
+/// Machine: MACHINE
 /// Contract: rounding (the order of the sums of a product).
-pub const PRODUCT_SLABS: usize = 96;
+pub const PRODUCT_SLAB_SCALARS: usize = 5_000_000;

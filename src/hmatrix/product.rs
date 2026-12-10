@@ -1,12 +1,12 @@
 //! The product of a hierarchical matrix with vectors as a schedule over
-//! the output. The rows are cut into slabs of about equal work, every slab
-//! is written by one task, and a task applies the leaves that reach into
+//! the output. The rows are cut into slabs whose blocks hold about the same
+//! number of scalars, every slab is written by one task, and a task applies the leaves that reach into
 //! its slab in a fixed order, so the product has the same bits on any
 //! number of threads. A block of low rank that reaches into several slabs
 //! is projected onto its column factor once, ahead of the slabs.
 //! <https://github.com/milanofthe/rslab/issues/341>
 
-use crate::constants::PRODUCT_SLABS;
+use crate::constants::PRODUCT_SLAB_SCALARS;
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::parallel::{chunks_mut, Here, Work};
 use crate::scalar::Scalar;
@@ -35,14 +35,13 @@ pub(super) struct Schedule {
 }
 
 fn cuts(rows: usize, spans: impl Iterator<Item = (usize, usize, f64)>) -> Vec<usize> {
-    let (mut slope, mut starts, mut total) = (vec![0.0; rows + 1], vec![false; rows], 0.0);
+    let (mut slope, mut starts) = (vec![0.0; rows + 1], vec![false; rows]);
     for (start, len, work) in spans.filter(|&(_, len, _)| len > 0) {
         slope[start] += work / len as f64;
         slope[start + len] -= work / len as f64;
         starts[start] = true;
-        total += work;
     }
-    let share = |slab: usize| total * slab as f64 / PRODUCT_SLABS as f64;
+    let share = |slab: usize| slab as f64 * PRODUCT_SLAB_SCALARS as f64;
     let (mut cuts, mut done, mut rate, mut next) = (vec![0], 0.0, 0.0, 1);
     for row in 0..rows {
         if starts[row] && done > share(next) {
