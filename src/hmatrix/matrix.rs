@@ -164,12 +164,34 @@ fn upper(
     }
 }
 
+fn between(
+    trees: (&ClusterTree, &ClusterTree),
+    admissible: &impl Fn(usize, usize) -> bool,
+    (rows, cols): (usize, usize),
+    places: &mut Vec<Clusters>,
+) {
+    let is_admissible = admissible(rows, cols);
+    let halves = |tree: &ClusterTree, cluster: usize| tree.clusters()[cluster].children;
+    let mut block = |rows: usize, cols: usize| between(trees, admissible, (rows, cols), places);
+    match (halves(trees.0, rows), halves(trees.1, cols)) {
+        _ if is_admissible => places.push((rows, cols, true)),
+        (None, None) => places.push((rows, cols, false)),
+        (Some((r0, r1)), None) => [r0, r1].into_iter().for_each(|rows| block(rows, cols)),
+        (None, Some((c0, c1))) => [c0, c1].into_iter().for_each(|cols| block(rows, cols)),
+        (Some((r0, r1)), Some((c0, c1))) => {
+            for (rows, cols) in [(r0, c0), (r0, c1), (r1, c0), (r1, c1)] {
+                block(rows, cols);
+            }
+        }
+    }
+}
+
 fn leaf<T: Scalar>(
-    tree: &ClusterTree,
+    trees: (&ClusterTree, &ClusterTree),
     source: &impl BlockSource<T>,
     (rows, cols, admissible): Clusters,
 ) -> Result<Leaf<T>, RslabError> {
-    let (rows, cols) = (tree.unknowns(rows), tree.unknowns(cols));
+    let (rows, cols) = (trees.0.unknowns(rows), trees.1.unknowns(cols));
     let factors = if admissible {
         source.low_rank(rows, cols)
     } else {
@@ -298,6 +320,7 @@ impl<L: ?Sized> Blocks<'_, L> {
 #[derive(Clone, Debug)]
 pub struct HMatrix<T> {
     pub(super) order: Vec<usize>,
+    columns: Option<Vec<usize>>,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Leaf<T>>,
     places: Vec<Place>,
@@ -329,7 +352,7 @@ impl<T: Scalar> HMatrix<T> {
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
         shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
-        let mut matrix = Self::filled(tree, source, &places, false)?;
+        let mut matrix = Self::filled((tree, tree), source, &places, false)?;
         for at in (0..nodes.len()).rev() {
             nodes[at].stored = match nodes[at].kind {
                 Kind::Leaf(leaf) => matrix.leaves[leaf].stored(),
@@ -357,30 +380,54 @@ impl<T: Scalar> HMatrix<T> {
         let mut places = Vec::new();
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
         upper(tree, &admissible, (0, 0), &mut places);
-        Self::filled(tree, source, &places, true)
+        Self::filled((tree, tree), source, &places, true)
+    }
+
+    /// The matrix of `source` between two trees: the rows are the unknowns
+    /// of `rows` and the columns those of `cols`, which number two sets of
+    /// unknowns of their own. The source takes a row cluster of the first
+    /// tree and a column cluster of the second, and a block splits on the
+    /// side that has halves where the other is a leaf.
+    ///
+    /// [`product`](Self::product) multiplies it. The matrix is no
+    /// [`LinearOperator`] unless it is square, and [`lu`](Self::lu) fails
+    /// on it.
+    ///
+    /// Fails as [`build`](Self::build) does.
+    pub fn build_between(
+        rows: &ClusterTree,
+        cols: &ClusterTree,
+        source: &impl BlockSource<T>,
+    ) -> Result<Self, RslabError> {
+        let mut places = Vec::new();
+        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
+        between((rows, cols), &admissible, (0, 0), &mut places);
+        let mut matrix = Self::filled((rows, cols), source, &places, false)?;
+        matrix.columns = Some(cols.order().to_vec());
+        Ok(matrix)
     }
 
     fn filled(
-        tree: &ClusterTree,
+        trees: (&ClusterTree, &ClusterTree),
         source: &impl BlockSource<T>,
         clusters: &[Clusters],
         mirrored: bool,
     ) -> Result<Self, RslabError> {
         let leaves = map::<Here, _>(clusters.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(tree, source, clusters[at])
+            leaf(trees, source, clusters[at])
         });
         let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
-        let start = |cluster: usize| tree.clusters()[cluster].start;
         let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {
-                row: start(rows),
-                col: start(cols),
+                row: trees.0.clusters()[rows].start,
+                col: trees.1.clusters()[cols].start,
             })
             .collect();
         Ok(HMatrix {
-            order: tree.order().to_vec(),
-            schedule: Schedule::new(tree.n(), &places, &leaves, mirrored),
+            order: trees.0.order().to_vec(),
+            columns: None,
+            schedule: Schedule::new(trees.0.n(), &places, &leaves, mirrored),
             nodes: Vec::new(),
             leaves,
             places,
@@ -401,6 +448,7 @@ impl<T: Scalar> HMatrix<T> {
         });
         HMatrix {
             order: self.order.clone(),
+            columns: self.columns.clone(),
             nodes: self.nodes.clone(),
             leaves,
             places: self.places.clone(),
@@ -444,19 +492,35 @@ pub(super) fn in_the_order_of<T: Scalar>(
 }
 
 impl<T: Scalar> HMatrix<T> {
+    /// Writes `y <- A x` for the `s` columns of `x`, each of the unknowns of
+    /// the columns of the matrix, to the `s` columns of `y`, each of the
+    /// unknowns of its rows, in the numbering of the caller.
+    ///
+    /// Fails with [`RslabError::DimensionMismatch`] where `x` or `y` do not
+    /// have these lengths.
+    pub fn product(&self, x: &[T], y: &mut [T], s: usize) -> Result<(), RslabError> {
+        let from = self.columns.as_deref().unwrap_or(&self.order);
+        let (m, n) = (self.order.len(), from.len());
+        for (got, expected) in [(x.len(), n * s), (y.len(), m * s)] {
+            if got != expected {
+                return Err(RslabError::DimensionMismatch { expected, got });
+            }
+        }
+        let columns = Mat::from_fn(n, s, |p, c| x[c * n + from[p]]);
+        let mut product = Mat::zeros(m, s);
+        let (places, leaves) = (&self.places, &self.leaves);
+        self.schedule
+            .apply_add(places, leaves, columns.as_ref(), product.as_mut());
+        for (c, column) in y.chunks_exact_mut(m.max(1)).enumerate() {
+            for (p, &unknown) in self.order.iter().enumerate() {
+                column[unknown] = product[(p, c)];
+            }
+        }
+        Ok(())
+    }
+
     fn multiplied(&self, x: &[T], y: &mut [T], s: usize) {
-        let product = |columns: &mut Mat<T>| {
-            let mut product = Mat::zeros(columns.rows(), s);
-            let (places, leaves) = (&self.places, &self.leaves);
-            self.schedule
-                .apply_add(places, leaves, columns.as_ref(), product.as_mut());
-            *columns = product;
-            Ok(())
-        };
         let n = self.order.len();
-        assert!(
-            in_the_order_of(&self.order, x, s, product, y).is_ok(),
-            "{s} columns of {n} entries"
-        );
+        assert!(self.product(x, y, s).is_ok(), "{s} columns of {n} entries");
     }
 }
