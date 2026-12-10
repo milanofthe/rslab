@@ -110,6 +110,14 @@ impl<T: Scalar> Mat<T> {
         self.cols += more.cols();
     }
 
+    pub(crate) fn promoted(low: &Mat<T::Low>) -> Self {
+        Mat {
+            rows: low.rows,
+            cols: low.cols,
+            data: low.data.iter().map(|&v| T::promote(v)).collect(),
+        }
+    }
+
     pub(crate) fn demoted(&self) -> Mat<T::Low> {
         Mat {
             rows: self.rows,

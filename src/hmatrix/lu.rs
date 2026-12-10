@@ -35,7 +35,7 @@ use crate::parallel::{join, map, map_owned, threads, Here, Ordered, Work};
 use crate::scalar::Scalar;
 
 use super::matrix::{
-    in_the_order_of, Blocks, HMatrix, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
+    in_the_order_of, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
 };
 use super::plan::{Op, Plan, Side};
 use super::sum::Sum;
@@ -355,7 +355,9 @@ impl<T: Scalar> HMatrix<T> {
         let leaves = {
             let _s = rsprobe::scope!(DEBUG, "copy");
             let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
-            map::<Here, _>(self.leaves.len(), entries, |leaf| self.leaves[leaf].clone())
+            map::<Here, _>(self.leaves.len(), entries, |leaf| {
+                self.leaves[leaf].clone().full()
+            })
         };
         eliminated(self.order.clone(), self.nodes.clone(), leaves, tol, floor)
     }
@@ -365,7 +367,8 @@ impl<T: Scalar> HMatrix<T> {
     pub fn into_lu(self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
         self.holds_every_block()?;
         let _s = rsprobe::scope!("hlu");
-        eliminated(self.order, self.nodes, self.leaves, tol, floor)
+        let leaves = self.leaves.into_iter().map(Held::full).collect();
+        eliminated(self.order, self.nodes, leaves, tol, floor)
     }
 }
 

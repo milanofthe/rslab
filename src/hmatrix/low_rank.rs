@@ -73,6 +73,13 @@ impl<T: Scalar> LowRank<T> {
         }
     }
 
+    pub(crate) fn promoted(low: &LowRank<T::Low>) -> Self {
+        LowRank {
+            u: Mat::promoted(&low.u),
+            v: Mat::promoted(&low.v),
+        }
+    }
+
     /// This block in the lower-precision field.
     pub fn demoted(&self) -> LowRank<T::Low> {
         LowRank {

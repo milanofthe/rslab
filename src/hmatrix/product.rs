@@ -5,7 +5,8 @@
 //! number of threads. A block of low rank that reaches into several slabs
 //! is projected onto its column factor once, ahead of the slabs. A
 //! symmetric matrix holds the blocks on and above its diagonal, and a block
-//! above the diagonal is applied a second time, transposed.
+//! above the diagonal is applied a second time, transposed. A block that
+//! is held in the lower precision is widened part by part as it is applied.
 //! <https://github.com/milanofthe/rslab/issues/341>
 
 use crate::constants::PRODUCT_SLAB_SCALARS;
@@ -13,7 +14,7 @@ use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::parallel::{chunks_mut, Here, Work};
 use crate::scalar::Scalar;
 
-use super::matrix::{Leaf, APPLY_RATE};
+use super::matrix::{Held, Leaf, APPLY_RATE};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Place {
@@ -42,9 +43,79 @@ pub(super) struct Schedule {
     work_ahead: f64,
 }
 
-struct Blocks<'a, T> {
+struct Blocks<'a, T: Scalar> {
     places: &'a [Place],
-    leaves: &'a [Leaf<T>],
+    leaves: &'a [Held<T>],
+}
+
+#[derive(Clone, Copy)]
+enum Part {
+    Entries(usize, usize),
+    Left(usize, usize),
+    Right,
+}
+
+enum Piece<'a, T> {
+    Lent(MatRef<'a, T>),
+    Widened(Mat<T>, bool),
+}
+
+impl<T: Scalar> Piece<'_, T> {
+    fn as_ref(&self) -> MatRef<'_, T> {
+        match self {
+            Piece::Lent(view) => *view,
+            Piece::Widened(copy, true) => copy.as_ref().t(),
+            Piece::Widened(copy, false) => copy.as_ref(),
+        }
+    }
+}
+
+fn rows<S: Scalar>(of: MatRef<'_, S>, within: usize, len: usize) -> MatRef<'_, S> {
+    of.sub(within, len, 0, of.cols())
+}
+
+fn cols<S: Scalar>(of: MatRef<'_, S>, within: usize, len: usize) -> MatRef<'_, S> {
+    of.sub(0, of.rows(), within, len)
+}
+
+fn turned<S: Scalar>(view: MatRef<'_, S>, turn: bool) -> MatRef<'_, S> {
+    if turn {
+        view.t()
+    } else {
+        view
+    }
+}
+
+fn part<S: Scalar>(leaf: &Leaf<S>, transposed: bool, part: Part) -> Option<(MatRef<'_, S>, bool)> {
+    Some(match (leaf, part) {
+        (Leaf::Dense(entries), Part::Entries(within, len)) if transposed => {
+            (cols(entries.as_ref(), within, len), true)
+        }
+        (Leaf::Dense(entries), Part::Entries(within, len)) => {
+            (rows(entries.as_ref(), within, len), false)
+        }
+        (Leaf::LowRank(block), Part::Left(within, len)) if transposed => {
+            (rows(block.factors().1, within, len), false)
+        }
+        (Leaf::LowRank(block), Part::Left(within, len)) => {
+            (rows(block.factors().0, within, len), false)
+        }
+        (Leaf::LowRank(block), Part::Right) if transposed => (block.factors().0, false),
+        (Leaf::LowRank(block), Part::Right) => (block.factors().1, false),
+        _ => return None,
+    })
+}
+
+fn widened<T: Scalar>(low: MatRef<'_, T::Low>) -> Mat<T> {
+    let (rows, cols) = (low.rows(), low.cols());
+    let mut wide = Vec::with_capacity(rows * cols);
+    for j in 0..cols {
+        match low.col(j) {
+            Some(column) => wide.extend(column.iter().map(|&entry| T::promote(entry))),
+            None => wide.extend((0..rows).map(|i| T::promote(low.get(i, j)))),
+        }
+    }
+    Mat::from_col_major(rows, cols, wide)
 }
 
 impl<T: Scalar> Blocks<'_, T> {
@@ -64,22 +135,22 @@ impl<T: Scalar> Blocks<'_, T> {
         })
     }
 
-    fn factors(&self, apply: Apply) -> Option<(MatRef<'_, T>, MatRef<'_, T>)> {
+    fn piece(&self, apply: Apply, of: Part) -> Option<Piece<'_, T>> {
         match &self.leaves[apply.leaf] {
-            Leaf::LowRank(block) if apply.transposed => {
-                Some((block.factors().1, block.factors().0))
+            Held::Full(leaf) => {
+                part(leaf, apply.transposed, of).map(|(view, turn)| Piece::Lent(turned(view, turn)))
             }
-            Leaf::LowRank(block) => Some(block.factors()),
-            Leaf::Dense(_) => None,
+            Held::Low(leaf) => part(leaf, apply.transposed, of)
+                .map(|(low, turn)| Piece::Widened(widened(low), turn)),
         }
     }
 
     fn projected(&self, apply: Apply, x: MatRef<'_, T>) -> Mat<T> {
         let mut inner = Mat::zeros(self.leaves[apply.leaf].rank(), x.cols());
-        if let Some((_, right)) = self.factors(apply) {
+        if let Some(right) = self.piece(apply, Part::Right) {
             let (start, len) = self.from(apply);
             let from = x.sub(start, len, 0, x.cols());
-            gemm(inner.as_mut(), false, right.t(), from, T::one());
+            gemm(inner.as_mut(), false, right.as_ref().t(), from, T::one());
         }
         inner
     }
@@ -92,37 +163,21 @@ impl<T: Scalar> Blocks<'_, T> {
         x: MatRef<'_, T>,
         onto: MatMut<'_, T>,
     ) {
-        match (&self.leaves[apply.leaf], self.factors(apply)) {
-            (Leaf::Dense(entries), _) => {
-                let entries = if apply.transposed {
-                    entries.as_ref().t()
-                } else {
-                    entries.as_ref()
-                };
-                let (start, columns) = self.from(apply);
-                let from = x.sub(start, columns, 0, x.cols());
-                gemm(
+        if let Some(entries) = self.piece(apply, Part::Entries(within, len)) {
+            let (start, columns) = self.from(apply);
+            let from = x.sub(start, columns, 0, x.cols());
+            gemm(onto, true, entries.as_ref(), from, T::one());
+        } else if let Some(left) = self.piece(apply, Part::Left(within, len)) {
+            match projection {
+                Some(inner) => gemm(onto, true, left.as_ref(), inner.as_ref(), T::one()),
+                None => gemm(
                     onto,
                     true,
-                    entries.sub(within, len, 0, columns),
-                    from,
+                    left.as_ref(),
+                    self.projected(apply, x).as_ref(),
                     T::one(),
-                );
+                ),
             }
-            (_, Some((left, _))) => {
-                let rows = left.sub(within, len, 0, left.cols());
-                match projection {
-                    Some(inner) => gemm(onto, true, rows, inner.as_ref(), T::one()),
-                    None => gemm(
-                        onto,
-                        true,
-                        rows,
-                        self.projected(apply, x).as_ref(),
-                        T::one(),
-                    ),
-                }
-            }
-            (Leaf::LowRank(_), None) => {}
         }
     }
 }
@@ -154,7 +209,7 @@ impl Schedule {
     pub(super) fn new<T: Scalar>(
         rows: usize,
         places: &[Place],
-        leaves: &[Leaf<T>],
+        leaves: &[Held<T>],
         mirrored: bool,
     ) -> Self {
         let blocks = Blocks { places, leaves };
@@ -187,11 +242,12 @@ impl Schedule {
             let (start, len) = blocks.onto(apply);
             let first = cuts.partition_point(|&cut| cut <= start) - 1;
             let last = cuts.partition_point(|&cut| cut < start + len) - 1;
-            let projected = (first < last && blocks.factors(apply).is_some()).then(|| {
-                work_ahead += (leaves[apply.leaf].rank() * blocks.from(apply).1) as f64;
-                ahead.push(apply);
-                ahead.len() - 1
-            });
+            let projected =
+                (first < last && blocks.piece(apply, Part::Left(0, 0)).is_some()).then(|| {
+                    work_ahead += (leaves[apply.leaf].rank() * blocks.from(apply).1) as f64;
+                    ahead.push(apply);
+                    ahead.len() - 1
+                });
             work += stored(&apply);
             for slab in &mut slabs[first..=last] {
                 slab.applies.push((apply, projected));
@@ -208,7 +264,7 @@ impl Schedule {
     pub(super) fn apply_add<T: Scalar>(
         &self,
         places: &[Place],
-        leaves: &[Leaf<T>],
+        leaves: &[Held<T>],
         x: MatRef<'_, T>,
         y: MatMut<'_, T>,
     ) {
