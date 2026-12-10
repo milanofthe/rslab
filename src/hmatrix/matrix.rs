@@ -27,6 +27,23 @@ pub trait BlockSource<T: Scalar>: Sync {
     /// column of the unknown `j`.
     fn entry(&self, i: usize, j: usize) -> T;
 
+    /// Writes the entries of the row of the unknown `i` in the columns of
+    /// the unknowns `cols` to `out`: entry by entry, unless the source
+    /// fills a row in a faster way of its own.
+    fn row(&self, i: usize, cols: &[usize], out: &mut [T]) {
+        for (entry, &j) in out.iter_mut().zip(cols) {
+            *entry = self.entry(i, j);
+        }
+    }
+
+    /// Writes the entries of the column of the unknown `j` in the rows of
+    /// the unknowns `rows` to `out`, as [`BlockSource::row`] does for a row.
+    fn col(&self, j: usize, rows: &[usize], out: &mut [T]) {
+        for (entry, &i) in out.iter_mut().zip(rows) {
+            *entry = self.entry(i, j);
+        }
+    }
+
     /// Writes the entries of the block of the unknowns `rows x cols` to
     /// `out`, column-major: entry by entry, unless the source fills a block
     /// in a faster way of its own.
@@ -40,7 +57,8 @@ pub trait BlockSource<T: Scalar>: Sync {
 
     /// The factors of the admissible block of the unknowns `rows x cols`,
     /// or `None` where the block does not compress and is to be stored
-    /// dense.
+    /// dense. A source that knows its entries alone returns
+    /// [`cross`](super::cross) at its tolerance.
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>>;
 }
 

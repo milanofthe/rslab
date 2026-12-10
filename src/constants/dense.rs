@@ -29,3 +29,40 @@ pub const DENSE_LU_BLOCK: usize = 16;
 /// at a peak memory of 1.9, 2.3, 2.9, 4.3 and 5.2 GB.
 /// Contract: rounding (the truncations a sum goes through).
 pub const SUM_DENSE_GAIN: usize = 4;
+
+/// Entries of a block that the cross approximation reads where its rule to
+/// end holds, on rows it has not read yet (1).
+/// Used by: `hmatrix::cross`.
+/// Why: the rule looks at one row and one column, so a part of the block
+/// that none of the rows read so far touches stays unseen. The chance that
+/// this many entries all miss a part that holds a quarter of the block is
+/// 0.75^48 = 1.0e-6, and they cost less than one row of a large block.
+/// Contract: results (the rows a cross approximation reads).
+pub const CROSS_PROBE_ENTRIES: usize = 48;
+
+/// Entries of a block that factors of rank zero or one are compared with
+/// before they are taken (1).
+/// Used by: `hmatrix::cross`.
+/// Why: a first row that misses the block ends the approximation at once
+/// with factors that explain nothing. The comparison is to catch that case
+/// and no small error, so a few entries do.
+/// Contract: results (whether another first row is tried).
+pub const CROSS_CHECK_ENTRIES: usize = 12;
+
+/// Largest misfit of factors of rank zero or one on a compared entry, as a
+/// share of the largest compared entry (1).
+/// Used by: `hmatrix::cross`.
+/// Why: factors that miss the block are off by the entry itself, a share
+/// of one, and factors that follow it are off by the tolerance. The value
+/// lies two orders below the first and above any tolerance of a block.
+/// Contract: results (whether another first row is tried).
+pub const CROSS_CHECK_MISFIT: f64 = 1e-2;
+
+/// Rows, evenly spaced over a block, that the cross approximation tries as
+/// its first row (1).
+/// Used by: `hmatrix::cross`.
+/// Why: the first row has to touch the block. The first of them that holds
+/// an entry is taken, and the others are tried where factors of rank zero
+/// or one do not follow the block.
+/// Contract: results (the rows a cross approximation reads).
+pub const CROSS_FIRST_ROWS: usize = 5;

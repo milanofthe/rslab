@@ -1,0 +1,282 @@
+//! The adaptive cross approximation of an admissible block from its
+//! entries: the factors of the block from a few of its rows and columns,
+//! each chosen at the largest entry of what the factors do not explain yet
+//! (partial pivoting). The rule that ends it looks at one row and one
+//! column alone, so it is checked on sampled entries before the factors are
+//! taken. <https://github.com/milanofthe/rslab/issues/341>
+
+use crate::constants::{
+    CROSS_CHECK_ENTRIES, CROSS_CHECK_MISFIT, CROSS_FIRST_ROWS, CROSS_PROBE_ENTRIES,
+};
+use crate::scalar::Scalar;
+use rslab_metis::rng::SplitMix;
+
+use super::low_rank::LowRank;
+use super::matrix::BlockSource;
+
+struct Factors<T> {
+    m: usize,
+    n: usize,
+    u: Vec<T>,
+    v: Vec<T>,
+}
+
+impl<T: Scalar> Factors<T> {
+    fn rank(&self) -> usize {
+        self.v.len() / self.n
+    }
+
+    fn entry(&self, i: usize, j: usize) -> T {
+        let terms = (0..self.rank()).map(|t| self.u[t * self.m + i] * self.v[t * self.n + j]);
+        terms.fold(T::zero(), |sum, term| sum + term)
+    }
+
+    fn norm_with(&self, column: &[T], row: &[T]) -> f64 {
+        let dot = |a: &[T], b: &[T]| {
+            let products = a.iter().zip(b).map(|(&x, &y)| x.conj() * y);
+            products.fold(T::zero(), |sum, product| sum + product)
+        };
+        let mixed = (0..self.rank()).map(|t| {
+            let (u, v) = (
+                &self.u[t * self.m..(t + 1) * self.m],
+                &self.v[t * self.n..(t + 1) * self.n],
+            );
+            2.0 * (dot(u, column) * dot(v, row)).real()
+        });
+        mixed.sum::<f64>() + squares(column) * squares(row)
+    }
+}
+
+fn squares<T: Scalar>(x: &[T]) -> f64 {
+    x.iter().map(|entry| entry.magnitude_sq()).sum()
+}
+
+fn without<T: Scalar>(line: &mut [T], along: &[T], weights: impl Iterator<Item = T>) {
+    for (part, weight) in along.chunks_exact(line.len()).zip(weights) {
+        for (entry, &explained) in line.iter_mut().zip(part) {
+            *entry = *entry - weight * explained;
+        }
+    }
+}
+
+fn largest_unused<T: Scalar>(line: &[T], used: &[bool]) -> Option<usize> {
+    let open = (0..line.len()).filter(|&at| !used[at] && line[at].magnitude_sq() > 0.0);
+    open.max_by(|&a, &b| line[a].magnitude_sq().total_cmp(&line[b].magnitude_sq()))
+}
+
+fn below(pick: &mut SplitMix, n: usize) -> usize {
+    pick.gen_range(n as u64) as usize
+}
+
+fn first_rows(m: usize) -> Vec<usize> {
+    let last = CROSS_FIRST_ROWS - 1;
+    let mut rows: Vec<usize> = (0..=last).map(|k| k * (m - 1) / last).collect();
+    rows.dedup();
+    rows
+}
+
+struct Block<'a, S: ?Sized> {
+    source: &'a S,
+    rows: &'a [usize],
+    cols: &'a [usize],
+    tol: f64,
+}
+
+impl<S: ?Sized> Block<'_, S> {
+    fn row<T: Scalar>(&self, i: usize) -> Vec<T>
+    where
+        S: BlockSource<T>,
+    {
+        let mut row = vec![T::zero(); self.cols.len()];
+        self.source.row(self.rows[i], self.cols, &mut row);
+        row
+    }
+
+    fn misfit<T: Scalar>(&self, factors: &Factors<T>, i: usize, j: usize) -> (f64, f64)
+    where
+        S: BlockSource<T>,
+    {
+        let entry = self.source.entry(self.rows[i], self.cols[j]);
+        (
+            entry.magnitude_sq(),
+            (entry - factors.entry(i, j)).magnitude_sq(),
+        )
+    }
+
+    fn first_row<T: Scalar>(&self) -> (usize, Vec<T>)
+    where
+        S: BlockSource<T>,
+    {
+        let mut best = (0, Vec::new(), 0.0);
+        for candidate in first_rows(self.rows.len()) {
+            let row = self.row(candidate);
+            let largest = row
+                .iter()
+                .map(|entry| entry.magnitude_sq())
+                .fold(0.0, f64::max);
+            if largest > best.2 || best.1.is_empty() {
+                best = (candidate, row, largest);
+            }
+            if best.2 > 0.0 {
+                break;
+            }
+        }
+        (best.0, best.1)
+    }
+
+    fn unexplained<T: Scalar>(
+        &self,
+        factors: &Factors<T>,
+        used_rows: &[bool],
+        norm_sq: f64,
+    ) -> Option<usize>
+    where
+        S: BlockSource<T>,
+    {
+        let (m, n) = (factors.m, factors.n);
+        if used_rows.iter().all(|&used| used) {
+            return None;
+        }
+        let mut pick = SplitMix::new((m * n + factors.rank()) as u64);
+        let (mut worst, mut sum) = ((0, 0.0), 0.0);
+        for _ in 0..CROSS_PROBE_ENTRIES {
+            let mut i = below(&mut pick, m);
+            while used_rows[i] {
+                i = (i + 1) % m;
+            }
+            let (_, residual) = self.misfit(factors, i, below(&mut pick, n));
+            sum += residual;
+            if residual > worst.1 {
+                worst = (i, residual);
+            }
+        }
+        let estimate = (m * n) as f64 * sum / CROSS_PROBE_ENTRIES as f64;
+        (worst.1 > 0.0 && estimate > self.tol * self.tol * norm_sq).then_some(worst.0)
+    }
+
+    fn follows<T: Scalar>(&self, factors: &Factors<T>) -> bool
+    where
+        S: BlockSource<T>,
+    {
+        let (m, n) = (factors.m, factors.n);
+        let mut pick = SplitMix::new((m + n) as u64);
+        let (mut entry, mut residual) = (0.0f64, 0.0f64);
+        for _ in 0..CROSS_CHECK_ENTRIES.min(m * n) {
+            let (i, j) = (below(&mut pick, m), below(&mut pick, n));
+            let (sampled, misfit) = self.misfit(factors, i, j);
+            (entry, residual) = (entry.max(sampled), residual.max(misfit));
+        }
+        residual <= CROSS_CHECK_MISFIT * CROSS_CHECK_MISFIT * entry
+    }
+
+    fn crossed<T: Scalar>(
+        &self,
+        (start, mut first): (usize, Option<Vec<T>>),
+        cap: usize,
+    ) -> (Factors<T>, bool)
+    where
+        S: BlockSource<T>,
+    {
+        let (m, n) = (self.rows.len(), self.cols.len());
+        let mut factors = Factors {
+            m,
+            n,
+            u: Vec::new(),
+            v: Vec::new(),
+        };
+        let (mut used_rows, mut used_cols) = (vec![false; m], vec![false; n]);
+        let (mut norm_sq, mut from_probe, mut i) = (0.0, false, start);
+        while factors.rank() < cap {
+            used_rows[i] = true;
+            let mut row = first.take().unwrap_or_else(|| self.row(i));
+            let weights = (0..factors.rank()).map(|t| factors.u[t * m + i]);
+            without(&mut row, &factors.v, weights);
+            let Some(j) = largest_unused(&row, &used_cols) else {
+                match used_rows.iter().position(|&used| !used) {
+                    Some(next) => i = next,
+                    None => return (factors, true),
+                }
+                continue;
+            };
+            used_cols[j] = true;
+            let mut column = vec![T::zero(); m];
+            self.source.col(self.cols[j], self.rows, &mut column);
+            let weights = (0..factors.rank()).map(|t| factors.v[t * n + j]);
+            without(&mut column, &factors.u, weights);
+            let pivot = row[j].recip();
+            column.iter_mut().for_each(|entry| *entry = *entry * pivot);
+            let term_sq = squares(&column) * squares(&row);
+            norm_sq += factors.norm_with(&column, &row);
+            let next = largest_unused(&column, &used_rows);
+            factors.u.extend_from_slice(&column);
+            factors.v.extend_from_slice(&row);
+            let small = term_sq <= self.tol * self.tol * norm_sq;
+            if small && from_probe {
+                return (factors, true);
+            }
+            from_probe = false;
+            i = match next.filter(|_| !small) {
+                Some(next) => next,
+                None => match self.unexplained(&factors, &used_rows, norm_sq) {
+                    Some(worst) => {
+                        from_probe = true;
+                        worst
+                    }
+                    None => return (factors, true),
+                },
+            };
+        }
+        (factors, false)
+    }
+}
+
+/// The factors of the block of the unknowns `rows x cols` of `source` by an
+/// adaptive cross approximation with partial pivoting, to the tolerance
+/// `tol` relative to the block in the Frobenius norm, or `None` where the
+/// block does not compress: where its rank reaches the one at which the
+/// factors hold as many scalars as the block.
+///
+/// The approximation reads whole rows and columns
+/// ([`BlockSource::row`], [`BlockSource::col`]) and single entries. It ends
+/// where a term falls below the tolerance, and it is then checked on
+/// entries drawn from the rows it has not read: where they are not
+/// explained to the tolerance, it goes on from the worst of them. Factors
+/// of rank zero or one are compared with entries of the whole block before
+/// they are taken, and another first row is tried where they do not
+/// follow it. The factors are truncated to the tolerance at the end
+/// ([`LowRank::truncate`]).
+///
+/// This is what [`BlockSource::low_rank`] of a source that knows its
+/// entries alone returns.
+pub fn cross<T: Scalar, S: BlockSource<T> + ?Sized>(
+    source: &S,
+    rows: &[usize],
+    cols: &[usize],
+    tol: f64,
+) -> Option<LowRank<T>> {
+    let (m, n) = (rows.len(), cols.len());
+    let cap = (m * n).checked_div(m + n)?.min(m.min(n));
+    if cap == 0 {
+        return None;
+    }
+    let block = Block {
+        source,
+        rows,
+        cols,
+        tol,
+    };
+    let (start, first) = block.first_row();
+    let (mut factors, mut converged) = block.crossed((start, Some(first)), cap);
+    if factors.rank() <= 1 && !block.follows(&factors) {
+        let others = first_rows(m).into_iter().filter(|&other| other != start);
+        let retried = others.map(|other| block.crossed((other, None), cap));
+        (factors, converged) = retried.into_iter().find(|retry| block.follows(&retry.0))?;
+    }
+    if !converged {
+        return None;
+    }
+    let rank = factors.rank();
+    let mut crossed = LowRank::new(m, n, rank, factors.u, factors.v).ok()?;
+    crossed.truncate(tol).ok()?;
+    Some(crossed)
+}

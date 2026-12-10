@@ -6,7 +6,7 @@ use num_complex::Complex;
 use super::matrix::Leaf;
 use super::plan::{Op, Plan};
 use super::sum::Sum;
-use super::{BlockSource, Bounds, Cluster, ClusterTree, HLu, HMatrix, Halving, LowRank};
+use super::{cross, BlockSource, Bounds, Cluster, ClusterTree, HLu, HMatrix, Halving, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
@@ -1025,4 +1025,95 @@ fn two_boxes_lie_apart_by_their_diameters_and_their_gap() {
     assert!(!unit.apart(&at(1.5), 1.0));
     assert!(unit.apart(&at(1.5), 2.0));
     assert!(!unit.apart(&at(1.0), 100.0));
+}
+
+struct Entries<F>(F, f64);
+
+impl<T: Sample, F: Fn(usize, usize) -> T + Sync> BlockSource<T> for Entries<F> {
+    fn admissible(&self, _: usize, _: usize) -> bool {
+        true
+    }
+    fn entry(&self, i: usize, j: usize) -> T {
+        (self.0)(i, j)
+    }
+    fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
+        cross(self, rows, cols, self.1)
+    }
+}
+
+const CROSS_TOL: f64 = 1e-3;
+
+fn crossed<T: Sample>(
+    (m, n): (usize, usize),
+    entry: impl Fn(usize, usize) -> T + Sync,
+) -> Option<(usize, f64)> {
+    let exact = Mat::from_fn(m, n, &entry);
+    let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..m).collect(), (0..n).collect());
+    let block = Entries(entry, CROSS_TOL).low_rank(&rows, &cols)?;
+    Some((
+        block.rank(),
+        distance(&dense(&block), &exact) / frobenius(&exact).max(f64::MIN_POSITIVE),
+    ))
+}
+
+fn between_two_segments<T: Sample>(i: usize, j: usize) -> T {
+    let (x, y) = (i as f64 / 60.0, 3.0 + j as f64 / 45.0);
+    T::of((y - x).recip(), (y - x).sin() / (y - x))
+}
+
+fn a_kernel_between_clusters_apart<T: Sample>() {
+    let (_, error) = crossed((60, 45), between_two_segments::<T>).expect("a block of low rank");
+    assert!(error <= CROSS_TOL, "{error:e}");
+}
+
+#[test]
+fn the_cross_approximation_holds_a_block_to_its_tolerance() {
+    on_every_scalar!(a_kernel_between_clusters_apart);
+}
+
+fn a_block_of_two_parts<T: Sample>() {
+    let part = |k: usize| usize::from(k >= 30);
+    let entry = |i: usize, j: usize| {
+        if part(i) == part(j) {
+            between_two_segments::<T>(i, j)
+        } else {
+            T::zero()
+        }
+    };
+    let (_, error) = crossed((60, 60), entry).expect("a block of low rank");
+    assert!(error <= CROSS_TOL, "{error:e}");
+}
+
+#[test]
+fn the_cross_approximation_finds_a_part_that_its_rows_do_not_touch() {
+    on_every_scalar!(a_block_of_two_parts);
+}
+
+fn a_block_with_empty_rows<T: Sample>() {
+    let entry = |i: usize, j: usize| {
+        if i < 30 {
+            T::zero()
+        } else {
+            between_two_segments::<T>(i, j)
+        }
+    };
+    let (rank, error) = crossed((60, 45), entry).expect("a block of low rank");
+    assert!(error <= CROSS_TOL, "{error:e}");
+    assert!(rank >= 1);
+    assert_eq!(crossed((60, 45), |_, _| T::zero()), Some((0, 0.0)));
+}
+
+#[test]
+fn the_cross_approximation_starts_on_a_row_that_holds_entries() {
+    on_every_scalar!(a_block_with_empty_rows);
+}
+
+fn a_block_of_full_rank<T: Sample>() {
+    let entries: Mat<T> = random(40, 40, &mut Rng(53));
+    assert_eq!(crossed((40, 40), |i, j| entries[(i, j)]), None);
+}
+
+#[test]
+fn a_block_that_does_not_compress_has_no_factors() {
+    on_every_scalar!(a_block_of_full_rank);
 }
