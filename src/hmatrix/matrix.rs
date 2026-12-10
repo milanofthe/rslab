@@ -3,11 +3,11 @@
 //! numbered from the root, and the leaves among them hold the entries.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY};
+use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{join, map, Here, Ordered, ScalarRates, Work};
+use crate::parallel::{join, map, map_owned, Here, Ordered, ScalarRates, Work};
 use crate::scalar::Scalar;
 
 use super::low_rank::LowRank;
@@ -225,7 +225,72 @@ impl ClusterTree {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum Held<T: Scalar> {
+    Full(Leaf<T>),
+    Low(Leaf<T::Low>),
+}
+
+impl<T: Scalar> Held<T> {
+    pub(super) fn rows(&self) -> usize {
+        match self {
+            Held::Full(leaf) => leaf.rows(),
+            Held::Low(leaf) => leaf.rows(),
+        }
+    }
+
+    pub(super) fn cols(&self) -> usize {
+        match self {
+            Held::Full(leaf) => leaf.cols(),
+            Held::Low(leaf) => leaf.cols(),
+        }
+    }
+
+    pub(super) fn stored(&self) -> usize {
+        match self {
+            Held::Full(leaf) => leaf.stored(),
+            Held::Low(leaf) => leaf.stored(),
+        }
+    }
+
+    pub(super) fn rank(&self) -> usize {
+        match self {
+            Held::Full(leaf) => leaf.rank(),
+            Held::Low(leaf) => leaf.rank(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Held::Full(leaf) => leaf.stored() * std::mem::size_of::<T>(),
+            Held::Low(leaf) => leaf.stored() * std::mem::size_of::<T::Low>(),
+        }
+    }
+
+    pub(super) fn full(self) -> Leaf<T> {
+        match self {
+            Held::Full(leaf) => leaf,
+            Held::Low(Leaf::Dense(entries)) => Leaf::Dense(Mat::promoted(&entries)),
+            Held::Low(Leaf::LowRank(block)) => Leaf::LowRank(LowRank::promoted(&block)),
+        }
+    }
+
+    fn low(&self) -> Leaf<T::Low> {
+        match self {
+            Held::Full(leaf) => leaf.demoted(),
+            Held::Low(leaf) => leaf.clone(),
+        }
+    }
+}
+
 impl<T: Scalar> Leaf<T> {
+    fn demoted(&self) -> Leaf<T::Low> {
+        match self {
+            Leaf::Dense(entries) => Leaf::Dense(entries.demoted()),
+            Leaf::LowRank(block) => Leaf::LowRank(block.demoted()),
+        }
+    }
+
     pub(super) fn apply_add(&self, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
         match self {
             Leaf::Dense(entries) if transposed => gemm(y, true, entries.as_ref().t(), x, alpha),
@@ -318,11 +383,11 @@ impl<L: ?Sized> Blocks<'_, L> {
 ///
 /// The matrix is a [`LinearOperator`] in the numbering of the caller.
 #[derive(Clone, Debug)]
-pub struct HMatrix<T> {
+pub struct HMatrix<T: Scalar> {
     pub(super) order: Vec<usize>,
     columns: Option<Vec<usize>>,
     pub(super) nodes: Vec<Node>,
-    pub(super) leaves: Vec<Leaf<T>>,
+    pub(super) leaves: Vec<Held<T>>,
     places: Vec<Place>,
     schedule: Schedule,
 }
@@ -417,6 +482,7 @@ impl<T: Scalar> HMatrix<T> {
             leaf(trees, source, clusters[at])
         });
         let leaves: Vec<Leaf<T>> = leaves.into_iter().collect::<Result<_, _>>()?;
+        let leaves: Vec<Held<T>> = leaves.into_iter().map(Held::Full).collect();
         let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {
@@ -441,10 +507,7 @@ impl<T: Scalar> HMatrix<T> {
     pub fn demoted(&self) -> HMatrix<T::Low> {
         let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
         let leaves = map::<Here, _>(self.leaves.len(), entries, |leaf| {
-            match &self.leaves[leaf] {
-                Leaf::Dense(entries) => Leaf::Dense(entries.demoted()),
-                Leaf::LowRank(block) => Leaf::LowRank(block.demoted()),
-            }
+            Held::Full(self.leaves[leaf].low())
         });
         HMatrix {
             order: self.order.clone(),
@@ -459,12 +522,50 @@ impl<T: Scalar> HMatrix<T> {
     /// The scalars the blocks hold: the entries of the dense blocks and of
     /// the factors of the low-rank ones.
     pub fn stored(&self) -> usize {
-        self.leaves.iter().map(Leaf::stored).sum()
+        self.leaves.iter().map(Held::stored).sum()
+    }
+
+    /// The bytes the scalars of the blocks take, each block in its
+    /// precision ([`rounded`](Self::rounded)).
+    pub fn bytes(&self) -> usize {
+        self.leaves.iter().map(Held::bytes).sum()
     }
 
     /// The largest rank of a low-rank block.
     pub fn max_rank(&self) -> usize {
-        self.leaves.iter().map(Leaf::rank).max().unwrap_or(0)
+        self.leaves.iter().map(Held::rank).max().unwrap_or(0)
+    }
+
+    /// This matrix with every block in the precision that the tolerance
+    /// `tol` allows: a block is rounded to the lower-precision field where
+    /// that changes it by at most `tol` times the root mean square of the
+    /// norms of the blocks, with the margin of [`single_for`](crate::single_for).
+    /// All blocks together then change by at most a sixteenth of `tol`
+    /// times the norm of the matrix, in the Frobenius norm. At a loose
+    /// tolerance every block is rounded, and at a tight one the weak
+    /// blocks alone.
+    ///
+    /// The products stay in the field: a rounded block is widened as it is
+    /// applied, so the matrix is one linear operator on the vectors of the
+    /// field. [`lu`](Self::lu) factors the blocks as they are held, widened
+    /// again.
+    pub fn rounded(mut self, tol: f64) -> Self {
+        if std::mem::size_of::<T::Low>() == std::mem::size_of::<T>() {
+            return self;
+        }
+        let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
+        let norms = map::<Here, _>(self.leaves.len(), entries, |at| match &self.leaves[at] {
+            Held::Full(leaf) => leaf.frobenius(),
+            Held::Low(leaf) => leaf.frobenius(),
+        });
+        let mean = norms.iter().map(|norm| norm * norm).sum::<f64>() / norms.len().max(1) as f64;
+        let rounding = SINGLE_MARGIN * <T::Low as Scalar>::EPSILON / 2.0;
+        let leaves: Vec<(Held<T>, f64)> = self.leaves.into_iter().zip(norms).collect();
+        self.leaves = map_owned::<Here, _, _>(leaves, entries, |(held, norm)| match held {
+            Held::Full(leaf) if rounding * norm <= tol * mean.sqrt() => Held::Low(leaf.demoted()),
+            held => held,
+        });
+        self
     }
 }
 

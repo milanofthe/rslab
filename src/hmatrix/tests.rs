@@ -3,7 +3,7 @@
 
 use num_complex::Complex;
 
-use super::matrix::Leaf;
+use super::matrix::{Held, Leaf};
 use super::plan::{Op, Plan};
 use super::sum::Sum;
 use super::{cross, BlockSource, Bounds, Cluster, ClusterTree, HLu, HMatrix, Halving, LowRank};
@@ -441,7 +441,7 @@ fn the_blocks_of_a_tree_are_its_matrix() {
     assert_eq!(blocks.iter().map(entries).sum::<usize>(), n * n);
     for (&(rows, cols, admissible), leaf) in blocks.iter().zip(&h.leaves) {
         assert_eq!(admissible, line.admissible(rows, cols));
-        assert_eq!(admissible, matches!(leaf, Leaf::LowRank(_)));
+        assert_eq!(admissible, matches!(leaf, Held::Full(Leaf::LowRank(_))));
     }
 }
 
@@ -1205,11 +1205,9 @@ fn products_on_any_threads<T: Sample>() {
     let apart = Between::scattered(tol);
     let between: HMatrix<T> = HMatrix::build_between(&apart.trees.0, &apart.trees.1, &apart)
         .expect("blocks of their clusters");
-    for (h, from) in [
-        (&full, full.n()),
-        (&half, half.n()),
-        (&between, apart.at.1.len()),
-    ] {
+    let rounded = half.clone().rounded(1.0);
+    let sides = [full.n(), half.n(), apart.at.1.len(), rounded.n()];
+    for (h, from) in [&full, &half, &between, &rounded].into_iter().zip(sides) {
         let alone = multiplied_on(h, from, 1);
         for threads in THREADS {
             assert!(
@@ -1295,4 +1293,36 @@ fn a_matrix_between_two_trees_is_the_operator_between_their_unknowns() {
 #[test]
 fn a_product_with_vectors_is_the_same_on_any_threads() {
     on_every_scalar!(products_on_any_threads);
+}
+
+fn blocks_in_the_lower_precision<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let source = Symmetric::scattered(tol);
+    let h: HMatrix<T> = HMatrix::build(&source.tree, &source).expect("blocks of their clusters");
+    let in_the_field = h.stored() * std::mem::size_of::<T>();
+    let kept = h.clone().rounded(0.0);
+    assert_eq!(kept.bytes(), in_the_field);
+    assert!(
+        applied(&kept) == applied(&h),
+        "a matrix that rounds no block is another one"
+    );
+    let loose = 1e-2;
+    let rounded = h.clone().rounded(loose);
+    assert_eq!(rounded.stored(), h.stored());
+    let halves = std::mem::size_of::<T::Low>() < std::mem::size_of::<T>();
+    assert_eq!(rounded.bytes() < in_the_field, halves);
+    let of_the_rounding = loose / crate::constants::SINGLE_MARGIN * frobenius(&applied(&h));
+    let error = distance(&applied(&rounded), &applied(&h));
+    assert!(
+        error <= of_the_rounding,
+        "{error:e} above {of_the_rounding:e}"
+    );
+    let lu = rounded.lu(0.0, 0.0).expect("a pivot in every leaf");
+    let (error, bound) = (residual(&rounded, &lu), rounding_of_a_solve(&rounded));
+    assert!(error <= bound, "{error:e} above {bound:e}");
+}
+
+#[test]
+fn a_rounded_matrix_holds_its_blocks_in_the_precision_of_the_tolerance() {
+    on_every_scalar!(blocks_in_the_lower_precision);
 }
