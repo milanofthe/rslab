@@ -103,20 +103,6 @@ fn widen<T: Scalar>(low: MatRef<'_, T::Low>, wide: &mut Vec<T>) {
     }
 }
 
-struct Scratch<T> {
-    wide: Vec<T>,
-    inner: Vec<T>,
-}
-
-impl<T> Scratch<T> {
-    fn new() -> Self {
-        Scratch {
-            wide: Vec::new(),
-            inner: Vec::new(),
-        }
-    }
-}
-
 impl<T: Scalar> Blocks<'_, T> {
     fn onto(&self, apply: Apply) -> (usize, usize) {
         let (place, leaf) = (self.places[apply.leaf], &self.leaves[apply.leaf]);
@@ -172,9 +158,8 @@ impl<T: Scalar> Blocks<'_, T> {
         projection: Option<MatRef<'_, T>>,
         x: MatRef<'_, T>,
         onto: MatMut<'_, T>,
-        scratch: &mut Scratch<T>,
+        (wide, inner): &mut (Vec<T>, Vec<T>),
     ) {
-        let Scratch { wide, inner } = scratch;
         if let Some(entries) = self.lent(apply, Part::Entries(within, len), wide) {
             let (start, columns) = self.from(apply);
             gemm(
@@ -332,7 +317,7 @@ impl Schedule {
         }
         let flops = self.work * columns as f64;
         chunks_mut::<Here, _>(&mut outputs, 1, Work::of(flops, rate), |first, part| {
-            let mut scratch = Scratch::new();
+            let mut scratch = (Vec::new(), Vec::new());
             for (output, slab) in part.iter_mut().zip(&self.slabs[first..]) {
                 for &(apply, cut) in &slab.applies {
                     let (start, len) = blocks.onto(apply);
