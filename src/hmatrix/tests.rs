@@ -1264,7 +1264,7 @@ impl<T: Sample> BlockSource<T> for Between {
 }
 
 fn a_matrix_between_two_trees<T: Sample>() {
-    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let tol = CROSS_TOL;
     let source = Between::scattered(tol);
     let (m, n) = (source.at.0.len(), source.at.1.len());
     let exact: Mat<T> = Mat::from_fn(m, n, |i, j| source.entry(i, j));
