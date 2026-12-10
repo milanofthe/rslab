@@ -11,7 +11,7 @@
 //! <https://github.com/milanofthe/rslab/issues/341>
 
 use crate::constants::{PRODUCT_SLABS_MIN, PRODUCT_SLAB_SCALARS};
-use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
+use crate::dense::mat::{gemm, MatMut, MatRef};
 use crate::parallel::{chunks_mut, Here, Work};
 use crate::scalar::Scalar;
 
@@ -40,6 +40,7 @@ struct Slab {
 pub(super) struct Schedule {
     slabs: Vec<Slab>,
     ahead: Vec<Apply>,
+    ahead_at: Vec<usize>,
     work: f64,
     work_ahead: f64,
 }
@@ -149,10 +150,8 @@ impl<T: Scalar> Blocks<'_, T> {
         }
     }
 
-    fn project(&self, apply: Apply, x: MatRef<'_, T>, wide: &mut Vec<T>, inner: &mut Vec<T>) {
+    fn project(&self, apply: Apply, x: MatRef<'_, T>, wide: &mut Vec<T>, inner: &mut [T]) {
         let (rank, columns) = (self.leaves[apply.leaf].rank(), x.cols());
-        inner.clear();
-        inner.resize(rank * columns, T::zero());
         if let Some(right) = self.lent(apply, Part::Right, wide) {
             let (start, len) = self.from(apply);
             let onto = MatMut::from_col_major(inner, rank, columns);
@@ -166,17 +165,11 @@ impl<T: Scalar> Blocks<'_, T> {
         }
     }
 
-    fn projected(&self, apply: Apply, x: MatRef<'_, T>, wide: &mut Vec<T>) -> Mat<T> {
-        let mut inner = Vec::new();
-        self.project(apply, x, wide, &mut inner);
-        Mat::from_col_major(self.leaves[apply.leaf].rank(), x.cols(), inner)
-    }
-
     fn apply_add(
         &self,
         apply: Apply,
         (within, len): (usize, usize),
-        projection: Option<&Mat<T>>,
+        projection: Option<MatRef<'_, T>>,
         x: MatRef<'_, T>,
         onto: MatMut<'_, T>,
         scratch: &mut Scratch<T>,
@@ -195,8 +188,10 @@ impl<T: Scalar> Blocks<'_, T> {
         }
         let rank = self.leaves[apply.leaf].rank();
         let held = match projection {
-            Some(held) => held.as_ref(),
+            Some(held) => held,
             None => {
+                inner.clear();
+                inner.resize(rank * x.cols(), T::zero());
                 self.project(apply, x, wide, inner);
                 MatRef::from_col_major(inner, rank, x.cols())
             }
@@ -279,19 +274,24 @@ impl Schedule {
                 slab.applies.push((apply, projected));
             }
         }
+        let ranks = ahead.iter().map(|apply: &Apply| leaves[apply.leaf].rank());
+        let ahead_at = std::iter::once(0)
+            .chain(ranks.scan(0, |before, rank| {
+                *before += rank;
+                Some(*before)
+            }))
+            .collect();
         Schedule {
             slabs,
             ahead,
+            ahead_at,
             work,
             work_ahead,
         }
     }
 
-    pub(super) fn ahead<T: Scalar>(&self, leaves: &[Held<T>]) -> usize {
-        self.ahead
-            .iter()
-            .map(|apply| leaves[apply.leaf].rank())
-            .sum()
+    pub(super) fn ahead(&self) -> usize {
+        self.ahead_at[self.ahead.len()]
     }
 
     pub(super) fn apply_add<T: Scalar>(
@@ -304,14 +304,25 @@ impl Schedule {
         let blocks = Blocks { places, leaves };
         let columns = x.cols();
         let rate = APPLY_RATE.of::<T>();
-        let mut ahead: Vec<Mat<T>> = self.ahead.iter().map(|_| Mat::zeros(0, 0)).collect();
+        let mut held = vec![T::zero(); self.ahead() * columns];
+        let mut parts: Vec<&mut [T]> = Vec::with_capacity(self.ahead.len());
+        let mut rest = &mut held[..];
+        for ends in self.ahead_at.windows(2) {
+            let (part, after) = rest.split_at_mut((ends[1] - ends[0]) * columns);
+            parts.push(part);
+            rest = after;
+        }
         let flops = self.work_ahead * columns as f64;
-        chunks_mut::<Here, _>(&mut ahead, 1, Work::of(flops, rate), |first, part| {
+        chunks_mut::<Here, _>(&mut parts, 1, Work::of(flops, rate), |first, chunk| {
             let mut wide = Vec::new();
-            for (inner, &apply) in part.iter_mut().zip(&self.ahead[first..]) {
-                *inner = blocks.projected(apply, x, &mut wide);
+            for (inner, &apply) in chunk.iter_mut().zip(&self.ahead[first..]) {
+                blocks.project(apply, x, &mut wide, inner);
             }
         });
+        let projection = |at: usize| {
+            let (from, rank) = (self.ahead_at[at], self.ahead_at[at + 1] - self.ahead_at[at]);
+            MatRef::from_col_major(&held[from * columns..][..rank * columns], rank, columns)
+        };
         let mut outputs = Vec::with_capacity(self.slabs.len());
         let mut rest = y;
         for slab in &self.slabs {
@@ -323,14 +334,14 @@ impl Schedule {
         chunks_mut::<Here, _>(&mut outputs, 1, Work::of(flops, rate), |first, part| {
             let mut scratch = Scratch::new();
             for (output, slab) in part.iter_mut().zip(&self.slabs[first..]) {
-                for &(apply, projection) in &slab.applies {
+                for &(apply, cut) in &slab.applies {
                     let (start, len) = blocks.onto(apply);
                     let (lo, hi) = (
                         start.max(slab.start),
                         (start + len).min(slab.start + slab.len),
                     );
                     let onto = output.rb_mut().sub(lo - slab.start, hi - lo, 0, columns);
-                    let held = projection.map(|at| &ahead[at]);
+                    let held = cut.map(projection);
                     blocks.apply_add(apply, (lo - start, hi - lo), held, x, onto, &mut scratch);
                 }
             }

@@ -559,7 +559,7 @@ impl<T: Scalar> HMatrix<T> {
     /// projections of the blocks of low rank that are held ahead.
     pub fn product_bytes(&self, s: usize) -> usize {
         let columns = self.columns.as_ref().map_or(self.order.len(), Vec::len);
-        let scalars = self.order.len() + columns + self.schedule.ahead(&self.leaves);
+        let scalars = self.order.len() + columns + self.schedule.ahead();
         scalars * s * std::mem::size_of::<T>()
     }
 
