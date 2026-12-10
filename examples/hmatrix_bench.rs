@@ -1,7 +1,8 @@
 //! The hierarchical matrix of a kernel on stacked planes of points through
 //! its phases: the build, the LU factorization at a truncation tolerance, a
 //! product, the product of the matrix in symmetric storage and of that
-//! matrix with its blocks rounded at the tolerance, the product
+//! matrix with its blocks rounded at the tolerance, the time to read one
+//! of its entries, the product
 //! of the block between the lower and the upper half of the planes on two
 //! trees, a solve with the factors (each the fastest of five), and GMRES
 //! with the factors as the preconditioner. One JSON line with the wall times,
@@ -34,6 +35,7 @@ type C = Complex<f64>;
 const WAVE_NUMBER: f64 = 2.0;
 const DIAGONAL: f64 = 4.0;
 const SOLVES_TIMED: usize = 5;
+const ENTRIES_READ: usize = 1 << 20;
 
 struct Planes {
     at: Vec<[f64; 3]>,
@@ -176,6 +178,14 @@ fn main() {
     let symmetric_scalars = half.stored();
     let rounded = half.rounded(tol);
     let rounded_apply_s = fastest(&mut || rounded.apply_block(&x, &mut y, right_hand_sides));
+    let entry_ns = {
+        std::hint::black_box(rounded.entry(0, 0));
+        let started = Instant::now();
+        for pick in 0..ENTRIES_READ {
+            std::hint::black_box(rounded.entry(pick * 7919 % n, pick * 104729 % n));
+        }
+        started.elapsed().as_secs_f64() * 1e9 / ENTRIES_READ as f64
+    };
     let (lower, upper) = supports.split_at(n / 2);
     let tree = |of: &[Bounds]| ClusterTree::bisected(of, leaf, halving).expect("a tree of halves");
     let trees = (tree(lower), tree(upper));
@@ -235,7 +245,7 @@ fn main() {
         .map_or(0, |kb| kb / 1024);
     println!(
         "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"halving\": \"{halving:?}\", \"tree_s\": {tree_s:.4}, \"build_s\": {build_s:.3}, \
-         \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"symmetric_apply_s\": {symmetric_apply_s:.4}, \"symmetric_scalars\": {symmetric_scalars}, \"rounded_apply_s\": {rounded_apply_s:.4}, \"rounded_bytes\": {}, \"between_apply_s\": {between_apply_s:.4}, \"between_scalars\": {}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
+         \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"symmetric_apply_s\": {symmetric_apply_s:.4}, \"symmetric_scalars\": {symmetric_scalars}, \"rounded_apply_s\": {rounded_apply_s:.4}, \"rounded_bytes\": {}, \"entry_ns\": {entry_ns:.0}, \"between_apply_s\": {between_apply_s:.4}, \"between_scalars\": {}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
          \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {factor_scalars}, \
          \"factor_rank\": {factor_rank}, \"single\": {single}, \"right_hand_sides\": {right_hand_sides}}}",
         rounded.bytes(),
