@@ -1118,9 +1118,68 @@ fn a_block_that_does_not_compress_has_no_factors() {
     on_every_scalar!(a_block_of_full_rank);
 }
 
-fn a_product_on<T: Sample>(threads: usize) -> Vec<T> {
-    let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
-    let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
+struct Symmetric {
+    at: Vec<[f64; 3]>,
+    tree: ClusterTree,
+    boxes: Vec<Bounds>,
+    tol: f64,
+}
+
+impl Symmetric {
+    fn scattered(tol: f64) -> Self {
+        let supports = scattered_supports(300);
+        let tree = ClusterTree::bisected(&supports, 16, Halving::Median)
+            .expect("a tree over 300 unknowns");
+        Symmetric {
+            at: supports.iter().map(Bounds::centre).collect(),
+            boxes: tree.bounds(|unknown| supports[unknown]),
+            tree,
+            tol,
+        }
+    }
+}
+
+impl<T: Sample> BlockSource<T> for Symmetric {
+    fn admissible(&self, rows: usize, cols: usize) -> bool {
+        self.boxes[rows].apart(&self.boxes[cols], 1.0)
+    }
+    fn entry(&self, i: usize, j: usize) -> T {
+        let r = Bounds::point(self.at[i]).gap(&Bounds::point(self.at[j]));
+        let near = if i == j { 8.0 } else { 0.0 };
+        T::of(near + (r + 0.1).recip(), r.sin() / (r + 0.1))
+    }
+    fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
+        cross(self, rows, cols, self.tol)
+    }
+}
+
+fn a_triangle_of_blocks<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let source = Symmetric::scattered(tol);
+    let n = source.at.len();
+    let exact: Mat<T> = Mat::from_fn(n, n, |i, j| source.entry(i, j));
+    let full: HMatrix<T> = HMatrix::build(&source.tree, &source).expect("blocks of their clusters");
+    let half: HMatrix<T> =
+        HMatrix::build_symmetric(&source.tree, &source).expect("blocks of their clusters");
+    let of_the_truncated_blocks = (n as f64).sqrt() * tol * frobenius(&exact);
+    let bound = of_the_truncated_blocks + rounding_over_the_norm::<T>(n, n) * frobenius(&exact);
+    for h in [&full, &half] {
+        let error = distance(&applied(h), &exact);
+        assert!(error <= bound, "{error:e} above {bound:e}");
+    }
+    assert!(half.stored() < full.stored());
+    assert!(matches!(
+        half.lu(tol, 0.0),
+        Err(RslabError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn a_symmetric_matrix_is_the_operator_from_the_blocks_of_a_triangle() {
+    on_every_scalar!(a_triangle_of_blocks);
+}
+
+fn multiplied_on<T: Sample>(h: &HMatrix<T>, threads: usize) -> Vec<T> {
     let (n, columns) = (h.n(), 3);
     let x: Mat<T> = random(n, columns, &mut Rng(67));
     let mut y = vec![T::zero(); n * columns];
@@ -1134,17 +1193,24 @@ fn a_product_on<T: Sample>(threads: usize) -> Vec<T> {
     y
 }
 
-fn a_product_on_any_threads<T: Sample>() {
-    let alone = a_product_on::<T>(1);
-    for threads in THREADS {
-        assert!(
-            a_product_on::<T>(threads) == alone,
-            "{threads} threads multiply to other bits than one"
-        );
+fn products_on_any_threads<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let (grid, scattered) = (Points::<T>::on_a_grid(Some(tol)), Symmetric::scattered(tol));
+    let full = HMatrix::build(&grid.tree, &grid).expect("blocks of their clusters");
+    let half: HMatrix<T> =
+        HMatrix::build_symmetric(&scattered.tree, &scattered).expect("blocks of their clusters");
+    for h in [&full, &half] {
+        let alone = multiplied_on(h, 1);
+        for threads in THREADS {
+            assert!(
+                multiplied_on(h, threads) == alone,
+                "{threads} threads multiply to other bits than one"
+            );
+        }
     }
 }
 
 #[test]
 fn a_product_with_vectors_is_the_same_on_any_threads() {
-    on_every_scalar!(a_product_on_any_threads);
+    on_every_scalar!(products_on_any_threads);
 }

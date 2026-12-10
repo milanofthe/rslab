@@ -1,7 +1,8 @@
 //! The hierarchical matrix of a kernel on stacked planes of points through
 //! its phases: the build, the LU factorization at a truncation tolerance, a
-//! product, a solve with the factors (the fastest of five), and GMRES with
-//! the factors as the preconditioner. One JSON line with the wall times,
+//! product, the product of the matrix in symmetric storage, a solve with
+//! the factors (each the fastest of five), and GMRES with the factors as
+//! the preconditioner. One JSON line with the wall times,
 //! the scalars and ranks of the matrix and the factors and the iterations.
 //! The product and the solve take a block of right-hand sides (8 unless
 //! given). The timed phases record into an rsprobe context,
@@ -142,7 +143,14 @@ fn main() {
         .map(|k| C::new((k as f64 * 0.37).sin(), (k as f64 * 0.11).cos()))
         .collect();
     let mut y = vec![C::new(0.0, 0.0); n * right_hand_sides];
-    let apply_s = timed(&mut || h.apply_block(&x, &mut y, right_hand_sides));
+    let fastest = |product: &mut dyn FnMut()| {
+        let times = (0..SOLVES_TIMED).map(|_| timed(product));
+        times.fold(f64::INFINITY, f64::min)
+    };
+    let apply_s = fastest(&mut || h.apply_block(&x, &mut y, right_hand_sides));
+    let half = HMatrix::build_symmetric(&clusters, &source)
+        .expect("blocks of the sizes of their clusters");
+    let symmetric_apply_s = fastest(&mut || half.apply_block(&x, &mut y, right_hand_sides));
     let mut solved = vec![C::new(0.0, 0.0); n * right_hand_sides];
     let mut solve = |f: &dyn Preconditioner<C>| {
         f.apply_block(&x, &mut solved, right_hand_sides, n)
@@ -180,9 +188,10 @@ fn main() {
         .map_or(0, |kb| kb / 1024);
     println!(
         "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"halving\": \"{halving:?}\", \"tree_s\": {tree_s:.4}, \"build_s\": {build_s:.3}, \
-         \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
+         \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"symmetric_apply_s\": {symmetric_apply_s:.4}, \"symmetric_scalars\": {}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
          \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {factor_scalars}, \
          \"factor_rank\": {factor_rank}, \"single\": {single}, \"right_hand_sides\": {right_hand_sides}}}",
+        half.stored(),
         h.stored(),
         h.max_rank(),
     );
