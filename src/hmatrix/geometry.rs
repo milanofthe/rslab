@@ -17,8 +17,8 @@ pub struct Bounds {
 
 impl Bounds {
     const NONE: Bounds = Bounds {
-        min: [f64::INFINITY; 3],
-        max: [f64::NEG_INFINITY; 3],
+        min: [f64::INFINITY, f64::INFINITY, f64::INFINITY],
+        max: [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
     };
 
     fn around(boxes: impl Iterator<Item = Bounds>) -> Bounds {
@@ -89,7 +89,8 @@ impl Bounds {
 }
 
 fn length(side: impl Fn(usize) -> f64) -> f64 {
-    (0..3).map(|k| side(k).powi(2)).sum::<f64>().sqrt()
+    let sides: [f64; 3] = std::array::from_fn(side);
+    sides.iter().map(|side| side * side).sum::<f64>().sqrt()
 }
 
 /// Where the bisection halves a cluster along the longest side of the box
@@ -120,8 +121,9 @@ impl<G: AsRef<[usize]>> Bisection<'_, G> {
     fn cut(&self, items: &mut [usize], len: usize) -> usize {
         let centres = &self.centres;
         let around = Bounds::around(items.iter().map(|&g| Bounds::point(centres[g])));
-        let side = |k: usize| around.max[k] - around.min[k];
-        let axis = (0..3).fold(0, |best, k| if side(k) > side(best) { k } else { best });
+        let sides: [f64; 3] = std::array::from_fn(|k| around.max[k] - around.min[k]);
+        let longer = |best: usize, k: usize| if sides[k] > sides[best] { k } else { best };
+        let axis = (0..sides.len()).fold(0, longer);
         items.sort_by(|&a, &b| centres[a][axis].total_cmp(&centres[b][axis]));
         let inside = |cut: usize| (1..items.len()).contains(&cut);
         let middle = around.centre()[axis];
