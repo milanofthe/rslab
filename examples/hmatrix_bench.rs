@@ -9,17 +9,18 @@
 //! (with `--features rsprobe/on` only), at the level of `RSPROBE_LEVEL`
 //! (`debug` shows the truncations and products below the phases).
 //!
-//! `cargo run --release --example hmatrix_bench -- [edge] [planes] [leaf] [tol] [threads] [double|single] [right-hand sides]`
+//! `cargo run --release --example hmatrix_bench -- [edge] [planes] [leaf] [tol] [threads] [double|single] [right-hand sides] [median|middle]`
 //!
 //! The points are `planes` square grids of `edge x edge` points, stacked at
 //! twice the grid spacing, so that a leaf has near neighbours in its plane
 //! and in the planes above and below, as the unknowns of a layered circuit
 //! have. The kernel is a retarded potential `exp(-i k r) / (r + h)` with a
-//! heavier diagonal. A block of clusters is admissible where the smaller
+//! heavier diagonal. The tree is bisected at the median or at the middle
+//! of a cluster, a block of clusters is admissible where the smaller
 //! diameter is at most the distance, and its factors come from a cross
 //! approximation with partial pivoting.
 use num_complex::Complex;
-use rslab::hmatrix::{BlockSource, Cluster, ClusterTree, HMatrix, LowRank};
+use rslab::hmatrix::{BlockSource, Bounds, ClusterTree, HMatrix, Halving, LowRank};
 use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use std::sync::Arc;
@@ -34,52 +35,13 @@ const SOLVES_TIMED: usize = 5;
 struct Planes {
     at: Vec<[f64; 3]>,
     spacing: f64,
-    boxes: Vec<([f64; 3], [f64; 3])>,
+    boxes: Vec<Bounds>,
     tol: f64,
-}
-
-type Tree = (Vec<Cluster>, Vec<([f64; 3], [f64; 3])>);
-
-fn halved(at: &[[f64; 3]], order: &mut [usize], start: usize, leaf: usize, out: &mut Tree) {
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for &i in order.iter() {
-        for k in 0..3 {
-            lo[k] = lo[k].min(at[i][k]);
-            hi[k] = hi[k].max(at[i][k]);
-        }
-    }
-    let here = out.0.len();
-    out.0.push(Cluster {
-        start,
-        len: order.len(),
-        children: None,
-    });
-    out.1.push((lo, hi));
-    if order.len() > leaf {
-        let axis = (0..3)
-            .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
-            .unwrap_or(0);
-        order.sort_by(|&i, &j| at[i][axis].total_cmp(&at[j][axis]));
-        let (first, second) = order.split_at_mut(order.len() / 2);
-        let a = out.0.len();
-        halved(at, first, start, leaf, out);
-        let b = out.0.len();
-        halved(at, second, start + first.len(), leaf, out);
-        out.0[here].children = Some((a, b));
-    }
 }
 
 impl BlockSource<C> for Planes {
     fn admissible(&self, rows: usize, cols: usize) -> bool {
-        let ((amin, amax), (bmin, bmax)) = (self.boxes[rows], self.boxes[cols]);
-        let diameter = |lo: [f64; 3], hi: [f64; 3]| {
-            (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt()
-        };
-        let gap = (0..3)
-            .map(|k| (amin[k] - bmax[k]).max(bmin[k] - amax[k]).max(0.0).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        gap > 0.0 && diameter(amin, amax).min(diameter(bmin, bmax)) <= gap
+        self.boxes[rows].apart(&self.boxes[cols], 1.0)
     }
 
     fn entry(&self, i: usize, j: usize) -> C {
@@ -170,6 +132,10 @@ fn main() {
     let threads: usize = arg(5).and_then(|s| s.parse().ok()).unwrap_or(1);
     let single = arg(6).as_deref() == Some("single");
     let right_hand_sides: usize = arg(7).and_then(|s| s.parse().ok()).unwrap_or(8);
+    let halving = match arg(8).as_deref() {
+        Some("middle") => Halving::Middle,
+        _ => Halving::Median,
+    };
     let spacing = 1.0 / edge as f64;
     let at: Vec<[f64; 3]> = (0..planes * edge * edge)
         .map(|p| {
@@ -181,16 +147,16 @@ fn main() {
         })
         .collect();
     let n = at.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    let mut tree = (Vec::new(), Vec::new());
-    halved(&at, &mut order, 0, leaf, &mut tree);
+    let supports: Vec<Bounds> = at.iter().map(|&point| Bounds::point(point)).collect();
+    let started = Instant::now();
+    let clusters = ClusterTree::bisected(&supports, leaf, halving).expect("a tree of halves");
+    let tree_s = started.elapsed().as_secs_f64();
     let source = Planes {
         at,
         spacing,
-        boxes: tree.1,
+        boxes: clusters.bounds(|unknown| supports[unknown]),
         tol,
     };
-    let clusters = ClusterTree::new(order, tree.0).expect("a tree of halves");
     let level = match std::env::var("RSPROBE_LEVEL").as_deref() {
         Ok("trace") => rslab::rsprobe::Level::TRACE,
         Ok("debug") => rslab::rsprobe::Level::DEBUG,
@@ -265,7 +231,7 @@ fn main() {
         })
         .map_or(0, |kb| kb / 1024);
     println!(
-        "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"build_s\": {build_s:.3}, \
+        "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"halving\": \"{halving:?}\", \"tree_s\": {tree_s:.4}, \"build_s\": {build_s:.3}, \
          \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
          \"matrix_scalars\": {}, \"matrix_rank\": {}, \"factor_scalars\": {factor_scalars}, \
          \"factor_rank\": {factor_rank}, \"single\": {single}, \"right_hand_sides\": {right_hand_sides}}}",

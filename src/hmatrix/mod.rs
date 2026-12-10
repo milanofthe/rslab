@@ -9,7 +9,9 @@
 //!
 //! [`HMatrix`] is the operator on a [`ClusterTree`] of its unknowns, built
 //! from the blocks a [`BlockSource`] fills, and a
-//! [`LinearOperator`](crate::LinearOperator) for the Krylov solvers.
+//! [`LinearOperator`](crate::LinearOperator) for the Krylov solvers. The
+//! tree comes from the caller or from the boxes of the supports of the
+//! unknowns ([`ClusterTree::bisected`], [`Bounds`]).
 //!
 //! [`HLu`] is its LU factorization at a truncation tolerance
 //! ([`HMatrix::lu`]), a [`Preconditioner`](crate::Preconditioner) that holds
@@ -19,6 +21,7 @@
 //! entries lie outside the diagonal leaves is factored in its matched form
 //! ([`Transversal`](crate::Transversal)), which has them on the diagonal.
 
+mod geometry;
 mod low_rank;
 mod lu;
 mod matrix;
@@ -28,6 +31,7 @@ mod sum;
 mod tests;
 mod tree;
 
+pub use geometry::{Bounds, Halving};
 pub use low_rank::LowRank;
 pub use lu::HLu;
 pub use matrix::{BlockSource, HMatrix};

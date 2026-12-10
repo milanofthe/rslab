@@ -6,7 +6,7 @@ use num_complex::Complex;
 use super::matrix::Leaf;
 use super::plan::{Op, Plan};
 use super::sum::Sum;
-use super::{BlockSource, Cluster, ClusterTree, HLu, HMatrix, LowRank};
+use super::{BlockSource, Bounds, Cluster, ClusterTree, HLu, HMatrix, Halving, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::qr::Bound;
 use crate::dense::svd::jacobi_svd;
@@ -919,4 +919,110 @@ fn a_factorization_that_cannot_be_is_reported() {
         mismatch,
         Err(RslabError::DimensionMismatch { .. })
     ));
+}
+
+fn scattered_supports(n: usize) -> Vec<Bounds> {
+    let mut rng = Rng(29);
+    let mut coordinate = || rng.next_f64();
+    (0..n)
+        .map(|_| {
+            let at = [coordinate(), coordinate(), 0.1 * coordinate()];
+            Bounds::new(at, [at[0] + 0.01, at[1] + 0.02, at[2]])
+        })
+        .collect()
+}
+
+fn leaves(tree: &ClusterTree) -> impl Iterator<Item = usize> + '_ {
+    let clusters = tree.clusters();
+    (0..clusters.len()).filter(|&at| clusters[at].children.is_none())
+}
+
+#[test]
+fn a_bisected_tree_holds_every_unknown_in_a_leaf_of_the_leaf_size() {
+    let supports = scattered_supports(300);
+    for halving in [Halving::Median, Halving::Middle] {
+        let tree = ClusterTree::bisected(&supports, 16, halving).expect("a tree over 300 unknowns");
+        let mut seen = vec![0usize; supports.len()];
+        for leaf in leaves(&tree) {
+            assert!(tree.unknowns(leaf).len() <= 16, "{halving:?}");
+            tree.unknowns(leaf)
+                .iter()
+                .for_each(|&unknown| seen[unknown] += 1);
+        }
+        assert!(seen.iter().all(|&times| times == 1), "{halving:?}");
+    }
+}
+
+#[test]
+fn the_median_balances_a_tree_and_the_middle_halves_the_box() {
+    let line = [0.0, 0.1, 0.2, 10.0].map(|x| Bounds::point([x, 0.0, 0.0]));
+    let halves = |halving| {
+        let tree = ClusterTree::bisected(&line, 2, halving).expect("a tree over four points");
+        let (first, second) = tree.clusters()[0].children.expect("a root of two halves");
+        (
+            tree.unknowns(first).to_vec(),
+            tree.unknowns(second).to_vec(),
+        )
+    };
+    assert_eq!(halves(Halving::Median), (vec![0, 1], vec![2, 3]));
+    assert_eq!(halves(Halving::Middle), (vec![0, 1, 2], vec![3]));
+    let one_place = [Bounds::point([1.0; 3]); 5];
+    let tree =
+        ClusterTree::bisected(&one_place, 2, Halving::Middle).expect("a tree over five points");
+    assert!(leaves(&tree).all(|leaf| tree.unknowns(leaf).len() <= 2));
+}
+
+#[test]
+fn the_unknowns_of_a_group_stay_in_one_leaf() {
+    let supports = scattered_supports(200);
+    let groups: Vec<Vec<usize>> = (0..50).map(|g| vec![g, 199 - g, 50 + g, 149 - g]).collect();
+    let tree = ClusterTree::bisected_in_groups(&supports, &groups, 8, Halving::Median)
+        .expect("a tree over 50 groups");
+    let mut leaf_of = vec![0usize; supports.len()];
+    for leaf in leaves(&tree) {
+        assert!(tree.unknowns(leaf).len() <= 8);
+        tree.unknowns(leaf)
+            .iter()
+            .for_each(|&unknown| leaf_of[unknown] = leaf);
+    }
+    for group in &groups {
+        assert!(group
+            .iter()
+            .all(|&unknown| leaf_of[unknown] == leaf_of[group[0]]));
+    }
+    let twice = vec![vec![0, 1], vec![1, 2]];
+    let rejected = |groups: &[Vec<usize>]| {
+        let tree = ClusterTree::bisected_in_groups(&supports[..3], groups, 8, Halving::Median);
+        matches!(tree, Err(RslabError::InvalidInput(_)))
+    };
+    assert!(rejected(&twice));
+    assert!(rejected(&[vec![0, 1]]));
+    assert!(rejected(&[vec![0, 1, 3], vec![2]]));
+    assert!(rejected(&[]));
+}
+
+#[test]
+fn the_box_of_a_cluster_holds_the_supports_of_its_unknowns() {
+    let supports = scattered_supports(120);
+    let tree =
+        ClusterTree::bisected(&supports, 10, Halving::Median).expect("a tree over 120 unknowns");
+    let bounds = tree.bounds(|unknown| supports[unknown]);
+    for (at, around) in bounds.iter().enumerate() {
+        let expected = tree.unknowns(at).iter().map(|&unknown| supports[unknown]);
+        assert_eq!(Some(*around), expected.reduce(Bounds::joined));
+    }
+}
+
+#[test]
+fn two_boxes_lie_apart_by_their_diameters_and_their_gap() {
+    let unit = Bounds::new([0.0; 3], [1.0, 0.0, 0.0]);
+    let at = |x: f64| Bounds::new([x, 0.0, 0.0], [x + 3.0, 0.0, 0.0]);
+    assert_eq!(unit.diameter(), 1.0);
+    assert_eq!(unit.gap(&at(3.0)), 2.0);
+    assert_eq!(at(3.0).gap(&unit), 2.0);
+    assert_eq!(unit.gap(&at(0.5)), 0.0);
+    assert!(unit.apart(&at(2.0), 1.0));
+    assert!(!unit.apart(&at(1.5), 1.0));
+    assert!(unit.apart(&at(1.5), 2.0));
+    assert!(!unit.apart(&at(1.0), 100.0));
 }
