@@ -6,9 +6,6 @@ environment = [
     '^src/tuning\.rs: .*"RLA_CALIB_CACHE"',
 ]
 print = ['^python/src/logging\.rs: .*eprintln!\("rslab \{\}", event\.line\(&path\)\)']
-unwrap = [
-    '^src/matgen/mod\.rs: .*panic!\("matgen: internal invariant - invalid triplets: \{e\}"\)',
-]
 duplicate = [
     '^python/src/lib\.rs: .*fn grow\(bytes: usize\)',
     '^examples/pool_bench\.rs: .*fn lu<T: Scalar>\(a: &GeneralCsc<T>, s: &SolverSettings, reps: usize\) -> f64',
