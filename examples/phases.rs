@@ -101,7 +101,7 @@ fn main() {
     let case = arg(1).expect("case");
     let size: usize = arg(2).and_then(|s| s.parse().ok()).unwrap_or(30);
     let threads: usize = arg(3).and_then(|s| s.parse().ok()).unwrap_or(1);
-    rslab::parallel::install(lent::lend(Some(threads)), || {
+    rspool::install(lent::lend(Some(threads)), || {
         let reps: usize = arg(4).and_then(|s| s.parse().ok()).unwrap_or(5);
         let opts = Settings::default();
         let level = match std::env::var("RSPROBE_LEVEL").as_deref() {

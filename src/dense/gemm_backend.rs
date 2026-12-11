@@ -68,38 +68,34 @@ pub unsafe fn gemm<T: Scalar>(
     if parallel {
         let per = GEMM_PIECE_MIN_COLS;
         let (dst, lhs, rhs) = (Ptr(dst), Ptr(lhs as *mut T), Ptr(rhs as *mut T));
-        crate::parallel::ranges::<crate::parallel::Here>(
-            n.div_ceil(per),
-            crate::parallel::Work::ns(f64::INFINITY),
-            |r| {
-                let (j0, j1) = (r.start * per, (r.end * per).min(n));
-                // SAFETY: the blocks write disjoint columns of `dst`, within
-                // the caller's bounds.
-                unsafe {
-                    T::gemm(
-                        m,
-                        j1 - j0,
-                        k,
-                        dst.get().offset(j0 as isize * dst_cs),
-                        dst_cs,
-                        dst_rs,
-                        read_dst,
-                        lhs.get(),
-                        lhs_cs,
-                        lhs_rs,
-                        rhs.get().offset(j0 as isize * rhs_cs),
-                        rhs_cs,
-                        rhs_rs,
-                        alpha,
-                        beta,
-                        conj_dst,
-                        conj_lhs,
-                        conj_rhs,
-                        one,
-                    )
-                }
-            },
-        );
+        rspool::ranges(n.div_ceil(per), rspool::Work::ns(f64::INFINITY), |r| {
+            let (j0, j1) = (r.start * per, (r.end * per).min(n));
+            // SAFETY: the blocks write disjoint columns of `dst`, within
+            // the caller's bounds.
+            unsafe {
+                T::gemm(
+                    m,
+                    j1 - j0,
+                    k,
+                    dst.get().offset(j0 as isize * dst_cs),
+                    dst_cs,
+                    dst_rs,
+                    read_dst,
+                    lhs.get(),
+                    lhs_cs,
+                    lhs_rs,
+                    rhs.get().offset(j0 as isize * rhs_cs),
+                    rhs_cs,
+                    rhs_rs,
+                    alpha,
+                    beta,
+                    conj_dst,
+                    conj_lhs,
+                    conj_rhs,
+                    one,
+                )
+            }
+        });
         return;
     }
     T::gemm(

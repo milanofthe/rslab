@@ -27,8 +27,8 @@ use num_complex::Complex;
 use rslab::hmatrix::{
     cross, BlockSource, Bound, Bounds, ClusterTree, Entries, HMatrix, Halving, LowRank,
 };
-use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
+use rspool::{install, Pool, Workers};
 use std::sync::Arc;
 use std::time::Instant;
 

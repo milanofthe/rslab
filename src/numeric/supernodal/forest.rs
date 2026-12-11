@@ -45,11 +45,9 @@ pub(crate) fn ll_forest(
         let up = sched.updaters(s);
         debug_assert!(up.windows(2).all(|w| w[0] < w[1]));
         if up.len() >= crate::constants::FREE_PAR_MIN_UPDATERS {
-            crate::parallel::ranges::<crate::parallel::Here>(
-                up.len(),
-                crate::parallel::Work::ns(f64::INFINITY),
-                |r| r.for_each(|i| free(up[i] as usize)),
-            );
+            rspool::ranges(up.len(), rspool::Work::ns(f64::INFINITY), |r| {
+                r.for_each(|i| free(up[i] as usize))
+            });
         } else {
             up.iter().for_each(|&k| free(k as usize));
         }
@@ -61,7 +59,7 @@ pub(crate) fn ll_forest(
         }
         true
     };
-    if crate::parallel::threads() == 1 {
+    if rspool::threads() == 1 {
         for (s, supernode) in sym.supernodes.iter().enumerate() {
             debug_assert!(supernode.children.iter().all(|&c| c < s));
             if !node(s) {
@@ -71,7 +69,7 @@ pub(crate) fn ll_forest(
     } else {
         // https://github.com/milanofthe/rslab/issues/289
         fn run<'s>(
-            scope: &dyn crate::parallel::Spawn<'s>,
+            scope: &dyn rspool::Spawn<'s>,
             s: usize,
             node: &'s (dyn Fn(usize) -> bool + Sync),
             parent: &'s [usize],
@@ -82,7 +80,7 @@ pub(crate) fn ll_forest(
             }
             let p = parent[s];
             if p != NONE && pending[p].fetch_sub(1, Ordering::AcqRel) == 1 {
-                scope.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                scope.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
                     run(sc, p, node, parent, pending)
                 }));
             }
@@ -94,9 +92,9 @@ pub(crate) fn ll_forest(
             .collect();
         let node: &(dyn Fn(usize) -> bool + Sync) = &node;
         let (parent, pending) = (&sched.parent[..], &pending[..]);
-        crate::parallel::scope(crate::parallel::Work::ns(f64::INFINITY), |sc| {
+        rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
             for &leaf in &sched.leaves {
-                sc.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
                     run(sc, leaf, node, parent, pending)
                 }));
             }

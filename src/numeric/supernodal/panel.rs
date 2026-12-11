@@ -315,10 +315,10 @@ impl<T: Scalar> PanelArena<T> {
         let total = slot_ptr.last().copied().unwrap_or(0);
         vals.clear();
         vals.reserve(total);
-        crate::parallel::chunks_mut::<crate::parallel::Here, _>(
+        rspool::chunks_mut(
             &mut vals.spare_capacity_mut()[..total],
             crate::constants::ZERO_FILL_CHUNK,
-            crate::parallel::Work::ns(f64::INFINITY),
+            rspool::Work::ns(f64::INFINITY),
             |_, chunk| {
                 chunk.iter_mut().for_each(|v| {
                     v.write(T::zero());
@@ -413,17 +413,13 @@ impl<T: Scalar> PanelArena<T> {
         if vals <= chunk {
             std::ptr::write_bytes(at.get(), 0, vals);
         } else {
-            crate::parallel::ranges::<crate::parallel::Here>(
-                vals.div_ceil(chunk),
-                crate::parallel::Work::ns(f64::INFINITY),
-                |r| {
-                    r.for_each(|c| {
-                        let c0 = c * chunk;
-                        // SAFETY: the claimed range, in the buffer's capacity.
-                        unsafe { std::ptr::write_bytes(at.get().add(c0), 0, chunk.min(vals - c0)) };
-                    })
-                },
-            );
+            rspool::ranges(vals.div_ceil(chunk), rspool::Work::ns(f64::INFINITY), |r| {
+                r.for_each(|c| {
+                    let c0 = c * chunk;
+                    // SAFETY: the claimed range, in the buffer's capacity.
+                    unsafe { std::ptr::write_bytes(at.get().add(c0), 0, chunk.min(vals - c0)) };
+                })
+            });
         }
         Some(self.slot_mut(s))
     }

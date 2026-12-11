@@ -45,8 +45,8 @@ use super::{
 };
 use crate::constants::PANEL_BLOCK;
 use crate::numeric::supernodal::panel::Layout;
-use crate::parallel::Spawn;
 use crate::scalar::Scalar;
+use rspool::Spawn;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Default)]
@@ -100,9 +100,7 @@ impl<'s, D: Dag> Ready<'_, 's, D> {
         } else {
             let dag = self.dag;
             self.sc
-                .spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
-                    run(dag, sc, t)
-                }));
+                .spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| run(dag, sc, t)));
         }
     }
 }
@@ -663,12 +661,10 @@ impl<T: Scalar> SolvePlan<T> {
             dag: &work.dag,
         };
         let fwd = &fwd;
-        crate::parallel::scope(crate::parallel::Work::ns(f64::INFINITY), |sc| {
+        rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
             for &(ti, b) in &fwd.dag.first {
                 let t = FwdTask::Take(ti, b);
-                sc.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
-                    run(fwd, sc, t)
-                }));
+                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| run(fwd, sc, t)));
             }
         });
         assert!(
@@ -708,9 +704,9 @@ impl<T: Scalar> SolvePlan<T> {
             }
         }
         let bwd = &bwd;
-        crate::parallel::scope(crate::parallel::Work::ns(f64::INFINITY), |sc| {
+        rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
             for &r in &self.top_roots {
-                sc.spawn(Box::new(move |sc: &dyn crate::parallel::Spawn<'_>| {
+                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
                     run(bwd, sc, BwdTask::Start(r))
                 }));
             }

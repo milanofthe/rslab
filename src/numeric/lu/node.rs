@@ -96,8 +96,8 @@ static UPDATE_RATE: crate::parallel::ScalarRates =
 static ROW_PASS_RATE: crate::parallel::ScalarRates =
     crate::parallel::ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
 
-fn row_pass<T: Scalar>(ops: usize) -> crate::parallel::Work<'static> {
-    crate::parallel::Work::of(ops as f64, ROW_PASS_RATE.of::<T>())
+fn row_pass<T: Scalar>(ops: usize) -> rspool::Work<'static> {
+    rspool::Work::of(ops as f64, ROW_PASS_RATE.of::<T>())
 }
 
 pub(super) fn deep_update<T: Scalar>(
@@ -132,7 +132,7 @@ pub(super) fn deep_update<T: Scalar>(
     if par {
         let top = AtomicU64::new(0);
         let work = row_pass::<T>(x.len() * u.len().max(1));
-        crate::parallel::chunks_mut::<crate::parallel::Here, _>(x, run, work, |i, xs| {
+        rspool::chunks_mut(x, run, work, |i, xs| {
             let top_of_run = apply(i * run, xs);
             debug_assert!(top_of_run.is_sign_positive());
             top.fetch_max(top_of_run.to_bits(), Ordering::Relaxed);
@@ -146,7 +146,7 @@ pub(super) fn deep_update<T: Scalar>(
 pub(super) fn deep_scale<T: Scalar>(x: &mut [T], pinv: T, par: bool) {
     if par {
         let work = row_pass::<T>(x.len());
-        crate::parallel::chunks_mut::<crate::parallel::Here, _>(x, 1, work, |_, xs| {
+        rspool::chunks_mut(x, 1, work, |_, xs| {
             xs.iter_mut().for_each(|v| *v = *v * pinv)
         });
     } else {
@@ -334,7 +334,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                 }
             }
             let rate = UPDATE_RATE.of::<T>();
-            let work = |w: &[f64]| crate::parallel::Work::of(w.iter().sum(), rate);
+            let work = |w: &[f64]| rspool::Work::of(w.iter().sum(), rate);
             let widest = (kt.k.schur_tile / nb).max(1);
             // https://github.com/milanofthe/rslab/issues/288
             let units = |w: &[f64]| {
@@ -398,7 +398,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     };
                 }
             };
-            crate::parallel::each(lunits.len(), work(&wl), lblock);
+            work(&wl).run(lunits.len(), &lblock);
             if cn_u > 0 {
                 let ublock = |u: usize| {
                     let u0 = uunits[u].0 * nb;
@@ -460,7 +460,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                         }
                     }
                 };
-                crate::parallel::each(uunits.len(), work(&wu), ublock);
+                work(&wu).run(uunits.len(), &ublock);
             }
         }
 
@@ -774,7 +774,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             let runs: Vec<(usize, usize)> = (parts.iter())
                 .flat_map(|&(p0, p1)| (p0..p1).step_by(run).map(move |t| (t, (t + run).min(p1))))
                 .collect();
-            crate::parallel::ranges::<crate::parallel::Here>(
+            rspool::ranges(
                 runs.len(),
                 row_pass::<T>((nrow_u - ke) * pw * pw / 2),
                 |r| r.for_each(|q| trsm(runs[q].0, runs[q].1)),

@@ -47,9 +47,9 @@ use crate::constants::SOLVE_RHS_TILE;
 use crate::constants::{SOLVE_PAR_MIN_ENTRY_RHS, SOLVE_PORT_BLOCK};
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
-use crate::parallel::Work;
 use crate::scalar::Scalar;
 use crate::sparse::rhs::SparseRhs;
+use rspool::Work;
 
 /// How much of the factor a sparse right-hand side reaches
 /// ([`LdltSolver::sparse_reach`](crate::LdltSolver::sparse_reach)).
@@ -254,7 +254,7 @@ impl<T: Scalar> SolvePlan<T> {
     }
 
     fn sparse_parallel(&self, nr: usize) -> bool {
-        let budget = crate::parallel::threads();
+        let budget = rspool::threads();
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
         budget > 1
             && match self.cfg.par_min_work {
@@ -273,7 +273,7 @@ impl<T: Scalar> SolvePlan<T> {
             return (0..n).map(|i| f(&mut sc, i)).collect();
         }
         Self::in_pool(true, || {
-            crate::parallel::map_init::<crate::parallel::Here, _, _>(
+            rspool::map_init(
                 n,
                 Work::ns(f64::INFINITY),
                 ReachScratch::default,

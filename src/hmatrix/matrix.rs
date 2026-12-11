@@ -7,8 +7,9 @@ use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{chunks_mut, join, map, map_owned, Here, Ordered, ScalarRates, Work};
+use crate::parallel::{Ordered, ScalarRates};
 use crate::scalar::Scalar;
+use rspool::{chunks_mut, join, map, map_owned, Work};
 
 use super::access::{inverse, Index, Part};
 use super::low_rank::LowRank;
@@ -518,7 +519,7 @@ impl<T: Scalar> HMatrix<T> {
         };
         let mut order: Vec<usize> = (0..clusters.len()).collect();
         order.sort_by_key(|at| std::cmp::Reverse(size(at)));
-        let filled = map::<Here, _>(order.len(), Work::ns(f64::INFINITY), |at| {
+        let filled = map(order.len(), Work::ns(f64::INFINITY), |at| {
             leaf(trees, source, clusters[order[at]])
         });
         let mut leaves: Vec<Option<Held<T>>> = (0..clusters.len()).map(|_| None).collect();
@@ -552,7 +553,7 @@ impl<T: Scalar> HMatrix<T> {
     /// in the higher field.
     pub fn demoted(&self) -> HMatrix<T::Low> {
         let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
-        let leaves = map::<Here, _>(self.leaves.len(), entries, |leaf| {
+        let leaves = map(self.leaves.len(), entries, |leaf| {
             Held::Full(self.leaves[leaf].low())
         });
         HMatrix {
@@ -743,14 +744,14 @@ impl<T: Scalar> HMatrix<T> {
             return self;
         }
         let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
-        let norms = map::<Here, _>(self.leaves.len(), entries, |at| match &self.leaves[at] {
+        let norms = map(self.leaves.len(), entries, |at| match &self.leaves[at] {
             Held::Full(leaf) => leaf.frobenius(),
             Held::Low(leaf) => leaf.frobenius(),
         });
         let mean = norms.iter().map(|norm| norm * norm).sum::<f64>() / norms.len().max(1) as f64;
         let rounding = SINGLE_MARGIN * <T::Low as Scalar>::EPSILON / 2.0;
         let leaves: Vec<(Held<T>, f64)> = self.leaves.into_iter().zip(norms).collect();
-        self.leaves = map_owned::<Here, _, _>(leaves, entries, |(held, norm)| match held {
+        self.leaves = map_owned(leaves, entries, |(held, norm)| match held {
             Held::Full(leaf) if rounding * norm <= tol * mean.sqrt() => Held::Low(leaf.demoted()),
             held => held,
         });
@@ -798,7 +799,7 @@ impl<T: Scalar> HMatrix<T> {
         }
         let moved = |entries: usize| Work::of(entries as f64, COPY_RATE.of::<T>());
         let mut columns = Mat::zeros(n, s);
-        chunks_mut::<Here, _>(columns.col_major_mut(), 1, moved(n * s), |first, part| {
+        chunks_mut(columns.col_major_mut(), 1, moved(n * s), |first, part| {
             for (at, entry) in (first..).zip(part) {
                 *entry = x[at - at % n + from[at % n]];
             }
@@ -808,7 +809,7 @@ impl<T: Scalar> HMatrix<T> {
         self.schedule
             .apply_add(places, leaves, columns.as_ref(), product.as_mut());
         let (product, position) = (product.col_major(), &self.position);
-        chunks_mut::<Here, _>(y, 1, moved(m * s), |first, part| {
+        chunks_mut(y, 1, moved(m * s), |first, part| {
             for (at, entry) in (first..).zip(part) {
                 *entry = product[at - at % m + position[at % m]];
             }

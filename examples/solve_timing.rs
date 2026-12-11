@@ -36,7 +36,7 @@ fn grid3d(m: usize) -> CscMatrix<f64> {
 mod lent;
 
 fn main() {
-    rslab::parallel::install(lent::lend(None), run)
+    rspool::install(lent::lend(None), run)
 }
 
 fn run() {
@@ -64,7 +64,7 @@ fn run() {
         "n={n} nnz(L)={} factor {:.2} s  threads={}",
         s.factor_nnz(),
         t.elapsed().as_secs_f64(),
-        rslab::parallel::threads()
+        rspool::threads()
     );
     let b: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
     let mut best = f64::INFINITY;

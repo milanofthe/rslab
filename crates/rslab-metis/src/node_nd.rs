@@ -114,7 +114,7 @@ pub(crate) fn nd_order(
         }
         drop(graph);
     }
-    let results: Vec<Result<(), OrderingError>> = rspool::map_owned::<rspool::Here, _, _>(
+    let results: Vec<Result<(), OrderingError>> = rspool::map_owned(
         work,
         rspool::Work::ns(f64::INFINITY),
         |(sub, vtx_map, offset, seed)| {

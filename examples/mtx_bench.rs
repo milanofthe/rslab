@@ -41,7 +41,7 @@ fn main() {
         .nth(2)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    rslab::parallel::install(lent::lend(Some(threads)), || {
+    rspool::install(lent::lend(Some(threads)), || {
         let loaded = rslab::read_mtx_any(std::path::Path::new(&path)).expect("read mtx");
         let orderings = [
             ("auto", None),
@@ -72,7 +72,7 @@ fn main() {
                     println!(
                         "symmetric n={n} nnz(lower)={} real threads={}",
                         ar.values.len(),
-                        rslab::parallel::threads()
+                        rspool::threads()
                     );
                     println!(
                         "{:>7} {:>10} {:>5} | {:>8} {:>8} {:>7} {:>6} | {:>8} {:>7} {:>9} {:>7}",
@@ -129,7 +129,7 @@ fn main() {
                     "symmetric n={n} nnz(lower)={} {} threads={}",
                     a.values.len(),
                     if real { "real" } else { "complex" },
-                    rslab::parallel::threads()
+                    rspool::threads()
                 );
                 let b: Vec<C> = (0..n)
                     .map(|i| C::new(((i * 7) % 13) as f64 - 6.0, 0.0))
@@ -185,7 +185,7 @@ fn main() {
                 println!(
                     "general n={n} nnz={} threads={}",
                     a.values.len(),
-                    rslab::parallel::threads()
+                    rspool::threads()
                 );
                 let b: Vec<C> = (0..n)
                     .map(|i| C::new(((i * 7) % 13) as f64 - 6.0, 0.0))

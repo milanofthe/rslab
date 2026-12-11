@@ -18,12 +18,12 @@ use crate::numeric::krylov::LinearOperator;
 use crate::numeric::krylov::{
     gmres, KrylovSettings, MixedPrecision, NoPreconditioner, Preconditioner,
 };
-use crate::parallel::{install, Workers};
 use crate::scalar::Scalar;
 use crate::scaling::Transversal;
 use crate::sparse::general::GeneralCsc;
 use crate::test_constants::{LAPACK_THRESHOLD, U64};
 use crate::test_xorshift::Rng;
+use rspool::{install, Workers};
 
 fn dense<T: Sample>(block: &LowRank<T>) -> Mat<T> {
     let (m, n, k) = (block.rows(), block.cols(), block.rank());

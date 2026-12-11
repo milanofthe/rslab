@@ -18,8 +18,8 @@ use rslab_ordering_core::{Counter, Progress};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-pub(super) static ORDER_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::ORDER_NS_PER_ENTRY);
+pub(super) static ORDER_RATE: rspool::Rate =
+    rspool::Rate::new(crate::constants::ORDER_NS_PER_ENTRY);
 
 fn units(least: f64, ns_per_unit: f32) -> usize {
     let n = (least / ns_per_unit as f64).ceil();
@@ -166,7 +166,7 @@ fn ordered(
                     .or_else(|| settings.tuning.nd.progress.clone()),
                 ..settings.tuning.nd.clone()
             };
-            let d = crate::parallel::dispatch();
+            let d = rspool::dispatch();
             let blocks = crate::constants::FINE_PIECES_PER_WORKER * d.threads();
             opts.parallel_min_vertices
                 .get_or_insert_with(|| units(d.least(2), crate::constants::ND_NS_PER_VERTEX));

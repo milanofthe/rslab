@@ -22,8 +22,9 @@ use crate::constants::{
     HESSENBERG_PANEL, HESSENBERG_PRODUCT_ROWS, LARFG_RESCALES, SCAN_NS_PER_ENTRY,
 };
 use crate::dense::mat::{norm, product, Mat, MatMut, MatRef};
-use crate::parallel::{chunks_mut, Here, ScalarRates, Work};
+use crate::parallel::ScalarRates;
 use crate::scalar::Scalar;
+use rspool::{chunks_mut, Work};
 
 static PRODUCT_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
 
@@ -209,7 +210,7 @@ fn reduce_panel<T: Scalar>(mut a: MatMut<'_, T>, k: usize, nb: usize) -> Panel<T
         let mut yi = vec![T::zero(); m];
         let trailing = a.rb().sub(k + 1, m, c + 1, m - i);
         let work = Work::of((m * (m - i)) as f64, PRODUCT_RATE.of::<T>());
-        chunks_mut::<Here, _>(&mut yi, HESSENBERG_PRODUCT_ROWS, work, |first, part| {
+        chunks_mut(&mut yi, HESSENBERG_PRODUCT_ROWS, work, |first, part| {
             let rows = part.len();
             let block = trailing.sub(first * HESSENBERG_PRODUCT_ROWS, rows, 0, m - i);
             product(

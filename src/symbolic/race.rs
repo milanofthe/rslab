@@ -166,8 +166,8 @@ pub(super) fn race(
     let parts = Parts::new(k, k + usize::from(seeded), n > r.nd_min_n, ensemble);
     let known = match amd {
         Some(p) => {
-            let work = crate::parallel::Work::ns(ordering_ns);
-            let (known, ()) = crate::parallel::join(
+            let work = rspool::Work::ns(ordering_ns);
+            let (known, ()) = rspool::join(
                 work,
                 || given(graph, p, OrderingMethod::Amd, &parts.known()),
                 || graph.prepare(),
@@ -183,23 +183,23 @@ pub(super) fn race(
         .filter(|m| !(seeded && is_amd(m)))
         .copied()
         .collect();
-    let all = crate::parallel::Work::ns(ordering_ns * todo.len() as f64);
-    let side = crate::parallel::width(all.time(), todo.len()) > 1;
+    let all = rspool::Work::ns(ordering_ns * todo.len() as f64);
+    let side = all.width(todo.len()) > 1;
     let speculate = n > r.nd_min_n && side && known.as_ref().is_none_or(makes_nd_count);
     let stop = Arc::new(AtomicBool::new(false));
     let nd: Vec<OnceLock<Option<Prefix>>> = (0..ensemble).map(|_| OnceLock::new()).collect();
     let started: Vec<AtomicBool> = (0..ensemble).map(|_| AtomicBool::new(false)).collect();
     let scoped = if n > r.nd_min_n {
-        crate::parallel::Work::ns(f64::INFINITY)
+        rspool::Work::ns(f64::INFINITY)
     } else {
         all
     };
     // https://github.com/milanofthe/rslab/issues/291
-    let (mut best, last_err, seeds) = crate::parallel::scope(scoped, |sc| {
+    let (mut best, last_err, seeds) = rspool::scope(scoped, |sc| {
         let start = |i: usize| {
             if !started[i].swap(true, Ordering::Relaxed) {
                 let (nd, stop, parts) = (&nd, &stop, &parts);
-                sc.spawn(Box::new(move |_: &dyn crate::parallel::Spawn<'_>| {
+                sc.spawn(Box::new(move |_: &dyn rspool::Spawn<'_>| {
                     let px = prefix(
                         graph,
                         settings,
@@ -217,12 +217,12 @@ pub(super) fn race(
         }
         let ran = match todo.split_first() {
             Some((&first, rest)) => {
-                let (head, tail) = crate::parallel::join(
+                let (head, tail) = rspool::join(
                     all,
                     || prefix(graph, settings, first, seed, None, &parts.stage(0)),
                     || {
-                        let work = crate::parallel::Work::ns(ordering_ns * rest.len() as f64);
-                        crate::parallel::map::<crate::parallel::Here, _>(rest.len(), work, |i| {
+                        let work = rspool::Work::ns(ordering_ns * rest.len() as f64);
+                        rspool::map(rest.len(), work, |i| {
                             prefix(graph, settings, rest[i], seed, None, &parts.stage(1 + i))
                         })
                     },

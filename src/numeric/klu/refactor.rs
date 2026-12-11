@@ -4,7 +4,8 @@ use super::*;
 use crate::constants::{
     KLU_PAR_MIN_FMADDS, KLU_PAR_MIN_RATIO, KLU_REPLAY_NS_PER_WORK, PIPE_COL_WORK, PIPE_RUN,
 };
-use crate::parallel::{Dispatch, Go, Here, ScalarRates, Work};
+use crate::parallel::ScalarRates;
+use rspool::{Dispatch, Work};
 
 static REPLAY_RATE: ScalarRates = ScalarRates::new(KLU_REPLAY_NS_PER_WORK);
 
@@ -27,7 +28,7 @@ impl ReplayPlan {
         let on = self.policy == KluParallel::On;
         (on || pays)
             .then(|| bp.work / bn.max(1) as u64 >= PIPE_COL_WORK)
-            .filter(|&pipelined| pipelined || on || crate::parallel::is_lent())
+            .filter(|&pipelined| pipelined || on || rspool::is_lent())
     }
 
     fn starts_wide(&self) -> bool {
@@ -59,18 +60,18 @@ impl Decide {
     fn new<T: Scalar>(plan: &ReplayPlan) -> Self {
         let forced = plan.policy == KluParallel::On || plan.floors();
         let threads = if forced || plan.starts_wide() {
-            crate::parallel::threads()
+            rspool::threads()
         } else {
             1
         };
         let cut = if threads < 2 {
             Dispatch::never()
         } else {
-            crate::parallel::dispatch()
+            rspool::dispatch()
         };
         Decide {
             dispatch: if forced && threads >= 2 {
-                crate::parallel::kept(true, threads)
+                Dispatch::free(threads)
             } else {
                 cut.clone()
             },
@@ -261,10 +262,7 @@ impl<T: Scalar> KluSolver<T> {
         } else if decide.forced {
             decide.width(serial, pieces)
         } else {
-            match work.go::<Here>(pieces) {
-                Go::Wide(k) => k,
-                Go::Here => 1,
-            }
+            work.width(pieces)
         };
         let wide = width_blocks > 1 || modes.iter().any(|m| *m != Mode::Serial);
         let _replay = rsprobe::scope!(DEBUG, "replay");
@@ -468,7 +466,7 @@ impl<T: Scalar> KluSolver<T> {
                 }
                 let per = decide_ref.level_per(bp, l, k);
                 let failed: std::sync::Mutex<Option<RslabError>> = std::sync::Mutex::new(None);
-                crate::parallel::run_width(cols.len().div_ceil(per), k, &|q| {
+                rspool::run_width(cols.len().div_ceil(per), k, &|q| {
                     with_work(q, &mut |w: &mut Vec<T>| {
                         if w.len() < bn {
                             w.resize(bn, T::zero());
@@ -503,7 +501,7 @@ impl<T: Scalar> KluSolver<T> {
             let stop = AtomicBool::new(false);
             let failed: std::sync::Mutex<Option<RslabError>> = std::sync::Mutex::new(None);
             let pieces = k.min((be - bs).div_ceil(PIPE_RUN)).max(1);
-            crate::parallel::run_width(pieces, pieces, &|q| {
+            rspool::run_width(pieces, pieces, &|q| {
                 with_work(q, &mut |w: &mut Vec<T>| {
                     if w.len() < bn {
                         w.resize(bn, T::zero());
@@ -602,7 +600,7 @@ impl<T: Scalar> KluSolver<T> {
             }
             pieces.push(std::sync::Mutex::new(run));
             let failed: std::sync::Mutex<Option<(usize, RslabError)>> = std::sync::Mutex::new(None);
-            crate::parallel::run_width(pieces.len(), width_blocks, &|q| {
+            rspool::run_width(pieces.len(), width_blocks, &|q| {
                 let mut jobs = Some(std::mem::take(
                     &mut *pieces[q].lock().unwrap_or_else(|e| e.into_inner()),
                 ));

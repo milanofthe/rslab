@@ -80,11 +80,9 @@ pub(crate) fn compute_matching(matrix: &CscMatrix) -> Result<Mc64Cache, RslabErr
     })
 }
 
-static LOG_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
+static LOG_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
 
-static COLMAX_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
+static COLMAX_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
 pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
     a: &crate::sparse::general::GeneralCsc<T>,
@@ -100,11 +98,10 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
         });
     }
     let entries = a.values.len() as f64;
-    let logs = crate::parallel::Work::of(entries, &LOG_RATE);
-    let mut cost: Vec<f64> =
-        crate::parallel::map::<crate::parallel::Here, _>(a.values.len(), logs, |k| {
-            log_magnitude(a.values[k].magnitude()).unwrap_or(f64::NAN)
-        });
+    let logs = rspool::Work::of(entries, &LOG_RATE);
+    let mut cost: Vec<f64> = rspool::map(a.values.len(), logs, |k| {
+        log_magnitude(a.values[k].magnitude()).unwrap_or(f64::NAN)
+    });
     let mut cols: Vec<&mut [f64]> = Vec::with_capacity(n);
     let mut rest: &mut [f64] = &mut cost;
     for j in 0..n {
@@ -112,20 +109,19 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
         cols.push(head);
         rest = tail;
     }
-    let scan = crate::parallel::Work::of(entries, &COLMAX_RATE);
-    let cmax: Vec<f64> =
-        crate::parallel::map_owned::<crate::parallel::Here, _, _>(cols, scan, |col| {
-            let top = col
-                .iter()
-                .copied()
-                .filter(|l| !l.is_nan())
-                .fold(f64::NEG_INFINITY, f64::max);
-            let top = if top.is_finite() { top } else { 0.0 };
-            for c in col.iter_mut() {
-                *c = top - *c;
-            }
-            top
-        });
+    let scan = rspool::Work::of(entries, &COLMAX_RATE);
+    let cmax: Vec<f64> = rspool::map_owned(cols, scan, |col| {
+        let top = col
+            .iter()
+            .copied()
+            .filter(|l| !l.is_nan())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let top = if top.is_finite() { top } else { 0.0 };
+        for c in col.iter_mut() {
+            *c = top - *c;
+        }
+        top
+    });
     let (col_ptr, row_idx) = if cost.iter().any(|c| c.is_nan()) {
         let mut col_ptr = vec![0usize; n + 1];
         let mut row_idx = Vec::with_capacity(a.row_idx.len());

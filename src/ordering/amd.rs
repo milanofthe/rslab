@@ -1,7 +1,6 @@
 use crate::sparse::csc::CscPattern;
 
-static PERMUTE_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
+static PERMUTE_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
 
 /// Apply a permutation to row/column indices: compute P*A*P^T pattern.
 ///
@@ -54,10 +53,10 @@ pub fn permute_pattern(pattern: &CscPattern, perm: &[usize]) -> CscPattern {
             dst.sort_unstable();
         }
     };
-    let work = crate::parallel::Work::of(nnz as f64, &PERMUTE_RATE);
-    let go = work.go::<crate::parallel::Here>(n);
-    if let crate::parallel::Go::Wide(k) = go {
-        let pieces = crate::parallel::dispatch().ranges(work.time(), n, k);
+    let work = rspool::Work::of(nnz as f64, &PERMUTE_RATE);
+    let k = work.width(n);
+    if k >= 2 {
+        let pieces = rspool::dispatch().ranges(work.time(), n, k);
         let target = nnz.div_ceil(pieces.max(1));
         let mut blocks: Vec<(usize, usize, &mut [usize])> = Vec::new();
         let mut rest: &mut [usize] = &mut row_idx;

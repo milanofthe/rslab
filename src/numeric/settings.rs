@@ -612,7 +612,7 @@ impl Settings {
             },
             pivot_threshold: self.threshold(FactorPath::Lu),
             interrupt: self.interrupt.as_deref(),
-            workers: crate::parallel::threads(),
+            workers: rspool::threads(),
         }
     }
 

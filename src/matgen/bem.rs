@@ -162,12 +162,11 @@ pub fn near_field<T: Scalar>(n: usize, per_col: usize, spread: f64, seed: u64) -
         }
         out.sort_unstable();
     };
-    let all = crate::parallel::Work::ns(f64::INFINITY);
-    let counts =
-        crate::parallel::map_init::<crate::parallel::Here, _, _>(n, all, Vec::new, |buf, j| {
-            near(j, buf);
-            buf.len()
-        });
+    let all = rspool::Work::ns(f64::INFINITY);
+    let counts = rspool::map_init(n, all, Vec::new, |buf, j| {
+        near(j, buf);
+        buf.len()
+    });
     let mut col_ptr = Vec::with_capacity(n + 1);
     col_ptr.push(0);
     for &c in &counts {

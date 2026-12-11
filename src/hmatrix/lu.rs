@@ -31,8 +31,9 @@ use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::{join, map, map_owned, threads, Here, Ordered, Work};
+use crate::parallel::Ordered;
 use crate::scalar::Scalar;
+use rspool::{join, map, map_owned, threads, Work};
 
 use super::matrix::{
     in_the_order_of, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
@@ -355,7 +356,7 @@ impl<T: Scalar> HMatrix<T> {
         let leaves = {
             let _s = rsprobe::scope!(DEBUG, "copy");
             let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
-            map::<Here, _>(self.leaves.len(), entries, |leaf| {
+            map(self.leaves.len(), entries, |leaf| {
                 self.leaves[leaf].clone().full()
             })
         };
@@ -409,7 +410,7 @@ fn eliminated<T: Scalar>(
                     None => {}
                 }
             }
-            let norms = map::<Here, _>(diagonal.len(), entries, |at| {
+            let norms = map(diagonal.len(), entries, |at| {
                 leaves[diagonal[at]].frobenius()
             });
             let squares: f64 = norms.iter().map(|norm| norm * norm).sum();
@@ -417,7 +418,7 @@ fn eliminated<T: Scalar>(
         };
         let leaves = {
             let _s = rsprobe::scope!(DEBUG, "cut");
-            let cut = map_owned::<Here, _, _>(leaves, entries, |mut leaf| {
+            let cut = map_owned(leaves, entries, |mut leaf| {
                 if let Leaf::LowRank(block) = &mut leaf {
                     block.truncate_to(bound)?;
                 }

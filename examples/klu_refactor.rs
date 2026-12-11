@@ -31,7 +31,7 @@ fn main() {
         .filter(|a| !a.starts_with("--"))
         .and_then(|a| a.parse().ok())
         .unwrap_or(0);
-    rslab::parallel::install(lent::lend(Some(threads)), || {
+    rspool::install(lent::lend(Some(threads)), || {
         let MtxLoaded::General(a) =
             rslab::read_mtx_any(std::path::Path::new(&args[1])).expect("read mtx")
         else {
@@ -48,7 +48,7 @@ fn main() {
             "n={} nnz={} threads={}",
             a.n,
             a.values.len(),
-            rslab::parallel::threads(),
+            rspool::threads(),
         );
         let variants = [
             (

@@ -281,13 +281,12 @@ fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) 
     let init = || (vec![[-1i32, 0]; cn], Vec::new());
     let pieces: Vec<std::sync::Mutex<_>> = pieces.into_iter().map(std::sync::Mutex::new).collect();
     let work = rspool::Work::ns(f64::INFINITY);
-    let parts: Vec<(Vec<usize>, usize)> =
-        rspool::map_init::<rspool::Here, _, _>(blocks, work, init, |state, b| {
-            block(
-                state,
-                &mut pieces[b].lock().unwrap_or_else(|e| e.into_inner()),
-            )
-        });
+    let parts: Vec<(Vec<usize>, usize)> = rspool::map_init(blocks, work, init, |state, b| {
+        block(
+            state,
+            &mut pieces[b].lock().unwrap_or_else(|e| e.into_inner()),
+        )
+    });
     let mut xadj: Vec<i32> = Vec::with_capacity(cn + 1);
     xadj.push(0);
     let (mut src, mut len) = (0, 0);

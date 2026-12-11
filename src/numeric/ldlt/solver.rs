@@ -416,7 +416,7 @@ impl LdltSymbolic {
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
-        let threads = crate::parallel::threads();
+        let threads = rspool::threads();
         let mut plan = crate::MemoryPlan {
             threads,
             nrhs,
@@ -572,7 +572,7 @@ impl LdltSymbolic {
     > {
         a.validate()?;
         let estimate = self.estimate_memory::<T>();
-        let resolved_threads = crate::parallel::threads();
+        let resolved_threads = rspool::threads();
         let warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Ldlt);
         let scale = {
             let _s = rsprobe::scope!("scale");
