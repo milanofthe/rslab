@@ -1191,8 +1191,11 @@ fn the_cross_approximation_holds_a_block_to_its_tolerance() {
 
 fn weak_block_absolute<T: Sample>() {
     let (m, n) = (60, 45);
-    let weak = 1e-3;
-    let entry = |i: usize, j: usize| between_two_segments::<T>(i, j) * T::of(weak, 0.0);
+    let weak = 1e-6;
+    let entry = |i: usize, j: usize| {
+        let gap = 1.25 + j as f64 / 45.0 - i as f64 / 60.0;
+        T::of(weak / gap, weak * gap.sin() / gap)
+    };
     let exact = Mat::from_fn(m, n, entry);
     let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..m).collect(), (0..n).collect());
     let tol = 1e-6;
