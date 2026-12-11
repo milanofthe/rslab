@@ -442,7 +442,7 @@ impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
 
 impl<T: Scalar> HMatrix<T> {
     /// The matrix of `source` on `tree`. The blocks are filled side by
-    /// side on the current workers ([`crate::parallel`]), the largest
+    /// side on the current workers ([`rspool`]), the largest
     /// first, each by one call of [`Entries::dense`] or
     /// [`BlockSource::low_rank`].
     ///

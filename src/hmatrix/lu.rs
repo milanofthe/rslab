@@ -7,7 +7,7 @@
 //! eliminated.
 //!
 //! The elimination runs the operations of its [`Plan`] on the current
-//! workers ([`crate::parallel`]), each once the operations it waits for
+//! workers ([`rspool`]), each once the operations it waits for
 //! have run, so the factors are the same on any number of threads.
 //!
 //! A solve passes through the diagonal blocks one after the other, each
@@ -330,7 +330,7 @@ impl<T: Scalar> HMatrix<T> {
     /// tolerance gives factors of higher ranks that are closer to those of
     /// the matrix, and a tolerance of zero drops nothing.
     ///
-    /// The elimination runs on the current workers ([`crate::parallel`]),
+    /// The elimination runs on the current workers ([`rspool`]),
     /// and its factors do not depend on their number. The matrix itself is
     /// kept, so the factors take their memory beside it; [`into_lu`] gives
     /// the same factors in the memory of the matrix.

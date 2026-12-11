@@ -21,7 +21,7 @@
 //!
 //! The basis, `H` and the scratch are allocated once, for `max_steps` steps, and a
 //! step allocates nothing. The panel sweeps run in row chunks of
-//! `KRYLOV_ORTHO_CHUNK` on the pool lent to rslab ([`crate::parallel`]),
+//! `KRYLOV_ORTHO_CHUNK` on the pool lent to rslab ([`rspool`]),
 //! summed in a fixed order, so the basis does not depend on the thread count.
 
 use super::util::{norm2, panel_project, panel_subtract};

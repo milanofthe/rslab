@@ -186,7 +186,7 @@ impl<T: Scalar> KluSolver<T> {
     /// `refactor` or a fresh `factor` makes it valid again.
     ///
     /// Every refactor decides how its blocks replay on the workers the caller
-    /// lends ([`crate::parallel`]):
+    /// lends ([`rspool`]):
     /// sequentially, level by level, pipelined, or blocks side by side, as
     /// the replay work of the pivot-final pattern is worth there. A refactor
     /// none of whose replays can go side by side enters no pool.
