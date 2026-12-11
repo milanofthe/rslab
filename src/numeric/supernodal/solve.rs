@@ -875,7 +875,7 @@ impl<T: Scalar> SolvePlan<T> {
             .sum()
     }
 
-    // https://github.com/milanofthe/rslab/issues/290
+    // https://github.com/milanofthe/rslab/issues/289
     pub(crate) fn sweep<R: Send>(
         &self,
         work: &mut PlanWork<T>,
