@@ -2,13 +2,18 @@
 //! of three entries ([`Kernel`]) and a rotation ([`Rot`]) applied to whole
 //! columns, on `pulp`'s complex vectors with runtime dispatch. Each kernel
 //! is written once over [`Lane`], the complex scalar of a vector. Real
-//! columns stay with the scalar loops, which the compiler vectorizes.
+//! columns stay with the scalar loops, which the compiler vectorizes. The
+//! same reflections and rotations applied to rows, whose entries lie one
+//! column apart, run for every field as one loop over the columns with
+//! fused multiply-adds under the same dispatch.
 
 use std::any::TypeId;
+use std::ops::Range;
 
 use num_complex::Complex;
 use pulp::{Arch, Simd, WithSimd};
 
+use crate::constants::BULGE_ROWS;
 use crate::dense::schur::lahqr::{Kernel, Rot};
 use crate::scalar::Scalar;
 
@@ -93,6 +98,67 @@ impl<U: Lane> WithSimd for Reflect3<'_, U> {
     }
 }
 
+struct ReflectRows<'a, T> {
+    data: &'a mut [T],
+    ld: usize,
+    k: usize,
+    cols: Range<usize>,
+    kernel: Kernel<T>,
+}
+
+impl<T: Scalar> WithSimd for ReflectRows<'_, T> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, _: S) {
+        let ReflectRows {
+            data,
+            ld,
+            k,
+            cols,
+            kernel,
+        } = self;
+        let Kernel { scale, w, u } = kernel;
+        let (minus_u0, minus_u1) = (-u[0], -u[1]);
+        for col in data[cols.start * ld..cols.end * ld].chunks_exact_mut(ld) {
+            let x = &mut col[k..k + BULGE_ROWS];
+            let sum = scale * w[1].mul_add(x[2], w[0].mul_add(x[1], x[0]));
+            x[0] = x[0] - sum;
+            x[1] = minus_u0.mul_add(sum, x[1]);
+            x[2] = minus_u1.mul_add(sum, x[2]);
+        }
+    }
+}
+
+struct RotateRows<'a, T> {
+    data: &'a mut [T],
+    ld: usize,
+    i: usize,
+    cols: Range<usize>,
+    rot: Rot<T>,
+}
+
+impl<T: Scalar> WithSimd for RotateRows<'_, T> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, _: S) {
+        let RotateRows {
+            data,
+            ld,
+            i,
+            cols,
+            rot,
+        } = self;
+        let c = T::from_real(rot.c);
+        let (s, minus_sc) = (rot.s.conj(), -rot.s);
+        for col in data[cols.start * ld..cols.end * ld].chunks_exact_mut(ld) {
+            let x = &mut col[i..i + 2];
+            let (p, q) = (x[0], x[1]);
+            x[0] = s.mul_add(q, c * p);
+            x[1] = minus_sc.mul_add(p, c * q);
+        }
+    }
+}
+
 struct Rotate<'a, U> {
     x: [&'a mut [U]; 2],
     rot: Rot<U>,
@@ -167,6 +233,38 @@ pub(super) fn reflect3<T: Scalar>(
 ) -> bool {
     reflect_as::<T, Complex<f64>>([x0, x1, x2], kernel)
         || reflect_as::<T, Complex<f32>>([x0, x1, x2], kernel)
+}
+
+pub(super) fn reflect3_rows<T: Scalar>(
+    data: &mut [T],
+    ld: usize,
+    k: usize,
+    cols: Range<usize>,
+    kernel: Kernel<T>,
+) {
+    Arch::new().dispatch(ReflectRows {
+        data,
+        ld,
+        k,
+        cols,
+        kernel,
+    });
+}
+
+pub(super) fn rotate_rows<T: Scalar>(
+    data: &mut [T],
+    ld: usize,
+    i: usize,
+    cols: Range<usize>,
+    rot: Rot<T>,
+) {
+    Arch::new().dispatch(RotateRows {
+        data,
+        ld,
+        i,
+        cols,
+        rot,
+    });
 }
 
 pub(super) fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], rot: Rot<T>) -> bool {

@@ -69,11 +69,17 @@ pub const CROSS_FIRST_ROWS: usize = 5;
 
 /// Columns of a panel of the Hessenberg reduction (columns).
 /// Used by: `dense::hessenberg::reduce`.
-/// Why: LAPACK's `ILAENV` block size of `xGEHRD`; a panel's columns are
-/// reduced with products of the trailing matrix by one vector each, and the
-/// rest of the matrix once per panel with products of this inner size.
+/// Why: a panel's columns are reduced with products of the trailing matrix
+/// by one vector each, and the rest of the matrix once per panel with
+/// products of this inner size. On a Ryzen 9 5950X on one thread the
+/// eigenvalues of random complex f64 matrices took 0.514 and 2.69 ms at
+/// order 50 and 100 with panels of 32 (LAPACK's `ILAENV` size of
+/// `xGEHRD`), 0.470 and 2.53 ms with 16, 0.465 and 2.53 ms with 8, and
+/// 0.582 and 3.26 ms with 1; at order 560 and 1000 the panels of 16, 24
+/// and 32 took the same time within 2% for all four types on one thread
+/// and on 8 workers.
 /// Contract: rounding (the order of the updates).
-pub const HESSENBERG_PANEL: usize = 32;
+pub const HESSENBERG_PANEL: usize = 16;
 
 /// Rows from which the QR iteration of the Schur form, and of a deflation
 /// window, runs as multishift sweeps with aggressive early deflation;

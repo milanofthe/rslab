@@ -232,7 +232,7 @@ impl Scalar for f64 {
         1.0 / self
     }
 
-    #[inline]
+    #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
         f64::mul_add(self, a, b)
     }
@@ -251,7 +251,7 @@ impl Scalar for f64 {
 macro_rules! complex_methods {
     ($real:ident) => {
         // https://github.com/milanofthe/rslab/issues/292
-        #[inline]
+        #[inline(always)]
         fn mul_add(self, a: Self, b: Self) -> Self {
             let re = $real::mul_add(self.re, a.re, $real::mul_add(-self.im, a.im, b.re));
             let im = $real::mul_add(self.re, a.im, $real::mul_add(self.im, a.re, b.im));
@@ -425,7 +425,7 @@ impl Scalar for f32 {
         1.0 / self
     }
 
-    #[inline]
+    #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
         f32::mul_add(self, a, b)
     }
