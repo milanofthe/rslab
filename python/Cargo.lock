@@ -582,7 +582,7 @@ dependencies = [
  "rslab-amf",
  "rslab-metis",
  "rslab-ordering-core",
- "rspool",
+ "rspool 0.1.0 (git+https://github.com/milanofthe/rspool?rev=29b2349)",
  "rsprobe 0.1.0 (git+https://github.com/milanofthe/rsprobe?rev=ac2e3e9)",
  "serde",
  "serde_json",
@@ -608,7 +608,7 @@ version = "2.0.0"
 dependencies = [
  "rslab-amd",
  "rslab-ordering-core",
- "rspool",
+ "rspool 0.1.0 (git+https://github.com/milanofthe/rspool?rev=a7fa824)",
 ]
 
 [[package]]
@@ -625,6 +625,14 @@ dependencies = [
  "numpy",
  "pyo3",
  "rslab",
+]
+
+[[package]]
+name = "rspool"
+version = "0.1.0"
+source = "git+https://github.com/milanofthe/rspool?rev=29b2349#29b2349016261d7f94ef8bed3d53e01bd665566e"
+dependencies = [
+ "rsprobe 0.1.0 (git+https://github.com/milanofthe/rsprobe?rev=ac2e3e9)",
 ]
 
 [[package]]
