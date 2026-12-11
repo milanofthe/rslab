@@ -688,13 +688,8 @@ fn phased_general_lu_analyze_once_factor_many() {
 }
 
 fn unsymmetric_holes(n: usize, per_col: usize, seed: u64, holes: bool) -> GeneralCsc<f64> {
-    let mut x = seed;
-    let mut next = move || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
+    let mut rng = crate::rng::Rng::new(seed);
+    let mut next = move || rng.next_u64();
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for j in 0..n {
         if holes && j % 7 == 0 && j + 1 < n {
@@ -1042,13 +1037,8 @@ fn analyses_match_the_recorded_fingerprints() {
 }
 
 fn off_diagonal_pivots(k: usize, diag: f64, seed: u64) -> GeneralCsc<f64> {
-    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        (rng >> 11) as f64 / (1u64 << 53) as f64
-    };
+    let mut rng = crate::rng::Rng::new(seed);
+    let mut next = || rng.unit();
     let n = k * k;
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..k {
@@ -1264,13 +1254,8 @@ fn row_passes_give_the_same_bits_serial_and_parallel() {
     use rspool::{install, Pool};
     let run = crate::constants::LU_DEEP_ROWS;
     let (rows, cols) = (3 * run + run / 2, 16usize);
-    let mut seed = 7u64;
-    let mut rnd = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-    };
+    let mut rng = crate::rng::Rng::new(7);
+    let mut rnd = move || rng.range(-0.5, 0.5);
     let lrect: Vec<f64> = (0..rows * cols).map(|_| rnd()).collect();
     let kb = cols / 2;
     let u: Vec<f64> = (kb..cols).map(|_| rnd()).collect();

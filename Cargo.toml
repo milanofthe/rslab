@@ -116,6 +116,10 @@ required-features = ["rsprobe/on"]
 name = "determinant"
 required-features = ["matgen"]
 
+[[test]]
+name = "thread_determinism"
+required-features = ["matgen"]
+
 # The cancellation test builds its matrices with the generators.
 [[test]]
 name = "interrupt"
