@@ -1155,7 +1155,7 @@ impl<T: Sample, F: Fn(usize, usize) -> T + Sync> BlockSource<T> for Crossed<F> {
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
-        cross(self, rows, cols, self.1)
+        cross(self, rows, cols, Bound::Relative(self.1))
     }
 }
 
@@ -1187,6 +1187,35 @@ fn a_kernel_between_clusters_apart<T: Sample>() {
 #[test]
 fn the_cross_approximation_holds_a_block_to_its_tolerance() {
     on_every_scalar!(a_kernel_between_clusters_apart);
+}
+
+fn weak_block_absolute<T: Sample>() {
+    let (m, n) = (60, 45);
+    let weak = 1e-6;
+    let entry = |i: usize, j: usize| {
+        let gap = 1.25 + j as f64 / 45.0 - i as f64 / 60.0;
+        T::of(weak / gap, weak * gap.sin() / gap)
+    };
+    let exact = Mat::from_fn(m, n, entry);
+    let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..m).collect(), (0..n).collect());
+    let tol = 1e-6;
+    let held =
+        |bound| cross(&Crossed(entry, tol), &rows, &cols, bound).expect("a block of low rank");
+    let (relative, absolute) = (held(Bound::Relative(tol)), held(Bound::Absolute(tol)));
+    assert!(
+        absolute.rank() < relative.rank(),
+        "{} {}",
+        absolute.rank(),
+        relative.rank()
+    );
+    let error = distance(&dense(&absolute), &exact);
+    let dropped = tol * (m.min(n) as f64).sqrt();
+    assert!(error <= dropped, "{error:e} against {dropped:e}");
+}
+
+#[test]
+fn an_absolute_bound_keeps_less_rank_on_a_weak_block() {
+    on_every_scalar!(weak_block_absolute);
 }
 
 fn a_block_of_two_parts<T: Sample>() {
@@ -1271,7 +1300,7 @@ impl<T: Sample> BlockSource<T> for Symmetric {
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
-        cross(self, rows, cols, self.tol)
+        cross(self, rows, cols, Bound::Relative(self.tol))
     }
 }
 
@@ -1383,7 +1412,7 @@ impl<T: Sample> BlockSource<T> for Between {
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
-        cross(self, rows, cols, self.tol)
+        cross(self, rows, cols, Bound::Relative(self.tol))
     }
 }
 

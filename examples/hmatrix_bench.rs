@@ -24,7 +24,9 @@
 //! diameter is at most the distance, and its factors come from the cross
 //! approximation of the library.
 use num_complex::Complex;
-use rslab::hmatrix::{cross, BlockSource, Bounds, ClusterTree, Entries, HMatrix, Halving, LowRank};
+use rslab::hmatrix::{
+    cross, BlockSource, Bound, Bounds, ClusterTree, Entries, HMatrix, Halving, LowRank,
+};
 use rslab::parallel::{install, Pool, Workers};
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use std::sync::Arc;
@@ -63,7 +65,7 @@ impl BlockSource<C> for Planes {
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
-        cross(self, rows, cols, self.tol)
+        cross(self, rows, cols, Bound::Relative(self.tol))
     }
 }
 
@@ -85,7 +87,7 @@ impl BlockSource<C> for Halves<'_> {
     }
 
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
-        cross(self, rows, cols, self.planes.tol)
+        cross(self, rows, cols, Bound::Relative(self.planes.tol))
     }
 }
 

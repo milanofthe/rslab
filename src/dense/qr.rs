@@ -24,8 +24,11 @@
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::scalar::Scalar;
 
+/// The singular values that a truncation or a cross approximation drops: those at most `tol`
+/// times the largest of the block (`Relative(tol)`), or at most a bound on the scale of the
+/// entries (`Absolute(bound)`), the same for every block of a matrix.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Bound {
+pub enum Bound {
     Relative(f64),
     Absolute(f64),
 }
