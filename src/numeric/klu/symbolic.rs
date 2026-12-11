@@ -246,26 +246,19 @@ impl KluSymbolic {
         }
     }
 
-    pub(super) fn parallel_blocks<T: Scalar>(&self, settings: &Settings) -> bool {
+    pub(super) fn parallel_blocks<T: Scalar>(&self) -> bool {
         let nblocks = self.block_ptr.len() - 1;
         if nblocks < 2 {
             return false;
         }
-        match settings.tuning.klu {
-            Parallel::On => true,
-            Parallel::Off => false,
-            Parallel::Auto => {
-                let entries = |b: usize| {
-                    (self.pat_col_ptr[self.block_ptr[b + 1]] - self.pat_col_ptr[self.block_ptr[b]])
-                        as f64
-                };
-                let largest = (0..nblocks).map(entries).fold(0.0, f64::max).max(1.0);
-                let total = self.nnz as f64;
-                let pieces = ((total / largest) as usize).min(nblocks);
-                let rate = super::factor::FACTOR_RATE.of::<T>();
-                rspool::Work::of(total, rate).width(pieces) > 1
-            }
-        }
+        let entries = |b: usize| {
+            (self.pat_col_ptr[self.block_ptr[b + 1]] - self.pat_col_ptr[self.block_ptr[b]]) as f64
+        };
+        let largest = (0..nblocks).map(entries).fold(0.0, f64::max).max(1.0);
+        let total = self.nnz as f64;
+        let pieces = ((total / largest) as usize).min(nblocks);
+        let rate = super::factor::FACTOR_RATE.of::<T>();
+        rspool::Work::of(total, rate).width(pieces) > 1
     }
 
     /// **A-priori** factor fill (`L` + `U` + diagonal + off-block entries),
@@ -321,20 +314,21 @@ impl KluSymbolic {
         }
     }
 
-    /// The heap a factorization of scalar type `T` under `settings` needs,
-    /// and a solve of `nrhs` right-hand sides after it, predicted from the
-    /// stored pattern before any numeric work, mirroring
-    /// [`LuSymbolic::memory_plan`](crate::LuSymbolic::memory_plan). The fill
-    /// is exact under diagonal pivoting; the first call pays the symbolic
-    /// fill pass, about the cost of a factorization.
-    pub fn memory_plan<T: Scalar>(&self, settings: &Settings, nrhs: usize) -> crate::MemoryPlan {
+    /// The heap a factorization of scalar type `T` needs, and a solve of
+    /// `nrhs` right-hand sides after it, predicted from the stored pattern
+    /// before any numeric work, mirroring
+    /// [`LuSymbolic::memory_plan`](crate::LuSymbolic::memory_plan). The KLU
+    /// plan does not depend on the settings. The fill is exact under
+    /// diagonal pivoting; the first call pays the symbolic fill pass, about
+    /// the cost of a factorization.
+    pub fn memory_plan<T: Scalar>(&self, _settings: &Settings, nrhs: usize) -> crate::MemoryPlan {
         let fill = self.symbolic_fill();
         let vb = std::mem::size_of::<T>() as u64;
         let (n, nnz) = (self.n as u64, self.nnz as u64);
         let nblocks = (self.block_ptr.len() - 1) as u64;
         let price = |(v, o): (u64, u64)| v * vb + o;
         let (idx, word) = (IDX32_BYTES as u64, WORD_BYTES as u64);
-        let parallel = self.parallel_blocks::<T>(settings);
+        let parallel = self.parallel_blocks::<T>();
         let threads = if parallel { rspool::threads() } else { 1 };
         let entries = fill.l_nnz + fill.u_nnz + fill.f_nnz;
         let colptrs = (KLU_FACTOR_ARRAYS * WORD_BYTES) as u64;
@@ -360,7 +354,7 @@ impl KluSymbolic {
         let (mut planned, mut levels) = (0usize, 0u64);
         for (b, &(_, nlev)) in fill.replay.iter().enumerate() {
             let bn = self.block_ptr[b + 1] - self.block_ptr[b];
-            if super::factor::planned(bn, nlev, settings.tuning.klu) {
+            if super::factor::planned(bn, nlev) {
                 planned += 1;
                 levels += (std::mem::size_of::<Ki>() * bn
                     + IDX32_BYTES * (nlev + 1)

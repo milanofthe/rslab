@@ -13,8 +13,8 @@ pub(super) static FACTOR_RATE: ScalarRates = ScalarRates::new(KLU_FACTOR_NS_PER_
 
 static SPLICE_RATE: Rate = Rate::new(SCAN_NS_PER_ENTRY);
 
-pub(super) fn planned(bn: usize, nlev: usize, parallel: Parallel) -> bool {
-    parallel != Parallel::Off && bn >= 2 && nlev >= 2
+pub(super) fn planned(bn: usize, nlev: usize) -> bool {
+    bn >= 2 && nlev >= 2
 }
 
 impl BlockPlan {
@@ -34,15 +34,9 @@ impl BlockPlan {
             level_cols[fill[l as usize] as usize] = (bs + k) as Ki;
             fill[l as usize] += 1;
         }
-        let widest = (0..nlev)
-            .filter(|&l| level_ptr[l + 1] - level_ptr[l] >= 2)
-            .map(|l| level_work[l])
-            .max()
-            .unwrap_or(0);
         BlockPlan {
             block: b,
             work: colw.iter().sum(),
-            widest,
             level_ptr,
             level_cols,
             level_work,
@@ -55,15 +49,8 @@ fn compute_replay_plan(
     l_colptr: &[usize],
     u_colptr: &[usize],
     u_rowidx: &[Ki],
-    settings: &Settings,
 ) -> ReplayPlan {
-    let mut plan = ReplayPlan {
-        policy: settings.tuning.klu,
-        ..ReplayPlan::default()
-    };
-    if settings.tuning.klu == Parallel::Off {
-        return plan;
-    }
+    let mut plan = ReplayPlan::default();
     let (mut level, mut colw): (Vec<Ki>, Vec<u64>) = Default::default();
     for b in 0..block_ptr.len() - 1 {
         let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
@@ -87,7 +74,7 @@ fn compute_replay_plan(
         let w_b: u64 = colw.iter().sum();
         plan.total += w_b;
         plan.largest = plan.largest.max(w_b);
-        if planned(bn, nlev, settings.tuning.klu) {
+        if planned(bn, nlev) {
             plan.blocks.push(BlockPlan::new(b, bs, &level, &colw, nlev));
         }
     }
@@ -550,11 +537,10 @@ pub(super) fn factor_impl<T: Scalar>(
     }
 
     let nblocks = sym.block_ptr.len() - 1;
-    let parallel = sym.parallel_blocks::<T>(settings);
+    let parallel = sym.parallel_blocks::<T>();
     let max_bn = sym.max_block_size();
     let rate = FACTOR_RATE.of::<T>();
     let entries = sym.nnz as f64;
-    let forced = settings.tuning.klu == Parallel::On;
     let side = parallel;
 
     let mut l_colptr: Vec<usize> = Vec::with_capacity(n + 1);
@@ -636,11 +622,7 @@ pub(super) fn factor_impl<T: Scalar>(
         // https://github.com/milanofthe/rslab/issues/290
         let blocks: Vec<Result<BlockOut<T>, RslabError>> = rspool::map_init(
             nblocks,
-            if forced {
-                Work::ns(f64::INFINITY)
-            } else {
-                Work::of(entries, rate)
-            },
+            Work::of(entries, rate),
             || KluScratch::<T>::new(max_bn),
             |scratch, b| {
                 settings.interrupted()?;
@@ -778,7 +760,7 @@ pub(super) fn factor_impl<T: Scalar>(
         .max()
         .unwrap_or(0);
 
-    let plan = compute_replay_plan(&sym.block_ptr, &l_colptr, &u_colptr, &u_rowidx, settings);
+    let plan = compute_replay_plan(&sym.block_ptr, &l_colptr, &u_colptr, &u_rowidx);
 
     Ok(KluFactors {
         interrupt: settings.interrupt.clone(),
@@ -811,5 +793,6 @@ pub(super) fn factor_impl<T: Scalar>(
         replay_xs: Vec::new(),
         ready: Ready::default(),
         modes: Vec::new(),
+        tuned: Tuned::default(),
     })
 }

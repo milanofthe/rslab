@@ -4,9 +4,11 @@
 
 use rslab::{
     CscMatrix, GeneralCsc, KluSymbolic, LdltSolver, LdltSymbolic, LuSymbolic, OrderingMethod,
-    Parallel, Settings,
+    Settings,
 };
 use rsprobe::{Buffer, Context, Kind, Level};
+
+pub mod common;
 
 fn grid_lower(k: usize) -> CscMatrix<f64> {
     let n = k * k;
@@ -245,9 +247,8 @@ fn klu_runs_on_the_workers_it_is_lent() {
     let width = 2;
     let ctx = Context::builder().threshold(Level::INFO).build();
     let a = grid_unsym(120);
-    let s = (Settings::default()).tuned(|t| t.klu = Parallel::On);
-    let lent = rspool::Workers::new(width).expect("the workers start");
-    rspool::install(std::sync::Arc::new(lent), || {
+    let s = Settings::default();
+    common::on(width, || {
         let _on = ctx.enter();
         let sym = KluSymbolic::analyze(&a, &s).unwrap();
         let mut f = sym.factor(&a, &s).unwrap();

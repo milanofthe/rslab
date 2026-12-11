@@ -16,6 +16,16 @@
 //! runs: no section's arithmetic depends on how its pieces are scheduled or on
 //! how many threads run them.
 //!
+//! Work that repeats on the same structure (a KLU refactor, a triangular
+//! sweep of a supernodal solve) runs one of a few ways, on the calling
+//! thread or on the pool, and each way is timed. The first run on a given
+//! number of threads is on the calling thread. Its time, at the pool's
+//! section cost, bounds what each parallel way can reach, and the ways whose
+//! bound is not below it are left out. The others run once each, and from
+//! then on the one with the shortest time runs. The time of a way is a
+//! mean over its runs in which each run weighs half as much as the next, so
+//! that a way that runs slower than it did at first is replaced.
+//!
 //! Tasks that wait for each other run as a `Graph`: each task once all
 //! the tasks before it have run, in the order of their numbers on one
 //! thread. The chain of tasks that takes longest at given costs bounds the
@@ -208,6 +218,48 @@ impl Graph {
                 }));
             }
         });
+    }
+}
+
+const UNTRIED: u64 = u64::MAX;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Fastest {
+    threads: usize,
+    ns: Vec<u64>,
+}
+
+impl Fastest {
+    pub(crate) fn next(&mut self, threads: usize) -> usize {
+        if self.threads != threads || self.ns.is_empty() {
+            self.threads = threads;
+            self.ns.clear();
+            self.ns.push(UNTRIED);
+        }
+        match self.ns.iter().position(|&t| t == UNTRIED) {
+            Some(way) => way,
+            None => (0..self.ns.len()).min_by_key(|&w| self.ns[w]).unwrap_or(0),
+        }
+    }
+
+    pub(crate) fn record(&mut self, way: usize, ns: u64) -> Option<u64> {
+        let first = way == 0 && self.ns.first() == Some(&UNTRIED);
+        if let Some(t) = self.ns.get_mut(way) {
+            *t = match *t {
+                UNTRIED => ns,
+                seen => seen / 2 + ns / 2,
+            };
+        }
+        first.then_some(ns)
+    }
+
+    pub(crate) fn offer(&mut self, ways: usize) {
+        self.ns.resize(1 + ways, UNTRIED);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ways(&self) -> usize {
+        self.ns.len()
     }
 }
 

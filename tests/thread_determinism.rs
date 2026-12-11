@@ -10,8 +10,8 @@
 
 use num_complex::Complex;
 use rslab::{
-    CscMatrix, GeneralCsc, KluSolver, LdltSolver, LdltSymbolic, LuSolver, OrderingMethod, Parallel,
-    Scalar, Settings,
+    CscMatrix, GeneralCsc, KluSolver, LdltSolver, LdltSymbolic, LuSolver, OrderingMethod, Scalar,
+    Settings,
 };
 
 pub mod common;
@@ -280,8 +280,12 @@ fn lu_with_matching_and_klu_across_threads() {
         f.solve(&b).unwrap()
     });
     let klu = |t: usize| {
-        let s = (Settings::default()).tuned(|t| t.klu = Parallel::On);
-        common::on(t, || KluSolver::factor(&a, &s).unwrap().solve(&b).unwrap())
+        common::on(t, || {
+            KluSolver::factor(&a, &Settings::default())
+                .unwrap()
+                .solve(&b)
+                .unwrap()
+        })
     };
     assert!(
         klu(1) == klu(8),

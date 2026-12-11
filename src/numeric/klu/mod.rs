@@ -45,7 +45,7 @@ mod symbolic;
 #[cfg(test)]
 mod tests;
 
-use crate::numeric::settings::{FactorPath, Parallel, Settings};
+use crate::numeric::settings::{FactorPath, Settings};
 use factor::{factor_csc, factor_impl, row_scale_inv_into};
 
 const UNSET: usize = usize::MAX;
@@ -164,6 +164,7 @@ struct KluFactors<T> {
     replay_xs: Vec<Vec<T>>,
     ready: Ready,
     modes: Vec<Mode>,
+    tuned: Tuned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,9 +174,23 @@ enum Mode {
     Pipelined(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Serial,
+    Blocks(usize),
+    Each(Mode),
+}
+
+#[derive(Debug, Clone, Default)]
+struct Tuned {
+    fastest: crate::parallel::Fastest,
+    ways: Vec<Way>,
+    ns_per_work: f64,
+    current: Option<Way>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ReplayPlan {
-    policy: Parallel,
     blocks: Vec<BlockPlan>,
     total: u64,
     largest: u64,
@@ -187,7 +202,6 @@ struct ReplayPlan {
 struct BlockPlan {
     block: usize,
     work: u64,
-    widest: u64,
     level_ptr: Vec<u32>,
     level_cols: Vec<Ki>,
     level_work: Vec<u64>,

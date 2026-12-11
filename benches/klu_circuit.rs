@@ -74,6 +74,9 @@ use ss_klu_ref::{resid, SsKlu};
 pub mod constants;
 use constants::{solve_backward_error, U64};
 
+#[path = "../examples/lent.rs"]
+mod lent;
+
 // https://github.com/milanofthe/rslab/issues/294
 fn settings_sweep() {
     println!(
@@ -267,32 +270,30 @@ fn main() {
             "", klu_res, mf_res
         );
 
-        let t = Instant::now();
-        let mut klu_par = sym
-            .factor(
-                &a,
-                &Settings::default().tuned(|t| t.klu = rslab::Parallel::On),
-            )
-            .unwrap();
-        let t_fac_par = t.elapsed();
-        assert_eq!(klu_par.factor_nnz(), klu_nnz, "parallel factor differs");
-        let t = Instant::now();
-        klu_par.refactor(&a).unwrap();
-        let t_refac_par = t.elapsed();
-        let t = Instant::now();
-        for k in 0..SWEEP {
-            let scale = 1.0 + 0.03 * k as f64;
-            let a2 = GeneralCsc {
-                n: a.n,
-                col_ptr: a.col_ptr.clone(),
-                row_idx: a.row_idx.clone(),
-                values: a.values.iter().map(|&v| v * scale).collect(),
-            };
-            klu_par.refactor(&a2).unwrap();
-            let _ = klu_par.solve(&b).unwrap();
-        }
-        let t_sweep_par = t.elapsed();
-        println!(
+        rspool::install(
+            lent::lend(std::thread::available_parallelism().ok().map(|n| n.get())),
+            || {
+                let t = Instant::now();
+                let mut klu_par = sym.factor(&a, &Settings::default()).unwrap();
+                let t_fac_par = t.elapsed();
+                assert_eq!(klu_par.factor_nnz(), klu_nnz, "parallel factor differs");
+                let t = Instant::now();
+                klu_par.refactor(&a).unwrap();
+                let t_refac_par = t.elapsed();
+                let t = Instant::now();
+                for k in 0..SWEEP {
+                    let scale = 1.0 + 0.03 * k as f64;
+                    let a2 = GeneralCsc {
+                        n: a.n,
+                        col_ptr: a.col_ptr.clone(),
+                        row_idx: a.row_idx.clone(),
+                        values: a.values.iter().map(|&v| v * scale).collect(),
+                    };
+                    klu_par.refactor(&a2).unwrap();
+                    let _ = klu_par.solve(&b).unwrap();
+                }
+                let t_sweep_par = t.elapsed();
+                println!(
             "{:>8} parallel-blocks: fac {:>8.2?} ({:.1}x) refac {:>8.2?} ({:.1}x) sweep {:>8.2?} ({:.1}x vs sequential)",
             "",
             t_fac_par,
@@ -301,6 +302,8 @@ fn main() {
             t_refac.as_secs_f64() / t_refac_par.as_secs_f64(),
             t_sweep_par,
             t_sweep_klu.as_secs_f64() / t_sweep_par.as_secs_f64()
+        );
+            },
         );
 
         if let Some(ss) = SsKlu::try_new() {

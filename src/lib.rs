@@ -226,7 +226,7 @@ pub use numeric::ldlt::{LdltSolver, LdltSymbolic};
 pub use numeric::lu::{LuSolver, LuSymbolic};
 #[doc(hidden)]
 pub use numeric::settings::{
-    Amalgamation, AmdOptions, AmfOptions, Kernels, MetisOptions, Parallel, Race, Sweeps, Tuning,
+    Amalgamation, AmdOptions, AmfOptions, Kernels, MetisOptions, Race, Sweeps, Tuning,
 };
 pub use numeric::settings::{Ordering, Pivoting, Settings, ZeroPivotAction};
 pub use numeric::supernodal::solve::SparseReach;

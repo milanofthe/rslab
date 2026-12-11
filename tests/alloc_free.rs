@@ -13,7 +13,7 @@
 //! INFO, the default threshold: rslab's scopes and measures are active.
 
 use rslab::prelude::*;
-use rslab::{GeneralCsc, KluSolver, LdltSymbolic, LuSymbolic, Parallel, Settings, SolveWork};
+use rslab::{GeneralCsc, KluSolver, LdltSymbolic, LuSymbolic, Settings, SolveWork};
 use rsprobe::{Context, Level};
 
 pub mod common;
@@ -112,13 +112,11 @@ macro_rules! check_solves {
 
 #[test]
 fn a_warm_newton_loop_allocates_nothing() {
-    let mut opts = Settings::default();
-    opts.tuning.solve.parallel = Parallel::Off;
+    let opts = Settings::default();
     for m in [6, 40] {
         let (n, r, c, v) = five_point_grid(m, false);
         let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
-        let settings = Settings::default().tuned(|t| t.klu = Parallel::Off);
-        let mut klu = KluSolver::factor(&a, &settings).unwrap();
+        let mut klu = KluSolver::factor(&a, &opts).unwrap();
         let refactor = allocs(Level::INFO, || klu.refactor(&a).unwrap());
         assert_eq!(refactor, 0, "KLU refactor allocates (n = {n})");
         check_solves!(format!("KLU n={n}"), klu, n, Level::INFO, 0);
@@ -137,15 +135,13 @@ fn a_warm_newton_loop_allocates_nothing() {
             .unwrap();
         check_solves!(format!("LDLT n={n}"), ldlt, n, Level::INFO, 0);
 
-        let mut par = opts.clone();
-        par.tuning.solve.parallel = Parallel::On;
-        let lu_par = LuSymbolic::analyze(&a, &par)
+        let lu_par = LuSymbolic::analyze(&a, &opts)
             .unwrap()
-            .factor(&a, &par)
+            .factor(&a, &opts)
             .unwrap();
-        let ldlt_par = LdltSymbolic::analyze(&s, &par)
+        let ldlt_par = LdltSymbolic::analyze(&s, &opts)
             .unwrap()
-            .factor(&s, &par)
+            .factor(&s, &opts)
             .unwrap();
         common::on(4, || {
             check_solves!(format!("LU n={n}, pool"), lu_par, n, Level::INFO, u64::MAX);

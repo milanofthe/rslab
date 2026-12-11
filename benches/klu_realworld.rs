@@ -25,6 +25,9 @@ use rslab::{read_mtx_any, GeneralCsc, KluSymbolic, MtxLoaded, Settings};
 mod ss_klu_ref;
 use ss_klu_ref::{resid, SsKlu};
 
+#[path = "../examples/lent.rs"]
+mod lent;
+
 // https://doi.org/10.1145/1824801.1824814
 const CORPUS: &[(&str, &str)] = &[
     ("Bomhof", "circuit_1"),
@@ -132,7 +135,7 @@ fn main() {
         let mut b = vec![0.0; n];
         a.matvec(&xt, &mut b);
 
-        let seq = Settings::default().tuned(|t| t.klu = rslab::Parallel::Off);
+        let seq = Settings::default();
         let t = Instant::now();
         let sym = match KluSymbolic::analyze(&a, &seq) {
             Ok(s) => s,
@@ -188,25 +191,28 @@ fn main() {
             res,
         );
 
-        let par = Settings::default().tuned(|t| t.klu = rslab::Parallel::On);
-        let t = Instant::now();
-        let mut klu_p = sym.factor(&a, &par).unwrap();
-        let t_fac_p = t.elapsed().as_secs_f64();
-        assert_eq!(
-            klu_p.factor_nnz(),
-            klu.factor_nnz(),
-            "parallel factor differs"
-        );
-        let t = Instant::now();
-        klu_p.refactor(&a).unwrap();
-        let t_refac_p = t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        for _ in 0..SWEEP {
-            klu_p.refactor(&a).unwrap();
-            let _ = klu_p.solve(&b).unwrap();
-        }
-        let t_sweep_p = t.elapsed().as_secs_f64();
-        println!(
+        let par = Settings::default();
+        rspool::install(
+            lent::lend(std::thread::available_parallelism().ok().map(|n| n.get())),
+            || {
+                let t = Instant::now();
+                let mut klu_p = sym.factor(&a, &par).unwrap();
+                let t_fac_p = t.elapsed().as_secs_f64();
+                assert_eq!(
+                    klu_p.factor_nnz(),
+                    klu.factor_nnz(),
+                    "parallel factor differs"
+                );
+                let t = Instant::now();
+                klu_p.refactor(&a).unwrap();
+                let t_refac_p = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                for _ in 0..SWEEP {
+                    klu_p.refactor(&a).unwrap();
+                    let _ = klu_p.solve(&b).unwrap();
+                }
+                let t_sweep_p = t.elapsed().as_secs_f64();
+                println!(
             "  rslab-klu-par: fac {:8.1}ms ({:.1}x)  refac {:8.1}ms ({:.1}x)  sweep {:8.1}ms ({:.1}x vs seq)",
             t_fac_p * 1e3,
             t_fac / t_fac_p,
@@ -215,16 +221,18 @@ fn main() {
             t_sweep_p * 1e3,
             t_sweep / t_sweep_p
         );
-        emit(
-            group,
-            name,
-            n,
-            a.nnz(),
-            "rslab-par",
-            [f64::NAN, t_fac_p, t_refac_p, f64::NAN, t_sweep_p],
-            klu_p.factor_nnz() as i64,
-            klu_p.n_blocks() as i64,
-            res,
+                emit(
+                    group,
+                    name,
+                    n,
+                    a.nnz(),
+                    "rslab-par",
+                    [f64::NAN, t_fac_p, t_refac_p, f64::NAN, t_sweep_p],
+                    klu_p.factor_nnz() as i64,
+                    klu_p.n_blocks() as i64,
+                    res,
+                );
+            },
         );
 
         if let Some(ss) = &ss {

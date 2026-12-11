@@ -84,6 +84,36 @@ pub(crate) struct SolvePlan<T> {
     chain: bool,
     subtree_work: usize,
     cfg: crate::Sweeps,
+    timed: SweepTimes,
+}
+
+#[derive(Debug, Default)]
+struct SweepTimes(std::sync::Mutex<[crate::parallel::Fastest; SOLVE_RHS_TILE]>);
+
+impl Clone for SweepTimes {
+    fn clone(&self) -> Self {
+        SweepTimes(std::sync::Mutex::new(self.lock().clone()))
+    }
+}
+
+impl SweepTimes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, [crate::parallel::Fastest; SOLVE_RHS_TILE]> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(&self, tile: usize, threads: usize) -> usize {
+        self.lock()[tile - 1].next(threads)
+    }
+
+    fn record(&self, tile: usize, at: usize, ns: u64, threads: usize) {
+        let mut timed = self.lock();
+        if let Some(serial) = timed[tile - 1].record(at, ns) {
+            let serial = serial as f64;
+            let pays =
+                threads >= 2 && serial / threads as f64 + rspool::dispatch().cost(threads) < serial;
+            timed[tile - 1].offer(usize::from(pays));
+        }
+    }
 }
 
 // https://github.com/milanofthe/rslab/issues/289
@@ -672,6 +702,7 @@ impl<T: Scalar> SolvePlan<T> {
             subtree_work,
             spare_rows: Vec::new(),
             cfg,
+            timed: SweepTimes::default(),
         };
         rsprobe::trace!("{}", plan.describe());
         plan
@@ -844,27 +875,28 @@ impl<T: Scalar> SolvePlan<T> {
             .sum()
     }
 
-    fn fit<'w>(&self, work: &'w mut PlanWork<T>, nr: usize) -> &'w mut PlanWork<T> {
-        let widest = self.top_levels.iter().map(Vec::len).max().unwrap_or(0);
-        work.fit(self.subtrees.len(), widest);
-        let budget = rspool::threads();
-        let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
-        work.parallel = self.cfg.on_pool(budget, ops);
-        rsprobe::trace!(
-            "sweep nr={nr} budget={budget} -> {}",
-            if work.parallel { "pool" } else { "here" }
-        );
-        work
-    }
-
+    // https://github.com/milanofthe/rslab/issues/290
     pub(crate) fn sweep<R: Send>(
         &self,
         work: &mut PlanWork<T>,
         nr: usize,
         sweep: impl FnOnce(&mut PlanWork<T>) -> R + Send,
     ) -> R {
-        let work = self.fit(work, nr);
-        Self::in_pool(work.parallel, || sweep(work))
+        let widest = self.top_levels.iter().map(Vec::len).max().unwrap_or(0);
+        work.fit(self.subtrees.len(), widest);
+        let threads = rspool::threads();
+        let tile = nr.clamp(1, SOLVE_RHS_TILE);
+        let at = self.timed.next(tile, threads);
+        work.parallel = at == 1;
+        rsprobe::trace!(
+            "sweep nr={nr} threads={threads} -> {}",
+            if work.parallel { "pool" } else { "here" }
+        );
+        let started = rsprobe::Instant::now();
+        let r = Self::in_pool(work.parallel, || sweep(work));
+        let ns = started.elapsed().as_nanos() as u64 / nr.div_ceil(SOLVE_RHS_TILE).max(1) as u64;
+        self.timed.record(tile, at, ns, threads);
+        r
     }
 
     fn flows(&self, work: &PlanWork<T>) -> bool {
@@ -1766,13 +1798,10 @@ mod tests {
             .tuned(|t| {
                 t.solve = crate::Sweeps {
                     leaf_subtrees: 4,
-                    parallel: crate::Parallel::On,
                     gemm_task: 1,
                 }
             })
             .with_ordering(OrderingMethod::MetisND);
-        let on =
-            |t: usize| std::sync::Arc::new(rspool::Workers::new(t).expect("the workers start"));
         let nrhs = 64;
         let a = convdiff(80);
         let n = a.n;
@@ -1787,21 +1816,19 @@ mod tests {
                 p.node_chunks(true, m, w, 1) > 1
             })
         };
-        let lu = rspool::install(on(1), || LuSolver::factor(&a, &opts).unwrap());
+        let lu = LuSolver::factor(&a, &opts).unwrap();
         assert!(
             !lu.plan_l.top.is_empty() && !lu.plan_l.chain,
             "a tree above the cut"
         );
         assert!(chunked(&lu.plan_l), "LU products in chunks");
-        let (x1, xb1) = rspool::install(on(1), || {
-            (lu.solve(&b).unwrap(), lu.solve_many(&bb, nrhs).unwrap())
-        });
+        let (x1, xb1) = (lu.solve(&b).unwrap(), lu.solve_many(&bb, nrhs).unwrap());
         let g = grid3d(14);
         let gb: Vec<f64> = (0..g.n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
         let gbb: Vec<f64> = (0..g.n * nrhs)
             .map(|k| ((k * 5) % 9) as f64 - 4.0)
             .collect();
-        let ld = rspool::install(on(1), || LdltSolver::factor(&g, &opts).unwrap());
+        let ld = LdltSolver::factor(&g, &opts).unwrap();
         assert!(
             !ld.plan.top.is_empty() && !ld.plan.chain,
             "a tree above the cut"
@@ -1810,31 +1837,22 @@ mod tests {
         let tiled =
             (ld.plan.top.iter()).any(|&s| ld.plan.node(s).1 > 2 * crate::constants::PANEL_BLOCK);
         assert!(tiled, "an ancestor of three tiles or more");
-        let (g1, gb1) = rspool::install(on(1), || {
-            (ld.solve(&gb).unwrap(), ld.solve_many(&gbb, nrhs).unwrap())
-        });
+        let (g1, gb1) = (ld.solve(&gb).unwrap(), ld.solve_many(&gbb, nrhs).unwrap());
         for t in [2usize, 5, 8] {
-            let pool = on(t);
-            assert_eq!(
-                rspool::install(pool.clone(), || lu.solve(&b).unwrap()),
-                x1,
-                "LU threads={t}"
-            );
-            assert_eq!(
-                rspool::install(pool.clone(), || lu.solve_many(&bb, nrhs).unwrap()),
-                xb1,
-                "LU block threads={t}"
-            );
-            assert_eq!(
-                rspool::install(pool.clone(), || ld.solve(&gb).unwrap()),
-                g1,
-                "LDLT threads={t}"
-            );
-            assert_eq!(
-                rspool::install(pool.clone(), || ld.solve_many(&gbb, nrhs).unwrap()),
-                gb1,
-                "LDLT block threads={t}"
-            );
+            crate::test_pool::on(t, || {
+                for _ in 0..3 {
+                    assert_eq!(lu.solve(&b).unwrap(), x1, "LU threads={t}");
+                    let xb = lu.solve_many(&bb, nrhs).unwrap();
+                    assert_eq!(xb, xb1, "LU block threads={t}");
+                    assert_eq!(ld.solve(&gb).unwrap(), g1, "LDLT threads={t}");
+                    let gb = ld.solve_many(&gbb, nrhs).unwrap();
+                    assert_eq!(gb, gb1, "LDLT block threads={t}");
+                }
+            });
+            for plan in [&lu.plan_l, &ld.plan] {
+                let ways: Vec<usize> = plan.timed.lock().iter().map(|f| f.ways()).collect();
+                assert_eq!(ways, [2, 0, 0, 2], "the pool is tried at {t} threads");
+            }
         }
     }
 
