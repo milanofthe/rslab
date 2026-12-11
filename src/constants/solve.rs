@@ -34,7 +34,7 @@ pub const SOLVE_LEAF_SUBTREES: usize = 128;
 /// factor panel entries times right-hand
 /// sides, the latter counted up to four (entries x rhs). Not the unit of the
 /// KLU path's [`KLU_PAR_MIN_FMADDS`](super::KLU_PAR_MIN_FMADDS).
-/// Used by: `supernodal::solve::SolvePlan::fit`.
+/// Used by: `Sweeps::on_pool`.
 /// Why: about where handing a sweep to the pool starts to pay; a smaller
 /// one costs several times the solve there at a few thousand unknowns.
 /// Machine: an estimate, not measured at run time.

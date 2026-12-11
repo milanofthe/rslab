@@ -271,7 +271,7 @@ fn main() {
         let mut klu_par = sym
             .factor(
                 &a,
-                &Settings::default().tuned(|t| t.klu.parallel = rslab::KluParallel::On),
+                &Settings::default().tuned(|t| t.klu = rslab::Parallel::On),
             )
             .unwrap();
         let t_fac_par = t.elapsed();

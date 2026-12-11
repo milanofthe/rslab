@@ -251,16 +251,10 @@ impl KluSymbolic {
         if nblocks < 2 {
             return false;
         }
-        match (
-            settings.tuning.klu.parallel,
-            settings.tuning.klu.par_min_nnz,
-        ) {
-            (KluParallel::On, _) => true,
-            (KluParallel::Off, _) => false,
-            (KluParallel::Auto, Some(min)) => {
-                self.nnz >= min && self.max_block_size() * 2 <= self.n
-            }
-            (KluParallel::Auto, None) => {
+        match settings.tuning.klu {
+            Parallel::On => true,
+            Parallel::Off => false,
+            Parallel::Auto => {
                 let entries = |b: usize| {
                     (self.pat_col_ptr[self.block_ptr[b + 1]] - self.pat_col_ptr[self.block_ptr[b]])
                         as f64
@@ -366,7 +360,7 @@ impl KluSymbolic {
         let (mut planned, mut levels) = (0usize, 0u64);
         for (b, &(_, nlev)) in fill.replay.iter().enumerate() {
             let bn = self.block_ptr[b + 1] - self.block_ptr[b];
-            if super::factor::planned(bn, nlev, settings.tuning.klu.parallel) {
+            if super::factor::planned(bn, nlev, settings.tuning.klu) {
                 planned += 1;
                 levels += (std::mem::size_of::<Ki>() * bn
                     + IDX32_BYTES * (nlev + 1)

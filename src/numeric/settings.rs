@@ -356,16 +356,13 @@ pub struct Sweeps {
     /// sweeps. Default
     /// [`SOLVE_LEAF_SUBTREES`](crate::constants::SOLVE_LEAF_SUBTREES).
     pub leaf_subtrees: usize,
-    /// A fixed gate in place of the time gate: the work of a triangular
-    /// sweep from which it runs on the thread pool, in the factor's panel
-    /// entries times the right-hand sides, up to four (not the fmadds of
-    /// [`KluGates::par_min_work`]).
-    /// Default `None`: a sweep runs the way the sweeps of its work were
-    /// measured fastest, on the pool or on the calling thread
-    /// ([`rspool`]), starting on the pool from
+    /// Where a triangular sweep runs. Under the default
+    /// [`Auto`](Parallel::Auto) it runs on the thread pool from
     /// [`SOLVE_PAR_MIN_ENTRY_RHS`](crate::constants::SOLVE_PAR_MIN_ENTRY_RHS)
-    /// before either is measured. The same bits either way.
-    pub par_min_work: Option<usize>,
+    /// of work on, under [`On`](Parallel::On) whenever the pool has more
+    /// than one thread, and under [`Off`](Parallel::Off) on the calling
+    /// thread. The same bits either way.
+    pub parallel: Parallel,
     /// Work of a row chunk of an ancestor's products on the pool, in panel
     /// entries times right-hand sides. Default
     /// [`SOLVE_GEMM_TASK`](crate::constants::SOLVE_GEMM_TASK). The same bits
@@ -373,11 +370,22 @@ pub struct Sweeps {
     pub gemm_task: usize,
 }
 
+impl Sweeps {
+    pub(crate) fn on_pool(&self, threads: usize, work: usize) -> bool {
+        threads > 1
+            && match self.parallel {
+                Parallel::Auto => work >= SOLVE_PAR_MIN_ENTRY_RHS,
+                Parallel::On => true,
+                Parallel::Off => false,
+            }
+    }
+}
+
 impl Default for Sweeps {
     fn default() -> Self {
         Self {
             leaf_subtrees: SOLVE_LEAF_SUBTREES,
-            par_min_work: None,
+            parallel: Parallel::Auto,
             gemm_task: SOLVE_GEMM_TASK,
         }
     }
@@ -406,8 +414,8 @@ pub struct Tuning {
     pub kernels: Kernels,
     /// Scheduling of the supernodal triangular solves.
     pub solve: Sweeps,
-    /// The parallel execution of KLU.
-    pub klu: KluGates,
+    /// The parallel execution of KLU's factor and refactor.
+    pub klu: Parallel,
     /// A diagonal entry counts as missing below this fraction of its
     /// column's largest magnitude; the LU row matching runs when any is
     /// missing.
@@ -428,45 +436,23 @@ impl Default for Tuning {
             amalgamation: Amalgamation::default(),
             kernels: Kernels::default(),
             solve: Sweeps::default(),
-            klu: KluGates::default(),
+            klu: Parallel::Auto,
             negligible_diagonal: MATCHING_NEGLIGIBLE_DIAGONAL,
             supernodal_flops_per_entry: AUTO_SUPERNODAL_FLOPS_PER_ENTRY,
         }
     }
 }
 
-/// The parallel execution of KLU's factor and refactor over the independent
-/// diagonal blocks, and of a refactor inside a block (level by level or
-/// pipelined), on the workers the caller lends ([`rspool`]). Every
-/// mode gives the same bits: each column is replayed and each block factored
-/// sequentially by construction.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct KluGates {
-    /// The policy. Default [`Auto`](KluParallel::Auto).
-    pub parallel: KluParallel,
-    /// A fixed structural gate for the first factor in place of the time
-    /// gate: blocks factor side by side from this many input nonzeros on,
-    /// where no block holds more than half the columns.
-    pub par_min_nnz: Option<usize>,
-    /// A fixed structural gate for the refactor in place of the time gate
-    /// (with [`par_min_ratio`](Self::par_min_ratio)): the replay work, in
-    /// fmadds and 32 a column, a block must carry to replay its columns side
-    /// by side, and all blocks together to replay side by side. Where it
-    /// passes, the replay goes as wide as the pool.
-    pub par_min_work: Option<u64>,
-    /// With [`par_min_work`](Self::par_min_work), the simultaneous work the
-    /// structure must offer for a parallel refactor: across blocks `sum work
-    /// / max block work`, inside a block the mean level width of its
-    /// elimination DAG.
-    pub par_min_ratio: Option<f64>,
-}
-
-/// The parallel policy of KLU ([`KluGates::parallel`]).
+/// A parallel policy: of KLU's factor and refactor over the independent
+/// diagonal blocks and of a refactor inside a block (level by level or
+/// pipelined), and of the supernodal triangular sweeps, on the workers the
+/// caller lends ([`rspool`]). Every policy gives the same bits: each KLU
+/// column is replayed and each block factored sequentially by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KluParallel {
-    /// Side by side, and on as many threads, as the work is worth on the
-    /// pool it runs on, or as the structural gates of [`KluGates`] decide,
-    /// where set.
+pub enum Parallel {
+    /// As the work is worth it: KLU by the cost of the sections of the pool
+    /// it runs on, the sweeps from a fixed work gate
+    /// ([`Sweeps::parallel`]).
     #[default]
     Auto,
     /// Parallel wherever the structure allows it, on every thread of the

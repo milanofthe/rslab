@@ -45,7 +45,7 @@ mod symbolic;
 #[cfg(test)]
 mod tests;
 
-use crate::numeric::settings::{FactorPath, KluParallel, Settings};
+use crate::numeric::settings::{FactorPath, Parallel, Settings};
 use factor::{factor_csc, factor_impl, row_scale_inv_into};
 
 const UNSET: usize = usize::MAX;
@@ -175,9 +175,7 @@ enum Mode {
 
 #[derive(Debug, Clone, Default)]
 struct ReplayPlan {
-    policy: KluParallel,
-    min_work: Option<u64>,
-    min_ratio: Option<f64>,
+    policy: Parallel,
     blocks: Vec<BlockPlan>,
     total: u64,
     largest: u64,

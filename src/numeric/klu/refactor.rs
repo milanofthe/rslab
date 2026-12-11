@@ -10,41 +10,19 @@ use rspool::{Dispatch, Work};
 static REPLAY_RATE: ScalarRates = ScalarRates::new(KLU_REPLAY_NS_PER_WORK);
 
 impl ReplayPlan {
-    fn floors(&self) -> bool {
-        self.min_work.is_some() || self.min_ratio.is_some()
-    }
-
-    fn block_pays(&self, bp: &BlockPlan, bn: usize) -> bool {
-        let nlev = bp.level_work.len().max(1);
-        self.min_work.is_none_or(|w| bp.work >= w)
-            && self.min_ratio.is_none_or(|r| bn as f64 / nlev as f64 >= r)
-    }
-
-    // https://github.com/milanofthe/rslab/issues/290
     fn start(&self, bp: &BlockPlan, bn: usize) -> Option<bool> {
         let nlev = bp.level_work.len().max(1);
-        let pays = bp.work >= self.min_work.unwrap_or(KLU_PAR_MIN_FMADDS)
-            && bn as f64 / nlev as f64 >= self.min_ratio.unwrap_or(KLU_PAR_MIN_RATIO);
-        let on = self.policy == KluParallel::On;
-        (on || pays)
-            .then(|| bp.work / bn.max(1) as u64 >= PIPE_COL_WORK)
-            .filter(|&pipelined| pipelined || on || rspool::is_lent())
+        let pays = bp.work >= KLU_PAR_MIN_FMADDS && bn as f64 / nlev as f64 >= KLU_PAR_MIN_RATIO;
+        let on = self.policy == Parallel::On;
+        (on || pays).then(|| bp.work / bn.max(1) as u64 >= PIPE_COL_WORK)
     }
 
     fn starts_wide(&self) -> bool {
-        let blocks = self.total >= self.min_work.unwrap_or(KLU_PAR_MIN_FMADDS)
-            && self.total as f64
-                >= self.min_ratio.unwrap_or(KLU_PAR_MIN_RATIO) * self.largest as f64;
-        self.policy == KluParallel::On
+        let blocks = self.total >= KLU_PAR_MIN_FMADDS
+            && self.total as f64 >= KLU_PAR_MIN_RATIO * self.largest as f64;
+        self.policy == Parallel::On
             || blocks
             || (self.blocks.iter()).any(|bp| self.start(bp, bp.level_cols.len()).is_some())
-    }
-
-    fn blocks_pay(&self) -> bool {
-        self.min_work.is_none_or(|w| self.total >= w)
-            && self
-                .min_ratio
-                .is_none_or(|r| self.total as f64 >= r * self.largest as f64)
     }
 }
 
@@ -58,7 +36,7 @@ pub(super) struct Decide {
 
 impl Decide {
     fn new<T: Scalar>(plan: &ReplayPlan) -> Self {
-        let forced = plan.policy == KluParallel::On || plan.floors();
+        let forced = plan.policy == Parallel::On;
         let threads = if forced || plan.starts_wide() {
             rspool::threads()
         } else {
@@ -159,9 +137,6 @@ impl Decide {
 
     pub(super) fn mode(&self, plan: &ReplayPlan, bp: &BlockPlan, bn: usize) -> Mode {
         let serial = bp.work as f64 * self.ns_per_work;
-        if plan.policy != KluParallel::On && plan.floors() && !plan.block_pays(bp, bn) {
-            return Mode::Serial;
-        }
         if serial.is_nan() || serial < self.dispatch.break_even() {
             return Mode::Serial;
         }
@@ -169,9 +144,7 @@ impl Decide {
     }
 
     fn blocks_may(&self, plan: &ReplayPlan, nblocks: usize) -> bool {
-        nblocks >= 2
-            && plan.policy != KluParallel::Off
-            && (plan.policy == KluParallel::On || !plan.floors() || plan.blocks_pay())
+        nblocks >= 2 && plan.policy != Parallel::Off
     }
 }
 

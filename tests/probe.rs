@@ -3,8 +3,8 @@
 //! setting the chosen path does not read is a WARN event the record keeps.
 
 use rslab::{
-    CscMatrix, GeneralCsc, KluParallel, KluSymbolic, LdltSolver, LdltSymbolic, LuSymbolic,
-    OrderingMethod, Settings,
+    CscMatrix, GeneralCsc, KluSymbolic, LdltSolver, LdltSymbolic, LuSymbolic, OrderingMethod,
+    Parallel, Settings,
 };
 use rsprobe::{Buffer, Context, Kind, Level};
 
@@ -245,7 +245,7 @@ fn klu_runs_on_the_workers_it_is_lent() {
     let width = 2;
     let ctx = Context::builder().threshold(Level::INFO).build();
     let a = grid_unsym(120);
-    let s = (Settings::default()).tuned(|t| t.klu.parallel = KluParallel::On);
+    let s = (Settings::default()).tuned(|t| t.klu = Parallel::On);
     let lent = rspool::Workers::new(width).expect("the workers start");
     rspool::install(std::sync::Arc::new(lent), || {
         let _on = ctx.enter();

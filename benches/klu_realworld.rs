@@ -132,7 +132,7 @@ fn main() {
         let mut b = vec![0.0; n];
         a.matvec(&xt, &mut b);
 
-        let seq = Settings::default().tuned(|t| t.klu.parallel = rslab::KluParallel::Off);
+        let seq = Settings::default().tuned(|t| t.klu = rslab::Parallel::Off);
         let t = Instant::now();
         let sym = match KluSymbolic::analyze(&a, &seq) {
             Ok(s) => s,
@@ -188,7 +188,7 @@ fn main() {
             res,
         );
 
-        let par = Settings::default().tuned(|t| t.klu.parallel = rslab::KluParallel::On);
+        let par = Settings::default().tuned(|t| t.klu = rslab::Parallel::On);
         let t = Instant::now();
         let mut klu_p = sym.factor(&a, &par).unwrap();
         let t_fac_p = t.elapsed().as_secs_f64();
