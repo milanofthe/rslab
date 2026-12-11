@@ -18,11 +18,11 @@ use crate::numeric::krylov::LinearOperator;
 use crate::numeric::krylov::{
     gmres, KrylovSettings, MixedPrecision, NoPreconditioner, Preconditioner,
 };
+use crate::rng::Rng;
 use crate::scalar::Scalar;
 use crate::scaling::Transversal;
 use crate::sparse::general::GeneralCsc;
 use crate::test_constants::{LAPACK_THRESHOLD, U64};
-use crate::test_xorshift::Rng;
 use rspool::{install, Workers};
 
 fn dense<T: Sample>(block: &LowRank<T>) -> Mat<T> {
@@ -44,7 +44,7 @@ fn rounding_over_the_norm<T: Sample>(m: usize, n: usize) -> f64 {
 }
 
 fn dependent_sum<T: Sample>() {
-    let mut rng = Rng(23);
+    let mut rng = Rng::new(23);
     let (m, n, k) = (50, 40, 4);
     let first: LowRank<T> = of_factors(&random(m, k, &mut rng), &random(n, k, &mut rng));
     let mut sum = first.clone();
@@ -68,7 +68,7 @@ fn a_sum_of_dependent_blocks_truncates_to_its_rank() {
 }
 
 fn truncation_error<T: Sample>() {
-    let mut rng = Rng(29);
+    let mut rng = Rng::new(29);
     let (m, n, k) = (36, 28, 10);
     let a_decade_per_column = |a: Mat<T>| {
         Mat::from_fn(m, k, |i, j| {
@@ -107,7 +107,7 @@ fn a_truncation_errs_by_its_tolerance_at_most() {
 }
 
 fn truncation_of_a_scaled_block<T: Sample>() {
-    let mut rng = Rng(59);
+    let mut rng = Rng::new(59);
     let (m, n, k, tol) = (36, 28, 10, 1e-4);
     let u: Mat<T> = random(m, k, &mut rng);
     let u = Mat::from_fn(m, k, |i, j| {
@@ -146,7 +146,7 @@ fn a_truncation_does_not_depend_on_the_scale_of_the_block() {
 }
 
 fn apply_add_as_dense<T: Sample>() {
-    let mut rng = Rng(31);
+    let mut rng = Rng::new(31);
     let (m, n, k, s) = (17, 21, 5, 3);
     let block: LowRank<T> = of_factors(&random(m, k, &mut rng), &random(n, k, &mut rng));
     let (x, before): (Mat<T>, Mat<T>) = (random(n, s, &mut rng), random(m, s, &mut rng));
@@ -546,7 +546,7 @@ fn factors_of_the_wrong_size_are_reported() {
 
 fn residual<T: Sample>(h: &HMatrix<T>, lu: &impl Preconditioner<T>) -> f64 {
     let (n, columns) = (h.n(), 3);
-    let b: Mat<T> = random(n, columns, &mut Rng(41));
+    let b: Mat<T> = random(n, columns, &mut Rng::new(41));
     let mut x = vec![T::zero(); n * columns];
     lu.apply_block(b.col_major(), &mut x, columns, n)
         .expect("right-hand sides of the order of the matrix");
@@ -624,7 +624,7 @@ fn matched_lu<T: Sample>() {
     let factors = h.lu(0.0, 0.0).expect("a pivot in every leaf");
     let solve = transversal.around(factors);
     let columns = 3;
-    let b: Mat<T> = random(n, columns, &mut Rng(43));
+    let b: Mat<T> = random(n, columns, &mut Rng::new(43));
     let mut x = vec![T::zero(); n * columns];
     solve
         .apply_block(b.col_major(), &mut x, columns, n)
@@ -704,7 +704,7 @@ fn the_lu_preconditions_gmres() {
 }
 
 fn weak_half_of_a_sum<T: Sample>() {
-    let mut rng = Rng(53);
+    let mut rng = Rng::new(53);
     let (m, one) = (12, T::one());
     let (tol, weak) = (T::UNIT_ROUNDOFF.sqrt().sqrt(), T::UNIT_ROUNDOFF.sqrt());
     let strong: [Mat<T>; 2] = [random(m, 1, &mut rng), random(m, 1, &mut rng)];
@@ -776,7 +776,7 @@ fn solved_on<T: Sample>(threads: usize) -> Vec<T> {
         let lu = h
             .lu(T::UNIT_ROUNDOFF.sqrt(), 0.0)
             .expect("a pivot in every leaf");
-        let b: Mat<T> = random(h.n(), 1, &mut Rng(43));
+        let b: Mat<T> = random(h.n(), 1, &mut Rng::new(43));
         let mut x = vec![T::zero(); h.n()];
         lu.apply(b.col_major(), &mut x)
             .expect("a right-hand side of the order of the matrix");
@@ -806,7 +806,7 @@ fn a_block_on<T: Sample>(threads: usize) -> Vec<T> {
     let lu = h
         .into_lu(T::UNIT_ROUNDOFF.sqrt(), 0.0)
         .expect("a pivot in every leaf");
-    let b: Mat<T> = random(n, columns, &mut Rng(47));
+    let b: Mat<T> = random(n, columns, &mut Rng::new(47));
     let mut x = vec![T::zero(); n * columns];
     let mut solved = || {
         lu.apply_block(b.col_major(), &mut x, columns, n)
@@ -839,7 +839,7 @@ fn a_block_of_right_hand_sides_solves_the_same_on_any_threads() {
 fn factors_of_a_taken_matrix<T: Sample>() {
     let grid = Points::<T>::on_a_grid(Some(T::UNIT_ROUNDOFF.sqrt()));
     let h = HMatrix::build(&grid.tree, &grid).expect("factors of the sizes of their clusters");
-    let b: Mat<T> = random(h.n(), 1, &mut Rng(61));
+    let b: Mat<T> = random(h.n(), 1, &mut Rng::new(61));
     let solved = |lu: HLu<T>| {
         let mut x = vec![T::zero(); b.rows()];
         lu.apply(b.col_major(), &mut x)
@@ -930,8 +930,8 @@ fn a_factorization_that_cannot_be_is_reported() {
 }
 
 fn scattered_supports(n: usize) -> Vec<Bounds> {
-    let mut rng = Rng(29);
-    let mut coordinate = || rng.next_f64();
+    let mut rng = Rng::new(29);
+    let mut coordinate = || rng.range(-0.5, 0.5);
     (0..n)
         .map(|_| {
             let at = [coordinate(), coordinate(), 0.1 * coordinate()];
@@ -1256,7 +1256,7 @@ fn the_cross_approximation_starts_on_a_row_that_holds_entries() {
 }
 
 fn a_block_of_full_rank<T: Sample>() {
-    let entries: Mat<T> = random(40, 40, &mut Rng(53));
+    let entries: Mat<T> = random(40, 40, &mut Rng::new(53));
     assert_eq!(crossed((40, 40), |i, j| entries[(i, j)]), None);
 }
 
@@ -1332,7 +1332,7 @@ fn a_symmetric_matrix_is_the_operator_from_the_blocks_of_a_triangle() {
 
 fn multiplied_on<T: Sample>(h: &HMatrix<T>, from: usize, threads: usize) -> Vec<T> {
     let columns = 3;
-    let x: Mat<T> = random(from, columns, &mut Rng(67));
+    let x: Mat<T> = random(from, columns, &mut Rng::new(67));
     let mut y = vec![T::zero(); h.n() * columns];
     let mut multiplied = || {
         h.product(x.col_major(), &mut y, columns)

@@ -38,7 +38,7 @@ pub mod initial_partition;
 mod node_nd;
 #[doc(hidden)]
 #[allow(missing_docs)]
-pub mod rng;
+pub(crate) mod rng;
 mod sep_refine;
 #[doc(hidden)]
 #[allow(missing_docs)]

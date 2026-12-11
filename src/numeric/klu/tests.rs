@@ -62,11 +62,11 @@ use super::*;
 use crate::numeric::lu::LuSolver;
 use crate::numeric::settings::Settings;
 use crate::refine::RefineOperator;
+use crate::rng::Rng;
 use crate::test_constants::{
     factor_product, fixed_refinement, forward_error, recomputed_residual, solve_backward_error,
     varah_condition, U64, UC64,
 };
-use crate::test_xorshift::Rng;
 use num_complex::Complex;
 
 fn resid<T: Scalar>(a: &GeneralCsc<T>, x: &[T], b: &[T]) -> f64 {
@@ -107,13 +107,13 @@ fn solution_gap(a: &GeneralCsc<f64>, x: &[f64]) -> f64 {
 }
 
 fn circuit_like(n: usize, seed: u64) -> GeneralCsc<f64> {
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::new(seed | 1);
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     let half = n / 2;
     for j in 0..n {
         r.push(j);
         c.push(j);
-        v.push(4.0 + rng.next_f64());
+        v.push(4.0 + rng.range(-0.5, 0.5));
         let base = if j < half { 0 } else { half };
         let span = if j < half { half } else { n - half };
         for t in 1..=3usize {
@@ -121,14 +121,14 @@ fn circuit_like(n: usize, seed: u64) -> GeneralCsc<f64> {
             if i != j {
                 r.push(i);
                 c.push(j);
-                v.push(rng.next_f64());
+                v.push(rng.range(-0.5, 0.5));
             }
         }
     }
     for k in 0..4usize {
         r.push(k * 3 % half);
         c.push(half + (k * 5) % (n - half));
-        v.push(0.5 + rng.next_f64().abs());
+        v.push(0.5 + rng.range(-0.5, 0.5).abs());
     }
     GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
 }
@@ -748,7 +748,7 @@ fn klu_diagnostics_phased_vs_oneshot() {
 }
 
 fn cascaded(n: usize, stages: usize, seed: u64) -> GeneralCsc<f64> {
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::new(seed | 1);
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     let stage = n / stages;
     for j in 0..n {
@@ -757,20 +757,20 @@ fn cascaded(n: usize, stages: usize, seed: u64) -> GeneralCsc<f64> {
         let hi = if s == stages - 1 { n } else { lo + stage };
         r.push(j);
         c.push(j);
-        v.push(6.0 + rng.next_f64());
+        v.push(6.0 + rng.range(-0.5, 0.5));
         let fwd = lo + (j - lo + 1) % (hi - lo);
         if fwd != j {
             r.push(fwd);
             c.push(j);
-            v.push(-1.0 + 0.1 * rng.next_f64());
+            v.push(-1.0 + 0.1 * rng.range(-0.5, 0.5));
             r.push(j);
             c.push(fwd);
-            v.push(-1.0 + 0.1 * rng.next_f64());
+            v.push(-1.0 + 0.1 * rng.range(-0.5, 0.5));
         }
         if s > 0 {
             r.push(j - stage);
             c.push(j);
-            v.push(0.25 * rng.next_f64());
+            v.push(0.25 * rng.range(-0.5, 0.5));
         }
     }
     GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
@@ -954,8 +954,8 @@ fn exported_factors_reproduce_the_matrix() {
         }
         assert!((0..l.n).all(|j| l.row_idx[l.col_ptr[j]] == j && l.values[l.col_ptr[j]] == 1.0));
         let n = a.n;
-        let mut rng = Rng(seed | 99);
-        let x: Vec<f64> = (0..n).map(|_| rng.next_f64()).collect();
+        let mut rng = Rng::new(seed | 99);
+        let x: Vec<f64> = (0..n).map(|_| rng.range(-0.5, 0.5)).collect();
         let (mut ux, mut lux, mut fx) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
         u.matvec(&x, &mut ux);
         l.matvec(&ux, &mut lux);

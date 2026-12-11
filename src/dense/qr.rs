@@ -149,8 +149,13 @@ impl<T: Scalar> Qr<T> {
                 }
             }
         }
+        let rank = reflects.len();
         let remainder = match floor {
-            Some(_) => norm(&partial[reflects.len()..]),
+            Some(_) => norm(
+                &(rank..k)
+                    .map(|c| norm(&reduced.col(c)[rank..]))
+                    .collect::<Vec<f64>>(),
+            ),
             None => 0.0,
         };
         Qr {

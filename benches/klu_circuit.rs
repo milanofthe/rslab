@@ -15,12 +15,10 @@ use std::time::Instant;
 
 use rslab::{GeneralCsc, KluSymbolic, LuSolver, Settings};
 
-#[path = "../tests/common/xorshift.rs"]
-mod xorshift;
-use xorshift::Rng;
+use rslab::matgen::Rng;
 
 fn circuit(n: usize, n_stages: usize, seed: u64) -> GeneralCsc<f64> {
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::new(seed | 1);
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     let mut colsum = vec![0.0f64; n];
     let stage = n / n_stages;
@@ -38,12 +36,12 @@ fn circuit(n: usize, n_stages: usize, seed: u64) -> GeneralCsc<f64> {
         for &t in &[1usize, 2, 17] {
             let i = lo + (j - lo + t) % span;
             if i != j {
-                let g = 0.5 + rng.next_f64().abs();
+                let g = 0.5 + rng.range(-0.5, 0.5).abs();
                 r.push(i);
                 c.push(j);
                 v.push(-g);
                 colsum[j] += g;
-                let g2 = 0.5 + rng.next_f64().abs();
+                let g2 = 0.5 + rng.range(-0.5, 0.5).abs();
                 r.push(j);
                 c.push(i);
                 v.push(-g2);
@@ -52,7 +50,7 @@ fn circuit(n: usize, n_stages: usize, seed: u64) -> GeneralCsc<f64> {
         }
         if s > 0 && (j - lo) % 3 == 0 {
             let i = lo - stage + (j - lo) % stage;
-            let g = 0.2 + 0.3 * rng.next_f64().abs();
+            let g = 0.2 + 0.3 * rng.range(-0.5, 0.5).abs();
             r.push(i);
             c.push(j);
             v.push(-g);
@@ -62,7 +60,7 @@ fn circuit(n: usize, n_stages: usize, seed: u64) -> GeneralCsc<f64> {
     for (j, &cs) in colsum.iter().enumerate() {
         r.push(j);
         c.push(j);
-        let dominance_margin = 0.1 + 0.1 * rng.next_f64().abs();
+        let dominance_margin = 0.1 + 0.1 * rng.range(-0.5, 0.5).abs();
         v.push(cs + dominance_margin);
     }
     GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()

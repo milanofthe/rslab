@@ -9,8 +9,8 @@ use crate::constants::{
     CROSS_CHECK_ENTRIES, CROSS_CHECK_MISFIT, CROSS_FIRST_ROWS, CROSS_PROBE_ENTRIES,
 };
 use crate::dense::qr::Bound;
+use crate::rng::Rng;
 use crate::scalar::Scalar;
-use rslab_metis::rng::SplitMix;
 
 use super::low_rank::LowRank;
 use super::matrix::Entries;
@@ -63,10 +63,6 @@ fn without<T: Scalar>(line: &mut [T], along: &[T], weights: impl Iterator<Item =
 fn largest_unused<T: Scalar>(line: &[T], used: &[bool]) -> Option<usize> {
     let open = (0..line.len()).filter(|&at| !used[at] && line[at].magnitude_sq() > 0.0);
     open.max_by(|&a, &b| line[a].magnitude_sq().total_cmp(&line[b].magnitude_sq()))
-}
-
-fn below(pick: &mut SplitMix, n: usize) -> usize {
-    pick.gen_range(n as u64) as usize
 }
 
 fn first_rows(m: usize) -> Vec<usize> {
@@ -142,14 +138,14 @@ impl<S: ?Sized> Block<'_, S> {
         if used_rows.iter().all(|&used| used) {
             return None;
         }
-        let mut pick = SplitMix::new((m * n + factors.rank()) as u64);
+        let mut pick = Rng::new((m * n + factors.rank()) as u64);
         let (mut worst, mut sum) = ((0, 0.0), 0.0);
         for _ in 0..CROSS_PROBE_ENTRIES {
-            let mut i = below(&mut pick, m);
+            let mut i = pick.below(m);
             while used_rows[i] {
                 i = (i + 1) % m;
             }
-            let (_, residual) = self.misfit(factors, i, below(&mut pick, n));
+            let (_, residual) = self.misfit(factors, i, pick.below(n));
             sum += residual;
             if residual > worst.1 {
                 worst = (i, residual);
@@ -164,10 +160,10 @@ impl<S: ?Sized> Block<'_, S> {
         S: Entries<T>,
     {
         let (m, n) = (factors.m, factors.n);
-        let mut pick = SplitMix::new((m + n) as u64);
+        let mut pick = Rng::new((m + n) as u64);
         let (mut entry, mut residual) = (0.0f64, 0.0f64);
         for _ in 0..CROSS_CHECK_ENTRIES.min(m * n) {
-            let (i, j) = (below(&mut pick, m), below(&mut pick, n));
+            let (i, j) = (pick.below(m), pick.below(n));
             let (sampled, misfit) = self.misfit(factors, i, j);
             (entry, residual) = (entry.max(sampled), residual.max(misfit));
         }

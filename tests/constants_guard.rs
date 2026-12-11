@@ -38,6 +38,10 @@ const EXEMPT_FILES: &[(&str, &str)] = &[
         "crates/rslab-metis/src/rng.rs",
         "SplitMix64: published algorithm constants",
     ),
+    (
+        "src/rng.rs",
+        "xorshift64* and SplitMix64: published algorithm constants",
+    ),
 ];
 
 const EXEMPT_ITEMS: &[(&str, &str, &str)] = &[

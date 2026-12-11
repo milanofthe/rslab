@@ -221,13 +221,8 @@ fn complex_lu_meets_the_bound_at_every_thread_count() {
 }
 
 fn unsymmetric(n: usize, holes: bool) -> GeneralCsc<f64> {
-    let mut x = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = move || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
+    let mut rng = rslab::matgen::Rng::new(0);
+    let mut next = move || rng.next_u64();
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for j in 0..n {
         if holes && j % 7 == 0 && j + 1 < n {

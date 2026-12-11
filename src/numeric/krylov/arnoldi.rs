@@ -379,8 +379,8 @@ fn replace<T: Scalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::complex as random;
     use crate::test_constants::{gamma, gram_schmidt, ritz_value, UC32, UC64};
-    use crate::test_lcg::complex as random;
     use crate::FnOperator;
     use num_complex::Complex;
 

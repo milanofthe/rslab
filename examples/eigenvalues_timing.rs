@@ -10,15 +10,8 @@ use num_complex::Complex;
 use rslab::Scalar;
 
 fn random(n: usize, seed: u64) -> impl FnMut() -> f64 {
-    let mut s = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(n as u64);
-    move || {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((s >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
-    }
+    let mut rng = rslab::matgen::Rng::new(seed ^ n as u64);
+    move || rng.range(-1.0, 1.0)
 }
 
 fn best(runs: usize, mut f: impl FnMut()) -> f64 {

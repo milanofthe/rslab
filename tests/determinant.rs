@@ -9,17 +9,6 @@ use rslab::*;
 
 type C = Complex<f64>;
 
-struct Lcg(u64);
-impl Lcg {
-    fn next(&mut self) -> f64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 11) as f64 / (1u64 << 52) as f64 - 1.0
-    }
-}
-
 trait Field: Scalar {
     const U: f64;
     fn make(v: C) -> Self;
@@ -38,14 +27,14 @@ impl Field for C {
 }
 
 fn dense<T: Field>(n: usize, seed: u64, scale: f64, symmetric: bool) -> Vec<T> {
-    let mut g = Lcg(seed);
+    let mut g = rslab::matgen::Rng::new(seed);
     let mut a = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..n {
             if symmetric && j > i {
                 continue;
             }
-            let v = T::make(C::new(g.next(), g.next()) * scale);
+            let v = T::make(C::new(g.range(-1.0, 1.0), g.range(-1.0, 1.0)) * scale);
             a[i * n + j] = v;
             if symmetric {
                 a[j * n + i] = v;
@@ -322,10 +311,10 @@ fn dense_constructors_give_the_sparse_factor() {
     let n = 40;
     let mut a = dense::<C>(n, 5, 1.0, false);
     let mut s = dense::<C>(n, 6, 1.0, true);
-    let mut g = Lcg(9);
+    let mut g = rslab::matgen::Rng::new(9);
     for i in 0..n {
         for j in 0..n {
-            if i != j && g.next() < 0.0 {
+            if i != j && g.range(-1.0, 1.0) < 0.0 {
                 a[i * n + j] = C::new(0.0, 0.0);
                 if j < i {
                     s[i * n + j] = C::new(0.0, 0.0);

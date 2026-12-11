@@ -253,7 +253,7 @@ mod tests {
     };
 
     fn random(d: usize, seed: u64) -> Vec<C> {
-        crate::test_lcg::complex(d * d, seed)
+        crate::rng::complex(d * d, seed)
     }
 
     fn matvec(a: &[C], d: usize, x: &[C]) -> Vec<C> {

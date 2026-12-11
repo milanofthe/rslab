@@ -94,6 +94,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 [[bench]]
 name = "klu_circuit"
 harness = false
+required-features = ["matgen"]
 
 [[bench]]
 name = "klu_realworld"
@@ -110,6 +111,14 @@ required-features = ["rsprobe/alloc"]
 [[test]]
 name = "probe"
 required-features = ["rsprobe/on"]
+
+[[test]]
+name = "determinant"
+required-features = ["matgen"]
+
+[[test]]
+name = "thread_determinism"
+required-features = ["matgen"]
 
 # The cancellation test builds its matrices with the generators.
 [[test]]
@@ -170,3 +179,4 @@ required-features = ["matgen"]
 
 [[example]]
 name = "eigenvalues_timing"
+required-features = ["matgen"]
