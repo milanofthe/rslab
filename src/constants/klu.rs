@@ -79,19 +79,18 @@ pub const PIPE_RUN: usize = 1;
 /// Contract: timing.
 pub const PIPE_COL_WORK: u64 = 512;
 
-/// Replay work from which a refactor starts a block side by side, where
-/// the user set no floor (fmadds plus
+/// Replay work from which a refactor starts a block side by side (fmadds
+/// plus
 /// [`COL_WORK`] a column).
 /// Used by: `KluSolver::refactor` (the ways a block starts from).
 /// Why: below it starting the parallel section costs more than the overlap
-/// gains (the default floor of 1.13).
+/// gains.
 /// Machine: an estimate, not measured at run time.
 /// Contract: timing.
 pub const KLU_PAR_MIN_FMADDS: u64 = 200_000;
 
 /// Mean level width of a block's elimination DAG from which a refactor
-/// starts it side by side, where the
-/// user set no ratio (columns).
+/// starts it side by side (columns).
 /// Used by: `KluSolver::refactor` (the ways a block starts from).
 /// Why: at least two units of work side by side.
 /// Machine: an estimate, not measured at run time.

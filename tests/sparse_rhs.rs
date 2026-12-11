@@ -328,10 +328,9 @@ fn same_bits_for_every_thread_count() {
     let base = sym.factor(&a, &settings()).unwrap();
     let z1 = base.port_matrix(&b).unwrap();
     for threads in [2, 4, 8] {
-        let every_section_on_the_pool = Some(0);
-        for par in [None, every_section_on_the_pool] {
+        for par in [rslab::Parallel::Auto, rslab::Parallel::On] {
             let mut s = settings();
-            s.tuning.solve.par_min_work = par;
+            s.tuning.solve.parallel = par;
             let z = common::on(threads, || {
                 sym.factor(&a, &s).unwrap().port_matrix(&b).unwrap()
             });

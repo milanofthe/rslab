@@ -34,8 +34,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::constants::{
-    IDX32_BYTES, PANEL_BLOCK, SOLVE_BUILD_NODE_BYTES, SOLVE_GEMV_ROWS, SOLVE_PAR_MIN_ENTRY_RHS,
-    SOLVE_RHS_TILE, TILE_ROWS, VEC_HEADER_BYTES, WORD_BYTES,
+    IDX32_BYTES, PANEL_BLOCK, SOLVE_BUILD_NODE_BYTES, SOLVE_GEMV_ROWS, SOLVE_RHS_TILE, TILE_ROWS,
+    VEC_HEADER_BYTES, WORD_BYTES,
 };
 use crate::error::RslabError;
 use crate::memory::grow;
@@ -849,8 +849,7 @@ impl<T: Scalar> SolvePlan<T> {
         work.fit(self.subtrees.len(), widest);
         let budget = rspool::threads();
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
-        work.parallel =
-            budget > 1 && ops >= self.cfg.par_min_work.unwrap_or(SOLVE_PAR_MIN_ENTRY_RHS);
+        work.parallel = self.cfg.on_pool(budget, ops);
         rsprobe::trace!(
             "sweep nr={nr} budget={budget} -> {}",
             if work.parallel { "pool" } else { "here" }
@@ -1767,7 +1766,7 @@ mod tests {
             .tuned(|t| {
                 t.solve = crate::Sweeps {
                     leaf_subtrees: 4,
-                    par_min_work: Some(0),
+                    parallel: crate::Parallel::On,
                     gemm_task: 1,
                 }
             })

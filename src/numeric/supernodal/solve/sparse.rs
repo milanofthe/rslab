@@ -43,8 +43,8 @@
 //! count.
 
 use super::{solve_diagonal, sub_assign, SolvePlan, NONE};
+use crate::constants::SOLVE_PORT_BLOCK;
 use crate::constants::SOLVE_RHS_TILE;
-use crate::constants::{SOLVE_PAR_MIN_ENTRY_RHS, SOLVE_PORT_BLOCK};
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
 use crate::scalar::Scalar;
@@ -256,11 +256,7 @@ impl<T: Scalar> SolvePlan<T> {
     fn sparse_parallel(&self, nr: usize) -> bool {
         let budget = rspool::threads();
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
-        budget > 1
-            && match self.cfg.par_min_work {
-                Some(min) => ops >= min,
-                None => ops >= SOLVE_PAR_MIN_ENTRY_RHS,
-            }
+        self.cfg.on_pool(budget, ops)
     }
 
     fn map_blocks<R: Send>(

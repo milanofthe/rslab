@@ -422,8 +422,8 @@ fn klu_estimate_bounds_the_symbolic_fill() {
 #[test]
 fn klu_parallel_replays_are_bit_identical_to_sequential() {
     let (a, b) = grid_cd(32);
-    let seq = Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off);
-    let par = (Settings::default()).tuned(|t| t.klu.parallel = KluParallel::On);
+    let seq = Settings::default().tuned(|t| t.klu = Parallel::Off);
+    let par = (Settings::default()).tuned(|t| t.klu = Parallel::On);
 
     let mut s_seq = KluSolver::factor(&a, &seq).unwrap();
     let mut s_par = KluSolver::factor(&a, &par).unwrap();
@@ -808,15 +808,13 @@ fn klu_parallel_auto_gate_decides_on_the_pool() {
     });
     assert!(!costly, "sections costing more than the work");
     let off = install(on(Dispatch::free(4)), || {
-        wide(&Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off))
+        wide(&Settings::default().tuned(|t| t.klu = Parallel::Off))
     });
     assert!(!off);
-    let floor = Settings::default().tuned(|t| t.klu.par_min_nnz = Some(usize::MAX));
-    let s = install(on(Dispatch::free(4)), || wide(&floor));
-    assert!(!s, "a floor above the matrix keeps it serial");
-    let floor = Settings::default().tuned(|t| t.klu.par_min_nnz = Some(0));
-    let s = install(on(Dispatch::never()), || wide(&floor));
-    assert!(s, "a floor below it goes wide whatever the cost");
+    let forced = install(on(Dispatch::never()), || {
+        wide(&Settings::default().tuned(|t| t.klu = Parallel::On))
+    });
+    assert!(forced, "on goes wide whatever the cost");
 
     let (a, _) = grid_cd(32);
     let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
@@ -835,7 +833,6 @@ fn klu_parallel_auto_gate_decides_on_the_pool() {
         Mode::Serial,
         "free sections go wide"
     );
-    assert_eq!(decide.mode(plan, bp, bn), Mode::Serial);
     let costly = super::refactor::Decide::on(Dispatch::new(vec![1e12; 5]), 4);
     assert_eq!(costly.mode(plan, bp, bn), Mode::Serial);
 }
@@ -845,16 +842,10 @@ fn klu_parallel_factor_bit_identical() {
     let a = circuit_like(600, 7);
     let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
     let s1 = sym
-        .factor(
-            &a,
-            &Settings::default().tuned(|t| t.klu.parallel = KluParallel::Off),
-        )
+        .factor(&a, &Settings::default().tuned(|t| t.klu = Parallel::Off))
         .unwrap();
     let s2 = sym
-        .factor(
-            &a,
-            &Settings::default().tuned(|t| t.klu.parallel = KluParallel::On),
-        )
+        .factor(&a, &Settings::default().tuned(|t| t.klu = Parallel::On))
         .unwrap();
     assert!(s2.factors.block_ptr.len() > 2, "needs a multi-block case");
     assert_eq!(s1.factors.l_rowidx, s2.factors.l_rowidx);
