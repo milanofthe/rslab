@@ -26,8 +26,7 @@ mod metric;
 mod workspace;
 
 pub use algo::{
-    create_element, create_element_amf, finalize_permutation, finalize_step, finalize_step_amf,
-    run_elimination, select_pivot, select_pivot_amf, StepFlops,
+    create_element, finalize_permutation, finalize_step, run_elimination, select_pivot, StepFlops,
 };
 pub use metric::{Metric, MinDegree, MinFill};
 pub use workspace::{clear_flag, flip, Workspace, NONE};

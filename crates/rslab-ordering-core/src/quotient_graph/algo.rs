@@ -19,10 +19,10 @@
 //! degree (`amd.rs:386-465`), aggressive absorption, monotone
 //! degree cap, and re-insertion into degree lists (`amd.rs:516-546`)
 //! live in [`finalize_step`], together with mass elimination and
-//! supervariable detection. The `_amf` variants are the AMF
-//! counterparts (see `metric.rs`).
+//! supervariable detection. Where AMD and AMF differ, the steps ask
+//! their [`Metric`] (see `metric.rs`).
 
-use super::metric::Metric;
+use super::metric::{amf_wf_combine, amf_wf_surface, Metric};
 use super::workspace::{clear_flag, flip, Workspace, NONE};
 use crate::{Counter, OrderingError, Progress};
 
@@ -44,39 +44,62 @@ impl StepFlops {
     }
 }
 
-/// Scan `head` from `ws.mindeg` upward and return the first
-/// non-empty degree-list head. Unlink the chosen variable. Returns
-/// `None` if no bucket in `[ws.mindeg, ws.n)` is non-empty (i.e.
-/// all remaining supervariables have been dense-deferred and the
-/// main loop should stop).
+/// Scan `head` from `ws.mindeg` upward, take the first non-empty
+/// bucket and unlink the chosen variable from it. Returns `None` if no
+/// bucket is non-empty (all remaining supervariables have been
+/// dense-deferred and the main loop should stop). A fine bucket (index
+/// at most `n`, every bucket of AMD) gives its head; a coarse bucket of
+/// AMF (index above `n`) is scanned for the entry with the smallest
+/// exact score.
 ///
-/// Side effects: `ws.mindeg` advances to the degree of the chosen
-/// pivot. `head[deg]` is advanced to the next element. `last[next]`
-/// is cleared if a successor exists.
+/// Side effects: `ws.mindeg` advances to the chosen bucket index.
 ///
 /// Reference: faer `amd.rs:220-235`.
 pub fn select_pivot(ws: &mut Workspace) -> Option<usize> {
     let n = ws.n;
+    let nbuck = ws.head.len();
     let mut deg = ws.mindeg;
-    let mut me_signed: i32 = NONE;
-    while deg < n {
-        let h = ws.head[deg];
-        if h != NONE {
-            me_signed = h;
-            break;
-        }
+    while deg < nbuck && ws.head[deg] == NONE {
         deg += 1;
     }
-    if me_signed == NONE {
+    if deg >= nbuck {
         return None;
     }
     ws.mindeg = deg;
-    let me = me_signed as usize;
-    let inext = ws.next[me];
-    if inext != NONE {
-        ws.last[inext as usize] = NONE;
+    let head_me = ws.head[deg] as usize;
+
+    let me;
+    if deg > n {
+        let mut best = head_me;
+        let mut best_score = ws.wf[best];
+        let mut j = ws.next[best];
+        while j != NONE {
+            let ju = j as usize;
+            if ws.wf[ju] < best_score {
+                best_score = ws.wf[ju];
+                best = ju;
+            }
+            j = ws.next[ju];
+        }
+        me = best;
+        let ilast = ws.last[me];
+        let inext = ws.next[me];
+        if inext != NONE {
+            ws.last[inext as usize] = ilast;
+        }
+        if ilast != NONE {
+            ws.next[ilast as usize] = inext;
+        } else {
+            ws.head[deg] = inext;
+        }
+    } else {
+        me = head_me;
+        let inext = ws.next[me];
+        if inext != NONE {
+            ws.last[inext as usize] = NONE;
+        }
+        ws.head[deg] = inext;
     }
-    ws.head[deg] = inext;
     Some(me)
 }
 
@@ -110,8 +133,11 @@ pub fn select_pivot(ws: &mut Workspace) -> Option<usize> {
 /// - `ws.wflg` bumped via `clear_flag`.
 /// - `ws.nel` incremented by `nvpiv`.
 ///
+/// An absorbed neighbour leaves the bucket its metric keeps it in
+/// ([`Metric::bucket`]).
+///
 /// Reference: faer `amd.rs:236-366` (incl. inline GC at 289-338).
-pub fn create_element(
+pub fn create_element<M: Metric>(
     ws: &mut Workspace,
     me: usize,
 ) -> Result<(usize, usize, i32, usize), OrderingError> {
@@ -145,7 +171,8 @@ pub fn create_element(
                 if ilast != NONE {
                     ws.next[ilast as usize] = inext;
                 } else {
-                    ws.head[ws.degree[i] as usize] = inext;
+                    let bucket = M::bucket(ws, i);
+                    ws.head[bucket] = inext;
                 }
             }
         }
@@ -233,7 +260,8 @@ pub fn create_element(
                     if ilast != NONE {
                         ws.next[ilast as usize] = inext;
                     } else {
-                        ws.head[ws.degree[i] as usize] = inext;
+                        let bucket = M::bucket(ws, i);
+                        ws.head[bucket] = inext;
                     }
                 }
             }
@@ -297,8 +325,15 @@ pub fn create_element(
 /// 8. **Me bookkeeping** (`amd.rs:538-546`): restore `nv[me] =
 ///    nvpiv`, compact `me`'s var list to `[pme1, p)`, trim `pfree`.
 /// 9. **Flop counters** (`amd.rs:547-557`).
+///
+/// AMF ([`Metric::FILL`]) also keeps the approximate fill `wf` of
+/// Amestoy (1999): Pass-1 resets the lazy cache `wf[e]` of each element
+/// it seeds, Pass-2 accumulates the element surfaces `wf4` and the
+/// variable weights `wf3`, a supervariable merge keeps the larger `wf`,
+/// and the re-insert scores each variable by its metric
+/// ([`Metric::rescore`]).
 #[allow(clippy::too_many_arguments)]
-pub fn finalize_step(
+pub fn finalize_step<M: Metric>(
     ws: &mut Workspace,
     me: usize,
     pme1: usize,
@@ -325,6 +360,10 @@ pub fn finalize_step(
                     we -= nvi;
                 } else if we != 0 {
                     we = ws.degree[e] + wnvi;
+                    if M::FILL {
+                        // https://github.com/milanofthe/rslab/issues/291
+                        ws.wf[e] = 0;
+                    }
                 }
                 ws.w[e] = we;
             }
@@ -338,6 +377,8 @@ pub fn finalize_step(
         let mut pn = p1;
         let mut deg: usize = 0;
         let mut hash: usize = 0;
+        let (mut wf3, mut wf4): (i64, i64) = (0, 0);
+        let nvi = -ws.nv[i];
 
         if aggressive {
             for p in p1..p2 {
@@ -346,6 +387,9 @@ pub fn finalize_step(
                 if we != 0 {
                     let dext = we - ws.wflg;
                     if dext > 0 {
+                        if M::FILL {
+                            wf4 += element_surface(ws, e, dext);
+                        }
                         deg += dext as usize;
                         ws.iw[pn] = e as i32;
                         pn += 1;
@@ -361,13 +405,16 @@ pub fn finalize_step(
                 let e = ws.iw[p] as usize;
                 let we = ws.w[e];
                 if we != 0 {
+                    let dext = we - ws.wflg;
                     debug_assert!(
-                        we >= ws.wflg,
+                        dext >= 0,
                         "stale mark: w[e]={we} < wflg={} would wrap as usize",
                         ws.wflg
                     );
-                    let dext = (we - ws.wflg) as usize;
-                    deg += dext;
+                    if M::FILL {
+                        wf4 += element_surface(ws, e, dext);
+                    }
+                    deg += dext as usize;
                     ws.iw[pn] = e as i32;
                     pn += 1;
                     hash = hash.wrapping_add(e);
@@ -383,6 +430,9 @@ pub fn finalize_step(
             let nvj = ws.nv[j];
             if nvj > 0 {
                 deg += nvj as usize;
+                if M::FILL {
+                    wf3 += nvj as i64;
+                }
                 ws.iw[pn] = j as i32;
                 pn += 1;
                 hash = hash.wrapping_add(j);
@@ -391,7 +441,6 @@ pub fn finalize_step(
 
         if ws.elen[i] == 1 && p3 == pn {
             ws.pe[i] = flip(me as i32);
-            let nvi = -ws.nv[i];
             debug_assert!(nvi >= 0);
             degme -= nvi as usize;
             nvpiv += nvi;
@@ -400,6 +449,13 @@ pub fn finalize_step(
             ws.elen[i] = NONE;
             ws.n_mass_elim += 1;
         } else {
+            if M::FILL {
+                let (wf3, wf4) = match ws.degree[i] < deg as i32 {
+                    true => (0, 0),
+                    false => (wf3, wf4),
+                };
+                ws.wf[i] = amf_wf_combine(wf4, nvi as i64, wf3);
+            }
             ws.degree[i] = ws.degree[i].min(deg as i32);
             if p1 != pn {
                 ws.iw[pn] = ws.iw[p3];
@@ -472,6 +528,9 @@ pub fn finalize_step(
                 }
                 if ok {
                     ws.pe[jj] = flip(i);
+                    if M::FILL {
+                        ws.wf[i_u] = ws.wf[i_u].max(ws.wf[jj]);
+                    }
                     ws.nv[i_u] += ws.nv[jj];
                     ws.nv[jj] = 0;
                     ws.elen[jj] = NONE;
@@ -495,565 +554,7 @@ pub fn finalize_step(
         let nvi = -ws.nv[i];
         if nvi > 0 {
             ws.nv[i] = nvi;
-            let mut d = ws.degree[i] as usize + degme_i32 as usize - nvi as usize;
-            let cap = nleft - nvi as usize;
-            if d > cap {
-                d = cap;
-            }
-            let inext = ws.head[d];
-            if inext != NONE {
-                ws.last[inext as usize] = i as i32;
-            }
-            ws.next[i] = inext;
-            ws.last[i] = NONE;
-            ws.head[d] = i as i32;
-            if d < ws.mindeg {
-                ws.mindeg = d;
-            }
-            ws.degree[i] = d as i32;
-            ws.iw[p_write] = i as i32;
-            p_write += 1;
-        }
-    }
-
-    ws.nv[me] = nvpiv;
-    ws.len[me] = (p_write as i32) - pme1 as i32;
-    if ws.len[me] == 0 {
-        ws.pe[me] = NONE;
-        ws.w[me] = 0;
-    }
-    if elenme != 0 {
-        ws.pfree = p_write;
-    }
-
-    let f = nvpiv as f64;
-    let r = degme_i32 as f64 + ws.ndense as f64;
-    let lnzme = f * r + (f - 1.0) * f / 2.0;
-    let s = f * r * r
-        + r * (f - 1.0) * f
-        + (f - 1.0) * f * (2.0 * f - 1.0) / crate::constants::SUM_OF_SQUARES_DIV;
-
-    StepFlops {
-        ndiv: lnzme,
-        nms_lu: s,
-        nms_ldl: (s + lnzme) / 2.0,
-    }
-}
-
-#[inline(always)]
-fn amf_bucket_of(score: i64, n: usize) -> usize {
-    if score <= 0 {
-        return 0;
-    }
-    let s = score as usize;
-    if s <= n {
-        return s;
-    }
-    let pas = (n / crate::constants::BUCKET_STEP_DIV).max(1);
-    let nbbuck = 2 * n;
-    ((s - n) / pas + n).min(nbbuck)
-}
-
-#[inline(always)]
-fn amf_wf_surface(dext: i64, degree: i64) -> i64 {
-    dext * (2 * degree - dext - 1)
-}
-
-#[inline(always)]
-fn amf_wf_combine(wf4: i64, nvi: i64, wf3: i64) -> i64 {
-    wf4 + 2 * nvi * wf3
-}
-
-// https://github.com/milanofthe/rslab/issues/291
-const AMF_DUMMY_I32: i32 = i32::MAX - 1;
-
-/// AMF analogue of [`select_pivot`]. Linear-scans coarse buckets
-/// (`idx > n`) for the entry with the smallest exact score; takes the
-/// head for fine buckets.
-///
-/// Side effects: `ws.mindeg` advances to the chosen bucket index. The
-/// chosen `me` is unlinked from its degree-list chain (head update for
-/// fine buckets, doubly-linked unlink for coarse buckets).
-pub fn select_pivot_amf(ws: &mut Workspace) -> Option<usize> {
-    let n = ws.n;
-    let nbuck = ws.head.len();
-    let mut deg = ws.mindeg;
-    while deg < nbuck && ws.head[deg] == NONE {
-        deg += 1;
-    }
-    if deg >= nbuck {
-        return None;
-    }
-    ws.mindeg = deg;
-    let head_me = ws.head[deg] as usize;
-
-    let me;
-    if deg > n {
-        let mut best = head_me;
-        let mut best_score = ws.wf[best];
-        let mut j = ws.next[best];
-        while j != NONE {
-            let ju = j as usize;
-            if ws.wf[ju] < best_score {
-                best_score = ws.wf[ju];
-                best = ju;
-            }
-            j = ws.next[ju];
-        }
-        me = best;
-        let ilast = ws.last[me];
-        let inext = ws.next[me];
-        if inext != NONE {
-            ws.last[inext as usize] = ilast;
-        }
-        if ilast != NONE {
-            ws.next[ilast as usize] = inext;
-        } else {
-            ws.head[deg] = inext;
-        }
-    } else {
-        me = head_me;
-        let inext = ws.next[me];
-        if inext != NONE {
-            ws.last[inext as usize] = NONE;
-        }
-        ws.head[deg] = inext;
-    }
-    Some(me)
-}
-
-/// AMF analogue of [`create_element`]. Identical structure; differs
-/// only in the bucket-index used when unlinking absorbed neighbours
-/// from their degree lists. AMD reads `degree[i]` (which doubles as
-/// the bucket index because AMD's bucket is identity); AMF computes
-/// `amf_bucket_of(wf[i], n)` because the AMF score and running degree
-/// are stored in distinct fields (`wf` vs `degree`).
-pub fn create_element_amf(
-    ws: &mut Workspace,
-    me: usize,
-) -> Result<(usize, usize, i32, usize), OrderingError> {
-    let n = ws.n;
-    let elenme = ws.elen[me];
-    let nvpiv = ws.nv[me];
-    ws.nel += nvpiv as usize;
-    ws.nv[me] = -nvpiv;
-    let mut degme: usize = 0;
-    let pme1: usize;
-    let pme2: i32;
-
-    if elenme == 0 {
-        let pme1_s = ws.pe[me];
-        pme1 = pme1_s as usize;
-        let list_start = pme1;
-        let list_end = list_start + ws.len[me] as usize;
-        let mut pme2_s = pme1_s - 1;
-        for p in list_start..list_end {
-            let i = ws.iw[p] as usize;
-            let nvi = ws.nv[i];
-            if nvi > 0 {
-                degme += nvi as usize;
-                ws.nv[i] = -nvi;
-                pme2_s += 1;
-                ws.iw[pme2_s as usize] = i as i32;
-                let ilast = ws.last[i];
-                let inext = ws.next[i];
-                if inext != NONE {
-                    ws.last[inext as usize] = ilast;
-                }
-                if ilast != NONE {
-                    ws.next[ilast as usize] = inext;
-                } else {
-                    let h_idx = amf_bucket_of(ws.wf[i], n);
-                    ws.head[h_idx] = inext;
-                }
-            }
-        }
-        pme2 = pme2_s;
-    } else {
-        let mut p = ws.pe[me] as usize;
-        let mut pme1_rw: usize = ws.pfree;
-        let slenme = (ws.len[me] - elenme) as usize;
-        let elenme_u = elenme as usize;
-        for knt1 in 1..=elenme_u + 1 {
-            let e: usize;
-            let mut pj: usize;
-            let ln: usize;
-            if knt1 > elenme_u {
-                e = me;
-                pj = p;
-                ln = slenme;
-            } else {
-                e = ws.iw[p] as usize;
-                p += 1;
-                pj = ws.pe[e] as usize;
-                ln = ws.len[e] as usize;
-            }
-            for knt2 in 1..=ln {
-                let i = ws.iw[pj] as usize;
-                pj += 1;
-                let nvi = ws.nv[i];
-                if nvi > 0 {
-                    if ws.pfree >= ws.iwlen {
-                        ws.pe[me] = p as i32;
-                        ws.len[me] -= knt1 as i32;
-                        if ws.len[me] == 0 {
-                            ws.pe[me] = NONE;
-                        }
-                        ws.pe[e] = pj as i32;
-                        ws.len[e] = (ln - knt2) as i32;
-                        if ws.len[e] == 0 {
-                            ws.pe[e] = NONE;
-                        }
-                        ws.ncmpa += 1;
-                        for j in 0..ws.n {
-                            let pn = ws.pe[j];
-                            if pn >= 0 {
-                                let pn_u = pn as usize;
-                                ws.pe[j] = ws.iw[pn_u];
-                                ws.iw[pn_u] = flip(j as i32);
-                            }
-                        }
-                        let mut psrc = 0usize;
-                        let mut pdst = 0usize;
-                        let pend = pme1_rw;
-                        while psrc < pend {
-                            let j_marker = flip(ws.iw[psrc]);
-                            psrc += 1;
-                            if j_marker >= 0 {
-                                let j = j_marker as usize;
-                                ws.iw[pdst] = ws.pe[j];
-                                ws.pe[j] = pdst as i32;
-                                pdst += 1;
-                                let lenj = ws.len[j] as usize;
-                                if lenj > 0 {
-                                    ws.iw.copy_within(psrc..psrc + lenj - 1, pdst);
-                                    psrc += lenj - 1;
-                                    pdst += lenj - 1;
-                                }
-                            }
-                        }
-                        let p1 = pdst;
-                        ws.iw.copy_within(pme1_rw..ws.pfree, pdst);
-                        pdst += ws.pfree - pme1_rw;
-                        pme1_rw = p1;
-                        ws.pfree = pdst;
-                        pj = ws.pe[e] as usize;
-                        p = ws.pe[me] as usize;
-                    }
-                    degme += nvi as usize;
-                    ws.nv[i] = -nvi;
-                    ws.iw[ws.pfree] = i as i32;
-                    ws.pfree += 1;
-                    let ilast = ws.last[i];
-                    let inext = ws.next[i];
-                    if inext != NONE {
-                        ws.last[inext as usize] = ilast;
-                    }
-                    if ilast != NONE {
-                        ws.next[ilast as usize] = inext;
-                    } else {
-                        let h_idx = amf_bucket_of(ws.wf[i], n);
-                        ws.head[h_idx] = inext;
-                    }
-                }
-            }
-            if e != me {
-                ws.pe[e] = flip(me as i32);
-                ws.w[e] = 0;
-            }
-        }
-        pme1 = pme1_rw;
-        pme2 = (ws.pfree - 1) as i32;
-    }
-
-    ws.degree[me] = degme as i32;
-    ws.pe[me] = pme1 as i32;
-    ws.len[me] = pme2 - pme1 as i32 + 1;
-    ws.elen[me] = flip(nvpiv + degme as i32);
-    ws.wflg = clear_flag(ws.wflg, ws.wbig, &mut ws.w);
-
-    let pme2_excl: usize = if pme2 < pme1 as i32 {
-        pme1
-    } else {
-        (pme2 + 1) as usize
-    };
-    Ok((pme1, pme2_excl, nvpiv, degme))
-}
-
-/// AMF analogue of [`finalize_step`]. The Pass-1 element seeding,
-/// hash-bucket detection, and supervariable-merge structure mirror
-/// AMD; the per-iteration accumulator carries the AMF triple
-/// `(deg, wf3, wf4)` (Amestoy 1999 thesis), and the re-insertion
-/// computes the quantized RMF score and inserts at
-/// `head[amf_bucket_of(wf[i], n)]`.
-///
-/// Six metric-specific sites compared to AMD:
-/// 1. Pass-1 also resets `wf[e] = 0` on the first touch of each
-///    element (lazy cache sentinel).
-/// 2. Pass-2 element walk caches `wf[e] = dext * (2*deg(e) - dext - 1)`
-///    on first encounter and accumulates `wf4 += wf[e]`.
-/// 3. Pass-2 variable walk accumulates `wf3 += nv[j]`.
-/// 4. Loose-degree special case zeroes `wf3 = wf4 = 0`; the kept
-///    `degree[i]` cannot have a meaningful WF-subtraction so the
-///    AMF score is reset.
-/// 5. Supervariable merge takes `wf[i] = max(wf[i], wf[j])`.
-/// 6. Re-insertion uses the saturated/regular RMF formula with
-///    `dummy = i32::MAX - 1`, quantizes via `amf_bucket_of(wf[i], n)`, and
-///    threads through `head` of length `2 * n + 2`.
-#[allow(clippy::too_many_arguments)]
-pub fn finalize_step_amf(
-    ws: &mut Workspace,
-    me: usize,
-    pme1: usize,
-    pme2_excl: usize,
-    nvpiv: i32,
-    degme: usize,
-    elenme: i32,
-    aggressive: bool,
-) -> StepFlops {
-    let n = ws.n;
-    let mut degme = degme;
-    let mut nvpiv = nvpiv;
-
-    for pme in pme1..pme2_excl {
-        let i = ws.iw[pme] as usize;
-        let eln = ws.elen[i];
-        if eln > 0 {
-            let nvi = -ws.nv[i];
-            let wnvi = ws.wflg - nvi;
-            let pi = ws.pe[i] as usize;
-            for k in 0..eln as usize {
-                let e = ws.iw[pi + k] as usize;
-                let mut we = ws.w[e];
-                if we >= ws.wflg {
-                    we -= nvi;
-                } else if we != 0 {
-                    we = ws.degree[e] + wnvi;
-                    // https://github.com/milanofthe/rslab/issues/291
-                    ws.wf[e] = 0;
-                }
-                ws.w[e] = we;
-            }
-        }
-    }
-
-    for pme in pme1..pme2_excl {
-        let i = ws.iw[pme] as usize;
-        let p1 = ws.pe[i] as usize;
-        let p2 = p1 + ws.elen[i] as usize;
-        let mut pn = p1;
-        let mut deg: usize = 0;
-        let mut hash: usize = 0;
-        let mut wf3: i64 = 0;
-        let mut wf4: i64 = 0;
-        let nvi = -ws.nv[i];
-
-        if aggressive {
-            for p in p1..p2 {
-                let e = ws.iw[p] as usize;
-                let we = ws.w[e];
-                if we != 0 {
-                    let dext = we - ws.wflg;
-                    if dext > 0 {
-                        if ws.wf[e] == 0 {
-                            ws.wf[e] = amf_wf_surface(dext as i64, ws.degree[e] as i64);
-                        }
-                        wf4 += ws.wf[e];
-                        deg += dext as usize;
-                        ws.iw[pn] = e as i32;
-                        pn += 1;
-                        hash = hash.wrapping_add(e);
-                    } else {
-                        ws.pe[e] = flip(me as i32);
-                        ws.w[e] = 0;
-                    }
-                }
-            }
-        } else {
-            for p in p1..p2 {
-                let e = ws.iw[p] as usize;
-                let we = ws.w[e];
-                if we != 0 {
-                    let dext = we - ws.wflg;
-                    debug_assert!(
-                        dext >= 0,
-                        "stale mark: w[e]={we} < wflg={} would wrap as usize",
-                        ws.wflg
-                    );
-                    if ws.wf[e] == 0 {
-                        ws.wf[e] = amf_wf_surface(dext as i64, ws.degree[e] as i64);
-                    }
-                    wf4 += ws.wf[e];
-                    deg += dext as usize;
-                    ws.iw[pn] = e as i32;
-                    pn += 1;
-                    hash = hash.wrapping_add(e);
-                }
-            }
-        }
-
-        ws.elen[i] = (pn - p1 + 1) as i32;
-        let p3 = pn;
-        let p4 = p1 + ws.len[i] as usize;
-        for p in p2..p4 {
-            let j = ws.iw[p] as usize;
-            let nvj = ws.nv[j];
-            if nvj > 0 {
-                deg += nvj as usize;
-                wf3 += nvj as i64;
-                ws.iw[pn] = j as i32;
-                pn += 1;
-                hash = hash.wrapping_add(j);
-            }
-        }
-
-        if ws.elen[i] == 1 && p3 == pn {
-            ws.pe[i] = flip(me as i32);
-            let nvi_sv = -ws.nv[i];
-            debug_assert!(nvi_sv >= 0);
-            degme -= nvi_sv as usize;
-            nvpiv += nvi_sv;
-            ws.nel += nvi_sv as usize;
-            ws.nv[i] = 0;
-            ws.elen[i] = NONE;
-            ws.n_mass_elim += 1;
-        } else {
-            if ws.degree[i] < deg as i32 {
-                wf3 = 0;
-                wf4 = 0;
-            } else {
-                ws.degree[i] = deg as i32;
-            }
-            ws.wf[i] = amf_wf_combine(wf4, nvi as i64, wf3);
-
-            if p1 != pn {
-                ws.iw[pn] = ws.iw[p3];
-            }
-            if p3 != p1 {
-                ws.iw[p3] = ws.iw[p1];
-            }
-            ws.iw[p1] = me as i32;
-            ws.len[i] = (pn - p1 + 1) as i32;
-
-            let h = hash % n;
-            let j = ws.head[h];
-            if j <= NONE {
-                ws.next[i] = flip(j);
-                ws.head[h] = flip(i as i32);
-            } else {
-                ws.next[i] = ws.last[j as usize];
-                ws.last[j as usize] = i as i32;
-            }
-            ws.last[i] = h as i32;
-        }
-    }
-
-    let degme_i32 = degme as i32;
-    ws.degree[me] = degme_i32;
-    if degme_i32 > ws.lemax {
-        ws.lemax = degme_i32;
-    }
-    ws.wflg += ws.lemax;
-    ws.wflg = clear_flag(ws.wflg, ws.wbig, &mut ws.w);
-
-    for pme in pme1..pme2_excl {
-        let i_anchor = ws.iw[pme] as usize;
-        if ws.nv[i_anchor] >= 0 {
-            continue;
-        }
-        let h = ws.last[i_anchor] as usize;
-        let j_head = ws.head[h];
-        let mut i: i32 = if j_head == NONE {
-            NONE
-        } else if j_head < NONE {
-            ws.head[h] = NONE;
-            flip(j_head)
-        } else {
-            let chain_start = ws.last[j_head as usize];
-            ws.last[j_head as usize] = NONE;
-            chain_start
-        };
-        while i != NONE && ws.next[i as usize] != NONE {
-            let i_u = i as usize;
-            let ln = ws.len[i_u];
-            let eln = ws.elen[i_u];
-            let pi = ws.pe[i_u];
-            for p in (pi + 1) as usize..(pi + ln) as usize {
-                ws.w[ws.iw[p] as usize] = ws.wflg;
-            }
-            let mut jlast = i_u;
-            let mut jp = ws.next[i_u];
-            while jp != NONE {
-                let jj = jp as usize;
-                let mut ok = ws.len[jj] == ln && ws.elen[jj] == eln;
-                if ok {
-                    let pj = ws.pe[jj];
-                    for p in (pj + 1) as usize..(pj + ln) as usize {
-                        if ws.w[ws.iw[p] as usize] != ws.wflg {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    ws.pe[jj] = flip(i);
-                    let wf_j = ws.wf[jj];
-                    if wf_j > ws.wf[i_u] {
-                        ws.wf[i_u] = wf_j;
-                    }
-                    ws.nv[i_u] += ws.nv[jj];
-                    ws.nv[jj] = 0;
-                    ws.elen[jj] = NONE;
-                    jp = ws.next[jj];
-                    ws.next[jlast] = jp;
-                    ws.n_supervar_merge += 1;
-                } else {
-                    jlast = jj;
-                    jp = ws.next[jj];
-                }
-            }
-            ws.wflg += 1;
-            i = ws.next[i_u];
-        }
-    }
-
-    let dummy_f = AMF_DUMMY_I32 as f64;
-    let n_f = if n == 0 { 1.0 } else { n as f64 };
-    let mut p_write = pme1;
-    let nleft = ws.n - ws.nel;
-    for pme in pme1..pme2_excl {
-        let i = ws.iw[pme] as usize;
-        let nvi = -ws.nv[i];
-        if nvi > 0 {
-            ws.nv[i] = nvi;
-            let degme_i = degme_i32;
-            let nvi_i = nvi;
-            let deg_i = ws.degree[i];
-            let rmf = if (deg_i as usize) + (degme_i as usize) > nleft {
-                let deg_f = deg_i as f64;
-                let rmf1 = deg_f * (deg_f - 1.0 + 2.0 * degme_i as f64) - ws.wf[i] as f64;
-                let new_deg = (nleft as i32) - nvi_i;
-                ws.degree[i] = new_deg;
-                let nd = new_deg as f64;
-                let rmf_new =
-                    nd * (nd - 1.0) - (degme_i - nvi_i) as f64 * (degme_i - nvi_i - 1) as f64;
-                rmf_new.min(rmf1)
-            } else {
-                let deg_f = deg_i as f64;
-                ws.degree[i] = deg_i + degme_i - nvi_i;
-                deg_f * (deg_f - 1.0 + 2.0 * degme_i as f64) - ws.wf[i] as f64
-            };
-            let rmf = rmf / (nvi_i as f64 + 1.0);
-            let qscore: i32 = if rmf < dummy_f {
-                rmf.round() as i32
-            } else if rmf / n_f < dummy_f {
-                (rmf / n_f).round() as i32
-            } else {
-                AMF_DUMMY_I32
-            };
-            ws.wf[i] = qscore.max(1) as i64;
-
-            let d = amf_bucket_of(ws.wf[i], n);
+            let d = M::rescore(ws, i, degme_i32, nvi, nleft);
             let inext = ws.head[d];
             if inext != NONE {
                 ws.last[inext as usize] = i as i32;
@@ -1091,6 +592,13 @@ pub fn finalize_step_amf(
         nms_lu: s,
         nms_ldl: (s + lnzme) / 2.0,
     }
+}
+
+fn element_surface(ws: &mut Workspace, e: usize, dext: i32) -> i64 {
+    if ws.wf[e] == 0 {
+        ws.wf[e] = amf_wf_surface(dext as i64, ws.degree[e] as i64);
+    }
+    ws.wf[e]
 }
 
 /// Run the elimination loop of metric `M` until every live
@@ -1117,13 +625,13 @@ pub fn run_elimination<M: Metric>(
     let eliminated = Counter::new(progress, ws.n);
     eliminated.add(ws.nel);
     while ws.nel < ws.n {
-        let me = match M::select_pivot(ws) {
+        let me = match select_pivot(ws) {
             Some(m) => m,
             None => break,
         };
         let (elenme, before) = (ws.elen[me], ws.nel);
-        let (pme1, pme2, nvpiv, degme) = M::create_element(ws, me)?;
-        flops.accumulate(M::finalize_step(
+        let (pme1, pme2, nvpiv, degme) = create_element::<M>(ws, me)?;
+        flops.accumulate(finalize_step::<M>(
             ws, me, pme1, pme2, nvpiv, degme, elenme, aggressive,
         ));
         eliminated.add(ws.nel - before);
@@ -1396,7 +904,7 @@ mod tests {
         let me = select_pivot(&mut ws).unwrap();
         assert_eq!(me, 4, "first pivot is the LIFO head of deg-1");
         assert_eq!(ws.elen[4], 0);
-        let (pme1, pme2_excl, nvpiv, degme) = create_element(&mut ws, me).unwrap();
+        let (pme1, pme2_excl, nvpiv, degme) = create_element::<MinDegree>(&mut ws, me).unwrap();
         assert_eq!(nvpiv, 1, "singleton supervariable");
         assert_eq!(degme, 1, "only neighbor is the hub (nv=1)");
         assert_eq!(pme2_excl - pme1, 1);
@@ -1417,7 +925,7 @@ mod tests {
         let mut ws = ws_for(5, &cp, &ri);
         let me = select_pivot(&mut ws).unwrap();
         assert_eq!(me, 4);
-        let (_, _, _, _) = create_element(&mut ws, me).unwrap();
+        let (_, _, _, _) = create_element::<MinDegree>(&mut ws, me).unwrap();
         assert_eq!(ws.head[2], 2);
         assert_eq!(ws.last[2], NONE);
         assert_eq!(ws.nv[3], -1);
@@ -1431,7 +939,7 @@ mod tests {
         ws.nv[0] = 0;
         let me = select_pivot(&mut ws).unwrap();
         assert_eq!(me, 4);
-        let (_, _, nvpiv, degme) = create_element(&mut ws, me).unwrap();
+        let (_, _, nvpiv, degme) = create_element::<MinDegree>(&mut ws, me).unwrap();
         assert_eq!(nvpiv, 1);
         assert_eq!(degme, 1);
     }
@@ -1581,7 +1089,7 @@ mod tests {
         let p = CscPattern::new(n, &cp, &ri).unwrap();
         let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
         let me = select_pivot(&mut ws).unwrap();
-        let (_, _, nvpiv, degme) = create_element(&mut ws, me).unwrap();
+        let (_, _, nvpiv, degme) = create_element::<MinDegree>(&mut ws, me).unwrap();
         assert_eq!(nvpiv, 1);
         assert_eq!(degme, 0, "spoke's only neighbor (hub) is deferred");
         assert_eq!(ws.nel, 2, "1 deferred hub + 1 pivot");
