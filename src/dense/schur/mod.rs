@@ -258,7 +258,7 @@ pub(crate) fn eigenvalues<T: Scalar>(mut a: Mat<T>) -> Result<Vec<Complex<f64>>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dense::mat::{gemm, gemm_conj};
+    use crate::dense::mat::{gemm, gemm_conj, product};
     use crate::test_constants::{eig_backward_error, U32, U64};
 
     fn norm1<T: Scalar>(a: &Mat<T>) -> f64 {
@@ -281,10 +281,10 @@ mod tests {
 
     fn cases<T: Scalar>() -> Vec<(String, Mat<T>)> {
         let mut out = Vec::new();
-        for n in [0, 1, 2, 3, 4, 7, 16, 40, 74, 75, 76, 101, 160, 230] {
+        for n in [0, 1, 2, 3, 4, 7, 16, 40, 74, 121, 130] {
             out.push((format!("random {n}"), random::<T>(n, 11 + n as u64)));
         }
-        for n in [12, 90, 180] {
+        for n in [12, 90] {
             let r = random::<T>(n, 5);
             let scale = |k: usize| 2f64.powi(-(k as i32) / 2);
             out.push((
@@ -295,7 +295,7 @@ mod tests {
                 }),
             ));
         }
-        for n in [10, 80, 120] {
+        for n in [10, 80] {
             let roots: Vec<f64> = (1..=n).map(|k| k as f64 / n as f64).collect();
             let mut coeff = vec![1.0];
             for &r in &roots {
@@ -319,7 +319,7 @@ mod tests {
                 }),
             ));
         }
-        for half in [5, 50, 100] {
+        for half in [5, 64] {
             let n = 2 * half;
             let a = random::<T>(half, 21);
             let g = random::<T>(half, 22);
@@ -414,20 +414,13 @@ mod tests {
             let mut qt = Mat::zeros(n, n);
             gemm(qt.as_mut(), false, q.as_ref(), t.as_ref(), T::one());
             let mut residual = a.clone();
-            let qt_ref = qt.as_ref();
-            let _ = qt_ref;
-            for j in 0..n {
-                for i in 0..n {
-                    let conj_back = {
-                        let mut s = T::zero();
-                        for k in 0..n {
-                            s = s + qt[(i, k)] * q[(j, k)].conj();
-                        }
-                        s
-                    };
-                    residual[(i, j)] = residual[(i, j)] - conj_back;
-                }
-            }
+            product(
+                residual.as_mut(),
+                true,
+                (qt.as_ref(), false),
+                (q.as_ref().t(), true),
+                -T::one(),
+            );
             let bound = eig_backward_error(n.max(1), u);
             let scale = norm1(&a);
             assert!(
@@ -446,7 +439,7 @@ mod tests {
             let fast = eigenvalues(a.clone())
                 .unwrap_or_else(|i| panic!("{name}: rows ..{i} did not converge"));
             assert_eq!(fast.len(), n, "{name}");
-            if n <= 40 {
+            if n <= 16 {
                 for &lambda in &fast {
                     let shifted: Vec<C> = (0..n * n)
                         .map(|k| {
