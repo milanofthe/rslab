@@ -8,6 +8,7 @@
 use crate::constants::{
     CROSS_CHECK_ENTRIES, CROSS_CHECK_MISFIT, CROSS_FIRST_ROWS, CROSS_PROBE_ENTRIES,
 };
+use crate::dense::qr::Bound;
 use crate::scalar::Scalar;
 use rslab_metis::rng::SplitMix;
 
@@ -79,10 +80,14 @@ struct Block<'a, S: ?Sized> {
     source: &'a S,
     rows: &'a [usize],
     cols: &'a [usize],
-    tol: f64,
+    bound: Bound,
 }
 
 impl<S: ?Sized> Block<'_, S> {
+    fn limit_sq(&self, norm_sq: f64) -> f64 {
+        self.bound.at(norm_sq.sqrt()).powi(2)
+    }
+
     fn row<T: Scalar>(&self, i: usize) -> Vec<T>
     where
         S: Entries<T>,
@@ -151,7 +156,7 @@ impl<S: ?Sized> Block<'_, S> {
             }
         }
         let estimate = (m * n) as f64 * sum / CROSS_PROBE_ENTRIES as f64;
-        (worst.1 > 0.0 && estimate > self.tol * self.tol * norm_sq).then_some(worst.0)
+        (worst.1 > 0.0 && estimate > self.limit_sq(norm_sq)).then_some(worst.0)
     }
 
     fn follows<T: Scalar>(&self, factors: &Factors<T>) -> bool
@@ -210,7 +215,7 @@ impl<S: ?Sized> Block<'_, S> {
             let next = largest_unused(&column, &used_rows);
             factors.u.extend_from_slice(&column);
             factors.v.extend_from_slice(&row);
-            let small = term_sq <= self.tol * self.tol * norm_sq;
+            let small = term_sq <= self.limit_sq(norm_sq);
             if small && from_probe {
                 return (factors, true);
             }
@@ -231,20 +236,20 @@ impl<S: ?Sized> Block<'_, S> {
 }
 
 /// The factors of the block of the unknowns `rows x cols` of `source` by an
-/// adaptive cross approximation with partial pivoting, to the tolerance
-/// `tol` relative to the block in the Frobenius norm, or `None` where the
+/// adaptive cross approximation with partial pivoting, to the bound `bound`
+/// (relative to the block in the Frobenius norm, or absolute), or `None` where the
 /// block does not compress: where its rank reaches the one at which the
 /// factors hold as many scalars as the block.
 ///
 /// The approximation reads whole rows and columns
 /// ([`Entries::row`], [`Entries::col`]) and single entries. It ends
-/// where a term falls below the tolerance, and it is then checked on
+/// where a term falls below the bound, and it is then checked on
 /// entries drawn from the rows it has not read: where they are not
-/// explained to the tolerance, it goes on from the worst of them. Factors
+/// explained to the bound, it goes on from the worst of them. Factors
 /// of rank zero or one are compared with entries of the whole block before
 /// they are taken, and another first row is tried where they do not
-/// follow it. The factors are truncated to the tolerance at the end
-/// ([`LowRank::truncate`]).
+/// follow it. The factors are truncated to the bound at the end. An absolute
+/// bound drops a block whose entries all lie below it to rank zero.
 ///
 /// This is what [`BlockSource::low_rank`](super::BlockSource::low_rank) of a source that knows its
 /// entries alone returns.
@@ -252,7 +257,7 @@ pub fn cross<T: Scalar, S: Entries<T> + ?Sized>(
     source: &S,
     rows: &[usize],
     cols: &[usize],
-    tol: f64,
+    bound: Bound,
 ) -> Option<LowRank<T>> {
     let (m, n) = (rows.len(), cols.len());
     let cap = (m * n).checked_div(m + n)?.min(m.min(n));
@@ -263,7 +268,7 @@ pub fn cross<T: Scalar, S: Entries<T> + ?Sized>(
         source,
         rows,
         cols,
-        tol,
+        bound,
     };
     let (start, first) = block.first_row();
     let (mut factors, mut converged) = block.crossed((start, Some(first)), cap);
@@ -277,6 +282,6 @@ pub fn cross<T: Scalar, S: Entries<T> + ?Sized>(
     }
     let rank = factors.rank();
     let mut crossed = LowRank::new(m, n, rank, factors.u, factors.v).ok()?;
-    crossed.truncate(tol).ok()?;
+    crossed.truncate_to(bound).ok()?;
     Some(crossed)
 }

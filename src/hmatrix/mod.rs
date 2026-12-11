@@ -35,6 +35,7 @@ mod sum;
 mod tests;
 mod tree;
 
+pub use crate::dense::qr::Bound;
 pub use cross::cross;
 pub use geometry::{Bounds, Halving};
 pub use low_rank::LowRank;
