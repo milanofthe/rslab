@@ -22,9 +22,9 @@
 //! number of threads is on the calling thread. Its time, at the pool's
 //! section cost, bounds what each parallel way can reach, and the ways whose
 //! bound is not below it are left out. The others run once each, and from
-//! then on the one with the shortest time runs. The time of a way is a
-//! mean over its runs in which each run weighs half as much as the next, so
-//! that a way that runs slower than it did at first is replaced.
+//! then on the one with the shortest time runs. The time of a way is the
+//! shortest of its runs, because what else runs on the machine only ever
+//! adds to a time.
 //!
 //! Tasks that wait for each other run as a `Graph`: each task once all
 //! the tasks before it have run, in the order of their numbers on one
@@ -245,10 +245,7 @@ impl Fastest {
     pub(crate) fn record(&mut self, way: usize, ns: u64) -> Option<u64> {
         let first = way == 0 && self.ns.first() == Some(&UNTRIED);
         if let Some(t) = self.ns.get_mut(way) {
-            *t = match *t {
-                UNTRIED => ns,
-                seen => seen / 2 + ns / 2,
-            };
+            *t = (*t).min(ns);
         }
         first.then_some(ns)
     }
