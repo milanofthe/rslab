@@ -2,6 +2,19 @@
 //! Every value here changes time only; the results do not depend on the
 //! thread count.
 
+/// Inverse of the share of its time by which the time of a way rises at
+/// most in one run that is slower than it.
+/// Used by: `parallel::Fastest::record` (the ways of a KLU refactor and of
+/// a supernodal sweep).
+/// Why: noise from other work on the machine only adds to a time, so a way
+/// keeps the shortest time it ran in, and a single slow run moves it by a
+/// sixteenth at most. A way that stays slower, such as a level-by-level
+/// refactor with a worker that other work keeps from running, reaches its
+/// new time after about eleven runs at twice its old one, and the next
+/// fastest way takes over (rslab#290).
+/// Contract: timing.
+pub const WAY_TIME_RISE: u64 = 16;
+
 /// Units a supernode's update is cut into per worker (units per worker).
 /// Used by: `supernodal::unit_share` (the units of the updates in
 /// `lu::node` and `ldlt::node`).
