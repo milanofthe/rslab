@@ -442,7 +442,7 @@ pub(crate) fn gemm<T: Scalar>(
     b: MatRef<'_, T>,
     beta: T,
 ) {
-    product(dst, keep, (a, false), b, beta)
+    product(dst, keep, (a, false), (b, false), beta)
 }
 
 pub(crate) fn gemm_conj<T: Scalar>(
@@ -452,14 +452,14 @@ pub(crate) fn gemm_conj<T: Scalar>(
     b: MatRef<'_, T>,
     beta: T,
 ) {
-    product(dst, keep, (a, true), b, beta)
+    product(dst, keep, (a, true), (b, false), beta)
 }
 
-fn product<T: Scalar>(
+pub(crate) fn product<T: Scalar>(
     mut dst: MatMut<'_, T>,
     keep: bool,
     (a, conj_a): (MatRef<'_, T>, bool),
-    b: MatRef<'_, T>,
+    (b, conj_b): (MatRef<'_, T>, bool),
     beta: T,
 ) {
     assert!(
@@ -481,7 +481,13 @@ fn product<T: Scalar>(
         }
         return;
     }
-    let mode = GemmMode::new(gemm::Parallelism::None, &Kernels::default());
+    let flops = dst.rows * dst.cols * a.cols;
+    let parallelism = if flops >= crate::constants::PAR_GEMM_MIN_FLOPS {
+        gemm::Parallelism::Rayon(0)
+    } else {
+        gemm::Parallelism::None
+    };
+    let mode = GemmMode::new(parallelism, &Kernels::default());
     // SAFETY: the views describe valid matrices of these sizes and strides;
     // `dst` holds its entries uniquely, so neither factor overlaps it.
     unsafe {
@@ -503,7 +509,7 @@ fn product<T: Scalar>(
             beta,
             false,
             conj_a,
-            false,
+            conj_b,
             mode,
         )
     }

@@ -1,18 +1,21 @@
-//! Small dense complex linear algebra for the projected matrices of Krylov
-//! methods: [`lu_solve`], the [`Schur`] form with eigenvectors and shifted
-//! solves, [`eigen`]. Real or complex matrices of any shape: the triangle of
+//! Dense linear algebra: [`lu_solve`] and [`eigen`] for the projected
+//! matrices of Krylov methods, the [`Schur`] form of a real or complex matrix
+//! and its [`eigenvalues`] (with eigenvectors and shifted solves for a
+//! complex one). Real or complex matrices of any shape: the triangle of
 //! the QR factorization [`qr_triangle`], [`least_squares`] and the [`svd`].
 //! The dense kernels of the factorizations (`gemm_backend`) are internal.
 
 pub(crate) mod eig;
 pub(crate) mod gemm_backend;
 mod general;
+pub(crate) mod hessenberg;
 pub(crate) mod lu;
 pub(crate) mod mat;
 #[cfg(test)]
 pub(crate) mod matrix;
 pub(crate) mod qr;
 mod roots;
+pub(crate) mod schur;
 mod small;
 pub(crate) mod svd;
 #[cfg(test)]
@@ -20,4 +23,4 @@ pub(crate) mod tests;
 
 pub use general::{least_squares, qr_triangle, svd, Svd};
 pub use roots::{log_abs_det, pencil_roots, PencilRoot};
-pub use small::{eigen, lu_solve, Eigen, Schur};
+pub use small::{eigen, eigenvalues, lu_solve, Eigen, Schur};

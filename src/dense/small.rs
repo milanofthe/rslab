@@ -4,8 +4,10 @@
 //! `O(d^3)` routines on row-major `Complex<f64>` matrices of up to a few hundred
 //! rows, independent of the sparse solvers.
 
-use crate::dense::eig::{lu, normalize, qr_budget, schur_form, triangular_eigenvector};
+use crate::dense::eig::{lu, normalize, triangular_eigenvector};
+use crate::dense::mat::{Mat, MatRef};
 use crate::error::RslabError;
+use crate::scalar::Scalar;
 use num_complex::Complex;
 
 type C = Complex<f64>;
@@ -36,30 +38,59 @@ pub fn lu_solve(a: &[C], d: usize, b: &[C], nrhs: usize) -> Result<Vec<C>, Rslab
     lu(a, d, b, nrhs).ok_or(RslabError::NumericallyRankDeficient)
 }
 
-/// The complex Schur form `A = Q T Q^H` of a general dense matrix: `T` upper
-/// triangular with the eigenvalues on its diagonal, `Q` unitary. Householder
-/// Hessenberg reduction and the shifted QR iteration (Wilkinson shifts, LAPACK
-/// `zlahqr`'s exceptional shifts, deflation at the bottom) with the transform
-/// accumulated.
+/// The Schur form `A = Q T Q^H` of a general dense real or complex matrix:
+/// `Q` unitary, and `T` upper triangular with the eigenvalues on its
+/// diagonal for a complex matrix, and quasi-triangular for a real one, whose
+/// complex pairs of eigenvalues are standard blocks of two (equal diagonal
+/// entries, off-diagonal entries of opposite signs). Householder Hessenberg
+/// reduction and the small-bulge multishift QR algorithm with aggressive
+/// early deflation.
 #[derive(Debug, Clone)]
-pub struct Schur {
+pub struct Schur<T = C> {
     d: usize,
-    t: Vec<C>,
-    q: Vec<C>,
+    t: Vec<T>,
+    q: Vec<T>,
 }
 
-impl Schur {
+fn of_row_major<T: Scalar>(a: &[T], d: usize) -> Mat<T> {
+    MatRef::from_col_major(a, d, d).t().to_mat()
+}
+
+fn row_major<T: Scalar>(a: &Mat<T>) -> Vec<T> {
+    a.as_ref().t().to_mat().col_major().to_vec()
+}
+
+fn not_converged(d: usize) -> RslabError {
+    RslabError::NotConverged {
+        iterations: crate::constants::QR_ITER_PER_DIM * d.max(crate::constants::QR_BUDGET_MIN_ROWS),
+    }
+}
+
+/// The eigenvalues of a general dense real or complex matrix `a` (`d x d`
+/// row-major), in the order of the diagonal of its Schur form, without
+/// forming `T` or `Q`. `NotConverged` as [`Schur::new`].
+///
+/// ```
+/// let e = rslab::dense::eigenvalues(&[0.0f64, 1.0, -1.0, 0.0], 2).unwrap();
+/// assert!((e[0].im.abs() - 1.0).abs() < 1e-15 && e[0].re.abs() < 1e-15);
+/// ```
+pub fn eigenvalues<T: Scalar>(a: &[T], d: usize) -> Result<Vec<C>, RslabError> {
+    check(a.len(), d * d)?;
+    crate::dense::schur::eigenvalues(of_row_major(a, d)).map_err(|_| not_converged(d))
+}
+
+impl<T: Scalar> Schur<T> {
     /// The Schur form of `a` (`d x d` row-major). `NotConverged` where the QR
     /// iteration does not converge within `QR_ITER_PER_DIM` steps per dimension.
-    pub fn new(a: &[C], d: usize) -> Result<Schur, RslabError> {
+    pub fn new(a: &[T], d: usize) -> Result<Schur<T>, RslabError> {
         check(a.len(), d * d)?;
-        Self::with_budget(a, d, qr_budget(d))
-    }
-
-    fn with_budget(a: &[C], d: usize, budget: usize) -> Result<Schur, RslabError> {
-        let (t, q) = schur_form(a, d, budget)
-            .map_err(|_| RslabError::NotConverged { iterations: budget })?;
-        Ok(Schur { d, t, q })
+        let (t, q) =
+            crate::dense::schur::schur(of_row_major(a, d)).map_err(|_| not_converged(d))?;
+        Ok(Schur {
+            d,
+            t: row_major(&t),
+            q: row_major(&q),
+        })
     }
 
     /// The dimension.
@@ -67,21 +98,25 @@ impl Schur {
         self.d
     }
 
-    /// `T`, `d x d` row-major, zero below the diagonal.
-    pub fn t(&self) -> &[C] {
+    /// `T`, `d x d` row-major: zero below the diagonal, but for the
+    /// subdiagonal entries of the blocks of two of a real matrix.
+    pub fn t(&self) -> &[T] {
         &self.t
     }
 
     /// `Q`, `d x d` row-major, unitary.
-    pub fn q(&self) -> &[C] {
+    pub fn q(&self) -> &[T] {
         &self.q
     }
 
-    /// The eigenvalues, the diagonal of `T`.
+    /// The eigenvalues, those of the diagonal blocks of `T` in their order.
     pub fn eigenvalues(&self) -> Vec<C> {
-        (0..self.d).map(|i| self.t[i * self.d + i]).collect()
+        let t = of_row_major(&self.t, self.d);
+        crate::dense::schur::diagonal_eigenvalues(&t)
     }
+}
 
+impl Schur<C> {
     /// The eigenvalue `T_kk`'s right eigenvector `x` (`A x = lambda x`, unit
     /// norm) and left eigenvector `l` as a row (`l^T A = lambda l^T`), scaled to
     /// `l^T x = 1`: `x l^T` is the eigenvalue's spectral projector, `|x| |l|` its
@@ -209,7 +244,10 @@ pub fn eigen(a: &[C], d: usize) -> Result<Eigen, RslabError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dense::eig::eigenvalues;
+
+    fn eigenvalues(a: &[C], d: usize) -> Vec<C> {
+        super::eigenvalues(a, d).unwrap()
+    }
     use crate::test_constants::{
         eig_backward_error, eigenvalue_error, gamma, solve_backward_error, U64, UC64,
     };
@@ -490,10 +528,6 @@ mod tests {
         for lam in s.eigenvalues() {
             assert!((lam.norm() - 1.0).abs() <= bound, "{lam}");
         }
-        assert!(matches!(
-            Schur::with_budget(&random(6, 3), 6, 0),
-            Err(RslabError::NotConverged { iterations: 0 })
-        ));
         assert!(matches!(
             Schur::new(&[C::new(1.0, 0.0); 3], 2),
             Err(RslabError::DimensionMismatch {

@@ -64,6 +64,9 @@ rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "ac2e3e9", vers
 # Real and complex SIMD GEMM of the dense kernels (runtime AVX2/AVX-512
 # dispatch; the AVX-512 kernels exist only with `x86-v4`).
 gemm = { version = "0.19", features = ["x86-v4"] }
+# Portable SIMD with runtime dispatch for the complex column kernels of the
+# Schur form; the one `gemm` builds on.
+pulp = "0.22"
 # The fill-reducing orderings behind `OrderingMethod`.
 rslab-ordering-core = { path = "crates/rslab-ordering-core", version = "2.0" }
 rslab-amd = { path = "crates/rslab-amd", version = "2.0" }
@@ -80,7 +83,7 @@ approx = "0.5"
 criterion = { version = "0.5", features = ["html_reports"] }
 # Reference solver of the benchmark suite: faer has no complex-symmetric
 # LDL^T, so its sparse LU on the full matrix is the comparison.
-faer = "0.22"
+faer = "0.24"
 # Loads MKL PARDISO at run time for the benchmark suite (bench-only FFI).
 libloading = "0.8"
 # The constants guard (tests/constants_guard.rs) parses the sources; both are
@@ -164,3 +167,6 @@ required-features = ["matgen"]
 [[example]]
 name = "phases"
 required-features = ["matgen"]
+
+[[example]]
+name = "eigenvalues_timing"
