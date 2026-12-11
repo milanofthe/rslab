@@ -578,6 +578,7 @@ version = "2.0.0"
 dependencies = [
  "gemm",
  "num-complex",
+ "pulp",
  "rslab-amd",
  "rslab-amf",
  "rslab-metis",

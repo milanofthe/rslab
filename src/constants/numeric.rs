@@ -1,6 +1,6 @@
-//! Tolerances and budgets of the small dense routines (`dense::eig`): the
-//! dense LU, the Schur form and eigenvalue iteration behind [`crate::dense`]
-//! and GMRES recycling (GCRO-DR), and the harmonic-Ritz extraction. For
+//! Tolerances and budgets of the dense routines: the dense LU, the Schur
+//! form and its QR iteration (`dense::schur`) behind [`crate::dense`] and
+//! GMRES recycling (GCRO-DR), and the harmonic-Ritz extraction. For
 //! GCRO-DR they only shape the recycle subspace, which accelerates
 //! convergence, and the outer GMRES residual test stays authoritative; for
 //! [`crate::dense`] a QR that does not converge within the budget is an error.
@@ -8,8 +8,7 @@
 /// A positive floor for magnitudes that are divided by, compared
 /// relatively or taken the logarithm of, so a zero never divides and no
 /// logarithm is infinite (1).
-/// Used by: `dense::eig::qr_iterate` (deflation test), `dense::eig::Schur`'s
-/// eigenvectors (the floor of a back substitution's denominator),
+/// Used by: `dense::Schur`'s eigenvectors (the floor of a back substitution's denominator),
 /// `krylov::recycle::combine_ritz_real` (Ritz value magnitude),
 /// `matgen::Rng::normal` (the uniform sample under the Box-Muller logarithm).
 /// Why: far below any meaningful magnitude, far above the subnormals.
@@ -26,12 +25,13 @@ pub const TINY: f64 = 1e-300;
 /// fails).
 pub const DENSE_SINGULAR_TOL: f64 = 1e-14;
 
-/// QR iterations the eigenvalue routine may spend per dimension, and once
-/// more on top: the budget is `QR_ITER_PER_DIM * d + QR_ITER_PER_DIM`
-/// (iterations).
-/// Used by: `dense::eig::qr_iterate`: `eigenvalues` (best effort beyond it),
-/// `dense::Schur::new` (`NotConverged` beyond it).
-/// Why: LAPACK's 30 iterations per eigenvalue.
+/// QR iterations the Schur form may spend per row of the active block, at
+/// least ten rows: the budget of the double-shift iteration for each block
+/// it deflates and of the multishift iteration for all (iterations).
+/// Used by: `dense::schur::lahqr::lahqr`, `dense::schur::multishift`
+/// (`dense::Schur::new` and `dense::eigenvalues` fail with `NotConverged`
+/// beyond it).
+/// Why: LAPACK's `ITMAX = 30 * max(10, nh)`.
 /// Contract: results (only where the QR iteration does not converge).
 pub const QR_ITER_PER_DIM: usize = 30;
 
@@ -39,24 +39,28 @@ pub const QR_ITER_PER_DIM: usize = 30;
 /// replaces the Wilkinson shift, and every as many again (iterations): it
 /// breaks the cycles a fixed shift strategy can fall into (a cyclic
 /// permutation's QR does not move).
-/// Used by: `dense::eig::qr_iterate`.
-/// Why: LAPACK's `zlahqr` (`KEXSH = 10`).
+/// Used by: `dense::schur::lahqr::lahqr`.
+/// Why: LAPACK's `xLAHQR` (`KEXSH = 10`).
 /// Contract: results (only where 10 steps pass without a deflation).
 pub const QR_EXCEPTIONAL_PERIOD: usize = 10;
 
-/// The exceptional shift: the corner entry plus this times the magnitude of
-/// the real part of the subdiagonal next to it, the top corner at the first
-/// exceptional step and the bottom one at the next, alternating (1).
-/// Used by: `dense::eig::qr_iterate`.
-/// Why: LAPACK's `zlahqr` (`DAT1 = 3/4`).
+/// The exceptional shifts: those of the block `[[a, k s], [s, a]]` with `a`
+/// the corner entry plus this times `s`, the magnitude of the subdiagonal
+/// next to it, and `k` [`QR_EXCEPTIONAL_SKEW`] (1).
+/// Used by: `dense::schur::lahqr`, `dense::schur::multishift`.
+/// Why: LAPACK's `xLAHQR` and `xLAQR0` (`DAT1 = WILK1 = 3/4`).
 /// Contract: results (only where exceptional shifts are taken).
 pub const QR_EXCEPTIONAL_SHIFT: f64 = 0.75;
 
+/// The `k` of the block of [`QR_EXCEPTIONAL_SHIFT`] (1).
+/// Used by: `dense::schur::lahqr`, `dense::schur::multishift`.
+/// Why: LAPACK's `xLAHQR` and `xLAQR0` (`DAT2 = WILK2 = -0.4375`).
+/// Contract: results (only where exceptional shifts are taken).
+pub const QR_EXCEPTIONAL_SKEW: f64 = -0.4375;
+
 /// The 4 of the discriminant `b^2 - 4 a c` of a quadratic `a x^2 + b x + c`
 /// (1).
-/// Used by: `dense::eig::wilkinson_shift` (the discriminant `(a - d)^2 + 4 b c`
-/// of the characteristic polynomial of a `2x2` block `[[a, b], [c, d]]`),
-/// `ldlt::solver` (the discriminant `fro^2 - 4 det^2` of
+/// Used by: `ldlt::solver` (the discriminant `fro^2 - 4 det^2` of
 /// `sigma^4 - fro sigma^2 + det^2 = 0`, whose roots are the squared singular
 /// values of a 2x2 pivot block of `D`, for the smallest pivot in the
 /// diagnostics).

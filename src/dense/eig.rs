@@ -9,23 +9,16 @@
 //! * `DenseLu`: the LU of [`crate::dense::lu`] on the row-major matrices of this
 //!   module and its solves with `A` and `A^T`; a pivot below
 //!   [`DENSE_SINGULAR_TOL`] times the largest row sum (at least 1) is singular.
-//! * `qr_iterate`: the Hessenberg QR iteration (Wilkinson shifts, LAPACK's
-//!   exceptional shifts, deflation at the bottom), optionally accumulating the
-//!   transform: the eigenvalues of `eigenvalues`, the Schur form of
-//!   [`Schur`](crate::dense::Schur).
 //! * the Schur form's eigenvectors: back and forward substitution on `T` with a
 //!   per-eigenvalue floor and overflow rescaling.
 //!
-//! The public, checked entry points are [`crate::dense`]'s. `eigenvalues` and
-//! `harmonic_ritz_smallest` serve GCRO-DR and are best effort: the
+//! The eigenvalues are those of [`crate::dense::schur`]. The public, checked
+//! entry points are [`crate::dense`]'s. `harmonic_ritz_smallest` serves GCRO-DR and are best effort: the
 //! harmonic-Ritz vectors only seed the recycle subspace, which *accelerates*
 //! convergence, and the outer GMRES true-residual test is authoritative, so a
 //! defective or inaccurate subspace can only make the solve slower, never wrong.
 
-use crate::constants::{
-    DENSE_SINGULAR_TOL, DISCRIMINANT_FACTOR, INVERSE_ITERATION_SHIFT, QR_EXCEPTIONAL_PERIOD,
-    QR_EXCEPTIONAL_SHIFT, QR_ITER_PER_DIM, TINY,
-};
+use crate::constants::{DENSE_SINGULAR_TOL, INVERSE_ITERATION_SHIFT, TINY};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{MatMut, MatRef};
 use num_complex::Complex;
@@ -60,200 +53,6 @@ impl DenseLu {
         self.lu
             .solve_transposed(MatMut::from_col_major(&mut x, nrhs, self.lu.n()).t());
         x
-    }
-}
-
-#[allow(clippy::needless_range_loop)]
-fn to_hessenberg(a: &mut [C], d: usize, mut q: Option<&mut [C]>) {
-    if d <= 2 {
-        return;
-    }
-    for col in 0..(d - 2) {
-        let mut alpha = 0.0f64;
-        for i in (col + 1)..d {
-            alpha += a[i * d + col].norm_sqr();
-        }
-        alpha = alpha.sqrt();
-        if alpha == 0.0 {
-            continue;
-        }
-        let x0 = a[(col + 1) * d + col];
-        let phase = if x0.norm() == 0.0 {
-            C::new(1.0, 0.0)
-        } else {
-            x0 / x0.norm()
-        };
-        let beta = -phase * alpha;
-        let mut v = vec![C::new(0.0, 0.0); d];
-        for i in (col + 1)..d {
-            v[i] = a[i * d + col];
-        }
-        v[col + 1] -= beta;
-        let mut vnorm = 0.0f64;
-        for i in (col + 1)..d {
-            vnorm += v[i].norm_sqr();
-        }
-        if vnorm == 0.0 {
-            continue;
-        }
-        for j in 0..d {
-            let mut s = C::new(0.0, 0.0);
-            for i in (col + 1)..d {
-                s += v[i].conj() * a[i * d + j];
-            }
-            let f = (s * 2.0) / vnorm;
-            for i in (col + 1)..d {
-                a[i * d + j] -= f * v[i];
-            }
-        }
-        reflect_right(a, d, &v, col + 1, vnorm);
-        if let Some(q) = q.as_deref_mut() {
-            reflect_right(q, d, &v, col + 1, vnorm);
-        }
-    }
-}
-
-fn reflect_right(m: &mut [C], d: usize, v: &[C], from: usize, vnorm: f64) {
-    for i in 0..d {
-        let mut s = C::new(0.0, 0.0);
-        for j in from..d {
-            s += m[i * d + j] * v[j];
-        }
-        let f = (s * 2.0) / vnorm;
-        for j in from..d {
-            m[i * d + j] -= f * v[j].conj();
-        }
-    }
-}
-
-fn qr_step(h: &mut [C], d: usize, p: usize, mu: C, mut q: Option<&mut [C]>) {
-    let cols = if q.is_some() { d } else { p };
-    for i in 0..p {
-        h[i * d + i] -= mu;
-    }
-    let mut cs = vec![C::new(0.0, 0.0); p];
-    let mut sn = vec![C::new(0.0, 0.0); p];
-    for i in 0..(p - 1) {
-        let a = h[i * d + i];
-        let b = h[(i + 1) * d + i];
-        let r = (a.norm_sqr() + b.norm_sqr()).sqrt();
-        if r == 0.0 {
-            cs[i] = C::new(1.0, 0.0);
-            sn[i] = C::new(0.0, 0.0);
-            continue;
-        }
-        let c = a / r;
-        let s = b / r;
-        cs[i] = c;
-        sn[i] = s;
-        for j in i..cols {
-            let hij = h[i * d + j];
-            let hi1j = h[(i + 1) * d + j];
-            h[i * d + j] = c.conj() * hij + s.conj() * hi1j;
-            h[(i + 1) * d + j] = -s * hij + c * hi1j;
-        }
-    }
-    for i in 0..(p - 1) {
-        rotate_columns(h, d, i, (i + 2).min(p), cs[i], sn[i]);
-        if let Some(q) = q.as_deref_mut() {
-            rotate_columns(q, d, i, d, cs[i], sn[i]);
-        }
-    }
-    for i in 0..p {
-        h[i * d + i] += mu;
-    }
-}
-
-fn rotate_columns(m: &mut [C], d: usize, i: usize, rows: usize, c: C, s: C) {
-    for row in 0..rows {
-        let hi = m[row * d + i];
-        let hi1 = m[row * d + i + 1];
-        m[row * d + i] = c * hi + s * hi1;
-        m[row * d + i + 1] = -s.conj() * hi + c.conj() * hi1;
-    }
-}
-
-fn wilkinson_shift(h: &[C], d: usize, p: usize) -> C {
-    let a = h[(p - 2) * d + (p - 2)];
-    let b = h[(p - 2) * d + (p - 1)];
-    let c = h[(p - 1) * d + (p - 2)];
-    let dd = h[(p - 1) * d + (p - 1)];
-    let tr = a + dd;
-    let disc = ((a - dd) * (a - dd) + b * c * DISCRIMINANT_FACTOR).sqrt();
-    let l1 = (tr + disc) / 2.0;
-    let l2 = (tr - disc) / 2.0;
-    if (l1 - dd).norm() <= (l2 - dd).norm() {
-        l1
-    } else {
-        l2
-    }
-}
-
-fn qr_iterate(h: &mut [C], d: usize, mut q: Option<&mut [C]>, budget: usize) -> usize {
-    let mut p = d;
-    let mut left = budget;
-    let mut since = 0usize;
-    while p > 1 {
-        let sub = h[(p - 1) * d + (p - 2)].norm();
-        let dg = h[(p - 2) * d + (p - 2)].norm() + h[(p - 1) * d + (p - 1)].norm();
-        if sub <= f64::EPSILON * dg.max(TINY) {
-            if q.is_some() {
-                h[(p - 1) * d + (p - 2)] = C::new(0.0, 0.0);
-            }
-            p -= 1;
-            since = 0;
-            continue;
-        }
-        if left == 0 {
-            return p;
-        }
-        left -= 1;
-        since += 1;
-        let mu = if since.is_multiple_of(QR_EXCEPTIONAL_PERIOD) {
-            if !(since / QR_EXCEPTIONAL_PERIOD).is_multiple_of(2) {
-                h[0] + QR_EXCEPTIONAL_SHIFT * h[d].re.abs()
-            } else {
-                h[(p - 1) * d + (p - 1)] + QR_EXCEPTIONAL_SHIFT * h[(p - 1) * d + (p - 2)].re.abs()
-            }
-        } else {
-            wilkinson_shift(h, d, p)
-        };
-        qr_step(h, d, p, mu, q.as_deref_mut());
-    }
-    0
-}
-
-pub(crate) fn qr_budget(d: usize) -> usize {
-    QR_ITER_PER_DIM * d + QR_ITER_PER_DIM
-}
-
-/// Eigenvalues of a general dense complex matrix `a` (`dxd`, row-major), best
-/// effort: Hessenberg reduction and the QR iteration of `qr_iterate`; a block
-/// that does not deflate within the budget is reported as its current diagonal
-/// (safe for GCRO-DR, see the module note).
-pub fn eigenvalues(a: &[C], d: usize) -> Vec<C> {
-    let mut h = a.to_vec();
-    to_hessenberg(&mut h, d, None);
-    qr_iterate(&mut h, d, None, qr_budget(d));
-    (0..d).map(|i| h[i * d + i]).collect()
-}
-
-pub(crate) fn schur_form(a: &[C], d: usize, budget: usize) -> Result<(Vec<C>, Vec<C>), usize> {
-    let zero = C::new(0.0, 0.0);
-    let mut t = a.to_vec();
-    let mut q = vec![zero; d * d];
-    for i in 0..d {
-        q[i * d + i] = C::new(1.0, 0.0);
-    }
-    to_hessenberg(&mut t, d, Some(&mut q));
-    for i in 0..d {
-        for j in 0..i.saturating_sub(1) {
-            t[i * d + j] = zero;
-        }
-    }
-    match qr_iterate(&mut t, d, Some(&mut q), budget) {
-        0 => Ok((t, q)),
-        p => Err(p),
     }
 }
 
@@ -348,7 +147,10 @@ pub fn harmonic_ritz_smallest(m1: &[C], m2: &[C], d: usize, k: usize) -> Vec<(C,
         Some(t) => t,
         None => return Vec::new(),
     };
-    let eigs = eigenvalues(&t, d);
+    let Ok(eigs) = crate::dense::schur::eigenvalues(MatRef::from_col_major(&t, d, d).t().to_mat())
+    else {
+        return Vec::new();
+    };
     let mut order: Vec<usize> = (0..d).collect();
     order.sort_by(|&i, &j| {
         eigs[i]
@@ -373,6 +175,10 @@ pub fn harmonic_ritz_smallest(m1: &[C], m2: &[C], d: usize, k: usize) -> Vec<(C,
 mod tests {
     use super::*;
     use crate::test_constants::{solve_backward_error, UC64};
+
+    fn eigenvalues(a: &[C], d: usize) -> Vec<C> {
+        crate::dense::eigenvalues(a, d).unwrap()
+    }
 
     fn approx_set(mut got: Vec<C>, mut want: Vec<C>, tol: f64) {
         assert_eq!(got.len(), want.len());

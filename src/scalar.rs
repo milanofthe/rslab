@@ -41,6 +41,10 @@ pub trait Scalar:
     /// The unit roundoff of the working precision (`f64::EPSILON` for the
     /// double types, `f32::EPSILON` for the single ones), as an `f64`.
     const EPSILON: f64 = f64::EPSILON;
+    /// The smallest positive normal number of the working precision
+    /// (`f64::MIN_POSITIVE` for the double types, `f32::MIN_POSITIVE` for the
+    /// single ones), as an `f64`.
+    const SAFE_MIN: f64 = f64::MIN_POSITIVE;
 
     /// The lower-precision twin: `f32` for `f64`, `Complex<f32>` for
     /// `Complex<f64>`; the single fields have nothing lower and are their own.
@@ -117,6 +121,10 @@ pub trait Scalar:
     /// Embed a real number into the field (e.g. an `f64` scaling factor).
     fn from_real(r: f64) -> Self;
 
+    /// The element `re + i im` of a complex field. A real field takes `re`,
+    /// so its callers pass the real part of a value that is real.
+    fn from_parts(re: f64, im: f64) -> Self;
+
     /// Euclidean magnitude `|z|`. For `f64` this is the absolute value; for
     /// `Complex<f64>` the modulus `sqrt(re^2 + im^2)`.
     fn magnitude(self) -> f64;
@@ -192,6 +200,11 @@ impl Scalar for f64 {
     #[inline]
     fn from_real(r: f64) -> Self {
         r
+    }
+
+    #[inline]
+    fn from_parts(re: f64, _im: f64) -> Self {
+        re
     }
 
     #[inline]
@@ -315,6 +328,11 @@ impl Scalar for Complex<f64> {
     }
 
     #[inline]
+    fn from_parts(re: f64, im: f64) -> Self {
+        Complex::new(re, im)
+    }
+
+    #[inline]
     fn magnitude(self) -> f64 {
         self.norm()
     }
@@ -349,6 +367,7 @@ impl Scalar for Complex<f64> {
 
 impl Scalar for f32 {
     const EPSILON: f64 = f32::EPSILON as f64;
+    const SAFE_MIN: f64 = f32::MIN_POSITIVE as f64;
     type Low = f32;
 
     #[inline]
@@ -373,6 +392,11 @@ impl Scalar for f32 {
     #[inline]
     fn from_real(r: f64) -> Self {
         r as f32
+    }
+
+    #[inline]
+    fn from_parts(re: f64, _im: f64) -> Self {
+        re as f32
     }
 
     #[inline]
@@ -419,6 +443,7 @@ impl Scalar for f32 {
 
 impl Scalar for Complex<f32> {
     const EPSILON: f64 = f32::EPSILON as f64;
+    const SAFE_MIN: f64 = f32::MIN_POSITIVE as f64;
     const COMPLEX: bool = true;
     type Low = Complex<f32>;
 
@@ -445,6 +470,11 @@ impl Scalar for Complex<f32> {
     #[inline]
     fn from_real(r: f64) -> Self {
         Complex::new(r as f32, 0.0)
+    }
+
+    #[inline]
+    fn from_parts(re: f64, im: f64) -> Self {
+        Complex::new(re as f32, im as f32)
     }
 
     // https://github.com/milanofthe/rslab/issues/292
