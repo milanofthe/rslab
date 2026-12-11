@@ -85,7 +85,7 @@ impl SupernodalAnalysis {
     pub(crate) fn probe(&self, nnz: usize, requested: crate::symbolic::OrderingMethod) {
         rsprobe::add!("nonzeros", nnz);
         rsprobe::add!("supernodes", self.n_supernodes());
-        rsprobe::debug!("{}", self.describe(nnz, requested));
+        rsprobe::trace!("{}", self.describe(nnz, requested));
     }
 
     fn describe(&self, nnz: usize, requested: crate::symbolic::OrderingMethod) -> String {

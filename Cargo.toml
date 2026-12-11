@@ -60,7 +60,7 @@ num-complex = "0.4"
 rspool = { git = "https://github.com/milanofthe/rspool", rev = "a7fa824", version = "0.1.0" }
 # Scopes, measures and events of the solver phases; the revision rspool pins.
 # Records only in a binary that enables `rsprobe/on`.
-rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "581b769", version = "0.1.0" }
+rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "ac2e3e9", version = "0.1.0" }
 # Real and complex SIMD GEMM of the dense kernels (runtime AVX2/AVX-512
 # dispatch; the AVX-512 kernels exist only with `x86-v4`).
 gemm = { version = "0.19", features = ["x86-v4"] }

@@ -109,7 +109,7 @@ fn a_factorization_records_its_phases_counts_and_events() {
     let buffer = Buffer::default();
     let ctx = Context::builder()
         .threshold(Level::INFO)
-        .filter("rslab::diagnostics", Level::DEBUG)
+        .filter("rslab::diagnostics", Level::TRACE)
         .sink(buffer.clone())
         .build();
     let a = grid_lower(12);
@@ -147,7 +147,7 @@ fn a_factorization_records_its_phases_counts_and_events() {
     assert!(
         events
             .iter()
-            .any(|(l, p, k)| *l == Level::DEBUG && p == "factor" && text(k).contains("nnz(L)=")),
+            .any(|(l, p, k)| *l == Level::TRACE && p == "factor" && text(k).contains("nnz(L)=")),
         "{events:?}"
     );
     assert!(
@@ -160,6 +160,32 @@ fn a_factorization_records_its_phases_counts_and_events() {
         .warnings
         .iter()
         .any(|(e, _)| e.kind.to_string().contains("pivoting.threshold")));
+}
+
+#[test]
+fn a_factorization_and_its_solves_write_no_line_at_info_and_debug() {
+    let tally = rsprobe::Tally::default();
+    let ctx = Context::builder()
+        .threshold(Level::DEBUG)
+        .sink(tally.clone())
+        .build();
+    let (sym, unsym) = (grid_lower(20), grid_unsym(20));
+    let b = vec![1.0; sym.n];
+    {
+        let _on = ctx.enter();
+        let f = LdltSolver::factor(&sym, &Settings::default()).unwrap();
+        f.solve(&b).unwrap();
+        let s = Settings::default();
+        let mut k = KluSymbolic::analyze(&unsym, &s)
+            .unwrap()
+            .factor(&unsym, &s)
+            .unwrap();
+        k.refactor(&unsym).unwrap();
+        k.solve(&b).unwrap();
+    }
+    for level in [Level::INFO, Level::DEBUG] {
+        assert_eq!(tally.at(level), 0, "{:?}", tally.sites(level));
+    }
 }
 
 #[test]

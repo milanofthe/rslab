@@ -546,7 +546,7 @@ impl<T: Scalar> SolvePlan<T> {
         }
         let chain = degenerate;
         let (subtrees, top, top_levels, ext_slot) = if degenerate {
-            rsprobe::debug!("solve layout: structure not tree-nested, sequential sweeps");
+            rsprobe::trace!("solve layout: structure not tree-nested, sequential sweeps");
             let all: Vec<u32> = (0..ns as u32).collect();
             let levels: Vec<Vec<u32>> = all.iter().rev().map(|&s| vec![s]).collect();
             (Vec::new(), all, levels, vec![NONE; rows.len()])
@@ -673,7 +673,7 @@ impl<T: Scalar> SolvePlan<T> {
             spare_rows: Vec::new(),
             cfg,
         };
-        rsprobe::debug!("{}", plan.describe());
+        rsprobe::trace!("{}", plan.describe());
         plan
     }
 
@@ -851,7 +851,7 @@ impl<T: Scalar> SolvePlan<T> {
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
         work.parallel =
             budget > 1 && ops >= self.cfg.par_min_work.unwrap_or(SOLVE_PAR_MIN_ENTRY_RHS);
-        rsprobe::debug!(
+        rsprobe::trace!(
             "sweep nr={nr} budget={budget} -> {}",
             if work.parallel { "pool" } else { "here" }
         );

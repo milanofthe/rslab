@@ -191,7 +191,7 @@ impl EstimateCache {
 /// and the solve-phase accumulators. Per-call and concurrency-safe (no global
 /// state), so a solver-in-the-loop with many concurrent solves gets correct
 /// per-solve numbers. Carries the a-priori [`MemoryEstimate`] next to the
-/// factor's actual size. Emitted as one DEBUG event per factorization (see
+/// factor's actual size. Emitted as one TRACE event per factorization (see
 /// [`summary`](Self::summary)) and readable from the factor handle.
 #[derive(Debug, Clone, Default)]
 pub struct Diagnostics {
@@ -238,10 +238,10 @@ impl Diagnostics {
         for w in &self.warnings {
             rsprobe::warn!("settings: {w}");
         }
-        rsprobe::debug!("{}", self.summary());
+        rsprobe::trace!("{}", self.summary());
     }
 
-    /// The one-line account of the DEBUG event per factorization.
+    /// The one-line account of the TRACE event per factorization.
     pub fn summary(&self) -> String {
         let mut s = format!(
             "{} n={} nnz(A)={} nnz(L)={} fill={:.2} threads={} ordering={}",
