@@ -80,20 +80,26 @@ pub const PIPE_RUN: usize = 1;
 pub const PIPE_COL_WORK: u64 = 512;
 
 /// Replay work from which a refactor starts a block side by side (fmadds
-/// plus
-/// [`COL_WORK`] a column).
+/// plus [`COL_WORK`] a column). Below it, and below
+/// [`KLU_PAR_MIN_RATIO`], the refactor stays on one thread before the
+/// section cost of the pool is consulted.
 /// Used by: `KluSolver::refactor` (the ways a block starts from).
 /// Why: below it starting the parallel section costs more than the overlap
-/// gains.
-/// Machine: an estimate, not measured at run time.
+/// gains. Measured against the section cost alone on 8 threads over the
+/// circuit corpus of the KLU benchmarks: without both gates the refactor
+/// was 10 and 11 percent slower beyond the spread of the rounds on two
+/// matrices and at most 10 percent faster, within it, on the largest
+/// (rslab#290).
+/// Machine: an EPYC Milan VM, 6 cores and 12 threads; not measured at run time.
 /// Contract: timing.
 pub const KLU_PAR_MIN_FMADDS: u64 = 200_000;
 
 /// Mean level width of a block's elimination DAG from which a refactor
 /// starts it side by side (columns).
 /// Used by: `KluSolver::refactor` (the ways a block starts from).
-/// Why: at least two units of work side by side.
-/// Machine: an estimate, not measured at run time.
+/// Why: at least two units of work side by side; measured together with
+/// [`KLU_PAR_MIN_FMADDS`].
+/// Machine: an EPYC Milan VM, 6 cores and 12 threads; not measured at run time.
 /// Contract: timing.
 pub const KLU_PAR_MIN_RATIO: f64 = 2.0;
 
