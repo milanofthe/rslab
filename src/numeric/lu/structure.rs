@@ -116,31 +116,27 @@ impl LuStructure {
                     own + sched.updaters(s).iter().map(from).sum::<usize>()
                 })
                 .sum();
-            let work = crate::parallel::Work::of(entries as f64, &STRUCTURE_RATE);
+            let work = rspool::Work::of(entries as f64, &STRUCTURE_RATE);
             let seeds: Vec<_> = (level.iter())
                 .map(|&s| (s, std::mem::take(&mut ext[s])))
                 .collect();
-            let built = crate::parallel::map_owned::<crate::parallel::Here, _, _>(
-                seeds,
-                work,
-                |(s, (mut l, mut u))| {
-                    let (first, last) = (sym.supernodes[s].first_col, end(s));
-                    for &k in sched.updaters(s) {
-                        let (lk, uk) = &ext[k as usize];
-                        if Self::hits(uk, first, last) {
-                            l.extend(lk.iter().filter(|&&g| g as usize >= last));
-                        }
-                        if Self::hits(lk, first, last) {
-                            u.extend(uk.iter().filter(|&&g| g as usize >= last));
-                        }
+            let built = rspool::map_owned(seeds, work, |(s, (mut l, mut u))| {
+                let (first, last) = (sym.supernodes[s].first_col, end(s));
+                for &k in sched.updaters(s) {
+                    let (lk, uk) = &ext[k as usize];
+                    if Self::hits(uk, first, last) {
+                        l.extend(lk.iter().filter(|&&g| g as usize >= last));
                     }
-                    for v in [&mut l, &mut u] {
-                        v.sort_unstable();
-                        v.dedup();
+                    if Self::hits(lk, first, last) {
+                        u.extend(uk.iter().filter(|&&g| g as usize >= last));
                     }
-                    (l, u)
-                },
-            );
+                }
+                for v in [&mut l, &mut u] {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                (l, u)
+            });
             for (&s, lu) in level.iter().zip(built) {
                 ext[s] = lu;
             }
@@ -173,5 +169,4 @@ impl LuStructure {
     }
 }
 
-static STRUCTURE_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
+static STRUCTURE_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SORT_NS_PER_ENTRY);

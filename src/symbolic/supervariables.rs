@@ -14,14 +14,11 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-static KEY_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
+static KEY_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
 
-static SORT_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
+static SORT_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
 
-static COMPRESS_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
+static COMPRESS_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SORT_NS_PER_ENTRY);
 
 pub(crate) struct Supervariables {
     /// `group_of[v]` is the group of original vertex `v`.
@@ -73,9 +70,8 @@ impl Supervariables {
         };
 
         let entries = pattern.row_idx.len() as f64;
-        let hashes = crate::parallel::Work::of(entries, &KEY_RATE);
-        let keys: Vec<(usize, u64)> =
-            crate::parallel::map::<crate::parallel::Here, _>(n, hashes, key);
+        let hashes = rspool::Work::of(entries, &KEY_RATE);
+        let keys: Vec<(usize, u64)> = rspool::map(n, hashes, key);
         let mut by_key: Vec<usize> = (0..n).collect();
         by_key.sort_unstable_by_key(|&v| (keys[v], v));
 
@@ -101,7 +97,7 @@ impl Supervariables {
             at += r.len();
         }
         let runs: Vec<(&mut [usize], usize)> = runs.into_iter().zip(offsets).collect();
-        let splits = crate::parallel::Work::of(n as f64, &SORT_RATE);
+        let splits = rspool::Work::of(n as f64, &SORT_RATE);
         crate::parallel::for_each_owned(runs, splits, |(lead, start)| {
             let members = &by_key[start..start + lead.len()];
             for i in 0..members.len() {
@@ -173,11 +169,9 @@ impl Supervariables {
     /// parallel; the graph is smaller than `pattern`, so its indices fit.
     pub fn compress(&self, pattern: &CscPattern<i32>) -> CscPattern<i32> {
         let n_groups = self.len();
-        let work = crate::parallel::Work::of(pattern.row_idx.len() as f64, &COMPRESS_RATE);
-        let blocks = match work.go::<crate::parallel::Here>(n_groups) {
-            crate::parallel::Go::Wide(k) => {
-                crate::parallel::dispatch().ranges(work.time(), n_groups, k)
-            }
+        let work = rspool::Work::of(pattern.row_idx.len() as f64, &COMPRESS_RATE);
+        let blocks = match work.width(n_groups) {
+            k if k >= 2 => rspool::dispatch().ranges(work.time(), n_groups, k),
             _ => 1,
         }
         .max(1);
@@ -203,8 +197,7 @@ impl Supervariables {
             }
             (lens, rows)
         };
-        let parts: Vec<(Vec<i32>, Vec<i32>)> =
-            crate::parallel::map::<crate::parallel::Here, _>(blocks, work, part);
+        let parts: Vec<(Vec<i32>, Vec<i32>)> = rspool::map(blocks, work, part);
         let mut col_ptr = Vec::with_capacity(n_groups + 1);
         col_ptr.push(0i32);
         let mut row_idx = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());

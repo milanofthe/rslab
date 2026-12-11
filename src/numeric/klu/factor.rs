@@ -6,7 +6,8 @@ use crate::constants::{
     COL_WORK, KLU_FACTOR_NS_PER_ENTRY, KLU_F_RESERVE_DIV, KLU_L_RESERVE, KLU_U_RESERVE,
     SCAN_NS_PER_ENTRY,
 };
-use crate::parallel::{Rate, ScalarRates, Work};
+use crate::parallel::ScalarRates;
+use rspool::{Rate, Work};
 
 pub(super) static FACTOR_RATE: ScalarRates = ScalarRates::new(KLU_FACTOR_NS_PER_ENTRY);
 
@@ -635,32 +636,31 @@ pub(super) fn factor_impl<T: Scalar>(
         }
     } else {
         // https://github.com/milanofthe/rslab/issues/290
-        let blocks: Vec<Result<BlockOut<T>, RslabError>> =
-            crate::parallel::map_init::<crate::parallel::Here, _, _>(
-                nblocks,
-                if forced {
-                    Work::ns(f64::INFINITY)
-                } else {
-                    Work::of(entries, rate)
-                },
-                || KluScratch::<T>::new(max_bn),
-                |scratch, b| {
-                    settings.interrupted()?;
-                    let mut out = BlockOut::<T>::default();
-                    factor_block(
-                        sym,
-                        a,
-                        settings,
-                        &rs_inv,
-                        &pinv_pre,
-                        sym.block_ptr[b],
-                        sym.block_ptr[b + 1],
-                        scratch,
-                        &mut out,
-                    )?;
-                    Ok(out)
-                },
-            );
+        let blocks: Vec<Result<BlockOut<T>, RslabError>> = rspool::map_init(
+            nblocks,
+            if forced {
+                Work::ns(f64::INFINITY)
+            } else {
+                Work::of(entries, rate)
+            },
+            || KluScratch::<T>::new(max_bn),
+            |scratch, b| {
+                settings.interrupted()?;
+                let mut out = BlockOut::<T>::default();
+                factor_block(
+                    sym,
+                    a,
+                    settings,
+                    &rs_inv,
+                    &pinv_pre,
+                    sym.block_ptr[b],
+                    sym.block_ptr[b + 1],
+                    scratch,
+                    &mut out,
+                )?;
+                Ok(out)
+            },
+        );
 
         let outs: Vec<BlockOut<T>> = {
             let mut v = Vec::with_capacity(nblocks);

@@ -72,7 +72,7 @@ fn main() {
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let p = arg(3, 200);
     let threads = arg(4, 1);
-    rslab::parallel::install(lent::lend(Some(threads)), || {
+    rspool::install(lent::lend(Some(threads)), || {
         let reps = arg(5, 5);
         let clustered = args.get(6).is_some_and(|s| s == "clustered");
         let window = |n: usize| if clustered { (n / 2, n / 100) } else { (0, n) };

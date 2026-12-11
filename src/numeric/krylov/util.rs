@@ -3,9 +3,9 @@
 //! Gram-Schmidt passes of the block solvers.
 
 use crate::constants::DELAYED_UPDATE_PANEL_VECTORS;
-use crate::parallel::{Disjoint, Here};
 use crate::scalar::Scalar;
 use crate::stored::{axpy_as, dotc_as, Rows, Stored};
+use rspool::Disjoint;
 
 // https://github.com/milanofthe/rslab/issues/287
 pub(super) fn basis<T: Scalar>(cap: usize) -> Vec<T> {
@@ -79,8 +79,8 @@ pub(super) fn column_chunks<T: Scalar>(
     f: impl Fn(usize, usize, usize) + Sync + Send,
 ) {
     let nchunks = n.div_ceil(chunk);
-    let work = crate::parallel::Work::of(count as f64, ORTHO_RATE.of::<T>());
-    crate::parallel::ranges::<Here>(cols * nchunks, work, |r| {
+    let work = rspool::Work::of(count as f64, ORTHO_RATE.of::<T>());
+    rspool::ranges(cols * nchunks, work, |r| {
         for p in r {
             let (a, ci) = (p / nchunks, p % nchunks);
             f(a, ci * chunk, ((ci + 1) * chunk).min(n));
@@ -90,8 +90,8 @@ pub(super) fn column_chunks<T: Scalar>(
 
 fn fold<T: Scalar>(part: &[T], width: usize, out: &mut [T]) {
     let nchunks = part.len() / width;
-    let work = crate::parallel::Work::of((nchunks * width) as f64, ORTHO_RATE.of::<T>());
-    crate::parallel::chunks_mut::<Here, _>(&mut out[..width], 1, work, |t0, o| {
+    let work = rspool::Work::of((nchunks * width) as f64, ORTHO_RATE.of::<T>());
+    rspool::chunks_mut(&mut out[..width], 1, work, |t0, o| {
         for (t, o) in (t0..).zip(o) {
             *o = (0..nchunks).fold(T::zero(), |e, ci| e + part[ci * width + t]);
         }
@@ -121,8 +121,8 @@ pub(super) fn delayed_project<'v, T: Scalar>(
     }
     let nchunks = n.div_ceil(chunk);
     let part = &mut scratch[..nchunks * width];
-    let work = crate::parallel::Work::of((n * width) as f64, ORTHO_RATE.of::<T>());
-    crate::parallel::chunks_mut::<Here, _>(part, width, work, |c0, outs| {
+    let work = rspool::Work::of((n * width) as f64, ORTHO_RATE.of::<T>());
+    rspool::chunks_mut(part, width, work, |c0, outs| {
         for (ci, out) in (c0..).zip(outs.chunks_mut(width)) {
             let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(n));
             for a in 0..off.len() - 1 {
@@ -245,8 +245,8 @@ pub(super) fn panel_project<T: Scalar>(
     if nchunks == 1 {
         sums(0, part);
     } else {
-        let work = crate::parallel::Work::of((n * width) as f64, ORTHO_RATE.of::<T>());
-        crate::parallel::chunks_mut::<Here, _>(part, width, work, |c0, outs| {
+        let work = rspool::Work::of((n * width) as f64, ORTHO_RATE.of::<T>());
+        rspool::chunks_mut(part, width, work, |c0, outs| {
             for (ci, out) in (c0..).zip(outs.chunks_mut(width)) {
                 sums(ci, out);
             }
@@ -283,8 +283,8 @@ pub(super) fn panel_subtract<T: Scalar>(
         if n <= chunk {
             update(0, wc);
         } else {
-            let work = crate::parallel::Work::of((n * cols) as f64, ORTHO_RATE.of::<T>());
-            crate::parallel::chunks_mut::<Here, _>(wc, chunk, work, |c0, parts| {
+            let work = rspool::Work::of((n * cols) as f64, ORTHO_RATE.of::<T>());
+            rspool::chunks_mut(wc, chunk, work, |c0, parts| {
                 for (ci, part) in (c0..).zip(parts.chunks_mut(chunk)) {
                     update(ci, part);
                 }

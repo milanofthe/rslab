@@ -102,7 +102,7 @@ fn main() {
     let per_col: usize = arg(2).and_then(|s| s.parse().ok()).unwrap_or(900);
     let reps: usize = arg(3).and_then(|s| s.parse().ok()).unwrap_or(3);
     let threads: usize = arg(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-    rslab::parallel::install(lent::lend(Some(threads)), || {
+    rspool::install(lent::lend(Some(threads)), || {
         let ordering = match arg(5).as_deref() {
             Some("auto") => OrderingMethod::Auto,
             Some("amd") => OrderingMethod::Amd,

@@ -12,8 +12,8 @@
 
 use crate::constants::{PRODUCT_SLABS_MIN, PRODUCT_SLAB_SCALARS};
 use crate::dense::mat::{gemm, MatMut, MatRef};
-use crate::parallel::{chunks_mut, Here, Work};
 use crate::scalar::Scalar;
+use rspool::{chunks_mut, Work};
 
 use super::matrix::{Held, Leaf, APPLY_RATE};
 
@@ -298,7 +298,7 @@ impl Schedule {
             rest = after;
         }
         let flops = self.work_ahead * columns as f64;
-        chunks_mut::<Here, _>(&mut parts, 1, Work::of(flops, rate), |first, chunk| {
+        chunks_mut(&mut parts, 1, Work::of(flops, rate), |first, chunk| {
             let mut wide = Vec::new();
             for (inner, &apply) in chunk.iter_mut().zip(&self.ahead[first..]) {
                 blocks.project(apply, x, &mut wide, inner);
@@ -316,7 +316,7 @@ impl Schedule {
             rest = below;
         }
         let flops = self.work * columns as f64;
-        chunks_mut::<Here, _>(&mut outputs, 1, Work::of(flops, rate), |first, part| {
+        chunks_mut(&mut outputs, 1, Work::of(flops, rate), |first, part| {
             let mut scratch = (Vec::new(), Vec::new());
             for (output, slab) in part.iter_mut().zip(&self.slabs[first..]) {
                 for &(apply, cut) in &slab.applies {

@@ -1,8 +1,9 @@
-//! The workers every parallel path of rslab runs on, and how wide a section
-//! goes on them: [`rspool`]'s, whose items are re-exported here.
+//! What rslab adds to [`rspool`], whose workers every parallel path of rslab
+//! runs on and which decides how wide a section goes on them.
 //!
-//! The workers are the ones a host lends ([`install`]): every parallel section
-//! of the analyses, factorizations and solves called inside runs on them.
+//! The workers are the ones a host lends ([`rspool::install`]): every
+//! parallel section of the analyses, factorizations and solves called inside
+//! runs on them.
 //! Where nothing is lent, everything runs on the calling thread. A host that
 //! lends the same workers to other libraries (a model's evaluations between
 //! the factorizations) has one set of threads and one cost model for all of
@@ -10,8 +11,8 @@
 //!
 //! A section runs on as many threads as its work is worth, one included: its
 //! work in ns (a count of work at a constant [`Rate`]) against what a section
-//! costs the pool on `k` threads (its [`Dispatch`]). Every helper here decides
-//! so ([`Work::go`] at [`Here`]). Every result is the same however a section
+//! costs the pool on `k` threads (its [`rspool::Dispatch`]). Every helper
+//! here decides so ([`Work::width`]). Every result is the same however a section
 //! runs: no section's arithmetic depends on how its pieces are scheduled or on
 //! how many threads run them.
 //!
@@ -23,11 +24,7 @@
 //! read without a lock, and written by the one task that holds no other
 //! use of the item beside it.
 
-pub use rspool::{
-    as_piece, chunks_mut, current, dispatch, enter, held, hold, install, install_lent, is_lent,
-    join, kept, map, map_init, map_owned, ranges, scope, share_of, threads, width, Disjoint,
-    Dispatch, Go, Here, Lent, Piece, Place, Pool, Rate, Serial, Spawn, Task, Work, Workers,
-};
+use rspool::{chunks_mut, map_owned, ranges, scope, threads, Rate, Spawn, Work};
 
 use crate::constants::COMPLEX_OPS;
 
@@ -65,17 +62,6 @@ impl<X> PerScalar<X> {
     }
 }
 
-pub(crate) fn run_width(n: usize, k: usize, f: &Piece<'_>) {
-    Here::run_width(n, k, f)
-}
-
-pub(crate) fn each(n: usize, work: Work<'_>, f: impl Fn(usize) + Sync + Send) {
-    match work.go::<Here>(n) {
-        Go::Wide(k) => run_width(n, k, &f),
-        _ => (0..n).for_each(&f),
-    }
-}
-
 pub(crate) fn zip_mut<A: Sync, S: Send>(
     items: &[A],
     scratch: &mut [S],
@@ -83,7 +69,7 @@ pub(crate) fn zip_mut<A: Sync, S: Send>(
     f: impl Fn(usize, &A, &mut S) + Sync + Send,
 ) {
     let n = items.len().min(scratch.len());
-    chunks_mut::<Here, _>(&mut scratch[..n], 1, work, |i0, part| {
+    chunks_mut(&mut scratch[..n], 1, work, |i0, part| {
         for (j, s) in part.iter_mut().enumerate() {
             f(i0 + j, &items[i0 + j], s);
         }
@@ -91,13 +77,13 @@ pub(crate) fn zip_mut<A: Sync, S: Send>(
 }
 
 pub(crate) fn for_each_owned<A: Send>(items: Vec<A>, work: Work<'_>, f: impl Fn(A) + Sync) {
-    map_owned::<Here, A, ()>(items, work, f);
+    map_owned::<A, ()>(items, work, f);
 }
 
 pub(crate) fn any(n: usize, work: Work<'_>, f: impl Fn(usize) -> bool + Sync + Send) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let found = AtomicBool::new(false);
-    ranges::<Here>(n, work, |r| {
+    ranges(n, work, |r| {
         for i in r {
             if found.load(Relaxed) {
                 return;
@@ -246,12 +232,12 @@ impl FreeTestPool {
 }
 
 #[cfg(test)]
-impl Pool for FreeTestPool {
+impl rspool::Pool for FreeTestPool {
     fn threads(&self) -> usize {
         self.threads
     }
-    fn dispatch(&self) -> Dispatch {
-        Dispatch::free(self.threads)
+    fn dispatch(&self) -> rspool::Dispatch {
+        rspool::Dispatch::free(self.threads)
     }
     fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -282,7 +268,7 @@ mod tests {
         for threads in [1, 4] {
             let pool = std::sync::Arc::new(FreeTestPool::new(threads));
             let ran = std::sync::Mutex::new(Vec::new());
-            install(pool, || {
+            rspool::install(pool, || {
                 graph.run(&|task| ran.lock().unwrap().push(task as u32))
             });
             let ran = ran.into_inner().unwrap();

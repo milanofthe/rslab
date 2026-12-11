@@ -10,8 +10,7 @@ use crate::constants::{
     LU_PERM_SCALE_BYTES_PER_COL, LU_SCRATCH_POOLS, VEC_HEADER_BYTES, WORD_BYTES,
 };
 
-static DIAGONAL_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
+static DIAGONAL_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
 use crate::error::RslabError;
 use crate::numeric::settings::Settings;
@@ -22,7 +21,7 @@ use crate::sparse::general::GeneralCsc;
 
 // https://github.com/milanofthe/rslab/issues/288
 fn diagonal_needs_matching<T: Scalar>(a: &GeneralCsc<T>, negligible: f64) -> bool {
-    let scan = crate::parallel::Work::of(a.nnz() as f64, &DIAGONAL_RATE);
+    let scan = rspool::Work::of(a.nnz() as f64, &DIAGONAL_RATE);
     crate::parallel::any(a.n, scan, |j| {
         let (rows, vals) = (
             &a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]],
@@ -256,7 +255,7 @@ impl LuSymbolic {
         RslabError,
     > {
         let estimate = self.estimate_memory::<T>();
-        let resolved_threads = crate::parallel::threads();
+        let resolved_threads = rspool::threads();
         let mut warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Lu);
         let growth = super::factor::delay_growth(opts);
         let numeric = factor_general_lu_numeric(self, a, opts, growth, storage, pools)?;
@@ -401,7 +400,7 @@ impl LuSymbolic {
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
-        let threads = crate::parallel::threads();
+        let threads = rspool::threads();
         let mut plan = crate::MemoryPlan {
             threads,
             nrhs,

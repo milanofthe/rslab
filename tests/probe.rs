@@ -246,8 +246,8 @@ fn klu_runs_on_the_workers_it_is_lent() {
     let ctx = Context::builder().threshold(Level::INFO).build();
     let a = grid_unsym(120);
     let s = (Settings::default()).tuned(|t| t.klu.parallel = KluParallel::On);
-    let lent = rslab::parallel::Workers::new(width).expect("the workers start");
-    rslab::parallel::install(std::sync::Arc::new(lent), || {
+    let lent = rspool::Workers::new(width).expect("the workers start");
+    rspool::install(std::sync::Arc::new(lent), || {
         let _on = ctx.enter();
         let sym = KluSymbolic::analyze(&a, &s).unwrap();
         let mut f = sym.factor(&a, &s).unwrap();
@@ -301,7 +301,7 @@ fn a_budget_of_one_thread_opens_no_section() {
 // https://github.com/milanofthe/rslab/issues/294
 #[test]
 fn work_below_the_section_threshold_stays_off_the_lent_pool() {
-    let wide = std::sync::Arc::new(rslab::parallel::Workers::new(16).expect("the workers start"));
+    let wide = std::sync::Arc::new(rspool::Workers::new(16).expect("the workers start"));
     let ambient = Settings::default();
     let one = GeneralCsc::from_triplets(1, &[0], &[0], &[2.0]).unwrap();
     let one_lower = CscMatrix::from_triplets(1, &[0], &[0], &[2.0]).unwrap();
@@ -311,7 +311,7 @@ fn work_below_the_section_threshold_stays_off_the_lent_pool() {
         let s = LdltSolver::factor(&one_lower, &ambient).unwrap();
         s.solve(&[1.0]).unwrap();
     };
-    let r = rslab::parallel::install(wide, || {
+    let r = rspool::install(wide, || {
         run();
         let ctx = Context::builder().threshold(Level::TRACE).build();
         {

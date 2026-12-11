@@ -57,7 +57,7 @@ fn trace(s: &LuSolver<C>, b: &[C], x: &mut [C], nr: usize, reps: usize, dir: &st
         .build();
     ctx.param("n", n);
     ctx.param("nrhs", nr);
-    ctx.param("threads", rslab::parallel::threads());
+    ctx.param("threads", rspool::threads());
     {
         let _on = ctx.enter();
         for _ in 0..reps {
@@ -72,7 +72,7 @@ fn trace(s: &LuSolver<C>, b: &[C], x: &mut [C], nr: usize, reps: usize, dir: &st
 mod lent;
 
 fn main() {
-    rslab::parallel::install(lent::lend(None), run)
+    rspool::install(lent::lend(None), run)
 }
 
 fn run() {
@@ -122,7 +122,7 @@ fn run() {
     println!(
         "n={n} fill={} factor {factor_s:.2} s threads={} delayed={delayed} leaf_subtrees={} gemm_task={}",
         s.factor_nnz(),
-        rslab::parallel::threads(),
+        rspool::threads(),
         opts.tuning.solve.leaf_subtrees,
         opts.tuning.solve.gemm_task
     );

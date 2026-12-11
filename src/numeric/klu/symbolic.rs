@@ -269,7 +269,7 @@ impl KluSymbolic {
                 let total = self.nnz as f64;
                 let pieces = ((total / largest) as usize).min(nblocks);
                 let rate = super::factor::FACTOR_RATE.of::<T>();
-                crate::parallel::width(total * rate.ns_per_op(), pieces) > 1
+                rspool::Work::of(total, rate).width(pieces) > 1
             }
         }
     }
@@ -341,11 +341,7 @@ impl KluSymbolic {
         let price = |(v, o): (u64, u64)| v * vb + o;
         let (idx, word) = (IDX32_BYTES as u64, WORD_BYTES as u64);
         let parallel = self.parallel_blocks::<T>(settings);
-        let threads = if parallel {
-            crate::parallel::threads()
-        } else {
-            1
-        };
+        let threads = if parallel { rspool::threads() } else { 1 };
         let entries = fill.l_nnz + fill.u_nnz + fill.f_nnz;
         let colptrs = (KLU_FACTOR_ARRAYS * WORD_BYTES) as u64;
         let exact = (entries + n) * vb + idx * entries + colptrs * (n + 1);

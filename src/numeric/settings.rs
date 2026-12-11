@@ -262,7 +262,7 @@ pub struct Kernels {
     /// From this an update GEMM takes the parallel path (its kernel and
     /// blocking, which fix the rounding of complex products), on as many
     /// threads as its work is worth there, one included
-    /// ([`crate::parallel`]). Default `1e6`.
+    /// ([`rspool`]). Default `1e6`.
     pub par_gemm: usize,
     /// From this a panel's trailing update takes the parallel path, on as
     /// many threads as it is worth. Default `8e6`.
@@ -349,7 +349,7 @@ impl Default for Kernels {
 /// Scheduling of the supernodal triangular solves. The result does not
 /// depend on the thread count; these change at most the rounding. The nodes'
 /// products run as GEMMs, in row chunks on the pool where their work is
-/// worth it there ([`crate::parallel`]).
+/// worth it there ([`rspool`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sweeps {
     /// Independent leaf subtrees the tree is cut into for the parallel
@@ -362,7 +362,7 @@ pub struct Sweeps {
     /// [`KluGates::par_min_work`]).
     /// Default `None`: a sweep runs the way the sweeps of its work were
     /// measured fastest, on the pool or on the calling thread
-    /// ([`crate::parallel`]), starting on the pool from
+    /// ([`rspool`]), starting on the pool from
     /// [`SOLVE_PAR_MIN_ENTRY_RHS`](crate::constants::SOLVE_PAR_MIN_ENTRY_RHS)
     /// before either is measured. The same bits either way.
     pub par_min_work: Option<usize>,
@@ -437,7 +437,7 @@ impl Default for Tuning {
 
 /// The parallel execution of KLU's factor and refactor over the independent
 /// diagonal blocks, and of a refactor inside a block (level by level or
-/// pipelined), on the workers the caller lends ([`crate::parallel`]). Every
+/// pipelined), on the workers the caller lends ([`rspool`]). Every
 /// mode gives the same bits: each column is replayed and each block factored
 /// sequentially by construction.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -612,7 +612,7 @@ impl Settings {
             },
             pivot_threshold: self.threshold(FactorPath::Lu),
             interrupt: self.interrupt.as_deref(),
-            workers: crate::parallel::threads(),
+            workers: rspool::threads(),
         }
     }
 

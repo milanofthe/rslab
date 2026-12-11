@@ -47,13 +47,12 @@ fn steps_bound(spread: f64, tol: f64) -> usize {
     (ln_s / ln_t).log2().ceil() as usize + 1
 }
 
-static MAXIMA_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
+static MAXIMA_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
 fn maxima<T: Scalar>(a: &GeneralCsc<T>, r: &[f64], c: &[f64], rm: &mut [f64], cm: &mut [f64]) {
     let n = a.n;
     let nnz = a.col_ptr[n];
-    let pieces = crate::parallel::threads()
+    let pieces = rspool::threads()
         .min(nnz / crate::constants::EQUILIBRATION_PIECE_MIN_NNZ)
         .max(1);
     let starts: Vec<usize> = (0..=pieces)
@@ -81,8 +80,8 @@ fn maxima<T: Scalar>(a: &GeneralCsc<T>, r: &[f64], c: &[f64], rm: &mut [f64], cm
         (j0, rows, cols)
     };
     rm.fill(0.0);
-    let work = crate::parallel::Work::of(nnz as f64, &MAXIMA_RATE);
-    for (j0, rows, cols) in crate::parallel::map::<crate::parallel::Here, _>(pieces, work, part) {
+    let work = rspool::Work::of(nnz as f64, &MAXIMA_RATE);
+    for (j0, rows, cols) in rspool::map(pieces, work, part) {
         cm[j0..j0 + cols.len()].copy_from_slice(&cols);
         for (x, y) in rm.iter_mut().zip(&rows) {
             if *y > *x {

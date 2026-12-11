@@ -117,7 +117,7 @@
 //! ## Threads
 //!
 //! Every parallel section runs on the workers a host lends through
-//! [`parallel::install`] (a pool of `rspool`, which other libraries of the
+//! [`rspool::install`] (a pool of `rspool`, which other libraries of the
 //! host share), as wide as its work is worth there; where nothing is lent,
 //! everything runs on the calling thread. The result does not depend on the
 //! thread count. A caller-owned flag ([`Settings::with_interrupt`])
@@ -178,7 +178,7 @@ pub(crate) mod nullspace;
 pub(crate) mod numeric;
 #[doc(hidden)]
 pub mod ordering;
-pub mod parallel;
+pub(crate) mod parallel;
 pub(crate) mod pencil;
 pub(crate) mod progress;
 pub(crate) mod refine;
@@ -240,6 +240,7 @@ pub use pencil::{EntryRows, Pencil};
 pub use refine::{
     BackwardError, PivotFloor, RefineOperator, RefineOutcome, RefinePolicy, RefineSystem,
 };
+pub use rspool;
 pub use rsprobe;
 pub use scalar::Scalar;
 pub use scaling::{Matched, ScalingStrategy, Transversal};

@@ -211,8 +211,7 @@ fn check(n: usize, len: usize, nrhs: usize) -> Result<(), RslabError> {
     Ok(())
 }
 
-static PERMUTE_RATE: crate::parallel::Rate =
-    crate::parallel::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
+static PERMUTE_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
 pub(crate) fn gather_scaled<T: Scalar>(
     b: &[T],
@@ -237,8 +236,8 @@ pub(crate) fn gather_scaled<T: Scalar>(
     };
     let out = &mut y.spare_capacity_mut()[..n * nrhs];
     if pool {
-        let work = crate::parallel::Work::of((n * nrhs) as f64, &PERMUTE_RATE);
-        crate::parallel::chunks_mut::<crate::parallel::Here, _>(out, nrhs, work, |e0, rows| {
+        let work = rspool::Work::of((n * nrhs) as f64, &PERMUTE_RATE);
+        rspool::chunks_mut(out, nrhs, work, |e0, rows| {
             for (e, row) in (e0..).zip(rows.chunks_mut(nrhs)) {
                 fill(e, row);
             }
@@ -276,8 +275,8 @@ pub(crate) fn scatter_scaled<T: Scalar>(
         }
     };
     if pool {
-        let work = crate::parallel::Work::of((n * nrhs) as f64, &PERMUTE_RATE);
-        crate::parallel::ranges::<crate::parallel::Here>(n, work, |r| r.for_each(&put));
+        let work = rspool::Work::of((n * nrhs) as f64, &PERMUTE_RATE);
+        rspool::ranges(n, work, |r| r.for_each(&put));
     } else {
         (0..n).for_each(put);
     }

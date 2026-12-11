@@ -9,9 +9,9 @@ use super::recycle::RecycleScalar;
 use super::settings::{BasisSwitch, BlockBasis};
 use crate::constants::{BLOCK_GMRES_INDEX_VECTORS, BLOCK_GMRES_PANELS};
 use crate::error::RslabError;
-use crate::parallel::Disjoint;
 use crate::scalar::Scalar;
 use crate::stored::Stored;
+use rspool::Disjoint;
 
 /// Outcome of a block (multi-RHS) Krylov solve.
 #[derive(Debug, Clone)]

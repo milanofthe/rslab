@@ -1,5 +1,5 @@
 //! Every path computes the same bits on every lent pool of a thread count
-//! (`rslab::parallel::install`): on a pool running its pieces in order,
+//! (`rspool::install`): on a pool running its pieces in order,
 //! in reverse order (nothing waits for a piece that has not started), and on
 //! threads of its own.
 
@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use num_complex::Complex;
-use rslab::parallel::{install, Dispatch, Pool};
 use rslab::{CscMatrix, GeneralCsc, KluSolver, LdltSolver, LuSolver, Settings};
+use rspool::{install, Dispatch, Pool};
 
 struct Serial {
     reverse: bool,

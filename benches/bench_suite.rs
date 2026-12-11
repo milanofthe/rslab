@@ -1226,11 +1226,11 @@ fn main() {
         COUNTING_ON.store(true, Ordering::Relaxed);
     }
     faer::set_global_parallelism(faer::Par::rayon(threads.max(1) as usize));
-    let lent: std::sync::Arc<dyn rslab::parallel::Pool> = match threads.max(1) as usize {
-        1 => std::sync::Arc::new(rslab::parallel::Serial),
-        t => std::sync::Arc::new(rslab::parallel::Workers::new(t).expect("the workers start")),
+    let lent: std::sync::Arc<dyn rspool::Pool> = match threads.max(1) as usize {
+        1 => std::sync::Arc::new(rspool::Serial),
+        t => std::sync::Arc::new(rspool::Workers::new(t).expect("the workers start")),
     };
-    rslab::parallel::install(lent, || {
+    rspool::install(lent, || {
         let mut out = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

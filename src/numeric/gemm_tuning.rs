@@ -94,20 +94,17 @@ mod tests {
             }
         }));
         let pool = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
-        let x_par = crate::parallel::install(
-            pool.clone() as std::sync::Arc<dyn crate::parallel::Pool>,
-            || {
-                solve(&Settings::default().tuned(|t| {
-                    t.kernels = Kernels {
-                        scalar_gate: 0,
-                        par_gemm: 0,
-                        par_cdiv: 0,
-                        fork_min_flops: 0,
-                        ..Default::default()
-                    }
-                }))
-            },
-        );
+        let x_par = rspool::install(pool.clone() as std::sync::Arc<dyn rspool::Pool>, || {
+            solve(&Settings::default().tuned(|t| {
+                t.kernels = Kernels {
+                    scalar_gate: 0,
+                    par_gemm: 0,
+                    par_cdiv: 0,
+                    fork_min_flops: 0,
+                    ..Default::default()
+                }
+            }))
+        });
         assert!(
             pool.widest() > 1,
             "the parallel path ran on {} threads",

@@ -497,42 +497,38 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
         };
         if deep * pw * pw >= ll_cdiv_par {
             let pp = LdltPanelPtr(base);
-            let nthreads = crate::parallel::threads();
+            let nthreads = rspool::threads();
             let cs = deep.div_ceil(nthreads).max(1);
             let chunks: Vec<(usize, usize)> = (parts.iter())
                 .flat_map(|&(p0, p1)| (p0..p1).step_by(cs).map(move |r| (r, (r + cs).min(p1))))
                 .collect();
             let (d, d_subdiag, two_by_two) = (&*d, &*d_subdiag, &*two_by_two);
             let (deep_swaps, mult_snap) = (&*deep_swaps, &*mult_snap);
-            crate::parallel::ranges::<crate::parallel::Here>(
-                chunks.len(),
-                crate::parallel::Work::ns(f64::INFINITY),
-                |r| {
-                    r.for_each(|c| {
-                        let (r0, r1) = chunks[c];
-                        let mut w = wpool.take();
-                        // SAFETY: disjoint row chunk; see `apply_bk_panel_trailing`.
-                        unsafe {
-                            apply_bk_panel_trailing(
-                                pp.get(),
-                                lay,
-                                kb,
-                                ke,
-                                d,
-                                d_subdiag,
-                                two_by_two,
-                                deep_swaps,
-                                mult_snap,
-                                nb,
-                                r0,
-                                r1,
-                                trailing_block,
-                                &mut w,
-                            )
-                        };
-                    })
-                },
-            );
+            rspool::ranges(chunks.len(), rspool::Work::ns(f64::INFINITY), |r| {
+                r.for_each(|c| {
+                    let (r0, r1) = chunks[c];
+                    let mut w = wpool.take();
+                    // SAFETY: disjoint row chunk; see `apply_bk_panel_trailing`.
+                    unsafe {
+                        apply_bk_panel_trailing(
+                            pp.get(),
+                            lay,
+                            kb,
+                            ke,
+                            d,
+                            d_subdiag,
+                            two_by_two,
+                            deep_swaps,
+                            mult_snap,
+                            nb,
+                            r0,
+                            r1,
+                            trailing_block,
+                            &mut w,
+                        )
+                    };
+                })
+            });
         } else {
             let mut w = wpool.take();
             for &(p0, p1) in &parts {
@@ -757,8 +753,8 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
             if look {
                 schur((0, cw_n));
                 let floors_ref = &mut floors;
-                let (step_res, ()) = crate::parallel::join(
-                    crate::parallel::Work::ns(f64::INFINITY),
+                let (step_res, ()) = rspool::join(
+                    rspool::Work::ns(f64::INFINITY),
                     || {
                         let _p = rsprobe::scope!(TRACE, "panel");
                         // SAFETY: the columns `[ke, ke2)`, which the update

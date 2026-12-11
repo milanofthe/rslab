@@ -65,7 +65,7 @@ pub fn run<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
     });
     let pool = crate::threads::held();
     let out = py.allow_threads(|| {
-        rslab::parallel::install(pool, || {
+        rslab::rspool::install(pool, || {
             let _on = ctx.as_ref().map(|c| c.enter());
             f()
         })

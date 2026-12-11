@@ -451,9 +451,9 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
         );
         assert_eq!(s_seq.factors.udiag, s.factors.udiag, "{what}: diag differs");
     };
-    let lent: std::sync::Arc<dyn crate::parallel::Pool> =
+    let lent: std::sync::Arc<dyn rspool::Pool> =
         std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
-    crate::parallel::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
+    rspool::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
     assert_ne!(
         s_par.factors.modes[..],
         [Mode::Serial],
@@ -462,7 +462,7 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
     same(&s_par, "as decided");
     s_par.factors.plan.forced = Some(Mode::Levels);
     for _ in 0..2 {
-        crate::parallel::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
+        rspool::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
         same(&s_par, "level by level");
     }
     s_par.factors.plan.forced = Some(Mode::Pipelined(4));
@@ -470,7 +470,7 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
         crate::test_pool::on(4, || s_par.refactor(&a2)).unwrap();
         same(&s_par, "pipelined");
     }
-    crate::parallel::install(lent, || s_par.refactor(&a2)).unwrap();
+    rspool::install(lent, || s_par.refactor(&a2)).unwrap();
     same(&s_par, "pipelined on a lent pool");
 
     let x = s_par.solve(&b).unwrap();
@@ -776,26 +776,25 @@ fn cascaded(n: usize, stages: usize, seed: u64) -> GeneralCsc<f64> {
     GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
 }
 
-struct Costed(usize, crate::parallel::Dispatch);
+struct Costed(usize, rspool::Dispatch);
 
-impl crate::parallel::Pool for Costed {
+impl rspool::Pool for Costed {
     fn threads(&self) -> usize {
         self.0
     }
-    fn dispatch(&self) -> crate::parallel::Dispatch {
+    fn dispatch(&self) -> rspool::Dispatch {
         self.1.clone()
     }
     fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        crate::parallel::Pool::run(&crate::parallel::FreeTestPool::new(self.0), n, f)
+        rspool::Pool::run(&crate::parallel::FreeTestPool::new(self.0), n, f)
     }
 }
 
 #[test]
 fn klu_parallel_auto_gate_decides_on_the_pool() {
-    use crate::parallel::{install, Dispatch};
-    let on = |d: Dispatch| -> std::sync::Arc<dyn crate::parallel::Pool> {
-        std::sync::Arc::new(Costed(4, d))
-    };
+    use rspool::{install, Dispatch};
+    let on =
+        |d: Dispatch| -> std::sync::Arc<dyn rspool::Pool> { std::sync::Arc::new(Costed(4, d)) };
     let a = cascaded(4000, 6, 9);
     let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
     let wide = |s: &Settings| sym.parallel_blocks::<f64>(s);

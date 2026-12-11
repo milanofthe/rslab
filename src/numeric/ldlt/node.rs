@@ -148,7 +148,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     units.push((ca, ce, ca + r0, ca + r1));
                 }
             }
-            let work = crate::parallel::Work::of(flops, UPDATE_RATE.of::<T>());
+            let work = rspool::Work::of(flops, UPDATE_RATE.of::<T>());
             let gloc_ref = &gloc;
             let base = crate::numeric::supernodal::PanelPtr(panel.as_mut_ptr());
             let unit = |u: usize| {
@@ -266,7 +266,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     }
                 }
             };
-            crate::parallel::each(units.len(), work, unit);
+            work.run(units.len(), &unit);
         }
 
         let mut bufs = pools.cmod.take();

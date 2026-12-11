@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rslab::parallel::{Pool, Serial, Workers};
+use rspool::{Pool, Serial, Workers};
 
 pub fn lend(threads: Option<usize>) -> Arc<dyn Pool> {
     let from_env = || std::env::var("THREADS").ok().and_then(|s| s.parse().ok());

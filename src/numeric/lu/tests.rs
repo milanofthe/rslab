@@ -1265,7 +1265,8 @@ fn forked_update_on_unsymmetric_structures() {
 #[test]
 fn row_passes_give_the_same_bits_serial_and_parallel() {
     use super::node::{deep_scale, deep_update};
-    use crate::parallel::{install, FreeTestPool, Pool};
+    use crate::parallel::FreeTestPool;
+    use rspool::{install, Pool};
     let run = crate::constants::LU_DEEP_ROWS;
     let (rows, cols) = (3 * run + run / 2, 16usize);
     let mut seed = 7u64;

@@ -818,7 +818,7 @@ impl<T: Scalar> SolvePlan<T> {
 
     fn in_pool<R: Send>(par: bool, f: impl FnOnce() -> R + Send) -> R {
         match par {
-            true => crate::parallel::enter(f64::INFINITY, f),
+            true => rspool::enter(rspool::Work::ns(f64::INFINITY), f),
             false => f(),
         }
     }
@@ -830,7 +830,7 @@ impl<T: Scalar> SolvePlan<T> {
         f: impl Fn(usize, &A, &mut S) + Sync + Send,
     ) {
         if par {
-            crate::parallel::zip_mut(items, scratch, crate::parallel::Work::ns(f64::INFINITY), f);
+            crate::parallel::zip_mut(items, scratch, rspool::Work::ns(f64::INFINITY), f);
         } else {
             for (i, (a, s)) in items.iter().zip(scratch.iter_mut()).enumerate() {
                 f(i, a, s);
@@ -847,7 +847,7 @@ impl<T: Scalar> SolvePlan<T> {
     fn fit<'w>(&self, work: &'w mut PlanWork<T>, nr: usize) -> &'w mut PlanWork<T> {
         let widest = self.top_levels.iter().map(Vec::len).max().unwrap_or(0);
         work.fit(self.subtrees.len(), widest);
-        let budget = crate::parallel::threads();
+        let budget = rspool::threads();
         let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
         work.parallel =
             budget > 1 && ops >= self.cfg.par_min_work.unwrap_or(SOLVE_PAR_MIN_ENTRY_RHS);
@@ -874,7 +874,7 @@ impl<T: Scalar> SolvePlan<T> {
 
     fn top_forward(&self, nr: usize, y: &mut [T], work: &mut PlanWork<T>) {
         let par = work.parallel;
-        let nt = crate::parallel::threads();
+        let nt = rspool::threads();
         let shared = Shared(y.as_mut_ptr(), y.len());
         for (li, level) in self.top_levels.iter().enumerate().rev() {
             let node_par = !par || level.len() >= nt || nt == 1;
@@ -918,7 +918,7 @@ impl<T: Scalar> SolvePlan<T> {
 
     fn top_backward(&self, nr: usize, x: &mut [T], work: &mut PlanWork<T>) {
         let par = work.parallel;
-        let nt = crate::parallel::threads();
+        let nt = rspool::threads();
         let shared = Shared(x.as_mut_ptr(), x.len());
         for level in &self.top_levels {
             let node_par = !par || level.len() >= nt || nt == 1;
@@ -1362,7 +1362,7 @@ fn run_chunks(count: usize, f: impl Fn(usize) + Sync + Send) {
     let _s = rsprobe::scope!(TRACE, "product");
     rsprobe::add!(TRACE, "chunks", count);
     if count > 1 {
-        crate::parallel::each(count, crate::parallel::Work::ns(f64::INFINITY), f);
+        rspool::Work::ns(f64::INFINITY).run(count, &f);
     } else {
         (0..count).for_each(f);
     }
@@ -1772,9 +1772,8 @@ mod tests {
                 }
             })
             .with_ordering(OrderingMethod::MetisND);
-        let on = |t: usize| {
-            std::sync::Arc::new(crate::parallel::Workers::new(t).expect("the workers start"))
-        };
+        let on =
+            |t: usize| std::sync::Arc::new(rspool::Workers::new(t).expect("the workers start"));
         let nrhs = 64;
         let a = convdiff(80);
         let n = a.n;
@@ -1789,13 +1788,13 @@ mod tests {
                 p.node_chunks(true, m, w, 1) > 1
             })
         };
-        let lu = crate::parallel::install(on(1), || LuSolver::factor(&a, &opts).unwrap());
+        let lu = rspool::install(on(1), || LuSolver::factor(&a, &opts).unwrap());
         assert!(
             !lu.plan_l.top.is_empty() && !lu.plan_l.chain,
             "a tree above the cut"
         );
         assert!(chunked(&lu.plan_l), "LU products in chunks");
-        let (x1, xb1) = crate::parallel::install(on(1), || {
+        let (x1, xb1) = rspool::install(on(1), || {
             (lu.solve(&b).unwrap(), lu.solve_many(&bb, nrhs).unwrap())
         });
         let g = grid3d(14);
@@ -1803,7 +1802,7 @@ mod tests {
         let gbb: Vec<f64> = (0..g.n * nrhs)
             .map(|k| ((k * 5) % 9) as f64 - 4.0)
             .collect();
-        let ld = crate::parallel::install(on(1), || LdltSolver::factor(&g, &opts).unwrap());
+        let ld = rspool::install(on(1), || LdltSolver::factor(&g, &opts).unwrap());
         assert!(
             !ld.plan.top.is_empty() && !ld.plan.chain,
             "a tree above the cut"
@@ -1812,28 +1811,28 @@ mod tests {
         let tiled =
             (ld.plan.top.iter()).any(|&s| ld.plan.node(s).1 > 2 * crate::constants::PANEL_BLOCK);
         assert!(tiled, "an ancestor of three tiles or more");
-        let (g1, gb1) = crate::parallel::install(on(1), || {
+        let (g1, gb1) = rspool::install(on(1), || {
             (ld.solve(&gb).unwrap(), ld.solve_many(&gbb, nrhs).unwrap())
         });
         for t in [2usize, 5, 8] {
             let pool = on(t);
             assert_eq!(
-                crate::parallel::install(pool.clone(), || lu.solve(&b).unwrap()),
+                rspool::install(pool.clone(), || lu.solve(&b).unwrap()),
                 x1,
                 "LU threads={t}"
             );
             assert_eq!(
-                crate::parallel::install(pool.clone(), || lu.solve_many(&bb, nrhs).unwrap()),
+                rspool::install(pool.clone(), || lu.solve_many(&bb, nrhs).unwrap()),
                 xb1,
                 "LU block threads={t}"
             );
             assert_eq!(
-                crate::parallel::install(pool.clone(), || ld.solve(&gb).unwrap()),
+                rspool::install(pool.clone(), || ld.solve(&gb).unwrap()),
                 g1,
                 "LDLT threads={t}"
             );
             assert_eq!(
-                crate::parallel::install(pool.clone(), || ld.solve_many(&gbb, nrhs).unwrap()),
+                rspool::install(pool.clone(), || ld.solve_many(&gbb, nrhs).unwrap()),
                 gb1,
                 "LDLT block threads={t}"
             );
