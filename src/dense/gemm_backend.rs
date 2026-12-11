@@ -502,19 +502,6 @@ mod tests {
     use crate::test_constants::complex_gemm;
     use num_complex::Complex64;
 
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> f64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % 2_000_000) as f64 / 1_000_000.0 - 1.0
-        }
-        fn c(&mut self) -> Complex64 {
-            Complex64::new(self.next(), self.next())
-        }
-    }
-
     fn run(
         m: usize,
         n: usize,
@@ -524,10 +511,11 @@ mod tests {
         beta: Complex64,
         transposed_lhs: bool,
     ) {
-        let mut rng = Rng(0x9E37_79B9 ^ (m * 131 + n * 17 + k) as u64 | 1);
-        let lhs: Vec<Complex64> = (0..m * k).map(|_| rng.c()).collect();
-        let rhs: Vec<Complex64> = (0..k * n).map(|_| rng.c()).collect();
-        let dst0: Vec<Complex64> = (0..m * n).map(|_| rng.c()).collect();
+        let mut rng = crate::rng::Rng::new((m * 131 + n * 17 + k) as u64);
+        let mut c = || Complex64::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
+        let lhs: Vec<Complex64> = (0..m * k).map(|_| c()).collect();
+        let rhs: Vec<Complex64> = (0..k * n).map(|_| c()).collect();
+        let dst0: Vec<Complex64> = (0..m * n).map(|_| c()).collect();
         let (lcs, lrs) = if transposed_lhs {
             (1, k as isize)
         } else {
@@ -634,10 +622,11 @@ mod tests {
 
     #[test]
     fn split_is_deterministic() {
-        let mut rng = Rng(7);
+        let mut rng = crate::rng::Rng::new(7);
+        let mut c = || Complex64::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
         let (m, n, k) = (100, 40, 20);
-        let lhs: Vec<Complex64> = (0..m * k).map(|_| rng.c()).collect();
-        let rhs: Vec<Complex64> = (0..k * n).map(|_| rng.c()).collect();
+        let lhs: Vec<Complex64> = (0..m * k).map(|_| c()).collect();
+        let rhs: Vec<Complex64> = (0..k * n).map(|_| c()).collect();
         let mut a = vec![Complex64::new(0.0, 0.0); m * n];
         let mut b = a.clone();
         unsafe {

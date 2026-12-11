@@ -176,20 +176,24 @@ impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for Matched<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::Rng;
     use crate::test_constants::scaled_by_duals;
-    use crate::test_xorshift::Rng;
 
     #[test]
     fn the_matched_form_has_a_unit_diagonal_and_no_larger_entry() {
         let (n, decades) = (40, 6.0);
-        let mut rng = Rng(71);
+        let mut rng = Rng::new(71);
         let (mut rows, mut cols, mut values) = (Vec::new(), Vec::new(), Vec::new());
         for j in 0..n {
             for below in [1, 5, 12] {
                 rows.push((j + below) % n);
                 cols.push(j);
-                let sign = if rng.next_f64() < 0.0 { -1.0 } else { 1.0 };
-                values.push(sign * 10f64.powf(decades * rng.next_f64()));
+                let sign = if rng.range(-0.5, 0.5) < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                values.push(sign * 10f64.powf(decades * rng.range(-0.5, 0.5)));
             }
         }
         let a = GeneralCsc::from_triplets(n, &rows, &cols, &values).expect("triplets in range");

@@ -275,7 +275,7 @@ mod tests {
     }
 
     fn random<T: Scalar>(n: usize, seed: u64) -> Mat<T> {
-        let z = crate::test_lcg::complex(n * n, seed);
+        let z = crate::rng::complex(n * n, seed);
         of(n, |i, j| (z[i + j * n].re, z[i + j * n].im))
     }
 

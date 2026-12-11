@@ -256,13 +256,8 @@ fn lu_solve_many_matches_single() {
 // https://github.com/milanofthe/rslab/issues/288
 #[test]
 fn lu_block_solve_is_the_single_solve_to_rounding() {
-    let mut seed = 12345u64;
-    let mut rnd = move || {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((seed >> 11) as f64 / (1u64 << 53) as f64) - 0.5
-    };
+    let mut rng = crate::rng::Rng::new(12345);
+    let mut rnd = move || rng.range(-0.5, 0.5);
     let c = |re: f64, im: f64| Complex::new(re, im);
     let grid = |m: usize, rnd: &mut dyn FnMut() -> f64| {
         let (mut r, mut cc, mut v) = (Vec::new(), Vec::new(), Vec::new());

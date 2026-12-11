@@ -13,15 +13,15 @@ use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::jacobi_svd;
 use crate::dense::{least_squares, qr_triangle, svd, Svd};
 use crate::error::RslabError;
+use crate::rng::Rng;
 use crate::scalar::Scalar;
 use crate::test_constants::{LAPACK_THRESHOLD, U32, U64};
-use crate::test_xorshift::Rng;
 
 pub(crate) trait Sample: Scalar {
     const UNIT_ROUNDOFF: f64;
     fn of(re: f64, im: f64) -> Self;
     fn sample(rng: &mut Rng) -> Self {
-        Self::of(rng.next_f64(), rng.next_f64())
+        Self::of(rng.range(-0.5, 0.5), rng.range(-0.5, 0.5))
     }
 }
 
@@ -98,7 +98,7 @@ fn off_orthonormal<T: Scalar>(q: &Mat<T>) -> f64 {
 }
 
 fn product_of_views<T: Sample>() {
-    let mut rng = Rng(7);
+    let mut rng = Rng::new(7);
     let (m, k, n) = (13, 9, 11);
     let (a, b_transposed, before): (Mat<T>, Mat<T>, Mat<T>) = (
         random(m, k, &mut rng),
@@ -148,7 +148,7 @@ fn of_singular_values<T: Sample>(m: usize, given: &[f64], rng: &mut Rng) -> Mat<
 }
 
 fn qr_ratios<T: Sample>() {
-    let mut rng = Rng(11);
+    let mut rng = Rng::new(11);
     for (m, k) in [(40, 12), (12, 12), (9, 20)] {
         let mut a: Mat<T> = random(m, k, &mut rng);
         let zero_from_its_diagonal = 3;
@@ -182,7 +182,7 @@ fn the_qr_reproduces_the_matrix_with_orthonormal_columns() {
 }
 
 fn svd_ratios<T: Sample>() {
-    let mut rng = Rng(13);
+    let mut rng = Rng::new(13);
     for (m, n) in [(30, 12), (12, 12), (8, 17)] {
         let a: Mat<T> = random(m, n, &mut rng);
         let svd = jacobi_svd(a.as_ref()).expect("a finite matrix");
@@ -220,7 +220,7 @@ fn the_svd_reproduces_the_matrix_with_orthonormal_factors() {
 }
 
 fn given_singular_values<T: Sample>() {
-    let mut rng = Rng(17);
+    let mut rng = Rng::new(17);
     let (m, n): (usize, usize) = (24, 10);
     let given: Vec<f64> = (0..n).map(|j| 10f64.powi(-(j as i32))).collect();
     let a: Mat<T> = of_singular_values(m, &given, &mut rng);
@@ -236,7 +236,7 @@ fn given_singular_values<T: Sample>() {
 }
 
 fn pivoted_qr_to_a_tolerance<T: Sample>() {
-    let mut rng = Rng(23);
+    let mut rng = Rng::new(23);
     let (m, n): (usize, usize) = (24, 10);
     let given: Vec<f64> = (0..n).map(|j| 10f64.powi(-(j as i32))).collect();
     let a: Mat<T> = of_singular_values(m, &given, &mut rng);
@@ -283,7 +283,7 @@ fn the_svd_finds_given_singular_values() {
 
 #[test]
 fn the_svd_of_a_matrix_that_is_not_finite_does_not_converge() {
-    let mut a: Mat<f64> = random(6, 4, &mut Rng(19));
+    let mut a: Mat<f64> = random(6, 4, &mut Rng::new(19));
     a[(2, 1)] = f64::NAN;
     assert!(matches!(
         jacobi_svd(a.as_ref()),
@@ -294,7 +294,7 @@ fn the_svd_of_a_matrix_that_is_not_finite_does_not_converge() {
 }
 
 fn solve_ratios<T: Sample>() {
-    let mut rng = Rng(37);
+    let mut rng = Rng::new(37);
     for n in [1, 5, 16, 17, 40, 97, 300] {
         let a: Mat<T> = random(n, n, &mut rng);
         let lu = Lu::factor(a.clone(), 0.0).expect("a regular matrix");
@@ -398,7 +398,7 @@ fn unflat<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Mat<T> {
 }
 
 fn triangle_ratios<T: Sample>() {
-    let mut rng = Rng(41);
+    let mut rng = Rng::new(41);
     for (m, k) in [(40, 12), (12, 12), (9, 20)] {
         let a: Mat<T> = random(m, k, &mut rng);
         let rank = m.min(k);
@@ -435,7 +435,7 @@ fn normal_equations_ratio<T: Sample>(a: &Mat<T>, x: &Mat<T>, b: &Mat<T>) -> f64 
 }
 
 fn least_squares_ratios<T: Sample>() {
-    let mut rng = Rng(43);
+    let mut rng = Rng::new(43);
     for (m, k) in [(40, 12), (12, 12)] {
         let (a, b): (Mat<T>, Mat<T>) = (random(m, k, &mut rng), random(m, 3, &mut rng));
         let x = unflat(
@@ -457,7 +457,7 @@ fn the_least_squares_solution_solves_the_normal_equations() {
 }
 
 fn least_norm_ratios<T: Sample>() {
-    let mut rng = Rng(47);
+    let mut rng = Rng::new(47);
     let (m, k, zero) = (30, 8, 5);
     let full: Mat<T> = random(m, k, &mut rng);
     let a = Mat::from_fn(m, k + 1, |i, j| match j.cmp(&zero) {
@@ -518,7 +518,7 @@ fn a_rank_deficient_system_has_the_solution_of_least_norm() {
 }
 
 fn row_major_svd<T: Sample>() {
-    let mut rng = Rng(53);
+    let mut rng = Rng::new(53);
     for (m, n) in [(14, 6), (5, 9)] {
         let a: Mat<T> = random(m, n, &mut rng);
         let r = m.min(n);

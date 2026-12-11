@@ -717,22 +717,8 @@ mod tests {
         );
     }
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn next_u64(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            self.0
-        }
-        fn below(&mut self, bound: usize) -> usize {
-            (self.next_u64() >> 33) as usize % bound
-        }
-    }
-
     fn gen_random_sparse(n: usize, deg: usize, seed: u64) -> CostGraph<'static> {
-        let mut rng = Lcg(seed);
+        let mut rng = crate::rng::Rng::new(seed);
         let mut by_col: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         for col in by_col.iter_mut() {
             let mut rows: Vec<usize> = Vec::with_capacity(deg);

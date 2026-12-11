@@ -182,6 +182,7 @@ pub(crate) mod parallel;
 pub(crate) mod pencil;
 pub(crate) mod progress;
 pub(crate) mod refine;
+pub(crate) mod rng;
 pub(crate) mod scalar;
 pub(crate) mod scaling;
 pub(crate) mod sparse;
@@ -196,14 +197,8 @@ pub mod test_constants;
 #[path = "../tests/common/grid.rs"]
 pub mod test_grid;
 #[cfg(test)]
-#[path = "../tests/common/lcg.rs"]
-pub mod test_lcg;
-#[cfg(test)]
 #[path = "../tests/common/pool.rs"]
 pub mod test_pool;
-#[cfg(test)]
-#[path = "../tests/common/xorshift.rs"]
-pub mod test_xorshift;
 
 pub use diagnostics::{Decisions, Diagnostics, MemoryEstimate, NumericReport, SolveStats};
 pub use error::RslabError;
