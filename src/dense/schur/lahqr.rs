@@ -1,21 +1,22 @@
-//! The double-shift QR iteration on a small Hessenberg block, LAPACK's
-//! `xLAHQR` for both fields: two shifts per step, the eigenvalues of the
-//! trailing block of two (for a real matrix with two real ones the one
-//! nearer to the corner twice), and reflections of three entries. A block
-//! of two that deflates is split: a real one into a standard real Schur
-//! block (`xLANV2`: equal diagonal entries and off-diagonal entries of
-//! opposite signs where its eigenvalues are a complex pair, triangular
-//! otherwise), a complex one into a triangle by the rotation onto an
-//! eigenvector. `lahqr` updates the whole matrix with `want_t`, so it ends
-//! quasi-triangular, and otherwise only the active block, gathers the
-//! transformations in `z` where given, and fails with the rows `..i` that
-//! did not converge within the budget. A deflation is Ahues and Tisseur's
-//! test of `xLAHQR`.
+//! The QR iteration on a small Hessenberg block, LAPACK's `xLAHQR`. A real
+//! matrix takes two shifts per step, the eigenvalues of the trailing block
+//! of two (with two real ones the one nearer to the corner twice), and
+//! reflections of three entries. A complex matrix takes one shift per step,
+//! the eigenvalue of that block nearer to the corner, and rotations of two
+//! entries, which cost fewer operations per shift. A block of two that
+//! deflates is split: a real one into a standard real Schur block
+//! (`xLANV2`: equal diagonal entries and off-diagonal entries of opposite
+//! signs where its eigenvalues are a complex pair, triangular otherwise), a
+//! complex one into a triangle by the rotation onto an eigenvector. `lahqr`
+//! updates the whole matrix with `want_t`, so it ends quasi-triangular, and
+//! otherwise only the active block, gathers the transformations in `z`
+//! where given, and fails with the rows `..i` that did not converge within
+//! the budget. A deflation is Ahues and Tisseur's test of `xLAHQR`.
 //!
 //! A reflection `I - tau v v^H` with `v = (1, v1, v2)` acts on rows by its
 //! conjugate transpose from the left ([`reflect_rows`]) and on columns from
 //! the right ([`reflect_cols`]), and a rotation `G = [[c, -conj(s)], [s,
-//! c]]` with `c` real likewise ([`Rot`]); both run as one [`Kernel`].
+//! c]]` with `c` real likewise ([`Rot`]).
 
 use num_complex::Complex;
 
@@ -130,12 +131,7 @@ impl<T: Scalar> Rot<T> {
     #[inline(always)]
     pub(super) fn rows(&self, h: &mut Mat<T>, i: usize, cols: std::ops::Range<usize>) {
         let ld = h.rows();
-        let data = h.col_major_mut();
-        let s = self.s.conj();
-        for j in cols {
-            let (x, y) = data[j * ld + i..j * ld + i + 2].split_at_mut(1);
-            self.turn(&mut x[0], &mut y[0], s);
-        }
+        super::simd::rotate_rows(h.col_major_mut(), ld, i, cols, *self);
     }
 
     #[inline(always)]
@@ -152,6 +148,16 @@ impl<T: Scalar> Rot<T> {
 
 #[inline(always)]
 pub(super) fn lartg<T: Scalar>(f: T, g: T) -> Rot<T> {
+    let (f2, g2) = (f.magnitude_sq(), g.magnitude_sq());
+    let h2 = f2 + g2;
+    if g2 > 0.0 && f2 > f64::MIN_POSITIVE.sqrt() && h2 < f64::MAX.sqrt() {
+        let d = (f2 * h2).sqrt();
+        let s = (wide(f) / d).conj() * wide(g);
+        return Rot {
+            c: f2 / d,
+            s: T::from_parts(s.re, s.im),
+        };
+    }
     let (fa, ga) = (f.magnitude(), g.magnitude());
     if ga == 0.0 {
         return Rot {
@@ -439,6 +445,10 @@ pub(super) fn reflect_rows<T: Scalar>(
     let kernel = Kernel::left(tau, v);
     let ld = h.rows();
     let data = h.col_major_mut();
+    if nr == BULGE_ROWS {
+        super::simd::reflect3_rows(data, ld, k, cols, kernel);
+        return;
+    }
     for j in cols {
         match &mut data[j * ld + k..j * ld + k + nr] {
             [a, b, c] => kernel.three(a, b, c),
@@ -546,7 +556,6 @@ fn lahqr_body<T: Scalar>(
                 break;
             }
             defl += 1;
-            rsprobe::add!("double steps", 1);
             if !want_t {
                 (i1, i2) = (l, i);
             }
@@ -559,58 +568,10 @@ fn lahqr_body<T: Scalar>(
             } else {
                 wilkinson(h, i)
             };
-            let mut m = i - BULGE_ROWS;
-            let mut v;
-            loop {
-                v = shift_column(h, m, BULGE_ROWS, s1, s2);
-                let scale = abs1(v[0]) + abs1(v[1]) + abs1(v[2]);
-                if scale > 0.0 {
-                    let inv = T::from_real(1.0 / scale);
-                    v = [v[0] * inv, v[1] * inv, v[2] * inv];
-                }
-                if m == l {
-                    break;
-                }
-                let h00 = abs1(h[(m, m - 1)]) * (abs1(v[1]) + abs1(v[2]));
-                let h01 = ulp
-                    * abs1(v[0])
-                    * (abs1(h[(m - 1, m - 1)]) + abs1(h[(m, m)]) + abs1(h[(m + 1, m + 1)]));
-                if h00 <= h01 {
-                    break;
-                }
-                m -= 1;
-            }
-            for k in m..i - 1 {
-                let nr = BULGE_ROWS.min(i - k);
-                if k > m {
-                    v = [
-                        h[(k, k - 1)],
-                        h[(k + 1, k - 1)],
-                        if nr == BULGE_ROWS {
-                            h[(k + 2, k - 1)]
-                        } else {
-                            T::zero()
-                        },
-                    ];
-                }
-                let (head, tail) = v.split_at_mut(1);
-                let tau = larfg(&mut head[0], &mut tail[..nr - 1]);
-                if k > m {
-                    h[(k, k - 1)] = v[0];
-                    h[(k + 1, k - 1)] = T::zero();
-                    if nr == BULGE_ROWS {
-                        h[(k + 2, k - 1)] = T::zero();
-                    }
-                } else if m > l {
-                    h[(k, k - 1)] = h[(k, k - 1)] * (T::one() - tau.conj());
-                }
-                v[0] = T::one();
-                reflect_rows(h, k, nr, tau, v, k..i2);
-                reflect_cols(h, k, nr, tau, v, i1..(k + BULGE_ROWS + 1).min(i));
-                if let Some(z) = z.as_deref_mut() {
-                    let rows = z.rows();
-                    reflect_cols(z, k, nr, tau, v, 0..rows);
-                }
+            if T::COMPLEX {
+                single_step(h, z.as_deref_mut(), (l, i), (i1, i2), (s1, s2), ulp);
+            } else {
+                double_step(h, z.as_deref_mut(), (l, i), (i1, i2), (s1, s2), ulp);
             }
         }
         if !converged {
@@ -624,4 +585,120 @@ fn lahqr_body<T: Scalar>(
         i = l;
     }
     Ok(())
+}
+
+#[inline(always)]
+fn double_step<T: Scalar>(
+    h: &mut Mat<T>,
+    mut z: Option<&mut Mat<T>>,
+    (l, i): (usize, usize),
+    (i1, i2): (usize, usize),
+    (s1, s2): (C, C),
+    ulp: f64,
+) {
+    rsprobe::add!("double steps", 1);
+    let mut m = i - BULGE_ROWS;
+    let mut v;
+    loop {
+        v = shift_column(h, m, BULGE_ROWS, s1, s2);
+        let scale = abs1(v[0]) + abs1(v[1]) + abs1(v[2]);
+        if scale > 0.0 {
+            let inv = T::from_real(1.0 / scale);
+            v = [v[0] * inv, v[1] * inv, v[2] * inv];
+        }
+        if m == l {
+            break;
+        }
+        let h00 = abs1(h[(m, m - 1)]) * (abs1(v[1]) + abs1(v[2]));
+        let h01 = ulp
+            * abs1(v[0])
+            * (abs1(h[(m - 1, m - 1)]) + abs1(h[(m, m)]) + abs1(h[(m + 1, m + 1)]));
+        if h00 <= h01 {
+            break;
+        }
+        m -= 1;
+    }
+    for k in m..i - 1 {
+        let nr = BULGE_ROWS.min(i - k);
+        if k > m {
+            v = [
+                h[(k, k - 1)],
+                h[(k + 1, k - 1)],
+                if nr == BULGE_ROWS {
+                    h[(k + 2, k - 1)]
+                } else {
+                    T::zero()
+                },
+            ];
+        }
+        let (head, tail) = v.split_at_mut(1);
+        let tau = larfg(&mut head[0], &mut tail[..nr - 1]);
+        if k > m {
+            h[(k, k - 1)] = v[0];
+            h[(k + 1, k - 1)] = T::zero();
+            if nr == BULGE_ROWS {
+                h[(k + 2, k - 1)] = T::zero();
+            }
+        } else if m > l {
+            h[(k, k - 1)] = h[(k, k - 1)] * (T::one() - tau.conj());
+        }
+        v[0] = T::one();
+        reflect_rows(h, k, nr, tau, v, k..i2);
+        reflect_cols(h, k, nr, tau, v, i1..(k + BULGE_ROWS + 1).min(i));
+        if let Some(z) = z.as_deref_mut() {
+            let rows = z.rows();
+            reflect_cols(z, k, nr, tau, v, 0..rows);
+        }
+    }
+}
+
+#[inline(always)]
+fn single_step<T: Scalar>(
+    h: &mut Mat<T>,
+    mut z: Option<&mut Mat<T>>,
+    (l, i): (usize, usize),
+    (i1, i2): (usize, usize),
+    (s1, s2): (C, C),
+    ulp: f64,
+) {
+    rsprobe::add!("single steps", 1);
+    let corner = wide(h[(i - 1, i - 1)]);
+    let near = if (s1 - corner).l1_norm() <= (s2 - corner).l1_norm() {
+        s1
+    } else {
+        s2
+    };
+    let shift = T::from_parts(near.re, near.im);
+    let mut m = i - 2;
+    while m > l {
+        let (h11, h22) = (h[(m, m)], h[(m + 1, m + 1)]);
+        let (h11s, h21) = (h11 - shift, abs1(h[(m + 1, m)]));
+        let scale = abs1(h11s) + h21;
+        if abs1(h[(m, m - 1)]) * (h21 / scale)
+            <= ulp * (abs1(h11s) / scale) * (abs1(h11) + abs1(h22))
+        {
+            break;
+        }
+        m -= 1;
+    }
+    for k in m..i - 1 {
+        let (rot, from) = if k == m {
+            let rot = lartg(h[(m, m)] - shift, h[(m + 1, m)]);
+            if m > l {
+                h[(m, m - 1)] = h[(m, m - 1)] * T::from_real(rot.c);
+            }
+            (rot, k)
+        } else {
+            (lartg(h[(k, k - 1)], h[(k + 1, k - 1)]), k - 1)
+        };
+        rot.rows(h, k, from..i2);
+        if k > m {
+            h[(k + 1, k - 1)] = T::zero();
+        }
+        rot.cols(h, k, i1..(k + BULGE_ROWS).min(i));
+        if let Some(z) = z.as_deref_mut() {
+            let rows = z.rows();
+            rot.cols(z, k, 0..rows);
+        }
+    }
 }
