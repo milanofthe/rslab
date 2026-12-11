@@ -194,7 +194,7 @@ pub(crate) fn inverse<T: Scalar, S: SolveCore<T>>(s: &S) -> Result<Vec<T>, Rslab
 pub(crate) fn record<T: Scalar, S: SolveCore<T>>(s: &S, rhs: usize, steps: usize) {
     s.counter().record(rhs, steps);
     rsprobe::add!("rhs", rhs);
-    rsprobe::debug!(
+    rsprobe::trace!(
         "{} solve: n={} rhs={rhs} refine_steps={steps}",
         S::NAME,
         s.dim()

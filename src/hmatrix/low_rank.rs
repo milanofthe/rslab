@@ -31,7 +31,7 @@ pub struct LowRank<T> {
 fn cut<T: Scalar>(left: &Qr<T>, bound: Bound) -> Result<(Mat<T>, Mat<T>), RslabError> {
     let right = Qr::of(left.r().as_ref().t().to_mat());
     let svd = {
-        let _s = rsprobe::scope!(DEBUG, "svd");
+        let _s = rsprobe::scope!(TRACE, "svd");
         jacobi_svd(right.r().as_ref().t())?
     };
     let largest = svd.s.first().copied().unwrap_or(0.0);
@@ -179,7 +179,7 @@ impl<T: Scalar> LowRank<T> {
     }
 
     pub(crate) fn compressed(entries: Mat<T>, bound: Bound) -> Result<Self, RslabError> {
-        let _s = rsprobe::scope!(DEBUG, "compress");
+        let _s = rsprobe::scope!(TRACE, "compress");
         let (u, v) = cut(&Qr::pivoted(entries, bound.halved()), bound)?;
         Ok(LowRank { u, v })
     }
@@ -217,7 +217,7 @@ impl<T: Scalar> LowRank<T> {
         if self.rank() == 0 {
             return Ok(());
         }
-        let _s = rsprobe::scope!(DEBUG, "truncate");
+        let _s = rsprobe::scope!(TRACE, "truncate");
         rsprobe::add!(DEBUG, "columns", self.rank());
         let right = Qr::of(self.v.clone());
         let triangle = right.r();

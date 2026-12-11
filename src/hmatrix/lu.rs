@@ -182,7 +182,7 @@ impl<T: Scalar> Elimination<'_, T> {
             product
         };
         let add = |u: MatRef<'_, T>, v: MatRef<'_, T>| {
-            let _s = rsprobe::scope!(DEBUG, "add");
+            let _s = rsprobe::scope!(TRACE, "add");
             lock(&self.sums[into]).add(-one, (0, 0), u, v, self.bound)
         };
         match (a, b) {
@@ -226,7 +226,7 @@ impl<T: Scalar> Elimination<'_, T> {
         };
         match op {
             Op::Push(at) => {
-                let _s = rsprobe::scope!(DEBUG, "push");
+                let _s = rsprobe::scope!(TRACE, "push");
                 let mut whole = self.taken(at);
                 whole.settle(self.bound)?;
                 for (kid, place) in halves(at) {
@@ -235,7 +235,7 @@ impl<T: Scalar> Elimination<'_, T> {
                 Ok(())
             }
             Op::Merge(at) => {
-                let _s = rsprobe::scope!(DEBUG, "merge");
+                let _s = rsprobe::scope!(TRACE, "merge");
                 for (kid, place) in halves(at) {
                     let mut part = self.taken(kid);
                     part.settle(self.bound)?;
@@ -244,12 +244,12 @@ impl<T: Scalar> Elimination<'_, T> {
                 Ok(())
             }
             Op::Product { into, left, right } => {
-                let _s = rsprobe::scope!(DEBUG, "product");
+                let _s = rsprobe::scope!(TRACE, "product");
                 self.product(into, left, right)
             }
             Op::Done(_) => Ok(()),
             Op::Factor { at, leaf } => {
-                let _s = rsprobe::scope!(DEBUG, "leaf");
+                let _s = rsprobe::scope!(TRACE, "leaf");
                 // SAFETY: the graph runs this operation after those that
                 // updated the leaf and before those that read it.
                 let held = unsafe { self.leaves.write(leaf) };
@@ -274,7 +274,7 @@ impl<T: Scalar> Elimination<'_, T> {
                 block,
                 leaf,
             } => {
-                let _s = rsprobe::scope!(DEBUG, "solve");
+                let _s = rsprobe::scope!(TRACE, "solve");
                 // SAFETY: the graph runs this operation after those that
                 // updated the leaf and before those that read it.
                 let held = unsafe { self.leaves.write(leaf) };
@@ -284,7 +284,7 @@ impl<T: Scalar> Elimination<'_, T> {
                     pivots: &self.pivots[..],
                     grouped: false,
                 };
-                let _s = rsprobe::scope!(DEBUG, "sweep");
+                let _s = rsprobe::scope!(TRACE, "sweep");
                 match (held, side) {
                     (Leaf::Dense(entries), Side::Lower) => {
                         factors.sweep(pivot, Sweep::Forward, entries.as_mut())

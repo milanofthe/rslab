@@ -258,7 +258,7 @@ impl AutoSymbolic {
         let per_entry = klu.estimated_flops() as f64 / klu.estimated_factor_nnz().max(1) as f64;
         let supernodal = per_entry >= settings.tuning.supernodal_flops_per_entry
             || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
-        rsprobe::debug!(
+        rsprobe::trace!(
             "auto: n={} nnz={} flops/entry={per_entry:.1} -> {}",
             a.n,
             a.nnz(),
