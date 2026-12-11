@@ -68,8 +68,29 @@ fn exact_fill(cp: &[i32], ri: &[i32], perm: &[i32]) -> usize {
         col_ptr: cp.iter().map(|&x| x as usize).collect(),
         row_idx: ri.iter().map(|&x| x as usize).collect(),
     };
-    let perm: Vec<usize> = perm.iter().map(|&x| x as usize).collect();
-    let permuted = rslab::ordering::amd::permute_pattern(&pattern, &perm);
+    let mut inv = vec![0usize; n];
+    for (new, &old) in perm.iter().enumerate() {
+        inv[old as usize] = new;
+    }
+    let mut cols: Vec<Vec<usize>> = (0..n)
+        .map(|new| {
+            let old = perm[new] as usize;
+            (pattern.row_idx[pattern.col_ptr[old]..pattern.col_ptr[old + 1]].iter())
+                .map(|&r| inv[r])
+                .collect()
+        })
+        .collect();
+    cols.iter_mut().for_each(|c| c.sort_unstable());
+    let permuted = rslab::CscPattern {
+        n,
+        col_ptr: std::iter::once(0)
+            .chain(cols.iter().scan(0, |at, c| {
+                *at += c.len();
+                Some(*at)
+            }))
+            .collect(),
+        row_idx: cols.concat(),
+    };
     let etree = rslab::ordering::elimination_tree::EliminationTree::from_pattern(&permuted);
     rslab::symbolic::total_factor_nnz(&rslab::symbolic::column_counts_gnp(&permuted, &etree))
 }

@@ -68,7 +68,7 @@ pub const SWEEP_GROUP_COLS: usize = 8;
 
 /// ns per entry of a pass over a pattern or a vector (a scan, a copy, a
 /// transpose, a fill, a comparison), in ns per entry.
-/// Used by: the analysis passes (`ordering::amd`, `scaling::mc64`,
+/// Used by: the analysis passes (`scaling::mc64`,
 /// `scaling::twosided`, `lu::solver`, `symbolic::supervariables`), the
 /// splice of a KLU factor, the Krylov reductions.
 /// Why: a streamed entry and a random access.

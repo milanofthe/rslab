@@ -1,6 +1,6 @@
 pub(crate) mod auto;
 pub(crate) mod direct;
-pub mod gemm_tuning;
+pub(crate) mod gemm_tuning;
 pub mod klu;
 pub mod krylov;
 pub mod ldlt;
