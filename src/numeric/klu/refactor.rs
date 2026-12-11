@@ -111,9 +111,9 @@ impl<T: Scalar> KluSolver<T> {
     /// The blocks replay on the workers the caller lends ([`rspool`]) in one
     /// of several ways: sequentially, level by level, pipelined, or blocks
     /// side by side. On a given number of workers, the first refactor runs
-    /// sequentially and is timed. Each following refactor runs one of the
-    /// other ways, timed as well, until every way has run once, and from
-    /// then on the fastest. A way is left out where its time at the measured
+    /// sequentially and is timed as a whole. Each following refactor runs one
+    /// of the other ways, timed as well, until every way has run once, and
+    /// from then on the fastest. A way is left out where its time at the measured
     /// rate and the pool's measured section cost is not below the sequential
     /// time. A refactor on one worker enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
@@ -124,6 +124,7 @@ impl<T: Scalar> KluSolver<T> {
 
     #[allow(clippy::needless_range_loop)]
     fn replay(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
+        let started = rsprobe::Instant::now();
         let int_flag = self.factors.interrupt.clone();
         let int_flag = int_flag.as_deref();
         let f = &mut self.factors;
@@ -186,7 +187,6 @@ impl<T: Scalar> KluSolver<T> {
             _ => 1,
         };
         let serial = plan.total as f64 * decide.ns_per_work;
-        let started = rsprobe::Instant::now();
         let wide = width_blocks > 1 || modes.iter().any(|m| *m != Mode::Serial);
         let _replay = rsprobe::scope!(DEBUG, "replay");
         rsprobe::add!(DEBUG, "work", plan.total);
