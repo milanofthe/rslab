@@ -328,14 +328,13 @@ fn same_bits_for_every_thread_count() {
     let base = sym.factor(&a, &settings()).unwrap();
     let z1 = base.port_matrix(&b).unwrap();
     for threads in [2, 4, 8] {
-        for par in [rslab::Parallel::Auto, rslab::Parallel::On] {
-            let mut s = settings();
-            s.tuning.solve.parallel = par;
-            let z = common::on(threads, || {
-                sym.factor(&a, &s).unwrap().port_matrix(&b).unwrap()
-            });
-            assert!(z == z1, "Z at {threads} threads");
-        }
+        let z = common::on(threads, || {
+            sym.factor(&a, &settings())
+                .unwrap()
+                .port_matrix(&b)
+                .unwrap()
+        });
+        assert!(z == z1, "Z at {threads} threads");
     }
 }
 

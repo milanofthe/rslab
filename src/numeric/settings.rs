@@ -356,13 +356,6 @@ pub struct Sweeps {
     /// sweeps. Default
     /// [`SOLVE_LEAF_SUBTREES`](crate::constants::SOLVE_LEAF_SUBTREES).
     pub leaf_subtrees: usize,
-    /// Where a triangular sweep runs. Under the default
-    /// [`Auto`](Parallel::Auto) it runs on the thread pool from
-    /// [`SOLVE_PAR_MIN_ENTRY_RHS`](crate::constants::SOLVE_PAR_MIN_ENTRY_RHS)
-    /// of work on, under [`On`](Parallel::On) whenever the pool has more
-    /// than one thread, and under [`Off`](Parallel::Off) on the calling
-    /// thread. The same bits either way.
-    pub parallel: Parallel,
     /// Work of a row chunk of an ancestor's products on the pool, in panel
     /// entries times right-hand sides. Default
     /// [`SOLVE_GEMM_TASK`](crate::constants::SOLVE_GEMM_TASK). The same bits
@@ -370,22 +363,10 @@ pub struct Sweeps {
     pub gemm_task: usize,
 }
 
-impl Sweeps {
-    pub(crate) fn on_pool(&self, threads: usize, work: usize) -> bool {
-        threads > 1
-            && match self.parallel {
-                Parallel::Auto => work >= SOLVE_PAR_MIN_ENTRY_RHS,
-                Parallel::On => true,
-                Parallel::Off => false,
-            }
-    }
-}
-
 impl Default for Sweeps {
     fn default() -> Self {
         Self {
             leaf_subtrees: SOLVE_LEAF_SUBTREES,
-            parallel: Parallel::Auto,
             gemm_task: SOLVE_GEMM_TASK,
         }
     }
@@ -414,8 +395,6 @@ pub struct Tuning {
     pub kernels: Kernels,
     /// Scheduling of the supernodal triangular solves.
     pub solve: Sweeps,
-    /// The parallel execution of KLU's factor and refactor.
-    pub klu: Parallel,
     /// A diagonal entry counts as missing below this fraction of its
     /// column's largest magnitude; the LU row matching runs when any is
     /// missing.
@@ -436,30 +415,10 @@ impl Default for Tuning {
             amalgamation: Amalgamation::default(),
             kernels: Kernels::default(),
             solve: Sweeps::default(),
-            klu: Parallel::Auto,
             negligible_diagonal: MATCHING_NEGLIGIBLE_DIAGONAL,
             supernodal_flops_per_entry: AUTO_SUPERNODAL_FLOPS_PER_ENTRY,
         }
     }
-}
-
-/// A parallel policy: of KLU's factor and refactor over the independent
-/// diagonal blocks and of a refactor inside a block (level by level or
-/// pipelined), and of the supernodal triangular sweeps, on the workers the
-/// caller lends ([`rspool`]). Every policy gives the same bits: each KLU
-/// column is replayed and each block factored sequentially by construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Parallel {
-    /// As the work is worth it: KLU by the cost of the sections of the pool
-    /// it runs on, the sweeps from a fixed work gate
-    /// ([`Sweeps::parallel`]).
-    #[default]
-    Auto,
-    /// Parallel wherever the structure allows it, on every thread of the
-    /// pool.
-    On,
-    /// Strictly sequential.
-    Off,
 }
 
 impl Default for Settings {

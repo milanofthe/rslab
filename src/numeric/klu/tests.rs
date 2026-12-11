@@ -422,18 +422,11 @@ fn klu_estimate_bounds_the_symbolic_fill() {
 #[test]
 fn klu_parallel_replays_are_bit_identical_to_sequential() {
     let (a, b) = grid_cd(32);
-    let seq = Settings::default().tuned(|t| t.klu = Parallel::Off);
-    let par = (Settings::default()).tuned(|t| t.klu = Parallel::On);
-
-    let mut s_seq = KluSolver::factor(&a, &seq).unwrap();
-    let mut s_par = KluSolver::factor(&a, &par).unwrap();
-    assert!(
-        s_seq.factors.plan.blocks.is_empty(),
-        "Off must plan nothing"
-    );
+    let mut s_seq = KluSolver::factor(&a, &Settings::default()).unwrap();
+    let mut s_par = KluSolver::factor(&a, &Settings::default()).unwrap();
     assert!(
         matches!(&s_par.factors.plan.blocks[..], [bp] if bp.block == 0),
-        "On must plan its one block"
+        "the one block is planned"
     );
     let mut a2 = a.clone();
     for (k, v) in a2.values.iter_mut().enumerate() {
@@ -453,13 +446,16 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
     };
     let lent: std::sync::Arc<dyn rspool::Pool> =
         std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
-    rspool::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
-    assert_ne!(
-        s_par.factors.modes[..],
-        [Mode::Serial],
-        "On replays side by side"
+    let mut tried = Vec::new();
+    for _ in 0..8 {
+        rspool::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
+        tried.push(s_par.factors.modes[0]);
+        same(&s_par, "as measured");
+    }
+    assert!(
+        tried.contains(&Mode::Levels) && tried.contains(&Mode::Pipelined(4)),
+        "free sections offer every way, tried {tried:?}"
     );
-    same(&s_par, "as decided");
     s_par.factors.plan.forced = Some(Mode::Levels);
     for _ in 0..2 {
         rspool::install(lent.clone(), || s_par.refactor(&a2)).unwrap();
@@ -791,62 +787,54 @@ impl rspool::Pool for Costed {
 }
 
 #[test]
-fn klu_parallel_auto_gate_decides_on_the_pool() {
+fn klu_parallel_ways_follow_the_cost_of_the_pool() {
     use rspool::{install, Dispatch};
     let on =
         |d: Dispatch| -> std::sync::Arc<dyn rspool::Pool> { std::sync::Arc::new(Costed(4, d)) };
     let a = cascaded(4000, 6, 9);
     let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
-    let wide = |s: &Settings| sym.parallel_blocks::<f64>(s);
-    let free = install(on(Dispatch::free(4)), || wide(&Settings::default()));
+    let wide = || sym.parallel_blocks::<f64>();
     assert!(sym.block_ptr().len() > 4);
-    assert!(free, "free sections: the blocks go wide");
-    let never = install(on(Dispatch::never()), || wide(&Settings::default()));
-    assert!(!never, "no pool to go wide on");
-    let costly = install(on(Dispatch::new(vec![1e12; 5])), || {
-        wide(&Settings::default())
-    });
-    assert!(!costly, "sections costing more than the work");
-    let off = install(on(Dispatch::free(4)), || {
-        wide(&Settings::default().tuned(|t| t.klu = Parallel::Off))
-    });
-    assert!(!off);
-    let forced = install(on(Dispatch::never()), || {
-        wide(&Settings::default().tuned(|t| t.klu = Parallel::On))
-    });
-    assert!(forced, "on goes wide whatever the cost");
+    assert!(
+        install(on(Dispatch::free(4)), wide),
+        "free sections: the blocks go wide"
+    );
+    assert!(
+        !install(on(Dispatch::never()), wide),
+        "no pool to go wide on"
+    );
+    assert!(
+        !install(on(Dispatch::new(vec![1e12; 5])), wide),
+        "sections costing more than the work"
+    );
 
     let (a, _) = grid_cd(32);
     let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
-    install(on(Dispatch::new(vec![1e12; 5])), || s.refactor(&a)).unwrap();
-    assert_eq!(
-        s.factors.modes[..],
-        [Mode::Serial],
-        "sections costing more than the work"
+    for _ in 0..3 {
+        install(on(Dispatch::new(vec![1e12; 5])), || s.refactor(&a)).unwrap();
+        assert_eq!(
+            s.factors.modes[..],
+            [Mode::Serial],
+            "sections costing more than the work"
+        );
+    }
+    assert!(s.factors.tuned.ways.is_empty(), "no way beats one thread");
+    let two: std::sync::Arc<dyn rspool::Pool> = std::sync::Arc::new(Costed(2, Dispatch::free(2)));
+    install(two, || s.refactor(&a)).unwrap();
+    assert!(
+        !s.factors.tuned.ways.is_empty(),
+        "on another number of workers the ways are measured anew, and free sections offer them"
     );
-    let plan = &s.factors.plan;
-    let bp = &plan.blocks[0];
-    let bn = s.factors.block_ptr[bp.block + 1] - s.factors.block_ptr[bp.block];
-    let decide = super::refactor::Decide::on(Dispatch::free(4), 4);
-    assert_ne!(
-        install(on(Dispatch::free(4)), || decide.mode(plan, bp, bn)),
-        Mode::Serial,
-        "free sections go wide"
-    );
-    let costly = super::refactor::Decide::on(Dispatch::new(vec![1e12; 5]), 4);
-    assert_eq!(costly.mode(plan, bp, bn), Mode::Serial);
 }
 
 #[test]
 fn klu_parallel_factor_bit_identical() {
-    let a = circuit_like(600, 7);
+    let a = cascaded(4000, 6, 9);
     let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
-    let s1 = sym
-        .factor(&a, &Settings::default().tuned(|t| t.klu = Parallel::Off))
-        .unwrap();
-    let s2 = sym
-        .factor(&a, &Settings::default().tuned(|t| t.klu = Parallel::On))
-        .unwrap();
+    let s1 = sym.factor(&a, &Settings::default()).unwrap();
+    let lent = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
+    let s2 = rspool::install(lent.clone(), || sym.factor(&a, &Settings::default())).unwrap();
+    assert!(lent.widest() > 1, "the blocks factor side by side");
     assert!(s2.factors.block_ptr.len() > 2, "needs a multi-block case");
     assert_eq!(s1.factors.l_rowidx, s2.factors.l_rowidx);
     assert_eq!(s1.factors.u_rowidx, s2.factors.u_rowidx);

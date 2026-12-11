@@ -16,6 +16,17 @@
 //! runs: no section's arithmetic depends on how its pieces are scheduled or on
 //! how many threads run them.
 //!
+//! Work that repeats on the same structure (a KLU refactor, a triangular
+//! sweep of a supernodal solve) runs one of a few ways, on the calling
+//! thread or on the pool, and each way is timed. The first run on a given
+//! number of threads is on the calling thread. Its time, at the pool's
+//! section cost, bounds what each parallel way can reach, and the ways whose
+//! bound is not below it are left out. The others run once each, and from
+//! then on the one with the shortest time runs. A run that is faster than
+//! the time of its way sets it, and a slower run raises it by a small share
+//! ([`WAY_TIME_RISE`](crate::constants::WAY_TIME_RISE)), so that a single
+//! slow run changes nothing and a way that stays slower is replaced.
+//!
 //! Tasks that wait for each other run as a `Graph`: each task once all
 //! the tasks before it have run, in the order of their numbers on one
 //! thread. The chain of tasks that takes longest at given costs bounds the
@@ -26,7 +37,7 @@
 
 use rspool::{chunks_mut, map_owned, ranges, scope, threads, Rate, Spawn, Work};
 
-use crate::constants::COMPLEX_OPS;
+use crate::constants::{COMPLEX_OPS, WAY_TIME_RISE};
 
 #[derive(Debug)]
 pub(crate) struct PerScalar<X> {
@@ -211,6 +222,48 @@ impl Graph {
     }
 }
 
+const UNTRIED: u64 = u64::MAX;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Fastest {
+    threads: usize,
+    ns: Vec<u64>,
+}
+
+impl Fastest {
+    pub(crate) fn next(&mut self, threads: usize) -> usize {
+        if self.threads != threads || self.ns.is_empty() {
+            self.threads = threads;
+            self.ns.clear();
+            self.ns.push(UNTRIED);
+        }
+        match self.ns.iter().position(|&t| t == UNTRIED) {
+            Some(way) => way,
+            None => (0..self.ns.len()).min_by_key(|&w| self.ns[w]).unwrap_or(0),
+        }
+    }
+
+    pub(crate) fn record(&mut self, way: usize, ns: u64) -> Option<u64> {
+        let first = way == 0 && self.ns.first() == Some(&UNTRIED);
+        if let Some(t) = self.ns.get_mut(way) {
+            *t = match *t {
+                UNTRIED => ns,
+                seen => ns.min(seen + seen / WAY_TIME_RISE),
+            };
+        }
+        first.then_some(ns)
+    }
+
+    pub(crate) fn offer(&mut self, ways: usize) {
+        self.ns.resize(1 + ways, UNTRIED);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ways(&self) -> usize {
+        self.ns.len()
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct FreeTestPool {
     threads: usize,
@@ -293,5 +346,27 @@ mod tests {
             s.of::<num_complex::Complex<f64>>().ns_per_op(),
             COMPLEX_OPS as f64
         );
+    }
+
+    #[test]
+    fn a_way_that_stays_slower_is_replaced_and_a_single_slow_run_is_not() {
+        let mut f = Fastest::default();
+        assert_eq!(f.next(4), 0);
+        assert_eq!(f.record(0, 1000), Some(1000));
+        f.offer(1);
+        assert_eq!(f.next(4), 1);
+        f.record(1, 600);
+        assert_eq!(f.next(4), 1, "the faster way runs");
+        f.record(1, 5000);
+        assert_eq!(f.next(4), 1, "one slow run changes nothing");
+        f.record(1, 600);
+        let runs = (0..64)
+            .position(|_| {
+                f.record(1, 2000);
+                f.next(4) == 0
+            })
+            .expect("the way that stays slower is replaced");
+        assert!(runs > 1, "replaced after {runs} slow runs");
+        assert_eq!(f.next(2), 0, "another number of threads measures anew");
     }
 }

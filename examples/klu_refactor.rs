@@ -1,11 +1,11 @@
-//! The KLU refactor and solve of a real Matrix Market matrix, sequential and
-//! pipelined: per variant the best time of `--reps` runs, a buffer of
+//! The KLU refactor and solve of a real Matrix Market matrix: the best time
+//! of `--reps` runs, a buffer of
 //! `--interleave <MB>` written before each run, as a solver's evaluations
 //! evict the caches between its factorizations. The parallel sections run
 //! on a lent pool of `threads` workers.
 //!
 //! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--reps n] [--interleave MB]`
-use rslab::{GeneralCsc, MtxLoaded, Parallel, Settings};
+use rslab::{GeneralCsc, MtxLoaded, Settings};
 use std::time::Instant;
 
 #[path = "lent.rs"]
@@ -50,40 +50,21 @@ fn main() {
             a.values.len(),
             rspool::threads(),
         );
-        let variants = [
-            (
-                "sequential",
-                Settings::default().tuned(|t| t.klu = Parallel::Off),
-            ),
-            ("auto", Settings::default()),
-            (
-                "pipelined",
-                Settings::default().tuned(|t| t.klu = Parallel::On),
-            ),
-        ];
-        let mut run = || {
-            for (label, settings) in &variants {
-                let sym = rslab::KluSymbolic::analyze(&a, settings).unwrap();
-                let mut k = sym.factor(&a, settings).unwrap();
-                let (mut tr, mut ts) = (f64::INFINITY, f64::INFINITY);
-                for _ in 0..reps {
-                    pollute();
-                    let t = Instant::now();
-                    k.refactor(&a).unwrap();
-                    tr = tr.min(t.elapsed().as_secs_f64());
-                    pollute();
-                    let t = Instant::now();
-                    let x = k.solve(&b).unwrap();
-                    ts = ts.min(t.elapsed().as_secs_f64());
-                    std::hint::black_box(x);
-                }
-                println!(
-                    "{label:>10} | refactor {:>7.3} ms  solve {:>7.3} ms",
-                    tr * 1e3,
-                    ts * 1e3,
-                );
-            }
-        };
-        run();
+        let settings = Settings::default();
+        let sym = rslab::KluSymbolic::analyze(&a, &settings).unwrap();
+        let mut k = sym.factor(&a, &settings).unwrap();
+        let (mut tr, mut ts) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..reps {
+            pollute();
+            let t = Instant::now();
+            k.refactor(&a).unwrap();
+            tr = tr.min(t.elapsed().as_secs_f64());
+            pollute();
+            let t = Instant::now();
+            let x = k.solve(&b).unwrap();
+            ts = ts.min(t.elapsed().as_secs_f64());
+            std::hint::black_box(x);
+        }
+        println!("refactor {:>7.3} ms  solve {:>7.3} ms", tr * 1e3, ts * 1e3,);
     })
 }

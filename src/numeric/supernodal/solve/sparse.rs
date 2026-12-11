@@ -44,7 +44,6 @@
 
 use super::{solve_diagonal, sub_assign, SolvePlan, NONE};
 use crate::constants::SOLVE_PORT_BLOCK;
-use crate::constants::SOLVE_RHS_TILE;
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
 use crate::scalar::Scalar;
@@ -253,29 +252,23 @@ impl<T: Scalar> SolvePlan<T> {
         }
     }
 
-    fn sparse_parallel(&self, nr: usize) -> bool {
-        let budget = rspool::threads();
-        let ops = self.vals.len().saturating_mul(nr.min(SOLVE_RHS_TILE));
-        self.cfg.on_pool(budget, ops)
-    }
-
     fn map_blocks<R: Send>(
-        par: bool,
         n: usize,
         f: impl Fn(&mut ReachScratch<T>, usize) -> R + Sync + Send,
     ) -> Vec<R> {
-        if !par || n < 2 {
-            let mut sc = ReachScratch::default();
-            return (0..n).map(|i| f(&mut sc, i)).collect();
+        if n == 0 {
+            return Vec::new();
         }
-        Self::in_pool(true, || {
-            rspool::map_init(
-                n,
-                Work::ns(f64::INFINITY),
-                ReachScratch::default,
-                |sc, i| f(sc, i),
-            )
-        })
+        let started = rsprobe::Instant::now();
+        let first = f(&mut ReachScratch::default(), 0);
+        let ns = started.elapsed().as_nanos() as f64;
+        let rest = rspool::map_init(
+            n - 1,
+            Work::ns(ns * (n - 1) as f64),
+            ReachScratch::default,
+            |sc, i| f(sc, i + 1),
+        );
+        std::iter::once(first).chain(rest).collect()
     }
 
     fn sparse_order(&self, maps: &ColumnMaps, b: &SparseRhs<T>) -> Vec<usize> {
@@ -300,14 +293,13 @@ impl<T: Scalar> SolvePlan<T> {
         let maps = self.column_maps(&f.perm);
         let order = self.sparse_order(&maps, b);
         let groups: Vec<&[usize]> = order.chunks(SOLVE_PORT_BLOCK).collect();
-        let par = self.sparse_parallel(SOLVE_PORT_BLOCK.min(p));
-        let blocks = Self::map_blocks(par, groups.len(), |sc, i| {
+        let blocks = Self::map_blocks(groups.len(), |sc, i| {
             self.sparse_forward(&maps, scale, b, groups[i], sc)
         });
         let pairs: Vec<(usize, usize)> = (0..blocks.len())
             .flat_map(|i| (i..blocks.len()).map(move |j| (i, j)))
             .collect();
-        let products = Self::map_blocks(par, pairs.len(), |sc, k| {
+        let products = Self::map_blocks(pairs.len(), |sc, k| {
             let (i, j) = pairs[k];
             self.block_product(f, &blocks[i], &blocks[j], &mut sc.t)
         })

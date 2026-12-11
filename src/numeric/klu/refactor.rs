@@ -1,73 +1,25 @@
 //! The numeric-only refactorization on a frozen pattern and pivot order.
 
 use super::*;
-use crate::constants::{
-    KLU_PAR_MIN_FMADDS, KLU_PAR_MIN_RATIO, KLU_REPLAY_NS_PER_WORK, PIPE_COL_WORK, PIPE_RUN,
-};
-use crate::parallel::ScalarRates;
-use rspool::{Dispatch, Work};
-
-static REPLAY_RATE: ScalarRates = ScalarRates::new(KLU_REPLAY_NS_PER_WORK);
-
-impl ReplayPlan {
-    fn start(&self, bp: &BlockPlan, bn: usize) -> Option<bool> {
-        let nlev = bp.level_work.len().max(1);
-        let pays = bp.work >= KLU_PAR_MIN_FMADDS && bn as f64 / nlev as f64 >= KLU_PAR_MIN_RATIO;
-        let on = self.policy == Parallel::On;
-        (on || pays).then(|| bp.work / bn.max(1) as u64 >= PIPE_COL_WORK)
-    }
-
-    fn starts_wide(&self) -> bool {
-        let blocks = self.total >= KLU_PAR_MIN_FMADDS
-            && self.total as f64 >= KLU_PAR_MIN_RATIO * self.largest as f64;
-        self.policy == Parallel::On
-            || blocks
-            || (self.blocks.iter()).any(|bp| self.start(bp, bp.level_cols.len()).is_some())
-    }
-}
+use crate::constants::PIPE_RUN;
+use rspool::Dispatch;
 
 pub(super) struct Decide {
     dispatch: Dispatch,
-    cut: Dispatch,
     threads: usize,
-    forced: bool,
     ns_per_work: f64,
 }
 
 impl Decide {
-    fn new<T: Scalar>(plan: &ReplayPlan) -> Self {
-        let forced = plan.policy == Parallel::On;
-        let threads = if forced || plan.starts_wide() {
-            rspool::threads()
-        } else {
-            1
-        };
-        let cut = if threads < 2 {
-            Dispatch::never()
-        } else {
-            rspool::dispatch()
-        };
+    pub(super) fn new(threads: usize, ns_per_work: f64) -> Self {
         Decide {
-            dispatch: if forced && threads >= 2 {
-                Dispatch::free(threads)
+            dispatch: if threads < 2 {
+                Dispatch::never()
             } else {
-                cut.clone()
+                rspool::dispatch()
             },
-            cut,
             threads,
-            forced,
-            ns_per_work: REPLAY_RATE.of::<T>().ns_per_op(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn on(dispatch: Dispatch, threads: usize) -> Self {
-        Decide {
-            cut: dispatch.clone(),
-            dispatch,
-            threads,
-            forced: false,
-            ns_per_work: 1.0,
+            ns_per_work,
         }
     }
 
@@ -90,61 +42,59 @@ impl Decide {
     fn level_per(&self, bp: &BlockPlan, l: usize, k: usize) -> usize {
         let p = (bp.level_ptr[l + 1] - bp.level_ptr[l]) as usize;
         let work = bp.level_work[l] as f64 * self.ns_per_work;
-        p.div_ceil(self.cut.ranges(work, p, k).max(1))
+        p.div_ceil(self.dispatch.ranges(work, p, k).max(1))
     }
 
     // https://github.com/milanofthe/rslab/issues/290
-    fn fastest(&self, bp: &BlockPlan, bn: usize, serial: f64, start: Option<bool>) -> Mode {
-        let started = |m: Mode| {
-            matches!(
-                (start, m),
-                (_, Mode::Serial) | (Some(false), Mode::Levels) | (Some(true), Mode::Pipelined(_))
-            )
+    pub(super) fn mode(&self, bp: &BlockPlan, bn: usize, way: Way) -> Mode {
+        let serial = bp.work as f64 * self.ns_per_work;
+        let saves = |m: Mode| match m {
+            Mode::Levels => (0..bp.level_work.len())
+                .map(|l| match self.level(bp, l) {
+                    (k, t) if k >= 2 => bp.level_work[l] as f64 * self.ns_per_work - t,
+                    _ => 0.0,
+                })
+                .sum(),
+            Mode::Pipelined(k) => match k.min(bn.div_ceil(PIPE_RUN)) {
+                k if k >= 2 => serial - serial / k as f64 - self.dispatch.cost(k),
+                _ => 0.0,
+            },
+            Mode::Serial => 0.0,
         };
-        let mut first: Option<(Mode, f64)> = None;
-        let mut any = first;
-        let mut offer = |m: Mode, t: f64| {
-            let faster = |b: Option<(Mode, f64)>| b.is_none_or(|(_, bt)| t < bt);
-            if started(m) && faster(first) {
-                first = Some((m, t));
-            }
-            if faster(any) {
-                any = Some((m, t));
+        match way {
+            Way::Each(m) if saves(m) > 0.0 => m,
+            _ => Mode::Serial,
+        }
+    }
+
+    fn ways(&self, plan: &ReplayPlan, block_ptr: &[usize]) -> Vec<Way> {
+        let mut ways = Vec::new();
+        if self.threads < 2 {
+            return ways;
+        }
+        let nblocks = block_ptr.len() - 1;
+        let pieces = ((plan.total / plan.largest.max(1)) as usize).min(nblocks);
+        let side = self.width(plan.total as f64 * self.ns_per_work, pieces);
+        if side >= 2 {
+            ways.push(Way::Blocks(side));
+        }
+        let mut each = |m: Mode| {
+            let pays = (plan.blocks.iter()).any(|bp| {
+                let bn = block_ptr[bp.block + 1] - block_ptr[bp.block];
+                self.mode(bp, bn, Way::Each(m)) != Mode::Serial
+            });
+            if pays {
+                ways.push(Way::Each(m));
             }
         };
-        if !self.forced {
-            offer(Mode::Serial, serial);
-        }
-        let cap = self.threads.min(bn);
-        if (bp.widest as f64 * self.ns_per_work) >= self.dispatch.break_even() {
-            offer(
-                Mode::Levels,
-                (0..bp.level_work.len()).map(|l| self.level(bp, l).1).sum(),
-            );
-        }
-        let pipelined =
-            |k: usize| serial * bn.div_ceil(k) as f64 / bn as f64 + self.dispatch.cost(k);
+        each(Mode::Levels);
         let mut k = 2;
-        while k < cap {
-            offer(Mode::Pipelined(k), pipelined(k));
+        while k < self.threads {
+            each(Mode::Pipelined(k));
             k *= 2;
         }
-        if cap >= 2 {
-            offer(Mode::Pipelined(cap), pipelined(cap));
-        }
-        first.or(any).map_or(Mode::Serial, |b| b.0)
-    }
-
-    pub(super) fn mode(&self, plan: &ReplayPlan, bp: &BlockPlan, bn: usize) -> Mode {
-        let serial = bp.work as f64 * self.ns_per_work;
-        if serial.is_nan() || serial < self.dispatch.break_even() {
-            return Mode::Serial;
-        }
-        self.fastest(bp, bn, serial, plan.start(bp, bn))
-    }
-
-    fn blocks_may(&self, plan: &ReplayPlan, nblocks: usize) -> bool {
-        nblocks >= 2 && plan.policy != Parallel::Off
+        each(Mode::Pipelined(self.threads));
+        ways
     }
 }
 
@@ -158,11 +108,14 @@ impl<T: Scalar> KluSolver<T> {
     /// After an error the factorization is invalid; a subsequent successful
     /// `refactor` or a fresh `factor` makes it valid again.
     ///
-    /// Every refactor decides how its blocks replay on the workers the caller
-    /// lends ([`rspool`]):
-    /// sequentially, level by level, pipelined, or blocks side by side, as
-    /// the replay work of the pivot-final pattern is worth there. A refactor
-    /// none of whose replays can go side by side enters no pool.
+    /// The blocks replay on the workers the caller lends ([`rspool`]) in one
+    /// of several ways: sequentially, level by level, pipelined, or blocks
+    /// side by side. On a given number of workers, the first refactor runs
+    /// sequentially and is timed as a whole. Each following refactor runs one
+    /// of the other ways, timed as well, until every way has run once, and
+    /// from then on the fastest. A way is left out where its time at the measured
+    /// rate and the pool's measured section cost is not below the sequential
+    /// time. A refactor on one worker enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
         a.validate()?;
         let _s = rsprobe::scope!("refactor");
@@ -171,6 +124,7 @@ impl<T: Scalar> KluSolver<T> {
 
     #[allow(clippy::needless_range_loop)]
     fn replay(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
+        let started = rsprobe::Instant::now();
         let int_flag = self.factors.interrupt.clone();
         let int_flag = int_flag.as_deref();
         let f = &mut self.factors;
@@ -209,34 +163,30 @@ impl<T: Scalar> KluSolver<T> {
         }
         let nblocks = f.block_ptr.len() - 1;
         let mut x = std::mem::take(&mut f.replay_x);
+        let threads = rspool::threads();
+        let at = f.tuned.fastest.next(threads);
+        let way = at.checked_sub(1).map_or(Way::Serial, |w| f.tuned.ways[w]);
         let plan = &f.plan;
-        let decide = Decide::new::<T>(plan);
-        let rate = REPLAY_RATE.of::<T>();
-        let serial = plan.total as f64 * decide.ns_per_work;
-        let cheap = serial.is_nan() || serial < decide.dispatch.break_even();
+        let decide = Decide::new(threads, f.tuned.ns_per_work);
         let mut modes = std::mem::take(&mut f.modes);
-        modes.clear();
-        for bp in &plan.blocks {
-            modes.push(if cheap {
-                Mode::Serial
-            } else {
+        if f.tuned.current != Some(way) || modes.len() != plan.blocks.len() {
+            modes.clear();
+            for bp in &plan.blocks {
                 let bn = f.block_ptr[bp.block + 1] - f.block_ptr[bp.block];
-                decide.mode(plan, bp, bn)
-            });
+                modes.push(decide.mode(bp, bn, way));
+            }
+            f.tuned.current = Some(way);
         }
         #[cfg(test)]
         if let Some(m) = plan.forced {
             modes.iter_mut().for_each(|x| *x = m);
+            f.tuned.current = None;
         }
-        let work = Work::of(plan.total as f64, rate);
-        let pieces = ((plan.total / plan.largest.max(1)) as usize).min(nblocks);
-        let width_blocks = if cheap || !decide.blocks_may(plan, nblocks) {
-            1
-        } else if decide.forced {
-            decide.width(serial, pieces)
-        } else {
-            work.width(pieces)
+        let width_blocks = match way {
+            Way::Blocks(w) => w,
+            _ => 1,
         };
+        let serial = plan.total as f64 * decide.ns_per_work;
         let wide = width_blocks > 1 || modes.iter().any(|m| *m != Mode::Serial);
         let _replay = rsprobe::scope!(DEBUG, "replay");
         rsprobe::add!(DEBUG, "work", plan.total);
@@ -556,7 +506,7 @@ impl<T: Scalar> KluSolver<T> {
                 Ok(())
             };
         if width_blocks > 1 {
-            let runs = decide.cut.ranges(serial, f.n, width_blocks).max(1);
+            let runs = decide.dispatch.ranges(serial, f.n, width_blocks).max(1);
             let target = f.n.div_ceil(runs).max(1);
             let mut pieces: Vec<std::sync::Mutex<Vec<RJob<'_, T>>>> = Vec::new();
             let mut run: Vec<RJob<'_, T>> = Vec::new();
@@ -603,6 +553,12 @@ impl<T: Scalar> KluSolver<T> {
                 let at = plan_at(&mut cursor, b);
                 replay_block(next_job(b), &mut x, at)?;
             }
+        }
+        let ns = started.elapsed().as_nanos() as u64;
+        if let Some(serial) = f.tuned.fastest.record(at, ns) {
+            f.tuned.ns_per_work = serial as f64 / plan.total.max(1) as f64;
+            f.tuned.ways = Decide::new(threads, f.tuned.ns_per_work).ways(plan, block_ptr);
+            f.tuned.fastest.offer(f.tuned.ways.len());
         }
         f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
         f.replay_x = x;
