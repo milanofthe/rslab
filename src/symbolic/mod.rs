@@ -193,9 +193,8 @@ pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
 
 pub(crate) fn minimum_degree(
     full: &CscPattern<i32>,
-    settings: &Settings,
 ) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
-    let s = ordering_graph::minimum_degree(full, settings)?;
+    let s = ordering_graph::minimum_degree(full)?;
     Ok((s.perm, s.col_counts))
 }
 
@@ -231,7 +230,7 @@ pub(crate) fn analyze_pattern_from(
     };
     let px = {
         let _s = rsprobe::scope!(DEBUG, "ordering");
-        let graph = OrderingGraph::new(&full, settings);
+        let graph = OrderingGraph::new(&full);
         let px = if method == OrderingMethod::Auto && settings.ordering.permutation.is_none() {
             race::race(&graph, settings, amd)?
         } else {
@@ -336,10 +335,10 @@ mod tests {
         let a = grid(40);
         let s = Settings::default();
         let full = full_pattern(a.n, &a.col_ptr, &a.row_idx).unwrap();
-        let own = OrderingGraph::new(&full, &s)
+        let own = OrderingGraph::new(&full)
             .order(
                 OrderingMethod::Amd,
-                s.tuning.nd.seed,
+                rslab_metis::constants::SEED,
                 None,
                 &Default::default(),
             )
@@ -443,8 +442,7 @@ mod tests {
         let n = k * k * d;
         let a = CscMatrix::from_triplets(n, &r, &c, &vec![1.0; r.len()]).unwrap();
         let full = full_pattern(n, &a.col_ptr, &a.row_idx).unwrap();
-        let settings = Settings::default();
-        let graph = OrderingGraph::new(&full, &settings);
+        let graph = OrderingGraph::new(&full);
         for method in [
             OrderingMethod::Amd,
             OrderingMethod::Amf,

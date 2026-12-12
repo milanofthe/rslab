@@ -298,8 +298,8 @@ pub fn convection_diffusion<T: Scalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matgen::integration::backward_error;
     use crate::test_constants::{fixed_refinement, gamma, solve_backward_error, U64, UC64};
+    use crate::test_residual::backward_error;
     use crate::{LdltSymbolic, Settings, ZeroPivotAction};
 
     fn cube(k: usize) -> [usize; 3] {

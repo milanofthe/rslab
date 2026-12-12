@@ -4,7 +4,8 @@
 //! the deep rows, and the deferred trailing update with panel lookahead.
 
 use super::factor::LlEmitLdlt;
-use crate::constants::{GROWTH_EPS, PANEL_BLOCK};
+use crate::constants::{GROWTH_EPS, PANEL_BLOCK, SCHUR_TILE, TRAILING_BLOCK};
+use crate::numeric::gemm_tuning::panel_width;
 use crate::numeric::supernodal::perturb_pivot;
 use crate::numeric::supernodal::schur_tiles;
 
@@ -551,25 +552,25 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
     use super::gemm::schur_tile_planes;
     use crate::memory::grown;
     let par_cdiv = k.cdiv_par(nrow, ncol);
-    let nb = k.panel_width(k.panel_nb, ncol);
+    let nb = panel_width(k.panel_nb, ncol);
     let nb = nb.min(ncol.max(1));
     let (mut l21, mut diag, mut planes, mut copies) = (0, 0, 0, 1);
     let mut kb = 0;
     while kb < ncol {
         let ke = (kb + nb).min(ncol);
         let (pw, cw, mt) = (ke - kb, ncol - ke, nrow - ke);
-        if pw > 0 && cw > 0 && mt > 0 && k.use_gemm_schur {
+        if pw > 0 && cw > 0 && mt > 0 {
             l21 = grown(l21, mt * pw);
             let par = mt * cw * pw >= par_cdiv;
             let tiles = if par {
                 (PANEL_BLOCK, PANEL_BLOCK)
             } else {
-                (k.schur_tile, mt)
+                (SCHUR_TILE, mt)
             };
             let cw_n = (ke + nb).min(ncol) - ke;
             for range in [(0, cw_n), (cw_n, cw)] {
                 if range.1 > range.0 {
-                    let (p, pieces) = schur_tile_planes(mt, range, pw, tiles, k);
+                    let (p, pieces) = schur_tile_planes(mt, range, pw, tiles);
                     let at_once = if par { pieces.min(workers.max(1)) } else { 1 };
                     diag = diag.max(tiles.0.min(cw).pow(2) * at_once);
                     if T::COMPLEX && p > 0 {
@@ -584,7 +585,7 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
     let entries = crate::constants::BK_ROW_BUFFERS * nrow
         + 2 * nb * nb
         + 2 * l21
-        + nrow * (k.trailing_block.max(1) + 1)
+        + nrow * (TRAILING_BLOCK + 1)
         + diag;
     let bytes = entries * std::mem::size_of::<T>() + 2 * nb * std::mem::size_of::<usize>();
     (bytes as u64, planes, copies)
@@ -604,7 +605,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
     let snode = &sym.supernodes[s];
     let ncol = snode.ncol;
     let nrow = sched.rows(s).len();
-    let nb = kt.k.panel_width(kt.k.panel_nb, ncol);
+    let nb = panel_width(kt.k.panel_nb, ncol);
     let nb = nb.min(ncol.max(1));
     let ll_cdiv_par = kt.k.cdiv_par(nrow, ncol);
     let alpha = bk_alpha();
@@ -667,7 +668,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                     alpha,
                     perturb_floor,
                     ll_cdiv_par,
-                    kt.k.trailing_block,
+                    TRAILING_BLOCK,
                     &mut *d,
                     &mut *d_subdiag,
                     &mut *two_by_two,
@@ -722,7 +723,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
             let tiles = if par {
                 (PANEL_BLOCK, PANEL_BLOCK)
             } else {
-                (kt.k.schur_tile, mt)
+                (SCHUR_TILE, mt)
             };
             let schur = |range: (usize, usize)| {
                 let _s = rsprobe::scope!(TRACE, "schur");
@@ -742,14 +743,13 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                         tiles,
                         par,
                         &pools.w,
-                        &kt.k,
                     )
                 }
             };
             let ke2 = (ke + nb).min(ncol);
             let cw_n = ke2 - ke;
             let wide = cw - cw_n;
-            let look = kt.k.use_gemm_schur && wide > 0 && mt * wide * pw >= kt.k.par_cdiv;
+            let look = wide > 0 && mt * wide * pw >= kt.k.par_cdiv;
             if look {
                 schur((0, cw_n));
                 let floors_ref = &mut floors;
@@ -770,7 +770,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                                 alpha,
                                 perturb_floor,
                                 ll_cdiv_par,
-                                kt.k.trailing_block,
+                                TRAILING_BLOCK,
                                 &mut *d,
                                 &mut *d_subdiag,
                                 &mut *two_by_two,
@@ -788,20 +788,8 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                 );
                 step_res?;
                 done_through = ke2;
-            } else if kt.k.use_gemm_schur {
-                schur((0, cw));
             } else {
-                for cc2 in 0..cw {
-                    let c = ke + cc2;
-                    for rr in cc2..mt {
-                        let mut acc = T::zero();
-                        for kk2 in 0..pw {
-                            acc = acc + gbuf[rr + kk2 * mt] * l21buf[cc2 + kk2 * mt];
-                        }
-                        let dst = lay.at(ke + rr, c);
-                        panel[dst] = panel[dst] - acc;
-                    }
-                }
+                schur((0, cw));
             }
         }
         kb = ke;

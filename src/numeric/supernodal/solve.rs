@@ -1399,10 +1399,6 @@ fn run_chunks(count: usize, f: impl Fn(usize) + Sync + Send) {
     }
 }
 
-fn node_mode() -> crate::dense::gemm_backend::GemmMode {
-    crate::dense::gemm_backend::GemmMode::new(gemm::Parallelism::None, &crate::Kernels::default())
-}
-
 #[allow(clippy::too_many_arguments)]
 unsafe fn fwd_own<T: Scalar>(
     y: *mut T,
@@ -1433,7 +1429,7 @@ unsafe fn fwd_own<T: Scalar>(
         false,
         false,
         false,
-        node_mode(),
+        gemm::Parallelism::None,
     );
 }
 
@@ -1468,7 +1464,7 @@ unsafe fn fwd_below<T: Scalar>(
         false,
         false,
         false,
-        node_mode(),
+        gemm::Parallelism::None,
     );
 }
 
@@ -1499,7 +1495,7 @@ unsafe fn bwd_off<T: Scalar>(
         false,
         false,
         false,
-        node_mode(),
+        gemm::Parallelism::None,
     );
 }
 
@@ -1534,7 +1530,7 @@ unsafe fn bwd_in<T: Scalar>(
         false,
         false,
         false,
-        node_mode(),
+        gemm::Parallelism::None,
     );
 }
 
@@ -1586,6 +1582,7 @@ fn solve_diagonal<T: Scalar>(
 #[cfg(test)]
 mod tests {
     use crate::test_constants::{solve_backward_error, U64};
+    use crate::test_residual::backward_error;
     use crate::{CscMatrix, LdltSolver, Settings};
 
     fn grid(m: usize, shift: f64) -> CscMatrix<f64> {
@@ -1638,24 +1635,6 @@ mod tests {
             row_idx,
             values,
         }
-    }
-
-    fn backward_error(a: &CscMatrix<f64>, x: &[f64], b: &[f64]) -> f64 {
-        let n = a.n;
-        let (mut r, mut rows) = (b.iter().map(|v| -v).collect::<Vec<f64>>(), vec![0.0; n]);
-        for j in 0..n {
-            for e in a.col_ptr[j]..a.col_ptr[j + 1] {
-                let (i, v) = (a.row_idx[e], a.values[e]);
-                r[i] += v * x[j];
-                rows[i] += v.abs();
-                if i != j {
-                    r[j] += v * x[i];
-                    rows[j] += v.abs();
-                }
-            }
-        }
-        let inf = |v: &[f64]| v.iter().map(|z| z.abs()).fold(0.0, f64::max);
-        inf(&r) / (inf(&rows) * inf(x) + inf(b))
     }
 
     fn dominant_solve_bound(n: usize) -> f64 {

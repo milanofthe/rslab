@@ -10,12 +10,13 @@
 
 use num_complex::Complex;
 use rslab::{
-    CscMatrix, GeneralCsc, KluSolver, LdltSolver, LdltSymbolic, LuSolver, OrderingMethod, Scalar,
-    Settings,
+    CscMatrix, GeneralCsc, KluSolver, LdltSolver, LdltSymbolic, LuSolver, OrderingMethod,
+    RefineOperator, Scalar, Settings,
 };
 
 pub mod common;
 
+use common::backward_error;
 use common::constants::{gamma, DIAGONALLY_DOMINANT_GROWTH, U64};
 
 const THREADS: [usize; 3] = [1, 2, 8];
@@ -25,50 +26,11 @@ fn bound<T: Scalar>(n: usize) -> f64 {
     DIAGONALLY_DOMINANT_GROWTH * gamma(m, U64)
 }
 
-fn backward_error<T: Scalar>(n: usize, entries: &[(usize, usize, T)], x: &[T], b: &[T]) -> f64 {
-    let (mut r, mut rows) = (
-        b.iter().map(|&v| T::zero() - v).collect::<Vec<T>>(),
-        vec![0.0; n],
-    );
-    for &(i, j, v) in entries {
-        r[i] = r[i] + v * x[j];
-        rows[i] += v.magnitude();
-    }
-    let inf = |v: &[T]| v.iter().map(|z| z.magnitude()).fold(0.0, f64::max);
-    let a = rows.iter().copied().fold(0.0, f64::max);
-    inf(&r) / (a * inf(x) + inf(b))
-}
-
-fn symmetric<T: Scalar>(a: &CscMatrix<T>) -> Vec<(usize, usize, T)> {
-    let mut e = Vec::new();
-    for j in 0..a.n {
-        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-            let i = a.row_idx[k];
-            e.push((i, j, a.values[k]));
-            if i != j {
-                e.push((j, i, a.values[k]));
-            }
-        }
-    }
-    e
-}
-
-fn general<T: Scalar>(a: &GeneralCsc<T>) -> Vec<(usize, usize, T)> {
-    (0..a.n)
-        .flat_map(|j| (a.col_ptr[j]..a.col_ptr[j + 1]).map(move |k| (a.row_idx[k], j, a.values[k])))
-        .collect()
-}
-
-fn check<T: Scalar>(
-    what: &str,
-    entries: &[(usize, usize, T)],
-    b: &[T],
-    solve: impl Fn() -> Vec<T>,
-) {
+fn check<T: Scalar>(what: &str, a: &dyn RefineOperator<T>, b: &[T], solve: impl Fn() -> Vec<T>) {
     let n = b.len();
     for t in THREADS {
         let x = common::on(t, &solve);
-        let eta = backward_error(n, entries, &x, b);
+        let eta = backward_error(a, &x, b);
         assert!(
             eta <= bound::<T>(n),
             "{what}: backward error {eta:e} at {t} threads over {:e}",
@@ -160,7 +122,7 @@ const K_LU: usize = if cfg!(debug_assertions) { 14 } else { 22 };
 fn ldlt_meets_the_bound_at_every_thread_count() {
     let a = grid3d(K_LDLT);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    check("LDL^T", &symmetric(&a), &b, || {
+    check("LDL^T", &a, &b, || {
         let s = Settings::default();
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -180,7 +142,7 @@ fn complex_ldlt_meets_the_bound_at_every_thread_count() {
     let b: Vec<Complex<f64>> = (0..a.n)
         .map(|i| Complex::new(((i % 11) as f64) - 5.0, 1.0))
         .collect();
-    check("complex LDL^T", &symmetric(&a), &b, || {
+    check("complex LDL^T", &a, &b, || {
         let s = Settings::default();
         LdltSolver::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -191,7 +153,7 @@ fn complex_ldlt_meets_the_bound_at_every_thread_count() {
 fn lu_meets_the_bound_at_every_thread_count() {
     let a = grid3d_conv(K_LU);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    check("LU", &general(&a), &b, || {
+    check("LU", &a, &b, || {
         let s = Settings::default();
         LuSolver::<f64>::factor(&a, &s).unwrap().solve(&b).unwrap()
     });
@@ -211,7 +173,7 @@ fn complex_lu_meets_the_bound_at_every_thread_count() {
     let b: Vec<Complex<f64>> = (0..a.n)
         .map(|i| Complex::new(((i % 11) as f64) - 5.0, (i % 3) as f64))
         .collect();
-    check("complex LU", &general(&a), &b, || {
+    check("complex LU", &a, &b, || {
         let s = Settings::default();
         LuSolver::<Complex<f64>>::factor(&a, &s)
             .unwrap()
@@ -270,7 +232,7 @@ fn the_race_is_thread_count_invariant() {
 fn lu_with_matching_and_klu_across_threads() {
     let a = unsymmetric(if cfg!(debug_assertions) { 2000 } else { 20_000 }, true);
     let b: Vec<f64> = (0..a.n).map(|i| ((i % 11) as f64) - 5.0).collect();
-    check("LU with matching", &general(&a), &b, || {
+    check("LU with matching", &a, &b, || {
         let s = Settings::default().with_ordering(OrderingMethod::Amd);
         let f = LuSolver::factor(&a, &s).unwrap();
         assert!(

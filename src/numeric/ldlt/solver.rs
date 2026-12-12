@@ -624,8 +624,8 @@ impl LdltSymbolic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numeric::ldlt::tests::backward_error;
     use crate::test_constants::{fixed_refinement, gamma, solve_backward_error, U64, UC64};
+    use crate::test_residual::backward_error;
     use num_complex::Complex;
 
     fn grid3d(k: usize) -> CscMatrix<f64> {

@@ -199,6 +199,9 @@ pub mod test_grid;
 #[cfg(test)]
 #[path = "../tests/common/pool.rs"]
 pub mod test_pool;
+#[cfg(test)]
+#[path = "../tests/common/residual.rs"]
+pub mod test_residual;
 
 pub use diagnostics::{Decisions, Diagnostics, MemoryEstimate, NumericReport, SolveStats};
 pub use error::RslabError;
@@ -225,9 +228,7 @@ pub use numeric::krylov::{
 pub use numeric::ldlt::{LdltSolver, LdltSymbolic};
 pub use numeric::lu::{LuSolver, LuSymbolic};
 #[doc(hidden)]
-pub use numeric::settings::{
-    Amalgamation, AmdOptions, AmfOptions, Kernels, MetisOptions, Race, Sweeps, Tuning,
-};
+pub use numeric::settings::{Amalgamation, Kernels, Race, Sweeps, Tuning};
 pub use numeric::settings::{Ordering, Pivoting, Settings, ZeroPivotAction};
 pub use numeric::supernodal::solve::SparseReach;
 pub use pencil::{EntryRows, Pencil};

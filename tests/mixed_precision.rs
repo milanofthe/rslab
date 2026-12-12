@@ -5,6 +5,7 @@
 
 pub mod common;
 
+use common::backward_error;
 use common::constants::{recomputed_residual, solve_backward_error, U64};
 use num_complex::Complex64;
 use rslab::{
@@ -66,20 +67,6 @@ fn residual<T: Scalar>(a: &dyn RefineOperator<T>, x: &[T], b: &[T]) -> (f64, f64
         .map(|(&p, &q)| (p + q.magnitude()).powi(2))
         .sum();
     (r.sqrt(), s.sqrt())
-}
-
-fn backward_error<T: Scalar>(a: &dyn RefineOperator<T>, x: &[T], b: &[T]) -> f64 {
-    let mut ax = vec![T::zero(); b.len()];
-    a.apply(x, &mut ax);
-    let mut rows = vec![0.0; b.len()];
-    a.apply_abs(&vec![T::one(); b.len()], &mut rows);
-    let inf = |v: &[T]| v.iter().map(|e| e.magnitude()).fold(0.0, f64::max);
-    let r = ax
-        .iter()
-        .zip(b)
-        .map(|(&p, &q)| (p - q).magnitude())
-        .fold(0.0, f64::max);
-    r / (rows.iter().fold(0.0f64, |m, &v| m.max(v)) * inf(x) + inf(b))
 }
 
 #[test]

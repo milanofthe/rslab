@@ -11,10 +11,11 @@ use crate::parallel::{Ordered, ScalarRates};
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, join, map, map_owned, Work};
 
-use super::access::{inverse, Index, Part};
+use super::access::{Index, Part};
 use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
+use crate::ordering::inverse;
 
 /// The entries of an operator: one by one, a row or a column of a block,
 /// or a whole block. The unknowns are numbered as the caller numbers them.

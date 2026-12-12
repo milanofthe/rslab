@@ -7,6 +7,7 @@ use crate::sparse::general::GeneralCsc;
 use crate::test_constants::{
     fixed_refinement, forward_error, gamma, solve_backward_error, varah_condition, U64, UC32, UC64,
 };
+use crate::test_residual::backward_error;
 
 // https://github.com/milanofthe/rslab/issues/288
 #[test]
@@ -168,22 +169,6 @@ fn iterated_equilibration_lifts_the_floored_pivots() {
 }
 
 use num_complex::Complex;
-
-fn backward_error<T: Scalar>(a: &GeneralCsc<T>, x: &[T], b: &[T]) -> f64 {
-    let mut y = vec![T::zero(); a.n];
-    a.matvec(x, &mut y);
-    let mut rows = vec![0.0f64; a.n];
-    for j in 0..a.n {
-        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-            rows[a.row_idx[k]] += a.values[k].magnitude();
-        }
-    }
-    let inf = |v: &[T]| v.iter().map(|e| e.magnitude()).fold(0.0, f64::max);
-    let r = (0..a.n)
-        .map(|i| (y[i] - b[i]).magnitude())
-        .fold(0.0, f64::max);
-    r / (rows.iter().fold(0.0f64, |m, &v| m.max(v)) * inf(x) + inf(b))
-}
 
 fn magnitudes<T: Scalar>(a: &GeneralCsc<T>) -> Vec<(usize, usize, f64)> {
     (0..a.n)

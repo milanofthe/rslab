@@ -1,4 +1,7 @@
 pub mod constants;
 pub mod pool;
+pub mod residual;
 
 pub use pool::on;
+pub use residual::backward_error;
+pub use rslab::{RefineOperator, Scalar};

@@ -117,10 +117,7 @@ impl<T: Scalar> SolvePlan<T> {
         for s in 0..self.sn_col.len() - 1 {
             sn_of[self.sn_col[s] as usize..self.sn_col[s + 1] as usize].fill(s as u32);
         }
-        let mut elim_of = vec![0usize; self.n];
-        for (e, &i) in perm.iter().enumerate() {
-            elim_of[i] = e;
-        }
+        let elim_of = crate::ordering::inverse(perm);
         ColumnMaps { sn_of, elim_of }
     }
 
@@ -334,10 +331,7 @@ impl<T: Scalar> SolvePlan<T> {
         debug_assert!(bj.nodes.windows(2).all(|n| n[0] < n[1]));
         let (li, lj) = (bi.cols.len(), bj.cols.len());
         let mut out = vec![T::zero(); li * lj];
-        let mode = crate::dense::gemm_backend::GemmMode::new(
-            gemm::Parallelism::None,
-            &crate::Kernels::default(),
-        );
+        let mode = gemm::Parallelism::None;
         let (mut p, mut q) = (0, 0);
         while p < bi.nodes.len() && q < bj.nodes.len() {
             let (s, t) = (bi.nodes[p], bj.nodes[q]);

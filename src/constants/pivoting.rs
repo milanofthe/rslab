@@ -48,7 +48,7 @@ pub const REFINE_TARGET: f64 = 4.0 * f64::EPSILON;
 
 /// The flops per factor entry, as KLU's analysis predicts them, from which
 /// the automatic path takes a pattern as supernodal work (flops per entry).
-/// Used by: `Settings::supernodal_flops_per_entry`.
+/// Used by: `numeric::auto`.
 /// Why: below it KLU's refactor is faster on every matrix class measured,
 /// above it the supernodal kernels win by a growing factor.
 /// Contract: results (the path chosen).

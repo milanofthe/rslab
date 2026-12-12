@@ -15,6 +15,7 @@ use super::supernode::{
     find_supernodes, pick_amalgamation_strategy, predict_merges, AmalgamationStrategy,
 };
 use super::{OrderingMethod, SymbolicFactorization};
+use crate::constants::{RACE_ASSUMED_WORKERS, RACE_ENSEMBLE_SIZE};
 use crate::error::RslabError;
 use crate::numeric::settings::{Amalgamation, Settings};
 use crate::ordering::elimination_tree::EliminationTree;
@@ -65,7 +66,7 @@ pub(super) fn alone(
         graph,
         settings,
         method,
-        settings.tuning.nd.seed,
+        rslab_metis::constants::SEED,
         None,
         &reports,
     );
@@ -152,17 +153,17 @@ pub(super) fn race(
             "{bad:?} is not a race candidate (nested dissection joins by its own gates)"
         )));
     }
-    let seed = settings.tuning.nd.seed;
+    let seed = rslab_metis::constants::SEED;
     let n = graph.pattern.n;
     let makes_nd_count =
-        |px: &Prefix| n > r.nd_min_n && prefix_work(px, r.assumed_workers) >= r.nd_min_work;
+        |px: &Prefix| n > r.nd_min_n && prefix_work(px, RACE_ASSUMED_WORKERS) >= r.nd_min_work;
     let is_amd = |m: &OrderingMethod| *m == OrderingMethod::Amd;
     let ordering_ns =
         graph.pattern.row_idx.len() as f64 * super::ordering_graph::ORDER_RATE.ns_per_op();
     let amd = amd.filter(|_| r.candidates.iter().any(is_amd));
     let seeded = amd.is_some();
     let k = r.candidates.len() - usize::from(seeded);
-    let ensemble = r.ensemble_size.max(1);
+    let ensemble = RACE_ENSEMBLE_SIZE;
     let parts = Parts::new(k, k + usize::from(seeded), n > r.nd_min_n, ensemble);
     let known = match amd {
         Some(p) => {
@@ -303,7 +304,7 @@ pub(super) fn finish(
     let mut col_counts: Vec<usize> = post.iter().map(|&old| px.col_counts[old]).collect();
 
     let strategy = match params.strategy {
-        AmalgamationStrategy::Auto => pick_amalgamation_strategy(&etree, params.path_like_fraction),
+        AmalgamationStrategy::Auto => pick_amalgamation_strategy(&etree),
         concrete => concrete,
     };
     let params = Amalgamation {
@@ -319,10 +320,7 @@ pub(super) fn finish(
             col_counts = post2.iter().map(|&old| col_counts[old]).collect();
         }
     }
-    let mut perm_inv = vec![0usize; n];
-    for (new, &old) in perm.iter().enumerate() {
-        perm_inv[old] = new;
-    }
+    let perm_inv = crate::ordering::inverse(&perm);
     debug_assert!({
         let s = structure(&full, perm.clone(), None);
         s.etree.parent == etree.parent && s.col_counts == col_counts

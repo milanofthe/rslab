@@ -20,8 +20,7 @@
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 
-use crate::dense::gemm_backend::{gemm as gemm_raw, GemmMode};
-use crate::numeric::settings::Kernels;
+use crate::dense::gemm_backend::gemm as gemm_raw;
 use crate::scalar::Scalar;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -487,7 +486,6 @@ pub(crate) fn product<T: Scalar>(
     } else {
         gemm::Parallelism::None
     };
-    let mode = GemmMode::new(parallelism, &Kernels::default());
     // SAFETY: the views describe valid matrices of these sizes and strides;
     // `dst` holds its entries uniquely, so neither factor overlaps it.
     unsafe {
@@ -510,7 +508,7 @@ pub(crate) fn product<T: Scalar>(
             false,
             conj_a,
             conj_b,
-            mode,
+            parallelism,
         )
     }
 }

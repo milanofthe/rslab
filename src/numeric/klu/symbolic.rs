@@ -44,7 +44,7 @@ impl KluSymbolic {
         };
         let ordered = if let Some(m) = weighted {
             let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-            order_blocks(a, form, settings)?
+            order_blocks(a, form)?
         } else {
             // https://github.com/milanofthe/rslab/issues/290
             let cands = btf::matching_candidates(n, &a.col_ptr, &a.row_idx)
@@ -52,7 +52,7 @@ impl KluSymbolic {
             let mut best: Option<OrderedForm> = None;
             for m in cands {
                 let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-                let of = order_blocks(a, form, settings)?;
+                let of = order_blocks(a, form)?;
                 best = match best {
                     Some(b) if b.score <= of.score => Some(b),
                     _ => Some(of),
@@ -477,7 +477,6 @@ struct OrderedForm {
 fn order_blocks<T: Scalar>(
     a: &GeneralCsc<T>,
     form: btf::BtfForm,
-    settings: &Settings,
 ) -> Result<OrderedForm, RslabError> {
     let _s = rsprobe::scope!(DEBUG, "ordering");
     let n = a.n;
@@ -510,7 +509,7 @@ fn order_blocks<T: Scalar>(
                     (bs..be).contains(&pre).then(|| pre - bs)
                 })
         })?;
-        let (lperm, counts) = crate::symbolic::minimum_degree(&full, settings)?;
+        let (lperm, counts) = crate::symbolic::minimum_degree(&full)?;
         let lnz = counts.iter().sum::<usize>() as u64;
         score += lnz;
         estimate.factor_nnz += 2 * lnz - bn as u64;

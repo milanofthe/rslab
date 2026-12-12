@@ -16,14 +16,14 @@
 //! complex FEM factorization the split is worth about 10% single-core and
 //! nothing at 8 workers. The split is deterministic (fixed kernels, fixed
 //! association), so results stay bit-identical across thread counts. Thin
-//! products (see [`GemmMode::split_min_ratio`]) and conjugated operands take the direct
+//! products (see [`COMPLEX_SPLIT_MIN_RATIO`]) and conjugated operands take the direct
 //! kernel, and the split runs per tile, so its scratch stays bounded.
 
 use std::cell::RefCell;
 
 use num_complex::Complex;
 
-use crate::constants::GEMM_PIECE_MIN_COLS;
+use crate::constants::{COMPLEX_SPLIT_MIN_RATIO, COMPLEX_SPLIT_TILE, GEMM_PIECE_MIN_COLS};
 use crate::scalar::Scalar;
 
 /// See the module docs; the arguments are those of `gemm::gemm`.
@@ -52,13 +52,10 @@ pub unsafe fn gemm<T: Scalar>(
     conj_dst: bool,
     conj_lhs: bool,
     conj_rhs: bool,
-    mode: GemmMode,
+    mode: gemm::Parallelism,
 ) {
-    let parallel = !matches!(mode.parallelism, gemm::Parallelism::None);
-    let one = GemmMode {
-        parallelism: gemm::Parallelism::Rayon(1),
-        ..mode
-    };
+    let parallel = !matches!(mode, gemm::Parallelism::None);
+    let one = gemm::Parallelism::Rayon(1);
     if parallel && n < 2 {
         return T::gemm(
             m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
@@ -104,51 +101,17 @@ pub unsafe fn gemm<T: Scalar>(
     )
 }
 
-/// How one product runs: the `gemm` crate's parallelism, and the complex
-/// split gate and tile of [`Kernels`](crate::Kernels).
-#[derive(Debug, Clone, Copy)]
-pub struct GemmMode {
-    pub parallelism: gemm::Parallelism,
-    /// A product splits only when its flops `m n k` are at least this many
-    /// times its plane copies `m k + k n + m n`. The saving is a quarter of
-    /// the kernel time and the copies are memory traffic, so a thin product
-    /// (one short dimension: the rank-`k` panel updates, or the narrow
-    /// updates of a left-looking LU) loses: on a Ryzen 9900X a MoM LU
-    /// factorization took 20% longer at 8 workers with every product above 8k
-    /// flops split, and the same as direct at the default `64`.
-    pub split_min_ratio: usize,
-    /// Tile edge of the split: the planes of one tile of the product
-    /// (`3 (2 tile k + tile^2)` reals) are the whole scratch.
-    pub split_tile: usize,
-}
-
-impl GemmMode {
-    pub fn new(parallelism: gemm::Parallelism, k: &crate::Kernels) -> Self {
-        Self {
-            parallelism,
-            split_min_ratio: k.complex_split_min_ratio,
-            split_tile: k.complex_split_tile.max(1),
-        }
-    }
-}
-
 /// Whether a complex product of this shape goes through the real kernels.
 #[inline]
 pub fn split_worthwhile(m: usize, n: usize, k: usize, conj: bool, min_ratio: usize) -> bool {
     !conj && m * n * k >= min_ratio * (m * k + k * n + m * n)
 }
 
-pub(crate) fn split_plane_entries(
-    m: usize,
-    n: usize,
-    k: usize,
-    par: bool,
-    ks: &crate::Kernels,
-) -> usize {
-    if par || !split_worthwhile(m, n, k, false, ks.complex_split_min_ratio) {
+pub(crate) fn split_plane_entries(m: usize, n: usize, k: usize, par: bool) -> usize {
+    if par || !split_worthwhile(m, n, k, false, COMPLEX_SPLIT_MIN_RATIO) {
         return 0;
     }
-    let t = ks.complex_split_tile.max(1);
+    let t = COMPLEX_SPLIT_TILE;
     let (mt, nt) = (m.min(t), n.min(t));
     crate::constants::SPLIT_PLANES * (mt * k + k * nt + mt * nt)
 }
@@ -429,14 +392,13 @@ pub unsafe fn complex_gemm<R: SplitReal>(
     conj_dst: bool,
     conj_lhs: bool,
     conj_rhs: bool,
-    mode: GemmMode,
+    parallelism: gemm::Parallelism,
 ) where
     Complex<R>: 'static,
 {
-    let parallelism = mode.parallelism;
     let sequential = matches!(parallelism, gemm::Parallelism::None);
     let conj = conj_dst || conj_lhs || conj_rhs;
-    if sequential && split_worthwhile(m, n, k, conj, mode.split_min_ratio) {
+    if sequential && split_worthwhile(m, n, k, conj, COMPLEX_SPLIT_MIN_RATIO) {
         return complex_gemm_3m(
             m,
             n,
@@ -454,7 +416,7 @@ pub unsafe fn complex_gemm<R: SplitReal>(
             alpha,
             beta,
             parallelism,
-            mode.split_tile,
+            COMPLEX_SPLIT_TILE,
         );
     }
     gemm::gemm(

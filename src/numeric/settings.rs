@@ -16,10 +16,6 @@ use crate::symbolic::{AmalgamationStrategy, OrderingMethod, RelaxAmalgamation};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-pub use rslab_amd::AmdOptions;
-pub use rslab_amf::AmfOptions;
-pub use rslab_metis::MetisOptions;
-
 /// Action to take when a near-zero pivot is encountered during factorization.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ZeroPivotAction {
@@ -175,11 +171,6 @@ pub struct Race {
     /// factor time, in flops per worker or on the longest elimination chain.
     /// Default `1.25e9`.
     pub nd_min_work: u64,
-    /// Workers the time prediction assumes. Default `4`.
-    pub assumed_workers: usize,
-    /// Seeds of the ensemble, `nd.seed` upwards, under
-    /// [`Ordering::ensemble`]. Default `3`.
-    pub ensemble_size: usize,
     /// The ensemble runs from this predicted flop count (sum of squared
     /// column counts). Default `5e10`.
     pub ensemble_min_flops: u64,
@@ -195,8 +186,6 @@ impl Default for Race {
             ],
             nd_min_n: RACE_ND_MIN_N,
             nd_min_work: RACE_ND_MIN_WORK,
-            assumed_workers: RACE_ASSUMED_WORKERS,
-            ensemble_size: RACE_ENSEMBLE_SIZE,
             ensemble_min_flops: RACE_ENSEMBLE_MIN_FLOPS,
         }
     }
@@ -214,24 +203,9 @@ pub struct Amalgamation {
     /// updates at a higher GEMM rank for a little fill; on grid classes the
     /// padded zeros cost more than that buys, so it is off by default.
     pub relax: Option<RelaxAmalgamation>,
-    /// Relaxed amalgamation applies from this many unknowns. Default `1024`.
-    pub relax_min_n: usize,
     /// How merges reach non-adjacent children. Default
     /// [`Auto`](AmalgamationStrategy::Auto).
     pub strategy: AmalgamationStrategy,
-    /// `Auto` treats a tree as path-like, and does not renumber, when fewer
-    /// than this share of its internal nodes have several children. Default
-    /// `0.05`.
-    pub path_like_fraction: f64,
-    /// Merges into a root supernode stop at `root_cap_fraction * n` columns,
-    /// at most `root_cap_max`, from `root_cap_min_n` unknowns: a wide
-    /// top-level Schur complement (interior-point KKT systems) otherwise
-    /// grows one dense root block. Defaults `1024`, `0.05`, `2048`.
-    pub root_cap_min_n: usize,
-    /// See [`root_cap_min_n`](Self::root_cap_min_n).
-    pub root_cap_fraction: f64,
-    /// See [`root_cap_min_n`](Self::root_cap_min_n).
-    pub root_cap_max: usize,
 }
 
 impl Default for Amalgamation {
@@ -239,12 +213,7 @@ impl Default for Amalgamation {
         Self {
             nemin: NEMIN,
             relax: None,
-            relax_min_n: RELAX_MIN_N,
             strategy: AmalgamationStrategy::Auto,
-            path_like_fraction: PATH_LIKE_FRACTION,
-            root_cap_min_n: ROOT_CAP_MIN_N,
-            root_cap_fraction: ROOT_CAP_FRACTION,
-            root_cap_max: ROOT_CAP_MAX,
         }
     }
 }
@@ -276,46 +245,9 @@ pub struct Kernels {
     /// measured on a 1046x170 node). The path fixes the rounding, so this
     /// is a structural gate, never one of time. Default `1e8`.
     pub fork_min_flops: usize,
-    /// Column tile of the lower-triangular Schur GEMM. Default `256`.
-    pub schur_tile: usize,
-    /// Columns per sub-block of the deferred trailing sweep in the
-    /// Bunch-Kaufman panel (the rank of its GEMMs). Default `16`.
-    pub trailing_block: usize,
-    /// A complex product runs as real products on split planes when its
-    /// flops `m n k` are at least this many times its plane copies
-    /// `m k + k n + m n`; thin products lose on the copies. Default `64`.
-    pub complex_split_min_ratio: usize,
-    /// Tile edge of that split, which bounds its scratch. Default `256`.
-    pub complex_split_tile: usize,
-    /// Use the SIMD GEMM for the LDL^T Schur update (vs the scalar loop).
-    /// Default `true`.
-    pub use_gemm_schur: bool,
-    /// Nodes with at least this many columns factor in panels of at least
-    /// [`wide_panel_nb`](Self::wide_panel_nb) columns, on both paths: the
-    /// deferred Schur GEMM's inner dimension is the panel width, too thin
-    /// at the default width to reach peak on root-class panels. Changes the
-    /// pivot window of those nodes. Default `512`.
-    pub wide_panel_min_ncol: usize,
-    /// The least panel width of those wide nodes. Default `128`.
-    pub wide_panel_nb: usize,
-    /// Panel width of the LU path's panel factorization (the LDL^T path's
-    /// is [`panel_nb`](Self::panel_nb)). Changes the pivot window. Default
-    /// `32`, at least 1.
-    pub lu_panel_nb: usize,
-    /// Rows per task of the parallel `U12` triangular solve in the LU
-    /// panel factorization. Default `256`.
-    pub trsm_rows: usize,
 }
 
 impl Kernels {
-    pub(crate) fn panel_width(&self, base: usize, ncol: usize) -> usize {
-        if ncol >= self.wide_panel_min_ncol {
-            base.max(self.wide_panel_nb)
-        } else {
-            base
-        }
-    }
-
     pub(crate) fn cdiv_par(&self, nrow: usize, ncol: usize) -> usize {
         if nrow * ncol * ncol >= self.fork_min_flops {
             self.par_cdiv
@@ -333,15 +265,6 @@ impl Default for Kernels {
             par_gemm: PAR_GEMM_MIN_FLOPS,
             par_cdiv: PAR_CDIV_MIN_FLOPS,
             fork_min_flops: FORK_MIN_FLOPS,
-            schur_tile: SCHUR_TILE,
-            trailing_block: TRAILING_BLOCK,
-            complex_split_min_ratio: COMPLEX_SPLIT_MIN_RATIO,
-            complex_split_tile: COMPLEX_SPLIT_TILE,
-            use_gemm_schur: true,
-            wide_panel_min_ncol: WIDE_PANEL_MIN_NCOL,
-            wide_panel_nb: WIDE_PANEL_NB,
-            lu_panel_nb: LU_PANEL_NB,
-            trsm_rows: TRSM_ROWS,
         }
     }
 }
@@ -378,17 +301,8 @@ impl Default for Sweeps {
 /// them to reach a path on a small input or to measure a value.
 #[derive(Debug, Clone)]
 pub struct Tuning {
-    /// Order the graph of indistinguishable-vertex groups only when the
-    /// groups shrink it to at most this share of its vertices.
-    pub compress_max_ratio: f64,
     /// The ordering race of [`OrderingMethod::Auto`].
     pub race: Race,
-    /// Nested dissection.
-    pub nd: MetisOptions,
-    /// Approximate minimum degree.
-    pub amd: AmdOptions,
-    /// Approximate minimum fill.
-    pub amf: AmfOptions,
     /// How columns merge into supernodes.
     pub amalgamation: Amalgamation,
     /// Blocking and scheduling of the dense kernels.
@@ -399,24 +313,16 @@ pub struct Tuning {
     /// column's largest magnitude; the LU row matching runs when any is
     /// missing.
     pub negligible_diagonal: f64,
-    /// The flops per factor entry, as KLU's analysis predicts them, from
-    /// which the automatic route takes the supernodal paths.
-    pub supernodal_flops_per_entry: f64,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            compress_max_ratio: COMPRESS_MAX_RATIO,
             race: Race::default(),
-            nd: MetisOptions::default(),
-            amd: AmdOptions::default(),
-            amf: AmfOptions::default(),
             amalgamation: Amalgamation::default(),
             kernels: Kernels::default(),
             solve: Sweeps::default(),
             negligible_diagonal: MATCHING_NEGLIGIBLE_DIAGONAL,
-            supernodal_flops_per_entry: AUTO_SUPERNODAL_FLOPS_PER_ENTRY,
         }
     }
 }
@@ -551,8 +457,6 @@ impl Settings {
         crate::numeric::gemm_tuning::KernelTuning {
             k: Kernels {
                 panel_nb: k.panel_nb.max(PANEL_NB_MIN),
-                lu_panel_nb: k.lu_panel_nb.max(1),
-                trsm_rows: k.trsm_rows.max(1),
                 ..*k
             },
             pivot_threshold: self.threshold(FactorPath::Lu),

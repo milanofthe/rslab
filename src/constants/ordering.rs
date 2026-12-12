@@ -7,7 +7,7 @@
 
 /// Order the graph of indistinguishable-vertex groups only when the groups
 /// shrink it to at most this share of its vertices (1).
-/// Used by: `Tuning::compress_max_ratio`.
+/// Used by: `symbolic::ordering_graph`.
 /// Why: tuned default; a compression that removes few vertices does not
 /// repay building the compressed graph.
 /// Contract: results (the ordering runs on another graph).
@@ -27,14 +27,14 @@ pub const RACE_ND_MIN_N: usize = 10_000;
 pub const RACE_ND_MIN_WORK: u64 = 1_250_000_000;
 
 /// Workers the race's time prediction assumes (workers).
-/// Used by: `Race::assumed_workers`.
+/// Used by: `symbolic::race`.
 /// Why: the worker count of a typical lent pool, where the strong-scaling
 /// efficiency of the factorizations has its knee (4 to 6 threads).
 /// Contract: results (moves the nested-dissection gate).
 pub const RACE_ASSUMED_WORKERS: usize = 4;
 
 /// Seeds of the nested-dissection ensemble, `nd.seed` upwards (seeds).
-/// Used by: `Race::ensemble_size`.
+/// Used by: `symbolic::race`.
 /// Why: tuned default.
 /// Contract: results (with the ensemble on).
 pub const RACE_ENSEMBLE_SIZE: usize = 3;
@@ -56,7 +56,7 @@ pub const RACE_ENSEMBLE_MIN_FLOPS: u64 = 50_000_000_000;
 pub const NEMIN: usize = 16;
 
 /// Relaxed amalgamation applies from this many unknowns.
-/// Used by: `Amalgamation::relax_min_n`.
+/// Used by: `symbolic::supernode::find_supernodes`.
 /// Why: tuned default.
 /// Contract: results (with relaxed amalgamation on).
 pub const RELAX_MIN_N: usize = 1024;
@@ -64,27 +64,27 @@ pub const RELAX_MIN_N: usize = 1024;
 /// `Auto` amalgamation treats a tree as path-like, and does not renumber,
 /// when fewer than this share of its internal nodes have several children
 /// (1).
-/// Used by: `Amalgamation::path_like_fraction`.
+/// Used by: `symbolic::supernode::pick_amalgamation_strategy`.
 /// Why: tuned default; renumbering pays only where there are siblings to
 /// bring together.
 /// Contract: results.
 pub const PATH_LIKE_FRACTION: f64 = 0.05;
 
 /// The root supernode cap applies from this many unknowns.
-/// Used by: `Amalgamation::root_cap_min_n`.
+/// Used by: `symbolic::supernode::find_supernodes`.
 /// Why: see [`ROOT_CAP_FRACTION`].
 /// Contract: results.
 pub const ROOT_CAP_MIN_N: usize = 1024;
 
 /// Merges into a root supernode stop at this share of the unknowns (1).
-/// Used by: `Amalgamation::root_cap_fraction`.
+/// Used by: `symbolic::supernode::find_supernodes`.
 /// Why: a wide top-level Schur complement (interior-point KKT systems)
 /// otherwise grows one dense root block.
 /// Contract: results.
 pub const ROOT_CAP_FRACTION: f64 = 0.05;
 
 /// ... and at most at this many columns (columns).
-/// Used by: `Amalgamation::root_cap_max`.
+/// Used by: `symbolic::supernode::find_supernodes`.
 /// Why: tuned default; bounds the dense root block on large systems.
 /// Contract: results.
 pub const ROOT_CAP_MAX: usize = 2048;
