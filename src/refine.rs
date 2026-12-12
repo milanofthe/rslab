@@ -127,18 +127,6 @@ impl RefinePolicy {
         }
     }
 
-    /// Builder: measure the normwise backward error instead.
-    pub fn with_measure(mut self, measure: BackwardError) -> Self {
-        self.measure = measure;
-        self
-    }
-
-    /// Builder: stop at this backward error.
-    pub fn with_target(mut self, target: f64) -> Self {
-        self.target = target;
-        self
-    }
-
     /// Builder: refine this system.
     pub fn with_system(mut self, system: RefineSystem) -> Self {
         self.system = system;

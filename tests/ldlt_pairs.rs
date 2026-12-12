@@ -1,5 +1,6 @@
 pub mod common;
 
+use common::backward_error;
 use common::constants::{solve_backward_error, U64};
 use rslab::{AutoBackend, AutoSolver, GeneralCsc, Settings, SolveWork};
 
@@ -32,18 +33,6 @@ fn sourced_grid() -> GeneralCsc<f64> {
         v.extend([1.0, 1.0, 0.0]);
     }
     GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
-}
-
-fn backward_error(a: &GeneralCsc<f64>, x: &[f64], b: &[f64]) -> f64 {
-    let (mut residual, mut row_sum) = (b.to_vec(), vec![0.0; a.n]);
-    for (w, &xj) in a.col_ptr.windows(2).zip(x) {
-        for k in w[0]..w[1] {
-            residual[a.row_idx[k]] -= a.values[k] * xj;
-            row_sum[a.row_idx[k]] += a.values[k].abs();
-        }
-    }
-    let max = |v: &[f64]| v.iter().fold(0.0f64, |m, e| m.max(e.abs()));
-    max(&residual) / (max(&row_sum) * max(x) + max(b))
 }
 
 #[test]

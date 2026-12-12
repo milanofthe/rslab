@@ -93,28 +93,11 @@ pub trait Scalar:
         conj_dst: bool,
         conj_lhs: bool,
         conj_rhs: bool,
-        mode: crate::dense::gemm_backend::GemmMode,
+        mode: gemm::Parallelism,
     ) {
         gemm::gemm(
-            m,
-            n,
-            k,
-            dst,
-            dst_cs,
-            dst_rs,
-            read_dst,
-            lhs,
-            lhs_cs,
-            lhs_rs,
-            rhs,
-            rhs_cs,
-            rhs_rs,
-            alpha,
-            beta,
-            conj_dst,
-            conj_lhs,
-            conj_rhs,
-            mode.parallelism,
+            m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
+            alpha, beta, conj_dst, conj_lhs, conj_rhs, mode,
         )
     }
 
@@ -277,7 +260,7 @@ macro_rules! complex_methods {
             conj_dst: bool,
             conj_lhs: bool,
             conj_rhs: bool,
-            mode: crate::dense::gemm_backend::GemmMode,
+            mode: gemm::Parallelism,
         ) {
             crate::dense::gemm_backend::complex_gemm(
                 m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,

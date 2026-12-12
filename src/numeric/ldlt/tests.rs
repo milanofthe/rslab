@@ -4,6 +4,7 @@ use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::symbolic::OrderingMethod;
 use crate::test_constants::{solve_backward_error, U64, UC64};
+use crate::test_residual::backward_error;
 use num_complex::Complex;
 
 #[test]
@@ -68,26 +69,6 @@ fn rcm_and_autorace_orderings_factor_and_solve() {
 
 fn two_by_two<T: Scalar>(f: &LdltSolver<T>) -> usize {
     f.diagnostics().numeric.two_by_two.unwrap_or(0)
-}
-
-pub(super) fn backward_error<T: Scalar>(a: &CscMatrix<T>, x: &[T], b: &[T]) -> f64 {
-    let mut ax = vec![T::zero(); a.n];
-    a.symv(x, &mut ax);
-    let mut rows = vec![0.0f64; a.n];
-    for j in 0..a.n {
-        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-            let i = a.row_idx[k];
-            rows[i] += a.values[k].magnitude();
-            if i != j {
-                rows[j] += a.values[k].magnitude();
-            }
-        }
-    }
-    let inf = |v: &[T]| v.iter().map(|e| e.magnitude()).fold(0.0, f64::max);
-    let r = (0..a.n)
-        .map(|i| (ax[i] - b[i]).magnitude())
-        .fold(0.0, f64::max);
-    r / (rows.iter().fold(0.0f64, |m, &v| m.max(v)) * inf(x) + inf(b))
 }
 
 fn tridiag_spd_f64(n: usize) -> CscMatrix<f64> {

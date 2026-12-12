@@ -8,8 +8,9 @@ use super::factor::LlEmit;
 use super::structure::LuStructure;
 use crate::numeric::supernodal::Input;
 
-use crate::constants::PANEL_BLOCK;
+use crate::constants::{LU_PANEL_NB, PANEL_BLOCK, SCHUR_TILE, TRSM_ROWS};
 use crate::error::RslabError;
+use crate::numeric::gemm_tuning::panel_width;
 use crate::numeric::gemm_tuning::KernelTuning;
 use crate::numeric::supernodal::panel::Layout;
 use crate::numeric::supernodal::panel::PanelScratch;
@@ -335,7 +336,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             }
             let rate = UPDATE_RATE.of::<T>();
             let work = |w: &[f64]| rspool::Work::of(w.iter().sum(), rate);
-            let widest = (kt.k.schur_tile / nb).max(1);
+            let widest = (SCHUR_TILE / nb).max(1);
             // https://github.com/milanofthe/rslab/issues/288
             let units = |w: &[f64]| {
                 let share = crate::numeric::supernodal::unit_share(w.iter().sum(), kt.workers);
@@ -379,10 +380,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                             false,
                             false,
                             false,
-                            crate::dense::gemm_backend::GemmMode::new(
-                                gemm::Parallelism::None,
-                                &kt.k,
-                            ),
+                            gemm::Parallelism::None,
                         );
                     }
                     // SAFETY: the columns of the front in this block.
@@ -438,10 +436,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                                 false,
                                 false,
                                 false,
-                                crate::dense::gemm_backend::GemmMode::new(
-                                    gemm::Parallelism::None,
-                                    &kt.k,
-                                ),
+                                gemm::Parallelism::None,
                             );
                         }
                         for jj in 0..ntr {
@@ -533,7 +528,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                         false,
                         false,
                         false,
-                        crate::dense::gemm_backend::GemmMode::new(par(mrows * npk_u * nck), &kt.k),
+                        par(mrows * npk_u * nck),
                     );
                 }
                 // SAFETY: entries of the front.
@@ -572,7 +567,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                         false,
                         false,
                         false,
-                        crate::dense::gemm_backend::GemmMode::new(par(npk_l * ntrail * nck), &kt.k),
+                        par(npk_l * ntrail * nck),
                     );
                 }
                 for jj in 0..ntrail {
@@ -630,7 +625,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
     }
 
     let _pivot = rsprobe::scope!(TRACE, "pivot");
-    let nb_cdiv = kt.k.panel_width(kt.k.lu_panel_nb, nfs);
+    let nb_cdiv = panel_width(LU_PANEL_NB, nfs);
     let ll_cdiv_par = kt.k.cdiv_par(nrow_l, nfs);
     let deep_par = cn_l * nb_cdiv * nb_cdiv >= ll_cdiv_par;
     let thresh_sq = kt.pivot_threshold * kt.pivot_threshold;
@@ -770,7 +765,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
         };
         let parts = [(ke, nfs), (nfs.max(ke), nrow_u)];
         if (nrow_u - ke) * pw * pw >= ll_cdiv_par {
-            let run = kt.k.trsm_rows;
+            let run = TRSM_ROWS;
             let runs: Vec<(usize, usize)> = (parts.iter())
                 .flat_map(|&(p0, p1)| (p0..p1).step_by(run).map(move |t| (t, (t + run).min(p1))))
                 .collect();
@@ -804,7 +799,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                 if mt * cw * pw >= ll_cdiv_par {
                     (PANEL_BLOCK, PANEL_BLOCK)
                 } else {
-                    (kt.k.schur_tile, mt)
+                    (SCHUR_TILE, mt)
                 }
             };
             // SAFETY: the trailing columns of this node's own slots; the
@@ -822,7 +817,6 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     tiles(mt_l),
                     mt_l * cw * pw >= ll_cdiv_par,
                     &pools.slab,
-                    &kt.k,
                 );
                 schur_tiles(
                     up.get(),
@@ -836,7 +830,6 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     tiles(mt_u),
                     mt_u * cw * pw >= ll_cdiv_par,
                     &pools.slab,
-                    &kt.k,
                 );
             }
         }
@@ -975,9 +968,9 @@ pub(super) fn lu_node_scratch<T: Scalar>(
     let (first, ncol) = (sym.supernodes[s].first_col, sym.supernodes[s].ncol);
     let cols_u = st.cols_u(s);
     let (nrow_l, cn_u) = (st.rows_l(s).len(), cols_u.len() - ncol);
-    let nb = k.panel_width(k.lu_panel_nb, ncol);
+    let nb = panel_width(LU_PANEL_NB, ncol);
     let lists = (nrow_l + cols_u.len()) * crate::constants::IDX32_BYTES;
-    let tile = PANEL_BLOCK.max(k.schur_tile).min(ncol);
+    let tile = PANEL_BLOCK.max(SCHUR_TILE).min(ncol);
     let cdiv = (nrow_l + (nrow_l + cols_u.len()) * nb + tile * tile * workers.max(1)) * vb + lists;
     let mut planes = 0;
     if T::COMPLEX {
@@ -987,7 +980,7 @@ pub(super) fn lu_node_scratch<T: Scalar>(
             let ke = (kb + nb).min(ncol);
             let (pw, mt, nt) = (ke - kb, nrow_l - ke, ncol - ke);
             if mt > 0 && nt > 0 {
-                planes = planes.max(split_plane_entries(mt, nt, pw, mt * nt * pw >= par_cdiv, k));
+                planes = planes.max(split_plane_entries(mt, nt, pw, mt * nt * pw >= par_cdiv));
             }
             if cn_u > 0 && nt > 0 {
                 planes = planes.max(split_plane_entries(
@@ -995,7 +988,6 @@ pub(super) fn lu_node_scratch<T: Scalar>(
                     cn_u,
                     pw,
                     nt * cn_u * pw >= par_cdiv,
-                    k,
                 ));
             }
             kb = ke;
@@ -1018,7 +1010,7 @@ pub(super) fn lu_node_scratch<T: Scalar>(
     };
     let workers = workers.max(1);
     if plan.forks {
-        let tw = (k.schur_tile / PANEL_BLOCK).max(1) * PANEL_BLOCK;
+        let tw = (SCHUR_TILE / PANEL_BLOCK).max(1) * PANEL_BLOCK;
         let slabs = ncol.div_ceil(tw);
         let (mut worst_l, mut slab_planes) = (0, 0);
         for ti in 0..slabs {
@@ -1031,7 +1023,7 @@ pub(super) fn lu_node_scratch<T: Scalar>(
                 let q1 = p0u + ou[p0u..p1u].partition_point(|&g| (g as usize) < first + c1);
                 lupd = grown(lupd, (ol.len() - p0l) * (q1 - q0));
                 if T::COMPLEX && q1 > q0 && ol.len() > p0l {
-                    let p = split_plane_entries(ol.len() - p0l, q1 - q0, nck, false, k);
+                    let p = split_plane_entries(ol.len() - p0l, q1 - q0, nck, false);
                     slab_planes = slab_planes.max(p);
                 }
             }
@@ -1052,7 +1044,7 @@ pub(super) fn lu_node_scratch<T: Scalar>(
                 let t1 = p1u + ou[p1u..].partition_point(|&g| g < g1);
                 uupd = grown(uupd, (p1l - p0l) * (t1 - t0));
                 if T::COMPLEX && t1 > t0 && p1l > p0l {
-                    let p = split_plane_entries(p1l - p0l, t1 - t0, nck, false, k);
+                    let p = split_plane_entries(p1l - p0l, t1 - t0, nck, false);
                     slab_planes = slab_planes.max(p);
                 }
             }
@@ -1084,14 +1076,14 @@ pub(super) fn lu_node_scratch<T: Scalar>(
             if mrows > 0 && npk_u > 0 {
                 lupd = grown(lupd, mrows * npk_u);
                 if T::COMPLEX {
-                    let p = split_plane_entries(mrows, npk_u, nck, par(mrows * npk_u * nck), k);
+                    let p = split_plane_entries(mrows, npk_u, nck, par(mrows * npk_u * nck));
                     planes = planes.max(p);
                 }
             }
             if npk_l > 0 && ntrail > 0 {
                 uupd = grown(uupd, npk_l * ntrail);
                 if T::COMPLEX {
-                    let p = split_plane_entries(npk_l, ntrail, nck, par(npk_l * ntrail * nck), k);
+                    let p = split_plane_entries(npk_l, ntrail, nck, par(npk_l * ntrail * nck));
                     planes = planes.max(p);
                 }
             }

@@ -1,3 +1,6 @@
+use crate::constants::{
+    PATH_LIKE_FRACTION, RELAX_MIN_N, ROOT_CAP_FRACTION, ROOT_CAP_MAX, ROOT_CAP_MIN_N,
+};
 use crate::numeric::settings::Amalgamation;
 use crate::ordering::elimination_tree::EliminationTree;
 
@@ -64,13 +67,10 @@ impl Supernode {
 }
 
 /// Resolve [`AmalgamationStrategy::Auto`] from the tree's shape: `Adjacency`
-/// for a path-like tree (fewer than `path_like_fraction` of the internal
+/// for a path-like tree (fewer than [`PATH_LIKE_FRACTION`] of the internal
 /// nodes with several children; measured trees sat at 0.002 where
 /// `Renumber` loses and from 0.20 up where it wins), else `Renumber`.
-pub fn pick_amalgamation_strategy(
-    etree: &EliminationTree,
-    path_like_fraction: f64,
-) -> AmalgamationStrategy {
+pub fn pick_amalgamation_strategy(etree: &EliminationTree) -> AmalgamationStrategy {
     let n = etree.n;
     if n == 0 {
         return AmalgamationStrategy::Adjacency;
@@ -86,7 +86,7 @@ pub fn pick_amalgamation_strategy(
         return AmalgamationStrategy::Adjacency;
     }
     let n_multi_child = child_count.iter().filter(|&&c| c >= 2).count();
-    if (n_multi_child as f64) < path_like_fraction * n_internal as f64 {
+    if (n_multi_child as f64) < PATH_LIKE_FRACTION * n_internal as f64 {
         AmalgamationStrategy::Adjacency
     } else {
         AmalgamationStrategy::Renumber
@@ -122,11 +122,7 @@ pub fn find_supernodes(
         return Vec::new();
     }
 
-    let relax = if n >= params.relax_min_n {
-        params.relax
-    } else {
-        None
-    };
+    let relax = if n >= RELAX_MIN_N { params.relax } else { None };
     let relax_width = relax.map(|r| r.max_width);
     let relax_rows = relax.map_or(0, |r| r.max_extra_rows);
     let force_renumber = relax.is_some();
@@ -186,8 +182,8 @@ pub fn find_supernodes(
             let parent_is_root = snode_parent[root_p].is_none();
             let merged_ncol = child_ncol + parent_ncol;
             // https://github.com/milanofthe/rslab/issues/291
-            let root_cap = if n >= params.root_cap_min_n {
-                ((n as f64 * params.root_cap_fraction) as usize).min(params.root_cap_max)
+            let root_cap = if n >= ROOT_CAP_MIN_N {
+                ((n as f64 * ROOT_CAP_FRACTION) as usize).min(ROOT_CAP_MAX)
             } else {
                 usize::MAX
             };

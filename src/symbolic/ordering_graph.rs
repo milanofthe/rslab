@@ -11,7 +11,6 @@ use super::progress::Reports;
 use super::supervariables::Supervariables;
 use super::OrderingMethod;
 use crate::error::RslabError;
-use crate::numeric::settings::Settings;
 use crate::ordering::elimination_tree::EliminationTree;
 use crate::sparse::csc::CscPattern;
 use rslab_ordering_core::{Counter, Progress};
@@ -34,7 +33,6 @@ pub(super) struct OrderingGraph<'a> {
     /// The full symmetric pattern (both triangles, sorted rows), the graph
     /// the ordering crates order where it is not compressed.
     pub pattern: &'a CscPattern<i32>,
-    settings: &'a Settings,
     compressed: OnceLock<Option<Compressed>>,
 }
 
@@ -45,10 +43,9 @@ struct Compressed {
 }
 
 impl<'a> OrderingGraph<'a> {
-    pub fn new(pattern: &'a CscPattern<i32>, settings: &'a Settings) -> Self {
+    pub fn new(pattern: &'a CscPattern<i32>) -> Self {
         OrderingGraph {
             pattern,
-            settings,
             compressed: OnceLock::new(),
         }
     }
@@ -60,7 +57,7 @@ impl<'a> OrderingGraph<'a> {
     }
 
     fn compressed(&self) -> Option<&Compressed> {
-        let (pattern, ratio) = (self.pattern, self.settings.tuning.compress_max_ratio);
+        let (pattern, ratio) = (self.pattern, crate::constants::COMPRESS_MAX_RATIO);
         self.compressed
             .get_or_init(|| {
                 let _s = rsprobe::scope!(DEBUG, "graph");
@@ -91,7 +88,7 @@ impl<'a> OrderingGraph<'a> {
         let c = self.compressed();
         let g = c.map_or(self.pattern, |c| &c.graph);
         let weights = c.map(|c| &c.weights[..]);
-        let order = ordered(g, weights, self.settings, method, nd_seed, stop, reports)?;
+        let order = ordered(g, weights, method, nd_seed, stop, reports)?;
         let _s = rsprobe::scope!(DEBUG, "etree");
         let progress = reports.structure.as_ref();
         Ok(match c {
@@ -101,17 +98,13 @@ impl<'a> OrderingGraph<'a> {
     }
 }
 
-pub(super) fn minimum_degree(
-    pattern: &CscPattern<i32>,
-    settings: &Settings,
-) -> Result<Structure, RslabError> {
+pub(super) fn minimum_degree(pattern: &CscPattern<i32>) -> Result<Structure, RslabError> {
     let reports = Reports::default();
     let order = ordered(
         pattern,
         None,
-        settings,
         OrderingMethod::Amd,
-        settings.tuning.nd.seed,
+        rslab_metis::constants::SEED,
         None,
         &reports,
     )?;
@@ -122,7 +115,6 @@ pub(super) fn minimum_degree(
 fn ordered(
     g: &CscPattern<i32>,
     weights: Option<&[i32]>,
-    settings: &Settings,
     method: OrderingMethod,
     nd_seed: u64,
     stop: Option<&Arc<AtomicBool>>,
@@ -137,10 +129,8 @@ fn ordered(
             let _s = rsprobe::scope!(DEBUG, "amd");
             rsprobe::add!(DEBUG, "entries", entries);
             let opts = rslab_amd::AmdOptions {
-                progress: progress
-                    .clone()
-                    .or_else(|| settings.tuning.amd.progress.clone()),
-                ..settings.tuning.amd.clone()
+                progress: progress.clone(),
+                ..Default::default()
             };
             rslab_amd::amd_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
@@ -148,10 +138,8 @@ fn ordered(
             let _s = rsprobe::scope!(DEBUG, "amf");
             rsprobe::add!(DEBUG, "entries", entries);
             let opts = rslab_amf::AmfOptions {
-                progress: progress
-                    .clone()
-                    .or_else(|| settings.tuning.amf.progress.clone()),
-                ..settings.tuning.amf.clone()
+                progress: progress.clone(),
+                ..Default::default()
             };
             rslab_amf::amf_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
@@ -161,10 +149,8 @@ fn ordered(
             let mut opts = rslab_metis::MetisOptions {
                 seed: nd_seed,
                 stop: stop.cloned(),
-                progress: progress
-                    .clone()
-                    .or_else(|| settings.tuning.nd.progress.clone()),
-                ..settings.tuning.nd.clone()
+                progress: progress.clone(),
+                ..Default::default()
             };
             let d = rspool::dispatch();
             let blocks = crate::constants::FINE_PIECES_PER_WORKER * d.threads();
@@ -204,10 +190,7 @@ pub(super) fn structure(
     perm: Vec<usize>,
     progress: Option<&Progress>,
 ) -> Structure {
-    let mut perm_inv = vec![0usize; perm.len()];
-    for (new, &old) in perm.iter().enumerate() {
-        perm_inv[old] = new;
-    }
+    let perm_inv = crate::ordering::inverse(&perm);
     let read = Counter::new(progress, 2 * pattern.n);
     let cols = |new: usize| {
         read.add(1);
@@ -225,10 +208,7 @@ pub(super) fn structure(
 
 fn grouped_structure(c: &Compressed, order: &[usize], progress: Option<&Progress>) -> Structure {
     let (groups, ng) = (&c.groups, order.len());
-    let mut inv = vec![0usize; ng];
-    for (k, &v) in order.iter().enumerate() {
-        inv[v] = k;
-    }
+    let inv = crate::ordering::inverse(order);
     let read = Counter::new(progress, 2 * ng);
     let cols = |k: usize| {
         read.add(1);

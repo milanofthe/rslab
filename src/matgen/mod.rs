@@ -58,6 +58,7 @@ mod integration {
     use super::*;
     use crate::refine::RefineOperator;
     use crate::test_constants::{solve_backward_error, U32, U64, UC32, UC64};
+    use crate::test_residual::backward_error;
     use crate::{Factorization, LdltSymbolic, LuSymbolic, Settings};
     use num_complex::Complex;
 
@@ -67,21 +68,6 @@ mod integration {
         (0..n)
             .map(|i| Complex::new((i % 5) as f64 - 2.0, (i % 3) as f64 - 1.0))
             .collect()
-    }
-
-    pub(super) fn backward_error<T: crate::Scalar>(
-        a: &impl RefineOperator<T>,
-        x: &[T],
-        b: &[T],
-    ) -> f64 {
-        let n = b.len();
-        let mut ax = vec![T::zero(); n];
-        a.apply(x, &mut ax);
-        let mut sums = vec![0.0; n];
-        a.apply_abs(&vec![T::one(); n], &mut sums);
-        let max = |v: &[T]| v.iter().map(|z| z.magnitude()).fold(0.0, f64::max);
-        let r: Vec<T> = ax.iter().zip(b).map(|(&p, &q)| p - q).collect();
-        max(&r) / (sums.iter().copied().fold(0.0, f64::max) * max(x) + max(b))
     }
 
     fn resid<A: RefineOperator<C>, F: Factorization<C>>(

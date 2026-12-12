@@ -191,10 +191,9 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
     (tw, rb): (usize, usize),
     par: bool,
     pool: &crate::numeric::supernodal::ScratchPool<Vec<T>>,
-    ks: &crate::Kernels,
 ) {
     use crate::constants::PANEL_BLOCK;
-    use crate::dense::gemm_backend::{gemm, GemmMode};
+    use crate::dense::gemm_backend::gemm;
     debug_assert!(g.len() >= mt * pw && c1 <= mt);
     debug_assert!(pw == 0 || c1 <= c0 || r.len() >= (pw - 1) * r_ld + c1);
     let (tw, rb) = (tw.max(1), rb.max(1));
@@ -215,7 +214,7 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
         a = b;
     }
     let base = crate::numeric::supernodal::PanelPtr(base);
-    let mode = GemmMode::new(gemm::Parallelism::None, ks);
+    let mode = gemm::Parallelism::None;
     let piece = |q: usize| {
         let (a, b, r0, r1) = pieces[q];
         let w = b - a;

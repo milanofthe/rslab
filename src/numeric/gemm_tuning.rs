@@ -1,6 +1,15 @@
 //! The kernel knobs as the kernels take them.
 
+use crate::constants::{WIDE_PANEL_MIN_NCOL, WIDE_PANEL_NB};
 use crate::numeric::settings::Kernels;
+
+pub(crate) fn panel_width(base: usize, ncol: usize) -> usize {
+    if ncol >= WIDE_PANEL_MIN_NCOL {
+        base.max(WIDE_PANEL_NB)
+    } else {
+        base
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelTuning<'a> {
@@ -28,29 +37,9 @@ impl KernelTuning<'_> {
 #[cfg(test)]
 mod tests {
     use crate::test_constants::{solve_backward_error, UC64};
+    use crate::test_residual::backward_error;
     use crate::{CscMatrix, Kernels, LdltSolver, Settings};
     use num_complex::Complex;
-
-    fn inf_norm(v: &[Complex<f64>]) -> f64 {
-        v.iter().map(|z| z.norm()).fold(0.0, f64::max)
-    }
-
-    fn row_sums(a: &CscMatrix<Complex<f64>>) -> Vec<Complex<f64>> {
-        let mut abs = a.clone();
-        abs.values
-            .iter_mut()
-            .for_each(|v| *v = Complex::new(v.norm(), 0.0));
-        let mut sums = vec![Complex::new(0.0, 0.0); a.n];
-        abs.symv(&vec![Complex::new(1.0, 0.0); a.n], &mut sums);
-        sums
-    }
-
-    fn backward_error(a: &CscMatrix<Complex<f64>>, x: &[Complex<f64>], b: &[Complex<f64>]) -> f64 {
-        let mut ax = vec![Complex::new(0.0, 0.0); a.n];
-        a.symv(x, &mut ax);
-        let r: Vec<Complex<f64>> = ax.iter().zip(b).map(|(p, q)| p - q).collect();
-        inf_norm(&r) / (inf_norm(&row_sums(a)) * inf_norm(x) + inf_norm(b))
-    }
 
     fn helmholtz(m: usize) -> (CscMatrix<Complex<f64>>, Vec<Complex<f64>>) {
         let c = |re, im| Complex::new(re, im);

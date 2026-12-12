@@ -9,12 +9,8 @@
 use rslab::ordering::elimination_tree::EliminationTree;
 use rslab::symbolic::{pick_amalgamation_strategy, AmalgamationStrategy};
 
-fn default_fraction() -> f64 {
-    rslab::Amalgamation::default().path_like_fraction
-}
-
 fn pick(etree: &EliminationTree) -> AmalgamationStrategy {
-    pick_amalgamation_strategy(etree, default_fraction())
+    pick_amalgamation_strategy(etree)
 }
 
 fn path_etree(n: usize) -> EliminationTree {
@@ -130,7 +126,7 @@ fn near_path_with_one_branch_still_adjacency() {
     };
     let (multi_child, internal) = (1.0, (n - 1) as f64);
     assert!(
-        multi_child / internal < default_fraction(),
+        multi_child / internal < rslab::constants::PATH_LIKE_FRACTION,
         "one junction among {internal} internal nodes is below the path-like fraction"
     );
     assert_eq!(pick(&etree), AmalgamationStrategy::Adjacency,);
@@ -139,7 +135,7 @@ fn near_path_with_one_branch_still_adjacency() {
 #[test]
 fn fan_at_root_dispatches_to_renumber() {
     assert!(
-        default_fraction() <= 1.0,
+        rslab::constants::PATH_LIKE_FRACTION <= 1.0,
         "a root as the only internal node reaches the path-like fraction"
     );
     let n = 20;

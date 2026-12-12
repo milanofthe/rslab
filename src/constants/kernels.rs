@@ -56,7 +56,7 @@ pub const PAR_CDIV_MIN_FLOPS: usize = 8_000_000;
 pub const FORK_MIN_FLOPS: usize = 100_000_000;
 
 /// Column tile of the lower-triangular Schur GEMM (columns).
-/// Used by: `Kernels::schur_tile`.
+/// Used by: the Schur tiles of `numeric::ldlt` and `numeric::lu`.
 /// Why: tuned default.
 /// Contract: rounding.
 pub const SCHUR_TILE: usize = 256;
@@ -71,7 +71,7 @@ pub const LU_DEEP_ROWS: usize = 256;
 
 /// Columns per sub-block of the deferred trailing sweep in the
 /// Bunch-Kaufman panel, the rank of its GEMMs (columns).
-/// Used by: `Kernels::trailing_block`.
+/// Used by: `numeric::ldlt::bunch_kaufman`.
 /// Why: 16 measured best; 32 doubles the scalar within-block work, 8
 /// halves the GEMM efficiency.
 /// Contract: rounding.
@@ -80,20 +80,26 @@ pub const TRAILING_BLOCK: usize = 16;
 /// A complex product runs as real products on split planes when its flops
 /// `m n k` are at least this many times its plane copies `m k + k n + m n`
 /// (1); thin products lose on the copies.
-/// Used by: `Kernels::complex_split_min_ratio`.
-/// Why: tuned default.
+/// Used by: `dense::gemm_backend`.
+/// Why: the split saves a quarter of the kernel time and its copies are
+/// memory traffic, so a thin product (one short dimension: the rank-`k`
+/// panel updates, or the narrow updates of a left-looking LU) loses. On a
+/// Ryzen 9900X a MoM LU factorization took 20% longer at 8 workers with
+/// every product above 8k flops split, and the same as direct at `64`.
 /// Contract: rounding.
 pub const COMPLEX_SPLIT_MIN_RATIO: usize = 64;
 
-/// Tile edge of the complex split, which bounds its scratch (entries).
-/// Used by: `Kernels::complex_split_tile`.
+/// Tile edge of the complex split, which bounds its scratch (entries): the
+/// planes of one tile of the product (`3 (2 tile k + tile^2)` reals) are the
+/// whole scratch.
+/// Used by: `dense::gemm_backend`.
 /// Why: tuned default.
 /// Contract: rounding.
 pub const COMPLEX_SPLIT_TILE: usize = 256;
 
 /// Nodes with at least this many columns take wide cdiv panels of at least
 /// [`WIDE_PANEL_NB`] columns, LDL^T and LU alike (columns).
-/// Used by: `Kernels::wide_panel_min_ncol`.
+/// Used by: `numeric::gemm_tuning::panel_width`.
 /// Why: the deferred Schur GEMM's inner dimension is the panel width, and
 /// 64 is too thin to reach peak on root-class panels (about 79 Gflop/s
 /// measured); a global wider width loses because small panels pay, so only
@@ -103,21 +109,21 @@ pub const COMPLEX_SPLIT_TILE: usize = 256;
 pub const WIDE_PANEL_MIN_NCOL: usize = 512;
 
 /// Least cdiv panel width of a wide node (columns).
-/// Used by: `Kernels::wide_panel_nb`.
+/// Used by: `numeric::gemm_tuning::panel_width`.
 /// Why: see [`WIDE_PANEL_MIN_NCOL`]; the extra serial panel work is
 /// `O(nb^3)`, negligible against the GEMM gain at this size.
 /// Contract: results.
 pub const WIDE_PANEL_NB: usize = 128;
 
 /// cdiv panel width of the LU path below [`WIDE_PANEL_MIN_NCOL`] (columns).
-/// Used by: `Kernels::lu_panel_nb`.
+/// Used by: `numeric::lu::node`.
 /// Why: swept 32/48/64/96 on the MoM fronts, 32 is best for typical panels.
 /// Contract: results (the pivot window).
 pub const LU_PANEL_NB: usize = 32;
 
 /// Rows per task of the parallel `U12` triangular solve in the LU cdiv
 /// (rows).
-/// Used by: `Kernels::trsm_rows`.
+/// Used by: `numeric::lu::node`.
 /// Why: tuned default; the rows are independent.
 /// Contract: timing (each row is solved alike in any blocking).
 pub const TRSM_ROWS: usize = 256;

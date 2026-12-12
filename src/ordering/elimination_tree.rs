@@ -154,10 +154,7 @@ impl EliminationTree {
     pub fn first_descendants(&self, post: &[usize]) -> Vec<usize> {
         let n = self.n;
         debug_assert_eq!(post.len(), n);
-        let mut post_of = vec![0usize; n];
-        for (pnum, &node) in post.iter().enumerate() {
-            post_of[node] = pnum;
-        }
+        let post_of = super::inverse(post);
         let mut first = post_of.clone();
         for &node in post {
             if let Some(p) = self.parent[node] {

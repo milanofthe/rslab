@@ -92,10 +92,7 @@ fn postorder_with(
             }
         }
     }
-    let mut inv = vec![0usize; n];
-    for (k, &v) in order.iter().enumerate() {
-        inv[v] = k;
-    }
+    let inv = super::inverse(&order);
     (order, inv)
 }
 

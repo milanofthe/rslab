@@ -12,6 +12,7 @@
 use crate::dense::mat::{gemm, Mat, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
+use crate::ordering::inverse;
 use crate::scalar::Scalar;
 
 use super::low_rank::LowRank;
@@ -23,14 +24,6 @@ pub(super) struct Index {
     col_at: Option<Vec<usize>>,
     bands: Vec<usize>,
     across: Vec<Vec<(usize, usize)>>,
-}
-
-pub(super) fn inverse(order: &[usize]) -> Vec<usize> {
-    let mut at = vec![0; order.len()];
-    for (position, &unknown) in order.iter().enumerate() {
-        at[unknown] = position;
-    }
-    at
 }
 
 fn at<S: Scalar, T: Scalar>(leaf: &Leaf<S>, row: usize, col: usize, wide: impl Fn(S) -> T) -> T {

@@ -6,7 +6,7 @@ use super::bunch_kaufman::ll_cdiv_emit;
 use super::bunch_kaufman::BkPools;
 use super::factor::LlEmitLdlt;
 use super::gemm::lower_tile_gemm;
-use crate::constants::PANEL_BLOCK;
+use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
 use crate::numeric::supernodal::panel::Layout;
 use crate::numeric::supernodal::{Input, Span};
 
@@ -137,7 +137,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
             let col_w: Vec<f64> = (0..ncb)
                 .map(|cb| weight[cb * nrb..(cb + 1) * nrb].iter().sum())
                 .collect();
-            let widest = (kt.k.schur_tile / nb).max(1);
+            let widest = (SCHUR_TILE / nb).max(1);
             let mut units: Vec<(usize, usize, usize, usize)> = Vec::new();
             for (ca, ce) in crate::numeric::supernodal::cut(&col_w, share, widest, 0) {
                 let row_w: Vec<f64> = (ca..nrb)
@@ -223,7 +223,6 @@ pub(super) fn ll_factor_node<T: Scalar>(
                                 vd_buf.as_ptr(),
                                 npk as isize,
                                 usize::MAX,
-                                &kt.k,
                             )
                         } else {
                             crate::dense::gemm_backend::gemm(
@@ -245,10 +244,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
                                 false,
                                 false,
                                 false,
-                                crate::dense::gemm_backend::GemmMode::new(
-                                    gemm::Parallelism::None,
-                                    &kt.k,
-                                ),
+                                gemm::Parallelism::None,
                             )
                         }
                     };
@@ -352,7 +348,6 @@ pub(super) fn ll_factor_node<T: Scalar>(
                         vd_buf.as_ptr(),
                         npk as isize,
                         usize::MAX,
-                        &kt.k,
                     )
                 };
                 for c in 0..npk {
@@ -399,7 +394,7 @@ pub(super) fn ll_node_scratch<T: Scalar>(
         (nck, &sched.rows(kk)[nck..])
     };
     if plan.forks {
-        let nb = ((k.schur_tile / PANEL_BLOCK).max(1) * PANEL_BLOCK).min(ncol.max(1));
+        let nb = ((SCHUR_TILE / PANEL_BLOCK).max(1) * PANEL_BLOCK).min(ncol.max(1));
         let (mut vd, mut u, mut slab_planes) = (0, 0, 0);
         for sp in &plan.spans {
             let (nck, ok) = updater(sp.k);
@@ -407,7 +402,7 @@ pub(super) fn ll_node_scratch<T: Scalar>(
             vd = grown(vd, nb * nck);
             u = grown(u, rows * nb);
             if T::COMPLEX {
-                slab_planes = slab_planes.max(lower_tile_planes(rows, nb, nck, usize::MAX, k));
+                slab_planes = slab_planes.max(lower_tile_planes(rows, nb, nck, usize::MAX));
             }
         }
         let at_once = workers.max(1);
@@ -430,7 +425,7 @@ pub(super) fn ll_node_scratch<T: Scalar>(
                 vd = grown(vd, npk * nck);
                 u = grown(u, (ok.len() - p0) * npk);
                 if T::COMPLEX {
-                    planes = planes.max(lower_tile_planes(ok.len() - p0, npk, nck, usize::MAX, k));
+                    planes = planes.max(lower_tile_planes(ok.len() - p0, npk, nck, usize::MAX));
                 }
             }
         }

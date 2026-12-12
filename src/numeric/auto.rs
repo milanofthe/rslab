@@ -256,7 +256,7 @@ impl AutoSymbolic {
     ) -> Result<Route, RslabError> {
         let klu = KluSymbolic::analyze(a, settings)?;
         let per_entry = klu.estimated_flops() as f64 / klu.estimated_factor_nnz().max(1) as f64;
-        let supernodal = per_entry >= settings.tuning.supernodal_flops_per_entry
+        let supernodal = per_entry >= crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY
             || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
         rsprobe::trace!(
             "auto: n={} nnz={} flops/entry={per_entry:.1} -> {}",
@@ -677,6 +677,7 @@ mod tests {
     use super::*;
     use crate::test_constants::{solve_backward_error, U64, UC64};
     use crate::test_grid::grid;
+    use crate::test_residual::backward_error;
     use num_complex::Complex;
 
     fn layout(n: usize, rows: &[usize], cols: &[usize]) -> AutoSymbolic {
@@ -805,24 +806,6 @@ mod tests {
         s
     }
 
-    fn backward_error<T: Scalar>(
-        rows: &[usize],
-        cols: &[usize],
-        vals: &[T],
-        x: &[T],
-        b: &[T],
-    ) -> f64 {
-        let mut r = b.to_vec();
-        for ((&i, &j), &v) in rows.iter().zip(cols).zip(vals) {
-            r[i] = r[i] - v * x[j];
-        }
-        let inf = |v: &[T]| v.iter().map(|e| e.magnitude()).fold(0.0, f64::max);
-        let a_norm = abs_row_sums(b.len(), rows, vals)
-            .into_iter()
-            .fold(0.0, f64::max);
-        inf(&r) / (a_norm * inf(x) + inf(b))
-    }
-
     #[test]
     fn sparse_work_takes_klu_at_any_size() {
         let n = 20_000;
@@ -919,8 +902,16 @@ mod tests {
         let omega = solve_backward_error(n, U64);
         let symmetrized = omega + vals[1].abs() * skew / a_norm;
         let (e1, e2) = (
-            backward_error(&rows, &cols, &vals, &x1, &b),
-            backward_error(&rows, &cols, &vals, &x2, &b),
+            backward_error(
+                &GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap(),
+                &x1,
+                &b,
+            ),
+            backward_error(
+                &GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap(),
+                &x2,
+                &b,
+            ),
         );
         assert!(e1 <= omega, "exact symmetry: backward error {e1:e}");
         assert!(
@@ -965,7 +956,11 @@ mod tests {
         assert_eq!(f.refactor(&Settings::default()).unwrap(), AutoBackend::Ldlt);
         let b = row_sums(n, &rows, &vals);
         let x = f.solve(&b).unwrap();
-        let omega = backward_error(&rows, &cols, &vals, &x, &b);
+        let omega = backward_error(
+            &GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap(),
+            &x,
+            &b,
+        );
         assert!(
             omega <= solve_backward_error(n, UC64),
             "backward error {omega:e}"
