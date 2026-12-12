@@ -54,9 +54,7 @@ mod util;
 mod warmstart_tests;
 
 pub use arnoldi::BlockArnoldi;
-pub use block::{
-    gmres_block, BlockGmres, BlockKrylovResult, BlockProgress, BlockRecycle, StepProgress,
-};
+pub use block::{gmres_block, BlockGmres, BlockKrylovResult, BlockProgress, StepProgress};
 pub use cg::{cocg, cocr};
 pub use closures::{FnOperator, FnPreconditioner};
 pub use gmres::gmres;

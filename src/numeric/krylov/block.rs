@@ -5,7 +5,6 @@
 use super::util::*;
 use super::*;
 
-use super::recycle::RecycleScalar;
 use super::settings::{BasisSwitch, BlockBasis};
 use crate::constants::{BLOCK_GMRES_INDEX_VECTORS, BLOCK_GMRES_PANELS};
 use crate::error::RslabError;
@@ -95,7 +94,6 @@ struct Column<T: Scalar> {
     hraw: Vec<T>,
     su: Vec<T>,
     gp: T,
-    bm: Vec<T>,
     cs: Vec<T>,
     sn: Vec<T>,
     g: Vec<T>,
@@ -106,7 +104,7 @@ struct Column<T: Scalar> {
 }
 
 impl<T: Scalar> Column<T> {
-    fn new(m: usize, k: usize) -> Self {
+    fn new(m: usize) -> Self {
         Column {
             v: Stored::default(),
             zb: Stored::default(),
@@ -114,7 +112,6 @@ impl<T: Scalar> Column<T> {
             hraw: vec![T::zero(); (m + 1) * m],
             su: vec![T::zero(); m * m],
             gp: T::zero(),
-            bm: vec![T::zero(); m * k],
             cs: vec![T::zero(); m],
             sn: vec![T::zero(); m],
             g: vec![T::zero(); m + 1],
@@ -184,12 +181,6 @@ impl<T: Scalar> Column<T> {
         }
     }
 
-    fn deflation_terms(&self, k: usize, jd: usize, y: &[T], t: &mut [T]) {
-        for (i, ti) in t.iter_mut().enumerate().take(k) {
-            *ti = (0..jd).fold(T::zero(), |a, j| a + self.bm[j * k + i] * y[j]);
-        }
-    }
-
     fn rotate(&mut self, m: usize, j: usize) {
         for i in 0..=j + 1 {
             self.h[i * m + j] = self.hraw[i * m + j];
@@ -206,40 +197,6 @@ impl<T: Scalar> Column<T> {
         self.h[(j + 1) * m + j] = T::zero();
         self.g[j + 1] = -sj * self.gp;
         self.g[j] = cj.conj() * self.gp;
-    }
-}
-
-/// A subspace a block GMRES deflates (GCRO): `k` directions `u` in the solution
-/// space and their images `c = A u` under the operator they were taken on,
-/// orthonormal (each column-major `n x k`). A solve of the same operator with it
-/// ([`BlockGmres::deflating`]) starts every cycle from the residual's part
-/// outside `range(C)` and keeps its Krylov vectors orthogonal to `C`, so the
-/// slow directions the subspace holds are not found again. Taken from a solve by
-/// [`BlockGmres::harvest`]; valid only for the operator of that solve (`c = A u`
-/// is not recomputed), so it serves solves of one operator with different
-/// right-hand sides, not a sequence of operators.
-#[derive(Clone, Debug)]
-pub struct BlockRecycle<T> {
-    n: usize,
-    k: usize,
-    u: Vec<T>,
-    c: Vec<T>,
-}
-
-impl<T> BlockRecycle<T> {
-    /// The subspace's dimension.
-    pub fn dim(&self) -> usize {
-        self.k
-    }
-
-    /// The directions and their images, column-major `n x k` each.
-    pub fn parts(&self) -> (&[T], &[T]) {
-        (&self.u, &self.c)
-    }
-
-    /// Heap bytes of the directions and their images.
-    pub fn heap_bytes(&self) -> u64 {
-        crate::memory::vec_bytes(&self.u) + crate::memory::vec_bytes(&self.c)
     }
 }
 
@@ -289,7 +246,6 @@ pub struct BlockGmres<'a, T: Scalar, A: ?Sized, M: ?Sized> {
     s: usize,
     m: usize,
     max_iter: usize,
-    reorth_eta: f64,
     chunk: usize,
     bnorm: Vec<f64>,
     x: Vec<T>,
@@ -321,9 +277,6 @@ pub struct BlockGmres<'a, T: Scalar, A: ?Sized, M: ?Sized> {
     closed: usize,
     probe: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     side: u64,
-    rec: Option<&'a BlockRecycle<T>>,
-    rproj: Vec<T>,
-    rscratch: Vec<T>,
 }
 
 impl<'a, T, A, M> BlockGmres<'a, T, A, M>
@@ -380,13 +333,12 @@ where
             s,
             m,
             max_iter: settings.max_iter,
-            reorth_eta: settings.tuning.reorth_eta,
             chunk,
             bnorm,
             out: x.clone(),
             x,
             res,
-            cols: (0..s).map(|_| Column::new(m, 0)).collect(),
+            cols: (0..s).map(|_| Column::new(m)).collect(),
             basis: settings.basis(),
             downgrade: settings.downgrade,
             lowered: Vec::new(),
@@ -412,36 +364,12 @@ where
             act: Vec::with_capacity(s),
             chk: Vec::with_capacity(s),
             closing: Vec::with_capacity(s),
-            rec: None,
-            rproj: Vec::new(),
-            rscratch: Vec::new(),
         };
         debug_assert_eq!(gm.basis_bytes(), 0);
         gm.room = settings
             .room_bytes
             .map(|r| r.saturating_sub(gm.resident_bytes()));
         Ok(gm)
-    }
-
-    /// This solve deflating `rec` (taken by [`harvest`](Self::harvest) from a
-    /// solve of the same operator): every cycle starts from the residual's part
-    /// outside `range(C)` with its correction inside, and every Krylov vector is
-    /// kept orthogonal to `C`. Before the first [`solve`](Self::solve).
-    pub fn deflating(mut self, rec: &'a BlockRecycle<T>) -> Result<Self, RslabError> {
-        if rec.n != self.n {
-            return Err(RslabError::DimensionMismatch {
-                expected: self.n,
-                got: rec.n,
-            });
-        }
-        let (n, s, m, k) = (self.n, self.s, self.m, rec.k);
-        for col in &mut self.cols {
-            col.bm = vec![T::zero(); m * k];
-        }
-        self.rproj = vec![T::zero(); k * s];
-        self.rscratch = vec![T::zero(); n.div_ceil(self.chunk) * k * s];
-        self.rec = Some(rec);
-        Ok(self)
     }
 
     /// This solve within the memory `probe` says the process may still take
@@ -466,7 +394,7 @@ where
             .iter()
             .map(|c| {
                 c.basis_bytes()
-                    + [&c.h, &c.hraw, &c.su, &c.bm, &c.cs, &c.sn, &c.g]
+                    + [&c.h, &c.hraw, &c.su, &c.cs, &c.sn, &c.g]
                         .into_iter()
                         .map(vec_bytes)
                         .sum::<u64>()
@@ -481,13 +409,10 @@ where
             &self.proj,
             &self.proj_scratch,
             &self.y,
-            &self.rproj,
-            &self.rscratch,
         ]
         .into_iter()
         .map(vec_bytes)
         .sum::<u64>()
-            + self.rec.map_or(0, BlockRecycle::heap_bytes)
             + vec_bytes(&self.bnorm)
             + vec_bytes(&self.res)
             + vec_bytes(&self.norms)
@@ -504,11 +429,6 @@ where
     /// [`solve`](Self::solve) calls (a diagnosis of an unconverged rung).
     pub fn operator(&self) -> &'a A {
         self.op
-    }
-
-    /// The dimension of the subspace deflated (`0` without one).
-    pub fn rec_dim(&self) -> usize {
-        self.rec.map_or(0, |r| r.k)
     }
 
     /// Block iterations over all [`solve`](Self::solve) calls so far.
@@ -844,20 +764,17 @@ where
             return Ok(false);
         }
         let chunk = self.chunk;
-        let kd = self.rec.map_or(0, |r| r.k);
         for (a, &c) in self.chk.iter().enumerate() {
             let col = &self.cols[c];
             let y = &mut self.y[a * m..(a + 1) * m];
             let jd = col.coefficients(m, y);
             self.jd[a] = jd;
-            col.deflation_terms(kd, jd, y, &mut self.rproj[a * kd..(a + 1) * kd]);
             if !self.basis.flexible {
                 col.lift(m, jd, y);
             }
         }
-        let (cols, chk, jds, y, t) = (&self.cols, &self.chk, &self.jd, &self.y, &self.rproj);
-        let (x, rec) = (&self.x, self.rec);
-        let depth: usize = (0..k).map(|a| jds[a] + kd + 1).sum();
+        let (cols, chk, jds, y, x) = (&self.cols, &self.chk, &self.jd, &self.y, &self.x);
+        let depth: usize = (0..k).map(|a| jds[a] + 1).sum();
         let form = |(op, pp): (&Disjoint<T>, &Disjoint<T>),
                     a: usize,
                     r0: usize,
@@ -884,13 +801,6 @@ where
                     }
                 }
             }
-            if let Some(rec) = rec {
-                for i in 0..kd {
-                    let u = &rec.u[i * n + r0..i * n + r1];
-                    let ti = t[a * kd + i];
-                    o.iter_mut().zip(u).for_each(|(o, &u)| *o = *o - u * ti);
-                }
-            }
             p.copy_from_slice(o);
         };
         if self.basis.flexible {
@@ -912,7 +822,7 @@ where
                 .apply_block(&self.panel[..k * n], &mut self.z[..k * n], k, n)?;
             let z = &self.z;
             let (op, pp) = (Disjoint::new(&mut self.out), Disjoint::new(&mut self.panel));
-            column_chunks::<T>(k, n, chunk, n * (kd + 2), |a, r0, r1| {
+            column_chunks::<T>(k, n, chunk, n * 2, |a, r0, r1| {
                 form((&op, &pp), a, r0, r1, Some(z))
             });
         }
@@ -959,27 +869,7 @@ where
             }
             let cb = c * n;
             self.x[cb..cb + n].copy_from_slice(&self.out[cb..cb + n]);
-            let rv = &mut self.w[a * n..(a + 1) * n];
-            let beta = match &self.rec {
-                Some(rec) => {
-                    for i in 0..rec.k {
-                        let ci = &rec.c[i * n..(i + 1) * n];
-                        let t = dotc(ci, rv);
-                        for (x, &ck) in rv.iter_mut().zip(ci) {
-                            *x = *x - ck * t;
-                        }
-                        let ui = &rec.u[i * n..(i + 1) * n];
-                        for (x, &u) in self.x[cb..cb + n].iter_mut().zip(ui) {
-                            *x = *x + u * t;
-                        }
-                    }
-                    self.out[cb..cb + n].copy_from_slice(&self.x[cb..cb + n]);
-                    let beta = norm2(rv);
-                    self.res[c] = if beta == 0.0 { Some(0.0) } else { None };
-                    beta
-                }
-                None => r * self.bnorm[c],
-            };
+            let beta = r * self.bnorm[c];
             if beta > 0.0 {
                 self.cols[c].open(&self.w[a * n..(a + 1) * n], beta, self.basis);
                 self.deepest = self.deepest.max(1);
@@ -1017,9 +907,6 @@ where
             w,
             proj,
             proj_scratch,
-            rec,
-            rproj,
-            rscratch,
             delayed,
             norms,
             norm_scratch,
@@ -1028,16 +915,11 @@ where
         } = self;
         let off = &off[..=sa];
         let (panel, z, w) = (&mut panel[..sa * n], &mut z[..sa * n], &mut w[..sa * n]);
-        if let Some(rec) = &*rec {
-            panel_project(&rec.c, rec.k, w, sa, n, chunk, rproj, rscratch);
-            panel_subtract(&rec.c, rec.k, w, sa, n, chunk, rproj);
-        }
         {
             let (cols, act) = (&*cols, &*act);
             let layers = |a: usize| &cols[act[a].0].v;
             delayed_project(&layers, off, panel, w, n, chunk, proj, proj_scratch);
         }
-        let kd = rec.map_or(0, |r| r.k);
         delayed.clear();
         for a in 0..sa {
             let (c, k) = act[a];
@@ -1068,9 +950,6 @@ where
                 col.hraw[i * m + k] = o[k + i] * iu;
             }
             col.hraw[k * m + k] = h;
-            for i in 0..kd {
-                col.bm[k * kd + i] = rproj[i * sa + a] * iu;
-            }
             delayed.push(Delayed {
                 k,
                 inv_u,
@@ -1152,149 +1031,6 @@ where
     }
 }
 
-impl<'a, T, A, M> BlockGmres<'a, T, A, M>
-where
-    T: RecycleScalar,
-    A: LinearOperator<T> + ?Sized,
-    M: Preconditioner<T> + ?Sized,
-{
-    /// Up to `k` directions this solve's open cycles found slowest, as a
-    /// [`BlockRecycle`] for later solves of the same operator
-    /// ([`deflating`](Self::deflating)): per open cycle of `d` steps up to `d / 2`
-    /// harmonic-Ritz pairs of smallest magnitude of its `(d+1) x d` relation
-    /// `A Z = V H_bar` (`H_bar^H H_bar g = theta H^H g`) and their directions
-    /// `Z g`, over all columns by ascending `|theta|`, orthonormalized with the
-    /// dependent ones dropped; then their images `C = A U` by one operator
-    /// product of the `k` columns, orthonormalized with `U` along. The images
-    /// are computed rather than taken from the relation (`V H_bar g`): the
-    /// columns' candidates overlap, and orthonormalizing nearly dependent ones
-    /// amplified the relation's rounding to `|A u - c|` of 4e-2. `None` where no
-    /// cycle is open or the solve deflates itself (its relation then has the
-    /// deflated part too).
-    pub fn harvest(&self, k: usize) -> Option<BlockRecycle<T>> {
-        use crate::dense::eig::harmonic_ritz_smallest;
-        type Cx = num_complex::Complex<f64>;
-        if self.rec.is_some() || k == 0 {
-            return None;
-        }
-        let (n, m) = (self.n, self.m);
-        let mut cands: Vec<(f64, usize, Cx, Vec<Cx>)> = Vec::new();
-        for (c, col) in self.cols.iter().enumerate() {
-            let Some(d) = col.steps.filter(|&d| d > 0) else {
-                continue;
-            };
-            let hb = |i: usize, j: usize| col.hraw[i * m + j].to_c();
-            let sb = |i: usize, j: usize| col.su[i * m + j].to_c();
-            let mut m1 = vec![Cx::new(0.0, 0.0); d * d];
-            let mut m2 = vec![Cx::new(0.0, 0.0); d * d];
-            for i in 0..d {
-                for j in 0..d {
-                    m1[i * d + j] = (0..=d).map(|r| hb(r, i).conj() * hb(r, j)).sum();
-                    m2[i * d + j] = (0..=j).map(|r| hb(r, i).conj() * sb(r, j)).sum();
-                }
-            }
-            // https://github.com/milanofthe/rslab/issues/287
-            for (theta, g) in harmonic_ritz_smallest(&m1, &m2, d, k.min(d / 2)) {
-                cands.push((theta.norm(), c, theta, g));
-            }
-        }
-        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let col_s = |c: usize, i: usize, j: usize| self.cols[c].su[i * m + j].to_c();
-        let mut u: Vec<T> = Vec::new();
-        for (_, c, theta, g) in cands {
-            let kept = u.len() / n;
-            if kept >= k {
-                break;
-            }
-            let d = g.len();
-            let ritz = |b: &Stored<T>, g: Vec<Cx>| {
-                let pairs = [(theta, g)];
-                T::combine_ritz(&|j, a, out| b.axpy(j * n, a, out), n, d, &pairs, k - kept)
-            };
-            let cand = if self.basis.flexible {
-                ritz(&self.cols[c].zb, g)
-            } else {
-                let sg = (0..d)
-                    .map(|i| (i..d).map(|j| col_s(c, i, j) * g[j]).sum())
-                    .collect();
-                let vg = ritz(&self.cols[c].v, sg);
-                let mut zg = vec![T::zero(); vg.len()];
-                // https://github.com/milanofthe/rslab/issues/287
-                let width = self.s * n;
-                let applied = vg
-                    .chunks(width)
-                    .zip(zg.chunks_mut(width))
-                    .all(|(v, z)| self.precond.apply_block(v, z, v.len() / n, n).is_ok());
-                if !applied {
-                    continue;
-                }
-                zg
-            };
-            for v in cand.chunks_exact(n) {
-                // https://github.com/milanofthe/rslab/issues/287
-                orthonormal_into(&mut u, None, v, n, self.reorth_eta);
-            }
-        }
-        let kept = u.len() / n;
-        if kept == 0 {
-            return None;
-        }
-        let mut au = vec![T::zero(); kept * n];
-        // https://github.com/milanofthe/rslab/issues/287
-        for (ui, ai) in u.chunks(self.s * n).zip(au.chunks_mut(self.s * n)) {
-            self.op.apply_block(ui, ai, ui.len() / n);
-        }
-        let (mut uu, mut cc) = (Vec::with_capacity(kept * n), Vec::with_capacity(kept * n));
-        for (ui, ci) in u.chunks_exact(n).zip(au.chunks_exact(n)) {
-            orthonormal_into(
-                &mut cc,
-                Some((&mut uu, ui)),
-                ci,
-                n,
-                crate::constants::RECYCLE_RANK_TOL,
-            );
-        }
-        let k = cc.len() / n;
-        (k > 0).then_some(BlockRecycle { n, k, u: uu, c: cc })
-    }
-}
-
-fn orthonormal_into<T: Scalar>(
-    q: &mut Vec<T>,
-    along: Option<(&mut Vec<T>, &[T])>,
-    v: &[T],
-    n: usize,
-    keep: f64,
-) {
-    let mut x = v.to_vec();
-    let mut y = along.as_ref().map(|(_, w)| w.to_vec());
-    let orig = norm2(&x);
-    if orig == 0.0 {
-        return;
-    }
-    for j in 0..q.len() / n {
-        let qj = &q[j * n..(j + 1) * n];
-        let t = dotc(qj, &x);
-        for (a, &b) in x.iter_mut().zip(qj) {
-            *a = *a - b * t;
-        }
-        if let (Some(y), Some((p, _))) = (y.as_mut(), along.as_ref()) {
-            for (a, &b) in y.iter_mut().zip(&p[j * n..(j + 1) * n]) {
-                *a = *a - b * t;
-            }
-        }
-    }
-    let nrm = norm2(&x);
-    if nrm <= keep * orig {
-        return;
-    }
-    let inv = T::from_real(1.0 / nrm);
-    q.extend(x.iter().map(|&a| a * inv));
-    if let (Some(y), Some((p, _))) = (y, along) {
-        p.extend(y.iter().map(|&a| a * inv));
-    }
-}
-
 pub(super) fn block_bytes<T: Scalar>(
     n: usize,
     s: usize,
@@ -1322,11 +1058,6 @@ pub(super) fn block_bytes<T: Scalar>(
         + std::mem::size_of::<Delayed<T>>();
     ((s * column + shared) * sz + s * bases * stored + s * per_rhs + std::mem::size_of::<usize>())
         as u64
-}
-
-pub(super) fn deflation_bytes<T>(n: usize, s: usize, m: usize, chunk: usize, k: usize) -> u64 {
-    let sz = std::mem::size_of::<T>();
-    ((2 * n * k + s * m * k + k * s + n.div_ceil(chunk.max(1)) * k * s) * sz) as u64
 }
 
 /// Right-preconditioned restarted **block GMRES** for `s` right-hand sides `b`

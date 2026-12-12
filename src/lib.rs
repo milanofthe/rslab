@@ -220,10 +220,10 @@ pub use numeric::klu::{KluSolver, KluSymbolic};
 pub use numeric::krylov::KrylovTuning;
 pub use numeric::krylov::{
     cocg, cocr, gmres, gmres_block, gmres_recycled, BasisSwitch, BlockArnoldi, BlockBasis,
-    BlockGmres, BlockKrylovResult, BlockProgress, BlockRecycle, Factorization, FnOperator,
-    FnPreconditioner, KrylovResult, KrylovSettings, LinearOperator, LowPrecisionLu,
-    LowPrecisionPreconditioner, MixedPrecision, NoPreconditioner, Preconditioner, Recycle,
-    RecycleScalar, StepProgress, StopReason,
+    BlockGmres, BlockKrylovResult, BlockProgress, Factorization, FnOperator, FnPreconditioner,
+    KrylovResult, KrylovSettings, LinearOperator, LowPrecisionLu, LowPrecisionPreconditioner,
+    MixedPrecision, NoPreconditioner, Preconditioner, Recycle, RecycleScalar, StepProgress,
+    StopReason,
 };
 pub use numeric::ldlt::{LdltSolver, LdltSymbolic};
 pub use numeric::lu::{LuSolver, LuSymbolic};
