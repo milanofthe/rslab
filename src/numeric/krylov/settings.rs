@@ -270,15 +270,6 @@ impl KrylovSettings {
         plan(basis, depth)
     }
 
-    /// What deflating a subspace of dimension `k`
-    /// ([`BlockGmres::deflating`](super::BlockGmres::deflating)) adds to
-    /// [`block_bytes`](Self::block_bytes): the subspace, every column's
-    /// components on it per step, and a panel's projections.
-    pub fn deflation_bytes<T: Scalar>(&self, n: usize, s: usize, k: usize) -> u64 {
-        let m = self.block_restart::<T>(n, s);
-        super::block::deflation_bytes::<T>(n, s, m, self.tuning.ortho_chunk, k)
-    }
-
     pub(crate) fn restart_for(
         &self,
         n: usize,

@@ -151,13 +151,7 @@ name = "mtx_bench"
 name = "metis_timing"
 
 [[example]]
-name = "solve_timing"
-
-[[example]]
 name = "lu_solve_timing"
-
-[[example]]
-name = "ordering_bakeoff"
 
 [[example]]
 name = "klu_refactor"
