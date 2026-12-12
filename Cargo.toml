@@ -57,7 +57,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Complex scalars (`Complex<f64>`, `Complex<f32>`) of the `Scalar` trait.
 num-complex = "0.4"
-rspool = { git = "https://github.com/milanofthe/rspool", rev = "2a55ad0", version = "0.1.0" }
+rspool = { git = "https://github.com/milanofthe/rspool", rev = "4c1c39a", version = "0.1.0" }
 # Scopes, measures and events of the solver phases; the revision rspool pins.
 # Records only in a binary that enables `rsprobe/on`.
 rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "2d1266b", version = "0.1.0" }
