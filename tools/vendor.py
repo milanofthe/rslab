@@ -284,7 +284,7 @@ def main():
     upstream = git("show", f"{rev}:Cargo.toml").decode()
     dest = a.dest.resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    for old in ["src", "crates", "README.md", *LICENSES]:
+    for old in ["src", "crates", "tests", "README.md", *LICENSES]:
         target = dest / old
         if target.is_dir():
             shutil.rmtree(target)
