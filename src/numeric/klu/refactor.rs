@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::constants::PIPE_RUN;
+use pulp::{Simd, WithSimd};
 use rspool::Dispatch;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(super) struct Decide {
     dispatch: Dispatch,
@@ -95,6 +97,192 @@ impl Decide {
         }
         each(Mode::Pipelined(self.threads));
         ways
+    }
+}
+
+struct BlockPtrs<T> {
+    l_v: PanelPtr<T>,
+    u_v: PanelPtr<T>,
+    ud: PanelPtr<T>,
+    f_v: PanelPtr<T>,
+}
+
+impl<T> Clone for BlockPtrs<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for BlockPtrs<T> {}
+
+type Wait<'w> = (&'w [AtomicU32], u32);
+
+fn await_cols((done, epoch): Wait<'_>, lo: usize, hi: usize) {
+    for d in &done[lo..=hi] {
+        let mut spins = 0u32;
+        while d.load(Ordering::Acquire) != epoch {
+            spins += 1;
+            if spins & crate::constants::SPIN_YIELD_MASK == 0 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+struct Replay<'a, T> {
+    arch: pulp::Arch,
+    a: &'a GeneralCsc<T>,
+    rs_inv: &'a [f64],
+    col_perm: &'a [usize],
+    scatter_target: &'a [Ki],
+    l_colptr: &'a [usize],
+    l_rowidx: &'a [Ki],
+    u_colptr: &'a [usize],
+    u_rowidx: &'a [Ki],
+    sn_last: &'a [Ki],
+    u_dense: &'a [bool],
+    l_widest: usize,
+}
+
+impl<T: Scalar> Replay<'_, T> {
+    // https://github.com/milanofthe/rslab/issues/372
+    unsafe fn columns(
+        &self,
+        cols: impl Iterator<Item = usize>,
+        bs: usize,
+        bases: (usize, usize, usize),
+        p: BlockPtrs<T>,
+        x: &mut [T],
+        wait: Option<Wait<'_>>,
+    ) -> Result<(), RslabError> {
+        self.arch.dispatch(Columns {
+            replay: self,
+            cols,
+            bs,
+            bases,
+            p,
+            x,
+            wait,
+        })
+    }
+
+    // https://github.com/milanofthe/rslab/issues/372
+    unsafe fn block(
+        &self,
+        (bs, be): (usize, usize),
+        bases: (usize, usize, usize),
+        p: BlockPtrs<T>,
+        x: &mut [T],
+    ) -> Result<(), RslabError> {
+        if be - bs == 1 {
+            self.column(bs, bs, bases, p, x, None)
+        } else {
+            self.columns(bs..be, bs, bases, p, x, None)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn column(
+        &self,
+        j: usize,
+        bs: usize,
+        (l_base, u_base, f_base): (usize, usize, usize),
+        p: BlockPtrs<T>,
+        x: &mut [T],
+        wait: Option<Wait<'_>>,
+    ) -> Result<(), RslabError> {
+        let (a, l_colptr, l_rowidx) = (self.a, self.l_colptr, self.l_rowidx);
+        let (x, tmp) = x.split_at_mut(x.len() - self.l_widest);
+        let c = self.col_perm[j];
+        for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+            let r = a.row_idx[k];
+            let sv = a.values[k] * T::from_real(self.rs_inv[r]);
+            let tv = self.scatter_target[k];
+            if tv & KI_FBIT != 0 {
+                *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
+            } else {
+                x[tv as usize - bs] = sv;
+            }
+        }
+        super::supernode::eliminate(
+            (&mut *x, &mut *tmp),
+            (j, bs, self.u_dense[j]),
+            (
+                self.u_rowidx,
+                self.u_colptr[j]..self.u_colptr[j + 1],
+                self.sn_last,
+            ),
+            (l_colptr, l_rowidx),
+            (p.l_v.get(), l_base),
+            (p.u_v.get(), u_base),
+            |lo: usize, hi: usize| {
+                if let Some(wait) = wait {
+                    await_cols(wait, lo, hi);
+                }
+            },
+        );
+        let d = x[j - bs];
+        x[j - bs] = T::zero();
+        if d.magnitude() == 0.0 || !d.is_finite() {
+            return Err(RslabError::SingularBasis { column: c });
+        }
+        *p.ud.get().add(j - bs) = d;
+        let (lo, hi) = (l_colptr[j], l_colptr[j + 1]);
+        for (k, &r) in (lo..hi).zip(&l_rowidx[lo..hi]) {
+            let lr = r as usize - bs;
+            *p.l_v.get().add(k - l_base) = x[lr] / d;
+            x[lr] = T::zero();
+        }
+        Ok(())
+    }
+}
+
+struct Columns<'r, 'a, T, I> {
+    replay: &'r Replay<'a, T>,
+    cols: I,
+    bs: usize,
+    bases: (usize, usize, usize),
+    p: BlockPtrs<T>,
+    x: &'r mut [T],
+    wait: Option<Wait<'r>>,
+}
+
+impl<T: Scalar, I: Iterator<Item = usize>> WithSimd for Columns<'_, '_, T, I> {
+    type Output = Result<(), RslabError>;
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, _: S) -> Self::Output {
+        let Columns {
+            replay,
+            cols,
+            bs,
+            bases,
+            p,
+            x,
+            wait,
+        } = self;
+        let mut first = None;
+        for j in cols {
+            // SAFETY: the caller of `columns` owns the output slots of the
+            // columns exclusively, and every `L` column that a column reads
+            // is complete or, with `wait`, read only once `wait.0` carries
+            // the refactor's number `wait.1` for it. `x` is the caller's
+            // scratch, the block's work vector and the supernode kernel's
+            // gather (`l_widest` behind it), all-zero on entry and left
+            // all-zero.
+            if let Err(e) = unsafe { replay.column(j, bs, bases, p, x, wait) } {
+                x.fill(T::zero());
+                first.get_or_insert(e);
+                if wait.is_none() {
+                    break;
+                }
+            }
+            if let Some((done, epoch)) = wait {
+                done[j].store(epoch, Ordering::Release);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -229,119 +417,23 @@ impl<T: Scalar> KluSolver<T> {
                 }
             }
         };
-        let (block_ptr, col_perm) = (&f.block_ptr, &f.col_perm);
-        let (l_colptr, l_rowidx) = (&f.l_colptr, &f.l_rowidx);
-        let (u_colptr, u_rowidx) = (&f.u_colptr, &f.u_rowidx);
-        let f_colptr = &f.f_colptr;
-        let scatter_target = &f.scatter_target;
-        let (sn_last, u_dense, l_widest) = (&f.sn_last, &f.u_dense, f.l_widest);
-        let rs_inv_ref = &rs_inv;
-        struct BlockPtrs<T> {
-            l_v: PanelPtr<T>,
-            u_v: PanelPtr<T>,
-            ud: PanelPtr<T>,
-            f_v: PanelPtr<T>,
-        }
-        impl<T> Clone for BlockPtrs<T> {
-            fn clone(&self) -> Self {
-                *self
-            }
-        }
-        impl<T> Copy for BlockPtrs<T> {}
-
-        type Wait<'w> = (&'w [std::sync::atomic::AtomicU32], u32);
-        let await_cols = |(done, epoch): Wait<'_>, lo: usize, hi: usize| {
-            for c in lo..=hi {
-                let mut spins = 0u32;
-                while done[c].load(std::sync::atomic::Ordering::Acquire) != epoch {
-                    spins += 1;
-                    if spins & crate::constants::SPIN_YIELD_MASK == 0 {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                }
-            }
+        let (block_ptr, l_colptr) = (&f.block_ptr, &f.l_colptr);
+        let (u_colptr, f_colptr, l_widest) = (&f.u_colptr, &f.f_colptr, f.l_widest);
+        let replay = Replay {
+            arch: pulp::Arch::new(),
+            a,
+            rs_inv: &rs_inv,
+            col_perm: &f.col_perm,
+            scatter_target: &f.scatter_target,
+            l_colptr,
+            l_rowidx: &f.l_rowidx,
+            u_colptr,
+            u_rowidx: &f.u_rowidx,
+            sn_last: &f.sn_last,
+            u_dense: &f.u_dense,
+            l_widest,
         };
-        let replay_col = |j: usize,
-                          bs: usize,
-                          bases: (usize, usize, usize),
-                          p: BlockPtrs<T>,
-                          x: &mut [T],
-                          wait: Option<Wait<'_>>|
-         -> Result<(), RslabError> {
-            let (l_base, u_base, f_base) = bases;
-            let (x, tmp) = x.split_at_mut(x.len() - l_widest);
-            let c = col_perm[j];
-            // SAFETY: the caller owns the output slots of column `j`
-            // exclusively and every `L` column that `j` reads is complete:
-            // a block replayed column by column is owned whole by its
-            // closure; the columns of a level write disjoint slots and read
-            // `L` columns of earlier levels, complete before the level
-            // started; a pipelined column writes only its own slots and,
-            // with `wait`, reads `L` column `pr` only once `wait.0[pr]`
-            // carries the refactor's number `wait.1`. `x` is this caller's
-            // scratch, the block's work vector and the supernode kernel's
-            // gather (`l_widest` behind it), all-zero on entry and left
-            // all-zero.
-            unsafe {
-                for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-                    let r = a.row_idx[k];
-                    let sv = a.values[k] * T::from_real(rs_inv_ref[r]);
-                    let tv = scatter_target[k];
-                    if tv & KI_FBIT != 0 {
-                        *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
-                    } else {
-                        x[tv as usize - bs] = sv;
-                    }
-                }
-                if u_dense[j] {
-                    super::supernode::eliminate(
-                        (&mut *x, &mut *tmp),
-                        (j, bs),
-                        (&u_rowidx[..], u_colptr[j]..u_colptr[j + 1], sn_last),
-                        (l_colptr, l_rowidx),
-                        (p.l_v.get(), l_base),
-                        (p.u_v.get(), u_base),
-                        |lo: usize, hi: usize| {
-                            if let Some(wait) = wait {
-                                await_cols(wait, lo, hi);
-                            }
-                        },
-                    );
-                } else {
-                    for k in u_colptr[j]..u_colptr[j + 1] {
-                        let pr = u_rowidx[k] as usize;
-                        if let Some(wait) = wait {
-                            await_cols(wait, pr, pr);
-                        }
-                        let xu = x[pr - bs];
-                        x[pr - bs] = T::zero();
-                        *p.u_v.get().add(k - u_base) = xu;
-                        let nxu = T::zero() - xu;
-                        for kl in l_colptr[pr]..l_colptr[pr + 1] {
-                            let lr = l_rowidx[kl] as usize - bs;
-                            debug_assert!(lr < x.len());
-                            *x.get_unchecked_mut(lr) =
-                                fmadd(nxu, *p.l_v.get().add(kl - l_base), *x.get_unchecked(lr));
-                        }
-                    }
-                }
-                let d = x[j - bs];
-                x[j - bs] = T::zero();
-                if d.magnitude() == 0.0 || !d.is_finite() {
-                    return Err(RslabError::SingularBasis { column: c });
-                }
-                *p.ud.get().add(j - bs) = d;
-                for k in l_colptr[j]..l_colptr[j + 1] {
-                    let lr = l_rowidx[k] as usize - bs;
-                    *p.l_v.get().add(k - l_base) = x[lr] / d;
-                    x[lr] = T::zero();
-                }
-            }
-            Ok(())
-        };
-
+        let replay = &replay;
         let keep_lowest = |slot: &std::sync::Mutex<Option<RslabError>>, e: RslabError| {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             let lower = match (&e, &*slot) {
@@ -378,13 +470,10 @@ impl<T: Scalar> KluSolver<T> {
                 interrupt_check(int_flag)?;
                 let cols = &bp.level_cols[bp.level_ptr[l] as usize..bp.level_ptr[l + 1] as usize];
                 let (k, _) = decide_ref.level(bp, l);
+                let cols_of = move |q: std::ops::Range<usize>| cols[q].iter().map(|&j| j as usize);
                 if k < 2 {
-                    for &j in cols {
-                        if let Err(e) = replay_col(j as usize, bs, bases, p, x, None) {
-                            x.fill(T::zero());
-                            return Err(e);
-                        }
-                    }
+                    // SAFETY: the level's columns, one after the other.
+                    unsafe { replay.columns(cols_of(0..cols.len()), bs, bases, p, x, None)? };
                     continue;
                 }
                 let per = decide_ref.level_per(bp, l, k);
@@ -395,13 +484,13 @@ impl<T: Scalar> KluSolver<T> {
                             w.resize(bn, T::zero());
                         }
                         let n = cols.len();
-                        for &j in &cols[(q * per).min(n)..((q + 1) * per).min(n)] {
-                            if let Err(e) = replay_col(j as usize, bs, bases, p, &mut w[..bn], None)
-                            {
-                                w.fill(T::zero());
-                                keep_lowest(&failed, e);
-                                return;
-                            }
+                        let mine = cols_of((q * per).min(n)..((q + 1) * per).min(n));
+                        // SAFETY: the columns of one level write disjoint
+                        // slots and read `L` columns of earlier levels.
+                        if let Err(e) =
+                            unsafe { replay.columns(mine, bs, bases, p, &mut w[..bn], None) }
+                        {
+                            keep_lowest(&failed, e);
                         }
                     });
                 });
@@ -440,12 +529,13 @@ impl<T: Scalar> KluSolver<T> {
                         if j0 >= be {
                             return;
                         }
-                        for j in j0..(j0 + PIPE_RUN).min(be) {
-                            if let Err(e) = replay_col(j, bs, bases, p, w, Some((done, epoch))) {
-                                w.fill(T::zero());
-                                keep_lowest(&failed, e);
-                            }
-                            done[j].store(epoch, AOrd::Release);
+                        let run = j0..(j0 + PIPE_RUN).min(be);
+                        // SAFETY: a pipelined column writes only its own
+                        // slots and reads the `L` columns that `done` marks.
+                        if let Err(e) =
+                            unsafe { replay.columns(run, bs, bases, p, w, Some((done, epoch))) }
+                        {
+                            keep_lowest(&failed, e);
                         }
                     }
                 });
@@ -497,13 +587,8 @@ impl<T: Scalar> KluSolver<T> {
                 if let Some(i) = at {
                     rsprobe::add!(DEBUG, "work", plan.blocks[i].work);
                 }
-                for j in bs..be {
-                    if let Err(e) = replay_col(j, bs, bases, ptrs, x, None) {
-                        x.fill(T::zero());
-                        return Err(e);
-                    }
-                }
-                Ok(())
+                // SAFETY: the block is owned whole by this closure.
+                unsafe { replay.block((bs, be), bases, ptrs, x) }
             };
         if width_blocks > 1 {
             let runs = decide.dispatch.ranges(serial, f.n, width_blocks).max(1);

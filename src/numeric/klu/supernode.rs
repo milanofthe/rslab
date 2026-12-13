@@ -128,6 +128,19 @@ pub(super) unsafe fn apply<T: Scalar>(
     tmp: &mut [T],
     l_colptr: &[usize],
     l_rowidx: &[Ki],
+    lv: (*const T, usize),
+    re: (usize, usize),
+) {
+    apply_inlined(x, off, tmp, l_colptr, l_rowidx, lv, re);
+}
+
+#[inline(always)]
+unsafe fn apply_inlined<T: Scalar>(
+    x: &mut [T],
+    off: usize,
+    tmp: &mut [T],
+    l_colptr: &[usize],
+    l_rowidx: &[Ki],
     (lv, lbase): (*const T, usize),
     (r, e): (usize, usize),
 ) {
@@ -181,32 +194,33 @@ pub(super) unsafe fn apply<T: Scalar>(
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub(super) unsafe fn eliminate<T: Scalar>(
     (x, tmp): (&mut [T], &mut [T]),
-    (j, bs): (usize, usize),
+    (j, bs, dense): (usize, usize, bool),
     (u_rowidx, ks, sn_last): (&[Ki], std::ops::Range<usize>, &[Ki]),
     (l_colptr, l_rowidx): (&[usize], &[Ki]),
     (lv, lbase): (*const T, usize),
     (uv, ubase): (*mut T, usize),
     wait: impl Fn(usize, usize),
 ) {
-    debug_assert!(u_rowidx[ks.clone()].windows(2).all(|w| w[0] < w[1]));
+    debug_assert!(!dense || u_rowidx[ks.clone()].windows(2).all(|w| w[0] < w[1]));
     let mut k = ks.start;
     while k < ks.end {
         let pr = u_rowidx[k] as usize;
-        let e = (sn_last[pr] as usize).min(j - 1);
+        let e = if dense {
+            (sn_last[pr] as usize).min(j - 1)
+        } else {
+            pr
+        };
         wait(pr, e);
         if e > pr {
             debug_assert_eq!(u_rowidx[k + e - pr] as usize, e);
-            apply(x, bs, tmp, l_colptr, l_rowidx, (lv, lbase), (pr, e));
+            apply_inlined(x, bs, tmp, l_colptr, l_rowidx, (lv, lbase), (pr, e));
         } else {
-            let nxu = T::zero() - x[pr - bs];
             let (lo, hi) = (l_colptr[pr], l_colptr[pr + 1]);
-            for (kl, &row) in (lo..hi).zip(&l_rowidx[lo..hi]) {
-                let t = x.get_unchecked_mut(row as usize - bs);
-                *t = fmadd(nxu, *lv.add(kl - lbase), *t);
-            }
+            let nxu = T::zero() - x[pr - bs];
+            super::axpy(x, bs, &l_rowidx[lo..hi], lv.add(lo - lbase), nxu);
         }
         for c in pr..=e {
             *uv.add(k + c - pr - ubase) = x[c - bs];

@@ -1,8 +1,11 @@
-//! The KLU refactor and solve of a real Matrix Market matrix: the best time
-//! of `--reps` runs, a buffer of
+//! The KLU factor, refactor and solve of a real Matrix Market matrix: the
+//! best time of each in `--reps` runs, a buffer of
 //! `--interleave <MB>` written before each run, as a solver's evaluations
-//! evict the caches between its factorizations. The parallel sections run
-//! on a lent pool of `threads` workers.
+//! evict the caches between its factorizations, and a digest of the bits of
+//! the factor, of the refactor and of the solution. The refactors and the
+//! solves run on the last factor, so that a refactor on a pool tries its
+//! ways over the runs. The parallel sections run on a lent pool of
+//! `threads` workers.
 //!
 //! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--reps n] [--interleave MB]`
 use rslab::{GeneralCsc, MtxLoaded, Settings};
@@ -53,7 +56,16 @@ fn main() {
         let settings = Settings::default();
         let sym = rslab::KluSymbolic::analyze(&a, &settings).unwrap();
         let mut k = sym.factor(&a, &settings).unwrap();
-        let (mut tr, mut ts) = (f64::INFINITY, f64::INFINITY);
+        let factored = bits(&k);
+        let (mut tf, mut tr, mut ts) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut x = Vec::new();
+        for _ in 0..reps {
+            drop(k);
+            pollute();
+            let t = Instant::now();
+            k = sym.factor(&a, &settings).unwrap();
+            tf = tf.min(t.elapsed().as_secs_f64());
+        }
         for _ in 0..reps {
             pollute();
             let t = Instant::now();
@@ -61,10 +73,31 @@ fn main() {
             tr = tr.min(t.elapsed().as_secs_f64());
             pollute();
             let t = Instant::now();
-            let x = k.solve(&b).unwrap();
+            x = k.solve(&b).unwrap();
             ts = ts.min(t.elapsed().as_secs_f64());
-            std::hint::black_box(x);
         }
-        println!("refactor {:>7.3} ms  solve {:>7.3} ms", tr * 1e3, ts * 1e3,);
+        println!(
+            "factor {:>7.3} ms  refactor {:>7.3} ms  solve {:>7.3} ms",
+            tf * 1e3,
+            tr * 1e3,
+            ts * 1e3,
+        );
+        println!(
+            "bits: factor {factored:016x}  refactor {:016x}  solve {:016x}",
+            bits(&k),
+            digest(&x),
+        );
     })
+}
+
+fn bits(k: &rslab::KluSolver<f64>) -> u64 {
+    digest(&[k.l_matrix().values, k.u_matrix().values].concat())
+}
+
+fn digest(v: &[f64]) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    for x in v {
+        std::hash::Hasher::write_u64(&mut h, x.to_bits());
+    }
+    std::hash::Hasher::finish(&h)
 }

@@ -248,6 +248,15 @@ fn pattern_mismatch() -> RslabError {
     )
 }
 
+#[inline(always)]
+unsafe fn axpy<T: Scalar>(x: &mut [T], off: usize, rows: &[Ki], vals: *const T, a: T) {
+    for (i, &r) in rows.iter().enumerate() {
+        debug_assert!(r as usize - off < x.len());
+        let t = x.get_unchecked_mut(r as usize - off);
+        *t = fmadd(a, *vals.add(i), *t);
+    }
+}
+
 #[inline]
 pub(crate) fn interrupt_check(
     flag: Option<&std::sync::atomic::AtomicBool>,
