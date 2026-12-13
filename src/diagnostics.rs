@@ -120,6 +120,22 @@ pub struct NumericReport {
     /// smallest singular value of each 2x2 block. A lifted pivot shows as
     /// the floor. `None` without a factor.
     pub min_pivot: Option<f64>,
+    /// The growth of an LDL^T factor `P^T A_s P = L D L^T`, `A_s` the
+    /// equilibrated matrix: the largest magnitude among the entries of `D`
+    /// (both diagonal entries of a 2x2 block and its off-diagonal one, a
+    /// lifted pivot as lifted) and of `L D`, over the largest magnitude of
+    /// an entry of `A_s`. A column of `L D` is the column of the reduced
+    /// matrix at the step of its pivot, so this is a lower bound of the
+    /// element growth factor rho_n, the largest entry of all reduced
+    /// matrices over the largest entry of `A_s`. With Bunch-Kaufman
+    /// pivoting the computed solution satisfies `(A_s + dA) x = b` with
+    /// `max |dA_ij| <= p(n) rho_n u max |a_ij|` for a quadratic `p` and the
+    /// unit roundoff `u` (Higham, SIAM J. Matrix Anal. Appl. 18, 1997, Thm.
+    /// 4.2). The bound holds with rho_n, of which this growth is a lower
+    /// bound read from the factor alone: intermediate values of an entry
+    /// before its column is pivoted are not seen. `None` for the other paths
+    /// and without a factor.
+    pub growth: Option<f64>,
 }
 
 /// Solve-phase accumulators (updated by every `solve*` call on the factor).
@@ -284,6 +300,9 @@ impl Diagnostics {
         }
         if let Some(p) = self.numeric.min_pivot {
             s.push_str(&format!(" min_pivot={p:.1e}"));
+        }
+        if let Some(g) = self.numeric.growth {
+            s.push_str(&format!(" growth={g:.1e}"));
         }
         if let Some(e) = &self.estimate {
             s.push_str(&format!(" est_peak={:.0}MB", e.transient_peak_mb()));

@@ -484,6 +484,7 @@ pub fn diagnostics_dict(py: Python<'_>, d: &Diagnostics) -> PyResult<PyObject> {
     num.set_item("delayed", d.numeric.delayed)?;
     num.set_item("forced", d.numeric.forced)?;
     num.set_item("min_pivot", d.numeric.min_pivot)?;
+    num.set_item("growth", d.numeric.growth)?;
     num.set_item("inertia", d.numeric.inertia)?;
     out.set_item("numeric", num)?;
     let sv = PyDict::new_bound(py);

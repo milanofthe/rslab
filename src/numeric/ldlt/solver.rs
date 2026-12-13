@@ -77,6 +77,7 @@ impl<T: Scalar> LdltSolver<T> {
         let mut d = self.diagnostics.clone();
         d.solves = self.solves.snapshot();
         d.numeric.min_pivot = (self.factored && self.factors.n > 0).then(|| self.min_pivot());
+        d.numeric.growth = d.numeric.growth.filter(|_| self.factored);
         d
     }
 
@@ -288,8 +289,10 @@ impl LdltSymbolic {
     /// amalgamation settings. The values only pair the rows whose diagonal
     /// is too small for a 1x1 pivot (`|a_zz| < alpha max_j |a_zj|`, alpha of
     /// Bunch-Kaufman) with their largest off-diagonal entry, and the
-    /// analysis keeps each pair in one supernode, where the factorization
-    /// pivots it as a 2x2 block. A zero-valued template pairs nothing.
+    /// analysis places each pair on adjacent columns of one supernode. The
+    /// factorization pivots a pair as a 2x2 block where both columns lie in
+    /// one panel of the kernel; where a panel edge falls between them, it
+    /// pivots the first column alone. A zero-valued template pairs nothing.
     pub fn analyze<T: Scalar>(a: &CscMatrix<T>, opts: &Settings) -> Result<Self, RslabError> {
         Self::analyze_from(a, opts, None)
     }
@@ -588,6 +591,7 @@ impl LdltSymbolic {
         let LdltNumeric {
             factor,
             pivots: factors,
+            growth,
             ..
         } = numeric;
         let mut decisions = self.symbolic.decisions(self.requested_ordering);
@@ -612,6 +616,7 @@ impl LdltSymbolic {
                 min_pivot: None,
                 delayed: None,
                 forced: None,
+                growth: (a.n > 0).then_some(growth),
             },
             warnings,
             ..Default::default()

@@ -296,6 +296,7 @@ impl LuSymbolic {
                 min_pivot: None,
                 delayed: Some(delayed),
                 forced: Some(forced),
+                growth: None,
             },
             warnings,
             ..Default::default()

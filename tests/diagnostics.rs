@@ -70,6 +70,7 @@ fn ldlt_diagnostics_are_filled() {
     assert_eq!(d.numeric.inertia, Some((a.n, 0, 0)), "SPD grid");
     assert_eq!(d.numeric.two_by_two, Some(0));
     assert!(d.numeric.min_pivot.is_some_and(|p| p > 0.0 && p <= 1.0));
+    assert!(d.numeric.growth.is_some_and(f64::is_finite));
     assert_eq!(d.solves.calls, 2);
     assert_eq!(d.solves.rhs, 3);
     assert!(d.warnings.is_empty(), "{:?}", d.warnings);
@@ -88,6 +89,10 @@ fn lu_diagnostics_are_filled_on_both_entry_points() {
     assert_eq!(d.decisions.ordering_used, "Amd");
     assert_eq!(d.numeric.two_by_two, None);
     assert!(d.numeric.min_pivot.is_some_and(|p| p > 0.0));
+    assert_eq!(
+        d.numeric.growth, None,
+        "the growth is reported by LDL^T alone"
+    );
     let _ = direct.solve(&vec![1.0; a.n]).unwrap();
     assert_eq!(direct.diagnostics().solves.calls, 1);
 }
@@ -102,6 +107,10 @@ fn klu_diagnostics_are_filled() {
     assert_eq!(d.decisions.method, "Klu");
     assert!(d.factor_bytes > 0);
     assert!(d.numeric.min_pivot.is_some_and(|p| p > 0.0));
+    assert_eq!(
+        d.numeric.growth, None,
+        "the growth is reported by LDL^T alone"
+    );
     assert_eq!(d.solves.calls, 1);
 }
 

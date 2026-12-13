@@ -52,13 +52,19 @@ pub(super) fn ll_factor_node<T: Scalar>(
 
     // https://github.com/milanofthe/rslab/issues/288
     let gloc = crate::numeric::supernodal::Gloc::new(n, sched.rows(s));
+    let mut input_sq = 0.0f64;
     for p in 0..ncol {
         let c = first + p;
         for (g, v) in inp.col(c) {
             let at = lay.at(gloc[g] as usize, p);
             panel[at] = panel[at] + v;
+            input_sq = input_sq.max(v.magnitude_sq());
         }
     }
+    emit.input_max.fetch_max(
+        input_sq.sqrt().to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let plan = crate::numeric::supernodal::CmodPlan::new(
         sym,
         s,

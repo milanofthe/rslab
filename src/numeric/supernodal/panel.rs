@@ -476,7 +476,7 @@ impl<T: Scalar> PanelArena<T> {
         s: usize,
         w: usize,
         m: usize,
-        two_by_two: Option<&[bool]>,
+        d: Option<(&[T], &[T], &[bool])>,
         scratch: &ScratchPool<PanelScratch<T>>,
     ) -> PanelOut {
         let mut scratch = scratch.take();
@@ -484,7 +484,7 @@ impl<T: Scalar> PanelArena<T> {
             self.slot_mut(s),
             &mut self.rows_mut(s)[..m],
             w,
-            two_by_two,
+            d,
             &mut scratch,
         )
     }
@@ -598,6 +598,10 @@ pub(crate) struct PanelOut {
     /// `nnz() - zeros` is the stored nonzero count a sparse factor would
     /// report.
     pub zeros: usize,
+    /// The largest magnitude of an entry of `L D` in the panel's columns,
+    /// `D` included ([`NumericReport::growth`](crate::NumericReport::growth));
+    /// 0 without `D`.
+    pub ld_max: f64,
 }
 
 pub(crate) struct PanelScratch<T> {
@@ -629,7 +633,7 @@ pub(crate) fn finish_panel<T: Scalar>(
     panel: &mut [T],
     rows: &mut [u32],
     w: usize,
-    two_by_two: Option<&[bool]>,
+    d: Option<(&[T], &[T], &[bool])>,
     sc: &mut PanelScratch<T>,
 ) -> PanelOut {
     let m = rows.len();
@@ -646,30 +650,58 @@ pub(crate) fn finish_panel<T: Scalar>(
         rows.copy_from_slice(&sc.sorted);
     }
     let zero = T::zero();
-    if let Some(two_by_two) = two_by_two {
-        for p in 0..w {
-            if two_by_two[p] && p + 1 < w {
-                diag[lay.at(p + 1, p)] = zero;
-            }
-        }
-    }
-    let mut zeros = 0usize;
-    for p in 0..w {
-        let at = lay.at(p, p);
-        zeros += diag[at + 1..at + w - p]
-            .iter()
-            .filter(|&&v| v == zero)
-            .count();
-    }
     let row_nz = &mut sc.row_nz;
     row_nz.clear();
     row_nz.resize(m, false);
-    for col in rect.chunks_exact(m.max(1)).take(if m == 0 { 0 } else { w }) {
-        for (i, &v) in col.iter().enumerate() {
-            if v == zero {
+    let below = |p: usize, from: usize| {
+        let at = lay.at(p, p);
+        at + from - p..at + w - p
+    };
+    let (mut zeros, mut ld_sq) = (0usize, 0.0f64);
+    let mut p = 0;
+    while p < w {
+        match d {
+            Some((diag_d, sub_d, two_by_two)) if two_by_two[p] && p + 1 < w => {
+                let (d11, d21, d22) = (diag_d[p], sub_d[p], diag_d[p + 1]);
+                diag[lay.at(p + 1, p)] = zero;
                 zeros += 1;
-            } else {
-                row_nz[i] = true;
+                let mut big = d11.magnitude_sq().max(d21.magnitude_sq());
+                big = big.max(d22.magnitude_sq());
+                let mut entry = |x: T, y: T| {
+                    zeros += usize::from(x == zero) + usize::from(y == zero);
+                    big = big
+                        .max((x * d11 + y * d21).magnitude_sq())
+                        .max((x * d21 + y * d22).magnitude_sq());
+                };
+                for (&x, &y) in diag[below(p, p + 2)].iter().zip(&diag[below(p + 1, p + 2)]) {
+                    entry(x, y);
+                }
+                let (first, second) = rect.split_at(m * (p + 1));
+                for (i, (&x, &y)) in first[m * p..].iter().zip(&second[..m]).enumerate() {
+                    entry(x, y);
+                    row_nz[i] |= x != zero || y != zero;
+                }
+                ld_sq = ld_sq.max(big);
+                p += 2;
+            }
+            _ => {
+                let mut l_sq = 1.0f64;
+                for &x in &diag[below(p, p + 1)] {
+                    zeros += usize::from(x == zero);
+                    l_sq = l_sq.max(x.magnitude_sq());
+                }
+                for (i, &x) in rect[m * p..m * (p + 1)].iter().enumerate() {
+                    if x == zero {
+                        zeros += 1;
+                    } else {
+                        row_nz[i] = true;
+                    }
+                    l_sq = l_sq.max(x.magnitude_sq());
+                }
+                if let Some((diag_d, _, _)) = d {
+                    ld_sq = ld_sq.max(l_sq * diag_d[p].magnitude_sq());
+                }
+                p += 1;
             }
         }
     }
@@ -699,6 +731,7 @@ pub(crate) fn finish_panel<T: Scalar>(
         m: m2,
         len: Layout::new(w, m2).len(),
         zeros,
+        ld_max: ld_sq.sqrt(),
     }
 }
 

@@ -6,8 +6,13 @@
 //! orders the pair as one vertex: both columns take the union of the two
 //! patterns, which makes them indistinguishable, and the later one follows
 //! the earlier in the permutation. The two columns then form one
-//! fundamental supernode, and the kernel pivots them together in its
-//! fully-summed block, wherever the ordering puts them.
+//! fundamental supernode, in which they are adjacent. The Bunch-Kaufman
+//! test of the kernel reads the rows of the current panel, so the kernel
+//! pivots the pair as a 2x2 block where both columns lie in one panel. Where
+//! a panel edge falls between them, the first column is the last of its
+//! panel and is pivoted as a 1x1 block; the growth of the factor
+//! ([`NumericReport::growth`](crate::NumericReport::growth)) shows the
+//! effect.
 
 use crate::error::RslabError;
 use crate::numeric::ldlt::bk_alpha;
