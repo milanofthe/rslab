@@ -36,6 +36,25 @@ pub fn solve_backward_error(n: usize, u: f64) -> f64 {
     LAPACK_THRESHOLD * n as f64 * u
 }
 
+/// Bound on the normwise backward error of a solve of order n with an LDL^T
+/// factorization with Bunch-Kaufman pivoting that reports the growth g
+/// (`NumericReport::growth`), in the unit roundoff u. The computed solution
+/// satisfies (A + dA) x = b with max |dA_ij| <= p(n) rho_n u max |a_ij|,
+/// where rho_n is the growth factor and p a quadratic whose coefficients the
+/// analysis leaves open (Higham, SIAM J. Matrix Anal. Appl. 18, 1997, pp.
+/// 52-65, Thm. 4.2; Higham 2002, Sec. 11.1.2). The bound takes
+/// [`solve_backward_error`] for p(n) u, as the stable bound at rho_n = 1, and
+/// multiplies it by g. rho_n is at least 1, because the first reduced matrix
+/// is A itself, so g enters as max(g, 1). The theorem holds for the
+/// equilibrated matrix S A S; with the one-pass equilibration s_i = r_i^(-1/2),
+/// r_i the largest entry of row i, an error of e max |(S A S)_ij| there is at
+/// most e max |a_ij| in every entry of A. The reported growth is a lower bound
+/// of rho_n, so the bound tests the report against the theorem and does not
+/// follow from it.
+pub fn ldlt_backward_error(n: usize, u: f64, growth: f64) -> f64 {
+    solve_backward_error(n, u) * growth.max(1.0)
+}
+
 /// Bound on the growth factor of Gaussian elimination with partial pivoting
 /// on a matrix that is diagonally dominant by rows or by columns: the entries
 /// of the reduced matrices are at most twice the largest entry of A in

@@ -130,6 +130,11 @@ required-features = ["matgen"]
 name = "sparse_rhs"
 required-features = ["matgen"]
 
+# The growth test factors grids of the generators.
+[[test]]
+name = "ldlt_growth"
+required-features = ["matgen"]
+
 [[bench]]
 name = "bench_suite"
 harness = false

@@ -15,7 +15,7 @@ use crate::refine::PivotFloor;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::symbolic::SymbolicFactorization;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) struct LdltNumeric<T> {
     /// `L` in panel form, in elimination order.
@@ -25,6 +25,8 @@ pub(crate) struct LdltNumeric<T> {
     /// Structural panel slots holding an exact zero (cancellation); the
     /// stored nonzeros are `factor.nnz() - n_zeros`.
     pub n_zeros: usize,
+    /// [`NumericReport::growth`](crate::NumericReport::growth).
+    pub growth: f64,
 }
 
 pub(crate) fn factor_numeric<T: Scalar>(
@@ -56,6 +58,7 @@ pub(crate) fn factor_numeric<T: Scalar>(
                     inertia: Inertia::new(0, 0, 0),
                 },
                 n_zeros: 0,
+                growth: 0.0,
             });
         }
         Some(i) => i,
@@ -88,6 +91,7 @@ pub(super) struct LlEmitLdlt<T> {
     pub(super) inertia_pos: AtomicUsize,
     pub(super) inertia_neg: AtomicUsize,
     pub(super) inertia_zero: AtomicUsize,
+    pub(super) input_max: AtomicU64,
     pub(super) floors: std::sync::Mutex<Vec<(usize, T)>>,
 }
 
@@ -121,6 +125,7 @@ impl<T: Scalar> LlEmitLdlt<T> {
             inertia_pos: AtomicUsize::new(0),
             inertia_neg: AtomicUsize::new(0),
             inertia_zero: AtomicUsize::new(0),
+            input_max: AtomicU64::new(0),
             floors: Default::default(),
         }
     }
@@ -160,10 +165,10 @@ fn ldlt_emit_and_free<T: Scalar>(
     for (r, &g) in rows.iter_mut().zip(&sched.rows(k)[ncol..nrow]) {
         *r = unsafe { emit.eg(g as usize) } as u32;
     }
-    let (_, _, two) = unsafe { emit.d_of(k, ncol) };
+    let d = unsafe { emit.d_of(k, ncol) };
     let out = unsafe {
         emit.arena
-            .finish_slot(k, ncol, nrow - ncol, Some(two), &pools.finish)
+            .finish_slot(k, ncol, nrow - ncol, Some(d), &pools.finish)
     };
     unsafe { emit.panels.set(k, out) };
 }
@@ -210,11 +215,15 @@ fn factor_left_looking<T: Scalar>(
         inertia_pos,
         inertia_neg,
         inertia_zero,
+        input_max,
         floors,
         ..
     } = emit;
-    let (factor, n_zeros) = arena.finish(n, sym.supernodes.iter().map(|sn| sn.ncol), |s| unsafe {
-        std::mem::take(panels.get_mut(s))
+    let mut ld_max = 0.0f64;
+    let (factor, n_zeros) = arena.finish(n, sym.supernodes.iter().map(|sn| sn.ncol), |s| {
+        let out = std::mem::take(unsafe { panels.get_mut(s) });
+        ld_max = ld_max.max(out.ld_max);
+        out
     });
     let perm: Vec<usize> = (0..n).map(|e| unsafe { *perm.get(e) }).collect();
     let d_diag: Vec<T> = (0..n).map(|e| unsafe { *d_diag.get(e) }).collect();
@@ -253,5 +262,6 @@ fn factor_left_looking<T: Scalar>(
             inertia,
         },
         n_zeros,
+        growth: ld_max / f64::from_bits(input_max.into_inner()),
     })
 }
