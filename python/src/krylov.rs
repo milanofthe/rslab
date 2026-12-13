@@ -157,26 +157,21 @@ pub fn gmres<T: Field, M: Preconditioner<T> + Sync + ?Sized>(
     x0: Option<&Bound<'_, PyAny>>,
     recycle: Option<&Bound<'_, PyRecycle>>,
 ) -> PyResult<PyObject> {
-    let rhs = vector::<T>(b, "rhs")?;
     let s = settings(tol, maxit, restart);
-    let x0v = x0.map(|g| vector::<T>(g, "x0")).transpose()?;
-    let r = match recycle {
-        None => crate::logging::run(py, || gmres_core(op, &rhs, pc, &s, x0v.as_deref()))
-            .map_err(map_err)?,
-        Some(rc) => {
-            let rc = rc.borrow();
-            let mut guard = rc.inner.borrow_mut();
-            let handle = T::recycle_mut(&mut guard).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "recycle dtype does not match the factor dtype",
-                )
-            })?;
-            crate::logging::run(py, || {
-                gmres_recycled_core(op, &rhs, pc, &s, x0v.as_deref(), handle)
-            })
-            .map_err(map_err)?
-        }
+    let Some(rc) = recycle else {
+        return recurrence(py, op, pc, b, &s, x0, gmres_core);
     };
+    let rhs = vector::<T>(b, "rhs")?;
+    let x0v = x0.map(|g| vector::<T>(g, "x0")).transpose()?;
+    let rc = rc.borrow();
+    let mut guard = rc.inner.borrow_mut();
+    let handle = T::recycle_mut(&mut guard).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err("recycle dtype does not match the factor dtype")
+    })?;
+    let r = crate::logging::run(py, || {
+        gmres_recycled_core(op, &rhs, pc, &s, x0v.as_deref(), handle)
+    })
+    .map_err(map_err)?;
     single(py, r)
 }
 
@@ -212,7 +207,8 @@ pub fn gmres_block<T: Field, M: Preconditioner<T> + Sync + ?Sized>(
     blocked(py, r, n, nrhs)
 }
 
-type Recurrence<A, T, M> = fn(&A, &[T], &M, &KrylovSettings) -> Result<KrylovResult<T>, RslabError>;
+type Recurrence<A, T, M> =
+    fn(&A, &[T], &M, &KrylovSettings, Option<&[T]>) -> Result<KrylovResult<T>, RslabError>;
 
 fn recurrence<
     T: Field,
@@ -223,13 +219,13 @@ fn recurrence<
     op: &A,
     pc: &M,
     b: &Bound<'_, PyAny>,
-    tol: f64,
-    maxit: usize,
+    s: &KrylovSettings,
+    x0: Option<&Bound<'_, PyAny>>,
     method: Recurrence<A, T, M>,
 ) -> PyResult<PyObject> {
     let rhs = vector::<T>(b, "rhs")?;
-    let r = crate::logging::run(py, || method(op, &rhs, pc, &settings(tol, maxit, None)))
-        .map_err(map_err)?;
+    let x0v = x0.map(|g| vector::<T>(g, "x0")).transpose()?;
+    let r = crate::logging::run(py, || method(op, &rhs, pc, s, x0v.as_deref())).map_err(map_err)?;
     single(py, r)
 }
 
@@ -240,8 +236,9 @@ pub fn cocg<T: Field, M: Preconditioner<T> + Sync + ?Sized>(
     b: &Bound<'_, PyAny>,
     tol: f64,
     maxit: usize,
+    x0: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
-    recurrence(py, op, pc, b, tol, maxit, cocg_core)
+    recurrence(py, op, pc, b, &settings(tol, maxit, None), x0, cocg_core)
 }
 
 pub fn cocr<T: Field, M: Preconditioner<T> + Sync + ?Sized>(
@@ -251,8 +248,9 @@ pub fn cocr<T: Field, M: Preconditioner<T> + Sync + ?Sized>(
     b: &Bound<'_, PyAny>,
     tol: f64,
     maxit: usize,
+    x0: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
-    recurrence(py, op, pc, b, tol, maxit, cocr_core)
+    recurrence(py, op, pc, b, &settings(tol, maxit, None), x0, cocr_core)
 }
 
 enum Method<'a, 'py> {
@@ -264,8 +262,12 @@ enum Method<'a, 'py> {
         restart: Option<usize>,
         x0: Option<&'a Bound<'py, PyAny>>,
     },
-    Cocg,
-    Cocr,
+    Cocg {
+        x0: Option<&'a Bound<'py, PyAny>>,
+    },
+    Cocr {
+        x0: Option<&'a Bound<'py, PyAny>>,
+    },
 }
 
 fn plain(
@@ -289,8 +291,8 @@ fn plain(
             Method::GmresBlock { restart, x0 } => {
                 gmres_block::<T, _>(py, &a, pc, b, tol, maxit, restart, x0)
             }
-            Method::Cocg => cocg::<T, _>(py, &a, pc, b, tol, maxit),
-            Method::Cocr => cocr::<T, _>(py, &a, pc, b, tol, maxit),
+            Method::Cocg { x0 } => cocg::<T, _>(py, &a, pc, b, tol, maxit, x0),
+            Method::Cocr { x0 } => cocr::<T, _>(py, &a, pc, b, tol, maxit, x0),
         }
     })
 }
@@ -364,8 +366,8 @@ pub fn gmres_block_plain(
 /// Unpreconditioned COCG on the CSC matrix ``(n, indptr, indices, data)``.
 #[pyfunction]
 #[pyo3(
-    signature = (n, indptr, indices, data, b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER),
-    text_signature = "(n, indptr, indices, data, b, tol=1e-8, maxit=400)"
+    signature = (n, indptr, indices, data, b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, x0 = None),
+    text_signature = "(n, indptr, indices, data, b, tol=1e-8, maxit=400, x0=None)"
 )]
 #[allow(clippy::too_many_arguments)]
 pub fn cocg_plain(
@@ -377,22 +379,24 @@ pub fn cocg_plain(
     b: &Bound<'_, PyAny>,
     tol: f64,
     maxit: usize,
+    x0: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
+    let method = Method::Cocg { x0: x0.as_ref() };
     plain(
         py,
         (n, indptr, indices, data.clone()),
         b,
         tol,
         maxit,
-        Method::Cocg,
+        method,
     )
 }
 
 /// Unpreconditioned COCR on the CSC matrix ``(n, indptr, indices, data)``.
 #[pyfunction]
 #[pyo3(
-    signature = (n, indptr, indices, data, b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER),
-    text_signature = "(n, indptr, indices, data, b, tol=1e-8, maxit=400)"
+    signature = (n, indptr, indices, data, b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, x0 = None),
+    text_signature = "(n, indptr, indices, data, b, tol=1e-8, maxit=400, x0=None)"
 )]
 #[allow(clippy::too_many_arguments)]
 pub fn cocr_plain(
@@ -404,13 +408,15 @@ pub fn cocr_plain(
     b: &Bound<'_, PyAny>,
     tol: f64,
     maxit: usize,
+    x0: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
+    let method = Method::Cocr { x0: x0.as_ref() };
     plain(
         py,
         (n, indptr, indices, data.clone()),
         b,
         tol,
         maxit,
-        Method::Cocr,
+        method,
     )
 }

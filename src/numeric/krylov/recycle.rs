@@ -411,12 +411,7 @@ where
     M: Preconditioner<T> + ?Sized,
 {
     let n = op.n();
-    if b.len() != n {
-        return Err(RslabError::DimensionMismatch {
-            expected: n,
-            got: b.len(),
-        });
-    }
+    let mut x = start(n, b, x0)?;
     let (tol, max_iter, reorth_eta) = (settings.tol, settings.max_iter, settings.tuning.reorth_eta);
     let k = recycle.k;
     let vb = std::mem::size_of::<T>();
@@ -429,30 +424,11 @@ where
     }
     .restart_for(n, 1, vb, flexible_bases);
     let bnorm = norm2(b);
-    let mut x = match x0 {
-        Some(g) => {
-            if g.len() != n {
-                return Err(RslabError::DimensionMismatch {
-                    expected: n,
-                    got: g.len(),
-                });
-            }
-            g.to_vec()
-        }
-        None => vec![T::zero(); n],
-    };
     if bnorm == 0.0 {
-        x.iter_mut().for_each(|v| *v = T::zero());
         recycle.u.clear();
         recycle.kc = 0;
         recycle.n = 0;
-        return Ok(KrylovResult {
-            x,
-            iters: 0,
-            converged: true,
-            final_res: 0.0,
-            stop: StopReason::Converged,
-        });
+        return Ok(KrylovResult::zero_rhs(n));
     }
 
     if recycle.n != n {

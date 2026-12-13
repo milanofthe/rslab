@@ -17,9 +17,6 @@ duplicate = [
     '^src/scalar\.rs: .*fn le_bytes\(self, out: &mut Vec<u8>\)',
 ]
 test-bound = [
-    '^python/tests/test_api\.py: .*np\.linalg\.norm\(A @ r\.x - b\) / np\.linalg\.norm\(b\) < 1e-8',
-    '^src/numeric/krylov/tests\.rs: .*assert!\(res < 1e-7, "COCR residual \{\}", res\)',
-    '^src/numeric/krylov/tests\.rs: .*assert!\(res < 1e-6, "residual \{\}", res\)',
     '^src/numeric/supernodal/solve/sparse\.rs: .*d <= 1e-13 \* \(1\.0 \+ y\[c0 \+ k\]\.norm\(\)\)',
     '^tests/mixed_precision\.rs: .*assert!\(\(a - b\)\.norm\(\) <= 1e-5 \* scale\)',
     '^tests/sparse_rhs\.rs: .*assert!\(d <= 1e-4, "near-singular port matrix differs by \{d:e\}"\)',

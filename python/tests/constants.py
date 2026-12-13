@@ -87,22 +87,3 @@ def log_det_error(omega, a_norm, inverse_sum):
     of their magnitudes and is not included."""
     e = omega * a_norm * inverse_sum
     return e / (1 - e)
-
-
-def recursive_gap(iters, k, u, ax_max, r_max):
-    """Bound on the drift ||b - A x_j - r_j|| between the true residual and the
-    recursively updated residual r_j of a method that updates x_(j+1) = x_j +
-    alpha p_j and r_(j+1) = r_j - alpha A p_j with A p_j formed by a product with
-    A (COCG and CG), after iters steps from x_0 = 0 and r_0 = b, where the drift
-    is zero. In one step with complex operations of unit roundoff u (Higham
-    2002, Lemma 3.5), alpha p is formed with an error of at most gamma_3 |alpha
-    p|, A p with at most gamma_(k+2) |A| |p| for k entries in a row of A, alpha
-    A p with a further gamma_3, and the two sums with u |x_(j+1)| and u
-    |r_(j+1)|. These change the drift by at most gamma_(k+8) |A| |alpha p| plus
-    u |A| |x_(j+1)| plus u |r_(j+1)|, and |alpha p| <= (1 + gamma_8) (|x_(j+1)|
-    plus |x_j|) bounds it by gamma_(k+17) (|A| |x_(j+1)| plus |A| |x_j|) plus u
-    |r_(j+1)|. The sum over the steps is at most iters (2 gamma_(k+17) ax_max
-    plus gamma_2 r_max), where ax_max is the largest norm of |A| |x_j| and r_max
-    the largest computed norm of r_j over the iterates. The same function is in
-    tests/common/constants.rs of the Rust tests."""
-    return iters * (2 * gamma(k + 17, u) * ax_max + gamma(2, u) * r_max)

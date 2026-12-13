@@ -462,9 +462,12 @@ impl<T: Field, S: Direct<T>> Pair<T, S> {
         b: &Bound<'_, PyAny>,
         tol: f64,
         maxit: usize,
+        x0: Option<&Bound<'_, PyAny>>,
         operator: Option<Operator<'_>>,
     ) -> PyResult<PyObject> {
-        self.on_operator(operator, |op| krylov::cocg(py, op, &self.s, b, tol, maxit))
+        self.on_operator(operator, |op| {
+            krylov::cocg(py, op, &self.s, b, tol, maxit, x0)
+        })
     }
 
     pub fn cocr(
@@ -473,9 +476,12 @@ impl<T: Field, S: Direct<T>> Pair<T, S> {
         b: &Bound<'_, PyAny>,
         tol: f64,
         maxit: usize,
+        x0: Option<&Bound<'_, PyAny>>,
         operator: Option<Operator<'_>>,
     ) -> PyResult<PyObject> {
-        self.on_operator(operator, |op| krylov::cocr(py, op, &self.s, b, tol, maxit))
+        self.on_operator(operator, |op| {
+            krylov::cocr(py, op, &self.s, b, tol, maxit, x0)
+        })
     }
 
     pub fn recycle(&self, k: usize) -> PyRecycle {
@@ -852,6 +858,8 @@ macro_rules! handle {
             ///     Relative residual target.
             /// maxit : int, default 400
             ///     Iteration budget.
+            /// x0 : ndarray, optional
+            ///     Initial guess (warm start).
             /// operator : tuple, optional
             ///     A different CSC matrix to iterate on, as in :meth:`gmres`.
             ///
@@ -860,8 +868,8 @@ macro_rules! handle {
             /// KrylovResult
             ///     ``x``, ``converged``, ``iters``, ``final_res``, ``stop``.
             #[pyo3(
-                signature = (b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, operator = None),
-                text_signature = "($self, b, tol=1e-8, maxit=400, operator=None)"
+                signature = (b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, x0 = None, operator = None),
+                text_signature = "($self, b, tol=1e-8, maxit=400, x0=None, operator=None)"
             )]
             fn cocg(
                 &self,
@@ -869,9 +877,12 @@ macro_rules! handle {
                 b: &Bound<'_, PyAny>,
                 tol: f64,
                 maxit: usize,
+                x0: Option<Bound<'_, PyAny>>,
                 operator: Option<Operator<'_>>,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.cocg(py, b, tol, maxit, operator))
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.cocg(
+                    py, b, tol, maxit, x0.as_ref(), operator
+                ))
             }
 
             /// Conjugate orthogonal conjugate residual (COCR) with this factor
@@ -886,6 +897,8 @@ macro_rules! handle {
             ///     Relative residual target.
             /// maxit : int, default 400
             ///     Iteration budget.
+            /// x0 : ndarray, optional
+            ///     Initial guess (warm start).
             /// operator : tuple, optional
             ///     A different CSC matrix to iterate on, as in :meth:`gmres`.
             ///
@@ -894,8 +907,8 @@ macro_rules! handle {
             /// KrylovResult
             ///     ``x``, ``converged``, ``iters``, ``final_res``, ``stop``.
             #[pyo3(
-                signature = (b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, operator = None),
-                text_signature = "($self, b, tol=1e-8, maxit=400, operator=None)"
+                signature = (b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, x0 = None, operator = None),
+                text_signature = "($self, b, tol=1e-8, maxit=400, x0=None, operator=None)"
             )]
             fn cocr(
                 &self,
@@ -903,9 +916,12 @@ macro_rules! handle {
                 b: &Bound<'_, PyAny>,
                 tol: f64,
                 maxit: usize,
+                x0: Option<Bound<'_, PyAny>>,
                 operator: Option<Operator<'_>>,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.cocr(py, b, tol, maxit, operator))
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.cocr(
+                    py, b, tol, maxit, x0.as_ref(), operator
+                ))
             }
 
             /// A :class:`Recycle` workspace holding up to ``k`` deflation

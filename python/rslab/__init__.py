@@ -529,7 +529,7 @@ def gmres_block(A, B, M=None, *, tol: float = _rslab.KRYLOV_TOL, maxit: int = _r
 
 
 def cocg(A, b, M=None, *, tol: float = _rslab.KRYLOV_TOL,
-         maxit: int = _rslab.KRYLOV_MAX_ITER) -> KrylovResult:
+         maxit: int = _rslab.KRYLOV_MAX_ITER, x0=None) -> KrylovResult:
     """Conjugate orthogonal conjugate gradient (COCG) on ``A x = b``.
 
     The short-recurrence Krylov method for **complex-symmetric**
@@ -549,17 +549,20 @@ def cocg(A, b, M=None, *, tol: float = _rslab.KRYLOV_TOL,
         Relative residual target ``||b - A x|| <= tol * ||b||``.
     maxit : int, default 400
         Iteration budget.
+    x0 : ndarray, optional
+        Initial guess (warm start), e.g. the solution at the neighbouring
+        point of a sweep.
 
     Returns
     -------
     KrylovResult
         ``x``, ``converged``, ``iters``, ``final_res``, ``stop``.
     """
-    return _krylov("cocg", A, b, M, tol=tol, maxit=maxit)
+    return _krylov("cocg", A, b, M, tol=tol, maxit=maxit, x0=x0)
 
 
 def cocr(A, b, M=None, *, tol: float = _rslab.KRYLOV_TOL,
-         maxit: int = _rslab.KRYLOV_MAX_ITER) -> KrylovResult:
+         maxit: int = _rslab.KRYLOV_MAX_ITER, x0=None) -> KrylovResult:
     """Conjugate orthogonal conjugate residual (COCR) on ``A x = b``.
 
     The minimal-residual sibling of :func:`cocg` for complex-symmetric
@@ -577,13 +580,15 @@ def cocr(A, b, M=None, *, tol: float = _rslab.KRYLOV_TOL,
         Relative residual target.
     maxit : int, default 400
         Iteration budget.
+    x0 : ndarray, optional
+        Initial guess (warm start).
 
     Returns
     -------
     KrylovResult
         ``x``, ``converged``, ``iters``, ``final_res``, ``stop``.
     """
-    return _krylov("cocr", A, b, M, tol=tol, maxit=maxit)
+    return _krylov("cocr", A, b, M, tol=tol, maxit=maxit, x0=x0)
 
 
 def _krylov(method: str, A, b, M, **options) -> KrylovResult:

@@ -1,7 +1,7 @@
 import numpy as np
 import scipy.sparse as sp
 
-from constants import U32, U64, UC32, UC64, recomputed_residual, recursive_gap
+from constants import U32, U64, UC32, UC64, recomputed_residual
 
 
 def unit_roundoff(dtype):
@@ -32,13 +32,3 @@ def krylov_bound(A, x, b, tol):
     k = row_length(A)
     abs_norm = np.linalg.norm(np.abs(b) + abs(A) @ np.abs(x))
     return recomputed_residual(tol, np.linalg.norm(b), abs_norm, A.shape[0], k, U64)
-
-
-def recursive_drift(solve, A, b, iters):
-    b_norm = np.linalg.norm(b)
-    ax_max, r_max = 0.0, b_norm
-    for j in range(1, iters + 1):
-        step = solve(j)
-        ax_max = max(ax_max, np.linalg.norm(abs(A) @ np.abs(step.x)))
-        r_max = max(r_max, step.final_res * b_norm)
-    return recursive_gap(iters, row_length(A), U64, ax_max, r_max)

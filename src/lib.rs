@@ -109,7 +109,8 @@
 //!     3, &[0, 1, 2, 1], &[0, 1, 2, 0],
 //!     &[c(4.0, 1.0), c(4.0, 1.0), c(4.0, 1.0), c(-1.0, 0.2)])?;
 //! let m = LdltSolver::factor(&a, &Settings::preconditioner(1e-8))?;
-//! let res = cocg(&a, &vec![c(1.0, 0.0); 3], &m, &KrylovSettings::default().with_tol(1e-10))?;
+//! let settings = KrylovSettings::default().with_tol(1e-10);
+//! let res = cocg(&a, &vec![c(1.0, 0.0); 3], &m, &settings, None)?;
 //! assert!(res.converged);
 //! # Ok(()) }
 //! ```

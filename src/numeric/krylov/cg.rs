@@ -1,6 +1,5 @@
 //! COCG and COCR for complex-symmetric systems (CG and CR for real ones).
 
-use super::result::stop_reason;
 use super::util::*;
 use super::*;
 
@@ -10,18 +9,31 @@ use crate::scalar::Scalar;
 /// Preconditioned COCG for a complex-symmetric `A = A^T` stored as a lower-
 /// triangle [`CscMatrix`](crate::CscMatrix) (multiplied via [`CscMatrix::symv`](crate::CscMatrix::symv)).
 ///
-/// Solves `A x = b` to relative residual `tol` (or `max_iter` iterations).
-/// `precond` supplies `M^-1`; pass [`NoPreconditioner`] for the unpreconditioned
-/// baseline. Starts from `x_0 = 0`.
+/// Solves `A x = b` to relative residual `tol` (or `max_iter` iterations) from
+/// the optional initial guess `x0` (default `x_0 = 0`). `precond` supplies
+/// `M^-1`; pass [`NoPreconditioner`] for the unpreconditioned baseline.
+///
+/// **Warm start:** as in [`gmres`], `x0 = Some(prev)` seeds the iteration from
+/// a previous, related solution, such as the neighbouring point of a frequency
+/// sweep. Convergence is still measured relative to `||b||`.
+///
+/// **Residual:** the recurrence updates its residual instead of forming
+/// `b - A x`, and in floating point the two drift apart. As in [`gmres`], the
+/// true residual `||b - A x|| / ||b||` alone decides convergence and is the
+/// reported `final_res`: once the updated residual reaches `tol`, the true one
+/// is formed, and where it is above `tol` the recurrence restarts from it
+/// within the iteration budget.
 ///
 /// Breakdown (a zero bilinear denominator `p^TAp` or `r^Tz`, possible for an
 /// indefinite complex-symmetric operator) stops the iteration and returns the
-/// best iterate with `converged = false`.
+/// current iterate with its true residual, with `stop = Breakdown` unless that
+/// residual meets `tol`.
 pub fn cocg<T, A, M>(
     op: &A,
     b: &[T],
     precond: &M,
     settings: &KrylovSettings,
+    x0: Option<&[T]>,
 ) -> Result<KrylovResult<T>, RslabError>
 where
     T: Scalar,
@@ -29,72 +41,45 @@ where
     M: Preconditioner<T> + ?Sized,
 {
     let n = op.n();
-    let (tol, max_iter) = (settings.tol, settings.max_iter);
-    if b.len() != n {
-        return Err(RslabError::DimensionMismatch {
-            expected: n,
-            got: b.len(),
-        });
-    }
-
-    let mut x = vec![T::zero(); n];
-    let mut r = b.to_vec();
-    let bnorm = norm2(b);
-    if bnorm == 0.0 {
-        return Ok(KrylovResult {
-            x,
-            iters: 0,
-            converged: true,
-            final_res: 0.0,
-            stop: StopReason::Converged,
-        });
-    }
-
+    let tol = settings.tol;
     let mut z = vec![T::zero(); n];
-    precond.apply(&r, &mut z)?;
-    let mut p = z.clone();
-    let mut rho = dotu(&r, &z);
+    let mut p = vec![T::zero(); n];
     let mut q = vec![T::zero(); n];
-
-    let mut final_res = norm2(&r) / bnorm;
-    let mut converged = false;
-    let mut iters = 0;
-    while iters < max_iter {
-        op.apply(&p, &mut q);
-        let pq = dotu(&p, &q);
-        if pq == T::zero() {
-            break;
+    short_recurrence(op, b, settings, x0, |x, r, bnorm, budget| {
+        precond.apply(r, &mut z)?;
+        p.copy_from_slice(&z);
+        let mut rho = dotu(r, &z);
+        let mut steps = 0;
+        while steps < budget {
+            if rho == T::zero() {
+                return Ok(Cycle::breakdown(steps));
+            }
+            op.apply(&p, &mut q);
+            let pq = dotu(&p, &q);
+            if pq == T::zero() {
+                return Ok(Cycle::breakdown(steps));
+            }
+            let alpha = rho * pq.recip();
+            for i in 0..n {
+                x[i] = x[i] + alpha * p[i];
+                r[i] = r[i] - alpha * q[i];
+            }
+            steps += 1;
+            if norm2(r) / bnorm <= tol {
+                break;
+            }
+            precond.apply(r, &mut z)?;
+            let rho_new = dotu(r, &z);
+            let beta = rho_new * rho.recip();
+            for i in 0..n {
+                p[i] = z[i] + beta * p[i];
+            }
+            rho = rho_new;
         }
-        let alpha = rho * pq.recip();
-        for i in 0..n {
-            x[i] = x[i] + alpha * p[i];
-            r[i] = r[i] - alpha * q[i];
-        }
-        iters += 1;
-        final_res = norm2(&r) / bnorm;
-        if final_res <= tol {
-            converged = true;
-            break;
-        }
-        precond.apply(&r, &mut z)?;
-        let rho_new = dotu(&r, &z);
-        if rho == T::zero() {
-            break;
-        }
-        let beta = rho_new * rho.recip();
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-        }
-        rho = rho_new;
-    }
-
-    let stop = stop_reason(converged, iters, max_iter);
-    Ok(KrylovResult {
-        x,
-        iters,
-        converged,
-        final_res,
-        stop,
+        Ok(Cycle {
+            steps,
+            breakdown: false,
+        })
     })
 }
 
@@ -104,14 +89,16 @@ where
 /// and more robust on strongly indefinite** operators (high-frequency 3D
 /// Helmholtz) where COCG's residual can oscillate or break down.
 ///
-/// Same interface and conventions as [`cocg`]. Costs one matrix-vector product
-/// and one preconditioner apply per iteration. Reduces to preconditioned CR
-/// for `T = f64`.
+/// Same interface and conventions as [`cocg`], including the start vector `x0`
+/// and the true residual as the stop test. Costs one matrix-vector product and
+/// one preconditioner apply per iteration. Reduces to preconditioned CR for
+/// `T = f64`.
 pub fn cocr<T, A, M>(
     op: &A,
     b: &[T],
     precond: &M,
     settings: &KrylovSettings,
+    x0: Option<&[T]>,
 ) -> Result<KrylovResult<T>, RslabError>
 where
     T: Scalar,
@@ -119,78 +106,116 @@ where
     M: Preconditioner<T> + ?Sized,
 {
     let n = op.n();
-    let (tol, max_iter) = (settings.tol, settings.max_iter);
-    if b.len() != n {
-        return Err(RslabError::DimensionMismatch {
-            expected: n,
-            got: b.len(),
-        });
-    }
-
-    let mut x = vec![T::zero(); n];
-    let mut r = b.to_vec();
-    let bnorm = norm2(b);
-    if bnorm == 0.0 {
-        return Ok(KrylovResult {
-            x,
-            iters: 0,
-            converged: true,
-            final_res: 0.0,
-            stop: StopReason::Converged,
-        });
-    }
-
+    let tol = settings.tol;
     let mut z = vec![T::zero(); n];
-    precond.apply(&r, &mut z)?;
-    let mut p = z.clone();
+    let mut p = vec![T::zero(); n];
     let mut ap = vec![T::zero(); n];
-    op.apply(&p, &mut ap);
-    let mut az = ap.clone();
-    let mut gamma = dotu(&z, &az);
+    let mut az = vec![T::zero(); n];
     let mut w = vec![T::zero(); n];
     let mut aw = vec![T::zero(); n];
+    short_recurrence(op, b, settings, x0, |x, r, bnorm, budget| {
+        precond.apply(r, &mut z)?;
+        p.copy_from_slice(&z);
+        op.apply(&p, &mut ap);
+        az.copy_from_slice(&ap);
+        let mut gamma = dotu(&z, &az);
+        let mut steps = 0;
+        while steps < budget {
+            if gamma == T::zero() {
+                return Ok(Cycle::breakdown(steps));
+            }
+            precond.apply(&ap, &mut w)?;
+            op.apply(&w, &mut aw);
+            let denom = dotu(&ap, &w);
+            if denom == T::zero() {
+                return Ok(Cycle::breakdown(steps));
+            }
+            let alpha = gamma * denom.recip();
+            for i in 0..n {
+                x[i] = x[i] + alpha * p[i];
+                r[i] = r[i] - alpha * ap[i];
+                z[i] = z[i] - alpha * w[i];
+                az[i] = az[i] - alpha * aw[i];
+            }
+            steps += 1;
+            if norm2(r) / bnorm <= tol {
+                break;
+            }
+            let gamma_new = dotu(&z, &az);
+            let beta = gamma_new * gamma.recip();
+            for i in 0..n {
+                p[i] = z[i] + beta * p[i];
+                ap[i] = az[i] + beta * ap[i];
+            }
+            gamma = gamma_new;
+        }
+        Ok(Cycle {
+            steps,
+            breakdown: false,
+        })
+    })
+}
 
-    let mut final_res = norm2(&r) / bnorm;
-    let mut converged = false;
-    let mut iters = 0;
-    while iters < max_iter {
-        precond.apply(&ap, &mut w)?;
-        op.apply(&w, &mut aw);
-        let denom = dotu(&ap, &w);
-        if denom == T::zero() {
-            break;
+struct Cycle {
+    steps: usize,
+    breakdown: bool,
+}
+
+impl Cycle {
+    fn breakdown(steps: usize) -> Self {
+        Cycle {
+            steps,
+            breakdown: true,
         }
-        let alpha = gamma * denom.recip();
-        for i in 0..n {
-            x[i] = x[i] + alpha * p[i];
-            r[i] = r[i] - alpha * ap[i];
-            z[i] = z[i] - alpha * w[i];
-            az[i] = az[i] - alpha * aw[i];
-        }
-        iters += 1;
-        final_res = norm2(&r) / bnorm;
-        if final_res <= tol {
-            converged = true;
-            break;
-        }
-        let gamma_new = dotu(&z, &az);
-        if gamma == T::zero() {
-            break;
-        }
-        let beta = gamma_new * gamma.recip();
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-            ap[i] = az[i] + beta * ap[i];
-        }
-        gamma = gamma_new;
     }
+}
 
-    let stop = stop_reason(converged, iters, max_iter);
+// https://github.com/milanofthe/rslab/issues/287
+fn short_recurrence<T, A>(
+    op: &A,
+    b: &[T],
+    settings: &KrylovSettings,
+    x0: Option<&[T]>,
+    mut cycle: impl FnMut(&mut [T], &mut [T], f64, usize) -> Result<Cycle, RslabError>,
+) -> Result<KrylovResult<T>, RslabError>
+where
+    T: Scalar,
+    A: LinearOperator<T> + ?Sized,
+{
+    let n = op.n();
+    let mut x = start(n, b, x0)?;
+    let bnorm = norm2(b);
+    if bnorm == 0.0 {
+        return Ok(KrylovResult::zero_rhs(n));
+    }
+    let (tol, max_iter) = (settings.tol, settings.max_iter);
+    let mut r = vec![T::zero(); n];
+    let (mut iters, mut breakdown) = (0, false);
+    let final_res = loop {
+        op.apply(&x, &mut r);
+        for i in 0..n {
+            r[i] = b[i] - r[i];
+        }
+        let res = norm2(&r) / bnorm;
+        if res <= tol || iters >= max_iter || breakdown {
+            break res;
+        }
+        let done = cycle(&mut x, &mut r, bnorm, max_iter - iters)?;
+        iters += done.steps;
+        breakdown = done.breakdown;
+    };
+    let converged = final_res <= tol;
     Ok(KrylovResult {
         x,
         iters,
         converged,
         final_res,
-        stop,
+        stop: if converged {
+            StopReason::Converged
+        } else if breakdown {
+            StopReason::Breakdown
+        } else {
+            StopReason::MaxIter
+        },
     })
 }

@@ -285,7 +285,7 @@ pattern in place on the path they take.
 - `n`: Matrix dimension ``n``.
 - `n_perturbed`: Statically perturbed pivots (nonzero only in preconditioner mode).
 
-#### `Auto.cocg(b, tol=1e-08, maxit=400, operator=None)`
+#### `Auto.cocg(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate gradient (COCG) with this factor
 as the preconditioner: the short-recurrence method for
@@ -296,13 +296,14 @@ complex-symmetric (`A = A^T`) and real symmetric operators.
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
 
 - `KrylovResult`: `x`, `converged`, `iters`, `final_res`, `stop`.
 
-#### `Auto.cocr(b, tol=1e-08, maxit=400, operator=None)`
+#### `Auto.cocr(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate residual (COCR) with this factor
 as the preconditioner; the minimal-residual sibling of
@@ -313,6 +314,7 @@ as the preconditioner; the minimal-residual sibling of
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
@@ -478,7 +480,7 @@ many solves.
 - `n`: Matrix dimension ``n``.
 - `n_perturbed`: Statically perturbed pivots (nonzero only in preconditioner mode).
 
-#### `Ldlt.cocg(b, tol=1e-08, maxit=400, operator=None)`
+#### `Ldlt.cocg(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate gradient (COCG) with this factor
 as the preconditioner: the short-recurrence method for
@@ -489,13 +491,14 @@ complex-symmetric (`A = A^T`) and real symmetric operators.
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
 
 - `KrylovResult`: `x`, `converged`, `iters`, `final_res`, `stop`.
 
-#### `Ldlt.cocr(b, tol=1e-08, maxit=400, operator=None)`
+#### `Ldlt.cocr(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate residual (COCR) with this factor
 as the preconditioner; the minimal-residual sibling of
@@ -506,6 +509,7 @@ as the preconditioner; the minimal-residual sibling of
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
@@ -653,7 +657,7 @@ left-looking LU with threshold pivoting), from
 - `n`: Matrix dimension ``n``.
 - `n_perturbed`: Statically perturbed pivots (nonzero only in preconditioner mode).
 
-#### `Lu.cocg(b, tol=1e-08, maxit=400, operator=None)`
+#### `Lu.cocg(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate gradient (COCG) with this factor
 as the preconditioner: the short-recurrence method for
@@ -664,13 +668,14 @@ complex-symmetric (`A = A^T`) and real symmetric operators.
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
 
 - `KrylovResult`: `x`, `converged`, `iters`, `final_res`, `stop`.
 
-#### `Lu.cocr(b, tol=1e-08, maxit=400, operator=None)`
+#### `Lu.cocr(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate residual (COCR) with this factor
 as the preconditioner; the minimal-residual sibling of
@@ -681,6 +686,7 @@ as the preconditioner; the minimal-residual sibling of
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
@@ -839,7 +845,7 @@ factors `L`, `U`, `F` with the permutations
 - `perm_r`: Row permutation: row ``k`` of the factored matrix is row ``perm_r[k]`` of ``A``; see :attr:`L`.
 - `row_scale`: Row scaling: row ``i`` of ``A`` is multiplied by ``row_scale[i]`` before the factorization (all ones without scaling); see :attr:`L`.
 
-#### `Klu.cocg(b, tol=1e-08, maxit=400, operator=None)`
+#### `Klu.cocg(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate gradient (COCG) with this factor
 as the preconditioner: the short-recurrence method for
@@ -850,13 +856,14 @@ complex-symmetric (`A = A^T`) and real symmetric operators.
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
 
 - `KrylovResult`: `x`, `converged`, `iters`, `final_res`, `stop`.
 
-#### `Klu.cocr(b, tol=1e-08, maxit=400, operator=None)`
+#### `Klu.cocr(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Conjugate orthogonal conjugate residual (COCR) with this factor
 as the preconditioner; the minimal-residual sibling of
@@ -867,6 +874,7 @@ as the preconditioner; the minimal-residual sibling of
 - `b` (ndarray, shape (n,)): Right-hand side.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 - `operator` (tuple, optional): A different CSC matrix to iterate on, as in `gmres`.
 
 **Returns**
@@ -1411,7 +1419,7 @@ Block GMRES on `A X = B` for an `n x nrhs` block, optionally preconditioned.
 
 - `KrylovResult`: `x` of shape `(n, nrhs)`, `converged`, `iters`, `final_res` (one residual per column), `stop`.
 
-### `cocg(A, b, M=None, *, tol: 'float' = 1e-08, maxit: 'int' = 400) -> 'KrylovResult'`
+### `cocg(A, b, M=None, *, tol: 'float' = 1e-08, maxit: 'int' = 400, x0=None) -> 'KrylovResult'`
 
 Conjugate orthogonal conjugate gradient (COCG) on `A x = b`.
 
@@ -1426,12 +1434,13 @@ memory, one matrix-vector product per iteration, no restart.
 - `M` (factor handle, optional): A factor (`ldlt`, `lu`, `klu`, typically with static pivoting, in low precision or of a nearby matrix) used as the preconditioner.
 - `tol` (float, default 1e-8): Relative residual target `||b - A x|| <= tol * ||b||`.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start), e.g. the solution at the neighbouring point of a sweep.
 
 **Returns**
 
 - `KrylovResult`: `x`, `converged`, `iters`, `final_res`, `stop`.
 
-### `cocr(A, b, M=None, *, tol: 'float' = 1e-08, maxit: 'int' = 400) -> 'KrylovResult'`
+### `cocr(A, b, M=None, *, tol: 'float' = 1e-08, maxit: 'int' = 400, x0=None) -> 'KrylovResult'`
 
 Conjugate orthogonal conjugate residual (COCR) on `A x = b`.
 
@@ -1445,6 +1454,7 @@ operators (smoother residual history).
 - `M` (factor handle, optional): A factor used as the preconditioner.
 - `tol` (float, default 1e-8): Relative residual target.
 - `maxit` (int, default 400): Iteration budget.
+- `x0` (ndarray, optional): Initial guess (warm start).
 
 **Returns**
 

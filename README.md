@@ -63,7 +63,9 @@ f.solve_into(&rhs, &mut dx, &mut work)?;
 
 // A never-failing factor as a preconditioner.
 let m = LdltSolver::factor(&a, &Settings::preconditioner(1e-8))?;
-let res = cocg(&a, &b, &m, 1e-10, 100)?;
+let ks = KrylovSettings::default().with_tol(1e-10);
+let res = cocg(&a, &b, &m, &ks, None)?;
+let next = cocg(&a_next, &b, &m, &ks, Some(&res.x))?;       // from the last solution
 ```
 
 ```python

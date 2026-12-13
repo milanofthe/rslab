@@ -6,7 +6,7 @@ use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
 use crate::test_constants::{
-    estimate_growth, gamma, gram_schmidt, recomputed_residual, recursive_gap, varah_condition, U64,
+    estimate_growth, gamma, gram_schmidt, recomputed_residual, varah_condition, U64,
 };
 use num_complex::Complex;
 
@@ -72,26 +72,6 @@ fn inverse_norm(a: &GeneralCsc<C>) -> f64 {
     (inf(a) * inf(&a.transpose())).sqrt()
 }
 
-fn cocg_drift<M: Preconditioner<C> + ?Sized>(
-    a: &CscMatrix<C>,
-    b: &[C],
-    m: &M,
-    settings: &crate::KrylovSettings,
-    iters: usize,
-) -> f64 {
-    let n = b.len();
-    let b_norm = two(b.iter().map(|v| v.norm()));
-    let (mut ax_max, mut r_max) = (0.0f64, b_norm);
-    for j in 1..=iters {
-        let step = cocg(a, b, m, &settings.clone().with_max_iter(j)).unwrap();
-        let mut abs_ax = vec![0.0; n];
-        crate::refine::RefineOperator::apply_abs(a, &step.x, &mut abs_ax);
-        ax_max = ax_max.max(two(abs_ax.into_iter()));
-        r_max = r_max.max(step.final_res * b_norm);
-    }
-    recursive_gap(iters, n, U64, ax_max, r_max)
-}
-
 #[test]
 fn cocg_unpreconditioned_solves_complex_symmetric() {
     let c = |re, im| Complex::new(re, im);
@@ -101,12 +81,11 @@ fn cocg_unpreconditioned_solves_complex_symmetric() {
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-10)
         .with_max_iter(2000);
-    let res = cocg(&a, &b, &NoPreconditioner, &settings).unwrap();
+    let res = cocg(&a, &b, &NoPreconditioner, &settings, None).unwrap();
     assert!(res.converged, "COCG should converge, res={}", res.final_res);
     assert_eq!(res.stop, StopReason::Converged);
     let (r, bound) = residual_bound(&a, &res.x, &b, settings.tol);
-    let drift = cocg_drift(&a, &b, &NoPreconditioner, &settings, res.iters);
-    assert!(r <= bound + drift, "residual {}", r);
+    assert!(r <= bound, "residual {}", r);
 
     let capped = cocg(
         &a,
@@ -115,6 +94,7 @@ fn cocg_unpreconditioned_solves_complex_symmetric() {
         &crate::KrylovSettings::default()
             .with_tol(1e-14)
             .with_max_iter(1),
+        None,
     )
     .unwrap();
     assert!(!capped.converged);
@@ -128,32 +108,98 @@ fn cocr_solves_complex_symmetric_pre_and_unpre() {
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c((i % 5) as f64 - 2.0, 1.0)).collect();
 
-    let un = cocr(
-        &a,
-        &b,
-        &NoPreconditioner,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(3000),
-    )
-    .unwrap();
+    let settings = crate::KrylovSettings::default()
+        .with_tol(1e-10)
+        .with_max_iter(3000);
+    let un = cocr(&a, &b, &NoPreconditioner, &settings, None).unwrap();
     assert!(un.converged, "COCR res={}", un.final_res);
-    let mut ax = vec![C::default(); n];
-    a.symv(&un.x, &mut ax);
-    let res = (0..n).map(|i| (ax[i] - b[i]).norm()).fold(0.0, f64::max);
-    assert!(res < 1e-7, "COCR residual {}", res);
+    let (r, bound) = residual_bound(&a, &un.x, &b, settings.tol);
+    assert!(r <= bound, "COCR residual {}", r);
 
     let m = LdltSolver::factor(&a, &Settings::default()).unwrap();
-    let pre = cocr(
-        &a,
-        &b,
-        &m,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(3000),
-    )
-    .unwrap();
+    let pre = cocr(&a, &b, &m, &settings, None).unwrap();
     assert!(pre.converged && pre.iters <= 3, "iters {}", pre.iters);
+}
+
+fn row_length<T: Scalar>(a: &CscMatrix<T>) -> usize {
+    let mut len = vec![0usize; a.n];
+    for j in 0..a.n {
+        for &i in &a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]] {
+            len[i] += 1;
+            if i != j {
+                len[j] += 1;
+            }
+        }
+    }
+    len.into_iter().max().unwrap_or(0)
+}
+
+fn assert_true_residual(a: &CscMatrix<C>, b: &[C], res: &KrylovResult<C>, tol: f64, what: &str) {
+    let n = b.len();
+    let mut ax = vec![C::default(); n];
+    a.symv(&res.x, &mut ax);
+    let mut abs_ax = vec![0.0; n];
+    crate::refine::RefineOperator::apply_abs(a, &res.x, &mut abs_ax);
+    let r = two((0..n).map(|i| (b[i] - ax[i]).norm()));
+    let abs_norm = two((0..n).map(|i| b[i].norm() + abs_ax[i]));
+    let b_norm = two(b.iter().map(|v| v.norm()));
+    let reported = res.final_res * b_norm;
+    let rounding =
+        recomputed_residual(res.final_res, b_norm, abs_norm, n, row_length(a), U64) - reported;
+    assert!(
+        (r - reported).abs() <= rounding,
+        "{what}: final_res {:e}, recomputed {:e}, rounding {:e}",
+        res.final_res,
+        r / b_norm,
+        rounding / b_norm
+    );
+    assert_eq!(res.converged, res.final_res <= tol, "{what}");
+}
+
+fn near_singular_grid(m: usize, gap: f64) -> CscMatrix<C> {
+    let h = std::f64::consts::PI / (m as f64 + 1.0);
+    let mode = 2.0 * (2.0 * h).cos() + 2.0 * (3.0 * h).cos();
+    grid(m, C::new(gap - mode, 1e-6), C::new(1.0, 0.0))
+}
+
+pub(super) type DynPreconditioner = dyn Preconditioner<C>;
+
+pub(super) type Recurrence = fn(
+    &CscMatrix<C>,
+    &[C],
+    &DynPreconditioner,
+    &crate::KrylovSettings,
+    Option<&[C]>,
+) -> Result<KrylovResult<C>, RslabError>;
+
+pub(super) const RECURRENCES: [(&str, Recurrence); 2] = [("COCG", cocg), ("COCR", cocr)];
+
+#[test]
+fn cocg_cocr_report_the_true_residual() {
+    let m = 16;
+    let a = near_singular_grid(m, 1e-3);
+    let n = a.n;
+    let b: Vec<C> = (0..n)
+        .map(|i| C::new(((i * 7) % 11) as f64 - 5.0, 1.0))
+        .collect();
+    let tol = 1e-13;
+    let settings = crate::KrylovSettings::default()
+        .with_tol(tol)
+        .with_max_iter(2000);
+    let shifted = LdltSolver::factor(&near_singular_grid(m, 2e-2), &Settings::default()).unwrap();
+    let preconditioners: [(&str, &DynPreconditioner); 2] = [
+        ("unpreconditioned", &NoPreconditioner),
+        ("shifted factor", &shifted),
+    ];
+    for (method, solve) in RECURRENCES {
+        for (pc, precond) in preconditioners {
+            let cold = solve(&a, &b, precond, &settings, None).unwrap();
+            assert_true_residual(&a, &b, &cold, tol, &format!("{method}, {pc}"));
+            let x0: Vec<C> = cold.x.iter().map(|v| v * 1.001).collect();
+            let warm = solve(&a, &b, precond, &settings, Some(&x0)).unwrap();
+            assert_true_residual(&a, &b, &warm, tol, &format!("{method}, {pc}, x0"));
+        }
+    }
 }
 
 #[test]
@@ -672,24 +718,17 @@ fn cocr_handles_indefinite_helmholtz() {
     let b: Vec<C> = (0..n).map(|i| c(1.0, (i % 3) as f64 - 1.0)).collect();
     let opts = Settings::preconditioner(1e-10);
     let m = LdltSolver::factor(&a, &opts).unwrap();
-    let pre = cocr(
-        &a,
-        &b,
-        &m,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-9)
-            .with_max_iter(500),
-    )
-    .unwrap();
+    let settings = crate::KrylovSettings::default()
+        .with_tol(1e-9)
+        .with_max_iter(500);
+    let pre = cocr(&a, &b, &m, &settings, None).unwrap();
     assert!(
         pre.converged,
         "indefinite COCR res={} iters={}",
         pre.final_res, pre.iters
     );
-    let mut ax = vec![C::default(); n];
-    a.symv(&pre.x, &mut ax);
-    let res = (0..n).map(|i| (ax[i] - b[i]).norm()).fold(0.0, f64::max);
-    assert!(res < 1e-6, "residual {}", res);
+    let (r, bound) = residual_bound(&a, &pre.x, &b, settings.tol);
+    assert!(r <= bound, "residual {}", r);
 }
 
 #[test]
@@ -703,12 +742,11 @@ fn f32_preconditioner_keeps_f64_accuracy() {
     let settings = crate::KrylovSettings::default()
         .with_tol(1e-10)
         .with_max_iter(500);
-    let res = cocg(&a, &b, &m, &settings).unwrap();
+    let res = cocg(&a, &b, &m, &settings, None).unwrap();
     assert!(res.converged, "mixed-precision COCG res={}", res.final_res);
     assert!(res.iters <= 12, "f32-preconditioned iters {}", res.iters);
     let (r, bound) = residual_bound(&a, &res.x, &b, settings.tol);
-    let drift = cocg_drift(&a, &b, &m, &settings, res.iters);
-    assert!(r <= bound + drift, "mixed-precision residual {}", r);
+    assert!(r <= bound, "mixed-precision residual {}", r);
     assert!(m.factor_nnz() > 0);
 }
 
@@ -719,25 +757,12 @@ fn rla_preconditioner_collapses_iteration_count() {
     let n = a.n;
     let b: Vec<C> = (0..n).map(|i| c((i % 7) as f64 - 3.0, 0.5)).collect();
 
-    let unpre = cocg(
-        &a,
-        &b,
-        &NoPreconditioner,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(5000),
-    )
-    .unwrap();
+    let settings = crate::KrylovSettings::default()
+        .with_tol(1e-10)
+        .with_max_iter(5000);
+    let unpre = cocg(&a, &b, &NoPreconditioner, &settings, None).unwrap();
     let m = LdltSolver::factor(&a, &Settings::default()).unwrap();
-    let pre = cocg(
-        &a,
-        &b,
-        &m,
-        &crate::KrylovSettings::default()
-            .with_tol(1e-10)
-            .with_max_iter(5000),
-    )
-    .unwrap();
+    let pre = cocg(&a, &b, &m, &settings, None).unwrap();
 
     assert!(pre.converged && unpre.converged);
     assert!(
