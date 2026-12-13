@@ -149,7 +149,9 @@ pub fn coarsen(
     Ok(levels)
 }
 
+// https://github.com/milanofthe/rslab/issues/372
 fn two_hop_pass(fine: &Graph, match_: &mut [i32], cmap: &mut [i32]) -> i32 {
+    let mut cursor: Vec<i32> = fine.xadj[..fine.nvtxs as usize].to_vec();
     for v in 0..fine.nvtxs {
         let vu = v as usize;
         if match_[vu] != v {
@@ -158,18 +160,21 @@ fn two_hop_pass(fine: &Graph, match_: &mut [i32], cmap: &mut [i32]) -> i32 {
         let lo = fine.xadj[vu] as usize;
         let hi = fine.xadj[vu + 1] as usize;
         let mut partner: i32 = -1;
-        'outer: for k in lo..hi {
-            let mid = fine.adjncy[k];
-            let mlo = fine.xadj[mid as usize] as usize;
-            let mhi = fine.xadj[(mid as usize) + 1] as usize;
-            for &w in &fine.adjncy[mlo..mhi] {
-                if w == v {
-                    continue;
-                }
-                if match_[w as usize] == w {
+        for k in lo..hi {
+            let mid = fine.adjncy[k] as usize;
+            let mhi = fine.xadj[mid + 1] as usize;
+            let mut p = cursor[mid] as usize;
+            while p < mhi {
+                let w = fine.adjncy[p];
+                p += 1;
+                if w != v && match_[w as usize] == w {
                     partner = w;
-                    break 'outer;
+                    break;
                 }
+            }
+            cursor[mid] = p as i32;
+            if partner >= 0 {
+                break;
             }
         }
         if partner >= 0 {
@@ -505,6 +510,95 @@ mod tests {
             "a first level that shrank 25->24 must be kept, not discarded"
         );
         assert_eq!(levels.last().expect("non-empty").graph.nvtxs, 24);
+    }
+
+    fn two_hop_full_scan(fine: &Graph, match_: &mut [i32]) {
+        for v in 0..fine.nvtxs {
+            let vu = v as usize;
+            if match_[vu] != v {
+                continue;
+            }
+            let (lo, hi) = (fine.xadj[vu] as usize, fine.xadj[vu + 1] as usize);
+            let partner = fine.adjncy[lo..hi].iter().find_map(|&mid| {
+                let (mlo, mhi) = (
+                    fine.xadj[mid as usize] as usize,
+                    fine.xadj[mid as usize + 1] as usize,
+                );
+                (fine.adjncy[mlo..mhi].iter()).find(|&&w| w != v && match_[w as usize] == w)
+            });
+            if let Some(&w) = partner {
+                match_[vu] = w;
+                match_[w as usize] = v;
+            }
+        }
+    }
+
+    fn random_hub_graph(rng: &mut SplitMix) -> (Graph, Vec<i32>) {
+        let n = 2 + rng.gen_range(400) as usize;
+        let mut adj: Vec<Vec<i32>> = vec![Vec::new(); n];
+        let edge = |a: usize, b: usize, adj: &mut Vec<Vec<i32>>| {
+            if a != b {
+                adj[a].push(b as i32);
+                adj[b].push(a as i32);
+            }
+        };
+        for _ in 0..1 + rng.gen_range(3) {
+            let hub = rng.gen_range(n as u64) as usize;
+            let share = 1 + rng.gen_range(10);
+            for u in 0..n {
+                if rng.gen_range(10) < share {
+                    edge(hub, u, &mut adj);
+                }
+            }
+        }
+        for _ in 0..rng.gen_range(n as u64) {
+            let (a, b) = (rng.gen_range(n as u64), rng.gen_range(n as u64));
+            edge(a as usize, b as usize, &mut adj);
+        }
+        let mut xadj = vec![0i32];
+        let mut adjncy = Vec::new();
+        for list in adj.iter_mut() {
+            list.sort_unstable();
+            list.dedup();
+            rng.shuffle(list);
+            adjncy.extend_from_slice(list);
+            xadj.push(adjncy.len() as i32);
+        }
+        let mut match_: Vec<i32> = (0..n as i32).collect();
+        let mut order: Vec<i32> = (0..n as i32).collect();
+        rng.shuffle(&mut order);
+        let pairs = rng.gen_range(n as u64 / 2 + 1) as usize;
+        for pair in order.chunks_exact(2).take(pairs) {
+            match_[pair[0] as usize] = pair[1];
+            match_[pair[1] as usize] = pair[0];
+        }
+        let graph = Graph {
+            nvtxs: n as i32,
+            xadj,
+            adjncy,
+            vwgt: vec![1; n],
+            adjwgt: Vec::new(),
+        };
+        (graph, match_)
+    }
+
+    #[test]
+    fn two_hop_cursor_matches_full_scan() {
+        let mut rng = SplitMix::new(11);
+        let mut paired = 0;
+        for _ in 0..500 {
+            let (g, start) = random_hub_graph(&mut rng);
+            let mut want = start.clone();
+            two_hop_full_scan(&g, &mut want);
+            let mut got = start.clone();
+            let mut cmap = vec![-1; g.nvtxs as usize];
+            two_hop_pass(&g, &mut got, &mut cmap);
+            assert_eq!(got, want);
+            paired += (0..g.nvtxs)
+                .filter(|&v| start[v as usize] == v && got[v as usize] != v)
+                .count();
+        }
+        assert!(paired > 0, "the cases exercise the two-hop pairing");
     }
 
     #[test]
