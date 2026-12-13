@@ -1477,7 +1477,7 @@ version = "2.0.0"
 [[package]]
 name = "rspool"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rspool?rev=4c1c39a#4c1c39a8a09fe7fb940310d201ca1304ab5c904a"
+source = "git+https://github.com/milanofthe/rspool?rev=8cb9484#8cb948473a6371835a6c0107b13b3c93f7c129af"
 dependencies = [
  "rsprobe",
 ]
@@ -1485,7 +1485,7 @@ dependencies = [
 [[package]]
 name = "rsprobe"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rsprobe?rev=2d1266b#2d1266b91330c884455ce30cbd15567e9832ab98"
+source = "git+https://github.com/milanofthe/rsprobe?rev=672a320#672a320beb6a4bde200a9a87a8b611b5ce492612"
 
 [[package]]
 name = "rustix"
