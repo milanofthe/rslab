@@ -40,47 +40,7 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
-    let n = op.n();
-    let tol = settings.tol;
-    let mut z = vec![T::zero(); n];
-    let mut p = vec![T::zero(); n];
-    let mut q = vec![T::zero(); n];
-    short_recurrence(op, b, settings, x0, |x, r, bnorm, budget| {
-        precond.apply(r, &mut z)?;
-        p.copy_from_slice(&z);
-        let mut rho = dotu(r, &z);
-        let mut steps = 0;
-        while steps < budget {
-            if rho == T::zero() {
-                return Ok(Cycle::breakdown(steps));
-            }
-            op.apply(&p, &mut q);
-            let pq = dotu(&p, &q);
-            if pq == T::zero() {
-                return Ok(Cycle::breakdown(steps));
-            }
-            let alpha = rho * pq.recip();
-            for i in 0..n {
-                x[i] = x[i] + alpha * p[i];
-                r[i] = r[i] - alpha * q[i];
-            }
-            steps += 1;
-            if norm2(r) / bnorm <= tol {
-                break;
-            }
-            precond.apply(r, &mut z)?;
-            let rho_new = dotu(r, &z);
-            let beta = rho_new * rho.recip();
-            for i in 0..n {
-                p[i] = z[i] + beta * p[i];
-            }
-            rho = rho_new;
-        }
-        Ok(Cycle {
-            steps,
-            breakdown: false,
-        })
-    })
+    short_recurrence(Minimised::Error, op, b, precond, settings, x0)
 }
 
 /// Preconditioned COCR (Conjugate Orthogonal Conjugate Residual, Sogabe &
@@ -105,55 +65,13 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
-    let n = op.n();
-    let tol = settings.tol;
-    let mut z = vec![T::zero(); n];
-    let mut p = vec![T::zero(); n];
-    let mut ap = vec![T::zero(); n];
-    let mut az = vec![T::zero(); n];
-    let mut w = vec![T::zero(); n];
-    let mut aw = vec![T::zero(); n];
-    short_recurrence(op, b, settings, x0, |x, r, bnorm, budget| {
-        precond.apply(r, &mut z)?;
-        p.copy_from_slice(&z);
-        op.apply(&p, &mut ap);
-        az.copy_from_slice(&ap);
-        let mut gamma = dotu(&z, &az);
-        let mut steps = 0;
-        while steps < budget {
-            if gamma == T::zero() {
-                return Ok(Cycle::breakdown(steps));
-            }
-            precond.apply(&ap, &mut w)?;
-            op.apply(&w, &mut aw);
-            let denom = dotu(&ap, &w);
-            if denom == T::zero() {
-                return Ok(Cycle::breakdown(steps));
-            }
-            let alpha = gamma * denom.recip();
-            for i in 0..n {
-                x[i] = x[i] + alpha * p[i];
-                r[i] = r[i] - alpha * ap[i];
-                z[i] = z[i] - alpha * w[i];
-                az[i] = az[i] - alpha * aw[i];
-            }
-            steps += 1;
-            if norm2(r) / bnorm <= tol {
-                break;
-            }
-            let gamma_new = dotu(&z, &az);
-            let beta = gamma_new * gamma.recip();
-            for i in 0..n {
-                p[i] = z[i] + beta * p[i];
-                ap[i] = az[i] + beta * ap[i];
-            }
-            gamma = gamma_new;
-        }
-        Ok(Cycle {
-            steps,
-            breakdown: false,
-        })
-    })
+    short_recurrence(Minimised::Residual, op, b, precond, settings, x0)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Minimised {
+    Error,
+    Residual,
 }
 
 struct Cycle {
@@ -171,16 +89,18 @@ impl Cycle {
 }
 
 // https://github.com/milanofthe/rslab/issues/287
-fn short_recurrence<T, A>(
+fn short_recurrence<T, A, M>(
+    minimised: Minimised,
     op: &A,
     b: &[T],
+    precond: &M,
     settings: &KrylovSettings,
     x0: Option<&[T]>,
-    mut cycle: impl FnMut(&mut [T], &mut [T], f64, usize) -> Result<Cycle, RslabError>,
 ) -> Result<KrylovResult<T>, RslabError>
 where
     T: Scalar,
     A: LinearOperator<T> + ?Sized,
+    M: Preconditioner<T> + ?Sized,
 {
     let n = op.n();
     let mut x = start(n, b, x0)?;
@@ -189,6 +109,7 @@ where
         return Ok(KrylovResult::zero_rhs(n));
     }
     let (tol, max_iter) = (settings.tol, settings.max_iter);
+    let mut work = Work::new(minimised, n, tol);
     let mut r = vec![T::zero(); n];
     let (mut iters, mut breakdown) = (0, false);
     let final_res = loop {
@@ -200,7 +121,7 @@ where
         if res <= tol || iters >= max_iter || breakdown {
             break res;
         }
-        let done = cycle(&mut x, &mut r, bnorm, max_iter - iters)?;
+        let done = work.cycle(op, precond, &mut x, &mut r, bnorm, max_iter - iters)?;
         iters += done.steps;
         breakdown = done.breakdown;
     };
@@ -218,4 +139,118 @@ where
             StopReason::MaxIter
         },
     })
+}
+
+struct Work<T> {
+    minimised: Minimised,
+    tol: f64,
+    z: Vec<T>,
+    p: Vec<T>,
+    ap: Vec<T>,
+    az: Vec<T>,
+    w: Vec<T>,
+    aw: Vec<T>,
+}
+
+impl<T: Scalar> Work<T> {
+    fn new(minimised: Minimised, n: usize, tol: f64) -> Self {
+        let residual = if minimised == Minimised::Residual {
+            n
+        } else {
+            0
+        };
+        Work {
+            minimised,
+            tol,
+            z: vec![T::zero(); n],
+            p: vec![T::zero(); n],
+            ap: vec![T::zero(); n],
+            az: vec![T::zero(); residual],
+            w: vec![T::zero(); residual],
+            aw: vec![T::zero(); residual],
+        }
+    }
+
+    fn cycle<A, M>(
+        &mut self,
+        op: &A,
+        precond: &M,
+        x: &mut [T],
+        r: &mut [T],
+        bnorm: f64,
+        budget: usize,
+    ) -> Result<Cycle, RslabError>
+    where
+        A: LinearOperator<T> + ?Sized,
+        M: Preconditioner<T> + ?Sized,
+    {
+        let residual = self.minimised == Minimised::Residual;
+        let tol = self.tol;
+        let Work {
+            z,
+            p,
+            ap,
+            az,
+            w,
+            aw,
+            ..
+        } = self;
+        precond.apply(r, z)?;
+        p.copy_from_slice(z);
+        let mut rho = if residual {
+            op.apply(p, ap);
+            az.copy_from_slice(ap);
+            dotu(z, az)
+        } else {
+            dotu(r, z)
+        };
+        let mut steps = 0;
+        while steps < budget {
+            if rho == T::zero() {
+                return Ok(Cycle::breakdown(steps));
+            }
+            let denom = if residual {
+                precond.apply(ap, w)?;
+                op.apply(w, aw);
+                dotu(ap, w)
+            } else {
+                op.apply(p, ap);
+                dotu(p, ap)
+            };
+            if denom == T::zero() {
+                return Ok(Cycle::breakdown(steps));
+            }
+            let alpha = rho * denom.recip();
+            for i in 0..x.len() {
+                x[i] = x[i] + alpha * p[i];
+                r[i] = r[i] - alpha * ap[i];
+            }
+            for i in 0..az.len() {
+                z[i] = z[i] - alpha * w[i];
+                az[i] = az[i] - alpha * aw[i];
+            }
+            steps += 1;
+            if norm2(r) / bnorm <= tol {
+                break;
+            }
+            let rho_new = if residual {
+                dotu(z, az)
+            } else {
+                precond.apply(r, z)?;
+                dotu(r, z)
+            };
+            let beta = rho_new * rho.recip();
+            for i in 0..p.len() {
+                p[i] = z[i] + beta * p[i];
+            }
+            for i in 0..az.len() {
+                ap[i] = az[i] + beta * ap[i];
+            }
+            rho = rho_new;
+        }
+        Ok(Cycle {
+            steps,
+            breakdown: false,
+        })
+    }
 }

@@ -381,14 +381,13 @@ pub fn cocg_plain(
     maxit: usize,
     x0: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
-    let method = Method::Cocg { x0: x0.as_ref() };
     plain(
         py,
         (n, indptr, indices, data.clone()),
         b,
         tol,
         maxit,
-        method,
+        Method::Cocg { x0: x0.as_ref() },
     )
 }
 
@@ -410,13 +409,12 @@ pub fn cocr_plain(
     maxit: usize,
     x0: Option<Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
-    let method = Method::Cocr { x0: x0.as_ref() };
     plain(
         py,
         (n, indptr, indices, data.clone()),
         b,
         tol,
         maxit,
-        method,
+        Method::Cocr { x0: x0.as_ref() },
     )
 }

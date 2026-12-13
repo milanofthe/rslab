@@ -1,4 +1,4 @@
-use super::tests::RECURRENCES;
+use super::tests::{residual_norms, RECURRENCES};
 use super::*;
 use crate::error::RslabError;
 use crate::sparse::csc::CscMatrix;
@@ -29,11 +29,7 @@ fn cocg_cocr_from_the_solution_take_no_iteration() {
     let a = clustered(4, 3);
     let (x, b) = system(&a);
     let settings = crate::KrylovSettings::default().with_tol(1e-10);
-    let mut abs_ax = vec![0.0; a.n];
-    crate::refine::RefineOperator::apply_abs(&a, &x, &mut abs_ax);
-    let two = |v: &mut dyn Iterator<Item = f64>| v.map(|t| t * t).sum::<f64>().sqrt();
-    let b_norm = two(&mut b.iter().map(|v| v.norm()));
-    let abs_norm = two(&mut (0..a.n).map(|i| b[i].norm() + abs_ax[i]));
+    let (_, abs_norm, b_norm) = residual_norms(&a, &x, &b);
     let rounding = recomputed_residual(0.0, b_norm, abs_norm, a.n, 1, U64) / b_norm;
     for (method, solve) in RECURRENCES {
         let res = solve(&a, &b, &NoPreconditioner, &settings, Some(&x)).unwrap();

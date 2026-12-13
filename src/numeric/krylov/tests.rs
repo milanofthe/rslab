@@ -43,12 +43,11 @@ fn two(v: impl Iterator<Item = f64>) -> f64 {
     v.map(|t| t * t).sum::<f64>().sqrt()
 }
 
-fn residual_bound<T: Scalar, A: crate::refine::RefineOperator<T> + ?Sized>(
+pub(super) fn residual_norms<T: Scalar, A: crate::refine::RefineOperator<T> + ?Sized>(
     a: &A,
     x: &[T],
     b: &[T],
-    tol: f64,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     let n = b.len();
     let mut ax = vec![T::zero(); n];
     a.apply(x, &mut ax);
@@ -57,6 +56,17 @@ fn residual_bound<T: Scalar, A: crate::refine::RefineOperator<T> + ?Sized>(
     let r = two((0..n).map(|i| (b[i] - ax[i]).magnitude()));
     let abs_norm = two((0..n).map(|i| b[i].magnitude() + abs_ax[i]));
     let b_norm = two(b.iter().map(|v| v.magnitude()));
+    (r, abs_norm, b_norm)
+}
+
+fn residual_bound<T: Scalar, A: crate::refine::RefineOperator<T> + ?Sized>(
+    a: &A,
+    x: &[T],
+    b: &[T],
+    tol: f64,
+) -> (f64, f64) {
+    let (r, abs_norm, b_norm) = residual_norms(a, x, b);
+    let n = b.len();
     (r, recomputed_residual(tol, b_norm, abs_norm, n, n, U64))
 }
 
@@ -135,14 +145,8 @@ fn row_length<T: Scalar>(a: &CscMatrix<T>) -> usize {
 }
 
 fn assert_true_residual(a: &CscMatrix<C>, b: &[C], res: &KrylovResult<C>, tol: f64, what: &str) {
+    let (r, abs_norm, b_norm) = residual_norms(a, &res.x, b);
     let n = b.len();
-    let mut ax = vec![C::default(); n];
-    a.symv(&res.x, &mut ax);
-    let mut abs_ax = vec![0.0; n];
-    crate::refine::RefineOperator::apply_abs(a, &res.x, &mut abs_ax);
-    let r = two((0..n).map(|i| (b[i] - ax[i]).norm()));
-    let abs_norm = two((0..n).map(|i| b[i].norm() + abs_ax[i]));
-    let b_norm = two(b.iter().map(|v| v.norm()));
     let reported = res.final_res * b_norm;
     let rounding =
         recomputed_residual(res.final_res, b_norm, abs_norm, n, row_length(a), U64) - reported;
