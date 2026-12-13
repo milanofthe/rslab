@@ -233,6 +233,44 @@ impl<T: Scalar> KluScratch<T> {
     }
 }
 
+// https://github.com/milanofthe/rslab/issues/372
+struct Update<'a, T> {
+    topo: &'a [Ki],
+    mark: &'a [[Ki; 2]],
+    x: &'a mut [T],
+    out: &'a mut BlockOut<T>,
+}
+
+impl<T: Scalar> pulp::WithSimd for Update<'_, T> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        let Update { topo, mark, x, out } = self;
+        for &u in topo.iter().rev() {
+            let u = u as usize;
+            let p = mark[u][1];
+            let xu = x[u];
+            x[u] = T::zero();
+            out.u_rowidx.push(p);
+            out.u_val.push(xu);
+            let (lo, hi) = (out.l_colptr[p as usize], out.l_colptr[p as usize + 1]);
+            // https://github.com/milanofthe/rslab/issues/290
+            // SAFETY: `L(:, p)` holds the block-local rows `lo..hi` of
+            // `out.l_rowidx` and their values, and every row is below `bn`,
+            // the length of `x`.
+            unsafe {
+                axpy(
+                    x,
+                    0,
+                    &out.l_rowidx[lo..hi],
+                    out.l_val[lo..hi].as_ptr(),
+                    T::zero() - xu,
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn factor_block<T: Scalar>(
     sym: &KluSymbolic,
@@ -278,6 +316,7 @@ pub(super) fn factor_block<T: Scalar>(
     }
 
     scratch.reset(bn);
+    let arch = pulp::Arch::new();
     let mark = scratch.mark.as_mut_slice();
     // https://doi.org/10.1137/0613017
     let prune_end = scratch.prune_end.as_mut_slice();
@@ -389,26 +428,12 @@ pub(super) fn factor_block<T: Scalar>(
 
         let u_start = out.u_rowidx.len();
 
-        for &u in topo.iter().rev() {
-            let u = u as usize;
-            let p = mark[u][1];
-            let xu = x[u];
-            x[u] = T::zero();
-            out.u_rowidx.push(p);
-            out.u_val.push(xu);
-            let nxu = T::zero() - xu;
-            let p = p as usize;
-            for k in out.l_colptr[p]..out.l_colptr[p + 1] {
-                debug_assert!(k < out.l_rowidx.len());
-                let lr = unsafe { *out.l_rowidx.get_unchecked(k) } as usize;
-                debug_assert!(lr < bn);
-                // https://github.com/milanofthe/rslab/issues/290
-                unsafe {
-                    *x.get_unchecked_mut(lr) =
-                        fmadd(nxu, *out.l_val.get_unchecked(k), *x.get_unchecked(lr));
-                }
-            }
-        }
+        arch.dispatch(Update {
+            topo: &topo[..],
+            mark: &*mark,
+            x: &mut x[..bn],
+            out: &mut *out,
+        });
 
         let mut piv = UNSET;
         let mut maxmag = 0.0f64;
