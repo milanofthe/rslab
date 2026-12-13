@@ -108,10 +108,20 @@ class _Factor:
         operator: Operator | None = ...,
     ) -> KrylovResult: ...
     def cocg(
-        self, b: NDArray[Any], tol: float = ..., maxit: int = ..., operator: Operator | None = ...
+        self,
+        b: NDArray[Any],
+        tol: float = ...,
+        maxit: int = ...,
+        x0: NDArray[Any] | None = ...,
+        operator: Operator | None = ...,
     ) -> KrylovResult: ...
     def cocr(
-        self, b: NDArray[Any], tol: float = ..., maxit: int = ..., operator: Operator | None = ...
+        self,
+        b: NDArray[Any],
+        tol: float = ...,
+        maxit: int = ...,
+        x0: NDArray[Any] | None = ...,
+        operator: Operator | None = ...,
     ) -> KrylovResult: ...
     def recycle(self, k: int) -> Recycle: ...
 
@@ -250,11 +260,11 @@ def gmres_block_plain(
 ) -> KrylovResult: ...
 def cocg_plain(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
-    b: NDArray[Any], tol: float = ..., maxit: int = ...,
+    b: NDArray[Any], tol: float = ..., maxit: int = ..., x0: NDArray[Any] | None = ...,
 ) -> KrylovResult: ...
 def cocr_plain(
     n: int, indptr: NDArray[np.int64], indices: NDArray[np.int64], data: NDArray[Any],
-    b: NDArray[Any], tol: float = ..., maxit: int = ...,
+    b: NDArray[Any], tol: float = ..., maxit: int = ..., x0: NDArray[Any] | None = ...,
 ) -> KrylovResult: ...
 def set_threads(threads: int) -> None: ...
 def threads() -> int: ...

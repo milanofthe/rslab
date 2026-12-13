@@ -233,25 +233,6 @@ pub fn ritz_value(k: usize, n: usize, u: f64) -> f64 {
     3.0 * gram_schmidt(k, n, u)
 }
 
-/// Bound on the drift ||b - A x_j - r_j|| between the true residual and the
-/// recursively updated residual r_j of a method that updates x_(j+1) = x_j +
-/// alpha p_j and r_(j+1) = r_j - alpha A p_j with A p_j formed by a product
-/// with A (COCG and CG), after `iters` steps from x_0 = 0 and r_0 = b, where
-/// the drift is zero. In one step with complex operations of unit roundoff u
-/// (Higham 2002, Lemma 3.5), alpha p is formed with an error of at most gamma_3
-/// |alpha p|, A p with at most gamma_(k+2) |A| |p| for k entries in a row of A,
-/// alpha A p with a further gamma_3, and the two sums with u |x_(j+1)| and u
-/// |r_(j+1)|. These change the drift by at most gamma_(k+8) |A| |alpha p| + u
-/// |A| |x_(j+1)| + u |r_(j+1)|, and |alpha p| <= (1 + gamma_8) (|x_(j+1)| +
-/// |x_j|) bounds it by gamma_(k+17) (|A| |x_(j+1)| + |A| |x_j|) + u
-/// |r_(j+1)|. The sum over the steps is at most iters (2 gamma_(k+17) ax_max +
-/// gamma_2 r_max), where ax_max is the largest norm of |A| |x_j| and r_max the
-/// largest computed norm of r_j over the iterates; gamma_2 covers the rounding
-/// of the computed norm.
-pub fn recursive_gap(iters: usize, k: usize, u: f64, ax_max: f64, r_max: f64) -> f64 {
-    iters as f64 * (2.0 * gamma(k + 17, u) * ax_max + gamma(2, u) * r_max)
-}
-
 /// Bound, relative to (|L| |U| |x| + |F| |x| + |R A| |x|)_i, on the difference
 /// that a test measures between (L (U x) + F x)_i and (P R A Q x)_i for the
 /// factors L U + F of the row-scaled and permuted A of order n. The factors

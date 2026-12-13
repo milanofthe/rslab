@@ -1,7 +1,69 @@
+use super::tests::{residual_norms, RECURRENCES};
 use super::*;
 use crate::error::RslabError;
+use crate::sparse::csc::CscMatrix;
+use crate::test_constants::{recomputed_residual, U64};
 use num_complex::Complex;
 type C = Complex<f64>;
+
+fn clustered(distinct: usize, copies: usize) -> CscMatrix<C> {
+    let n = distinct * copies;
+    let idx: Vec<usize> = (0..n).collect();
+    let values: Vec<C> = (0..n)
+        .map(|i| C::new(1.0 + (i / copies) as f64, 0.5))
+        .collect();
+    CscMatrix::from_triplets(n, &idx, &idx, &values).unwrap()
+}
+
+fn system(a: &CscMatrix<C>) -> (Vec<C>, Vec<C>) {
+    let x: Vec<C> = (0..a.n)
+        .map(|i| C::new(1.0 + (i as f64 * 0.37).sin(), (i as f64 * 0.11).cos()))
+        .collect();
+    let mut b = vec![C::default(); a.n];
+    a.symv(&x, &mut b);
+    (x, b)
+}
+
+#[test]
+fn cocg_cocr_from_the_solution_take_no_iteration() {
+    let a = clustered(4, 3);
+    let (x, b) = system(&a);
+    let settings = crate::KrylovSettings::default().with_tol(1e-10);
+    let (_, abs_norm, b_norm) = residual_norms(&a, &x, &b);
+    let rounding = recomputed_residual(0.0, b_norm, abs_norm, a.n, 1, U64) / b_norm;
+    for (method, solve) in RECURRENCES {
+        let res = solve(&a, &b, &NoPreconditioner, &settings, Some(&x)).unwrap();
+        assert_eq!(res.iters, 0, "{method}");
+        assert!(
+            res.converged && res.final_res <= rounding,
+            "{method}: {}",
+            res.final_res
+        );
+        assert_eq!(res.x, x, "{method}");
+    }
+}
+
+#[test]
+fn cocg_cocr_from_a_nearby_solution_take_fewer_iterations() {
+    let copies = 3;
+    let a = clustered(4, copies);
+    let (x, b) = system(&a);
+    let settings = crate::KrylovSettings::default().with_tol(1e-10);
+    let near: Vec<C> = (0..a.n)
+        .map(|i| if i < copies { x[i] * 1.01 } else { x[i] })
+        .collect();
+    for (method, solve) in RECURRENCES {
+        let cold = solve(&a, &b, &NoPreconditioner, &settings, None).unwrap();
+        let warm = solve(&a, &b, &NoPreconditioner, &settings, Some(&near)).unwrap();
+        assert!(cold.converged && warm.converged, "{method}");
+        assert!(
+            warm.iters < cold.iters,
+            "{method}: {} from the nearby solution, {} from zero",
+            warm.iters,
+            cold.iters
+        );
+    }
+}
 
 #[test]
 fn closure_warm_start_converges_immediately() {

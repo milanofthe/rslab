@@ -12,7 +12,7 @@ import scipy.sparse as sp
 
 import rslab
 from constants import U64, solve_backward_error
-from residuals import backward_error, krylov_bound, recursive_drift, residual_norm, unit_roundoff
+from residuals import backward_error, krylov_bound, residual_norm, unit_roundoff
 
 
 def _spd(n, seed=0, dtype=np.float64):
@@ -266,14 +266,12 @@ def test_cocg_cocr_complex_symmetric(solver):
     tol = 1e-10
     r = solver(A, b, tol=tol, maxit=5000)
     assert r.converged
-    if solver is rslab.cocg:
-        drift = recursive_drift(lambda j: solver(A, b, tol=tol, maxit=j), A, b, r.iters)
-        assert residual_norm(A, r.x, b) <= krylov_bound(A, r.x, b, tol) + drift
-    else:
-        assert np.linalg.norm(A @ r.x - b) / np.linalg.norm(b) < 1e-8
+    assert residual_norm(A, r.x, b) <= krylov_bound(A, r.x, b, tol)
     M = rslab.ldlt(A, preconditioner=1e-8)
     r2 = solver(A, b, M, tol=tol, maxit=5000)
     assert r2.converged and r2.iters <= r.iters
+    for warm in (solver(A, b, tol=tol, x0=r.x), solver(A, b, M, tol=tol, x0=r.x)):
+        assert warm.converged and warm.iters == 0 and np.array_equal(warm.x, r.x)
 
 
 def test_handle_krylov_methods_accept_operator_override():
@@ -284,8 +282,7 @@ def test_handle_krylov_methods_accept_operator_override():
     tol = 1e-10
     operator = rslab._parts(A2)
     r = f.cocg(b, tol=tol, operator=operator)
-    drift = recursive_drift(lambda j: f.cocg(b, tol=tol, maxit=j, operator=operator), A2, b, r.iters)
-    assert r.converged and residual_norm(A2, r.x, b) <= krylov_bound(A2, r.x, b, tol) + drift
+    assert r.converged and residual_norm(A2, r.x, b) <= krylov_bound(A2, r.x, b, tol)
 
 
 def test_diagnostics_report_counts():

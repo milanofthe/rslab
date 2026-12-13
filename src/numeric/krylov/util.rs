@@ -1,11 +1,21 @@
-//! Arithmetic shared by the Krylov solvers: the bilinear and sesquilinear
-//! products, Givens rotations, the least-squares rank guard and the batched
+//! Arithmetic shared by the Krylov solvers: the start vector, the bilinear and
+//! sesquilinear products, Givens rotations, the least-squares rank guard and the batched
 //! Gram-Schmidt passes of the block solvers.
 
 use crate::constants::DELAYED_UPDATE_PANEL_VECTORS;
+use crate::error::RslabError;
 use crate::scalar::Scalar;
 use crate::stored::{axpy_as, dotc_as, Rows, Stored};
 use rspool::Disjoint;
+
+pub(super) fn start<T: Scalar>(n: usize, b: &[T], x0: Option<&[T]>) -> Result<Vec<T>, RslabError> {
+    for got in std::iter::once(b.len()).chain(x0.map(<[T]>::len)) {
+        if got != n {
+            return Err(RslabError::DimensionMismatch { expected: n, got });
+        }
+    }
+    Ok(x0.map_or_else(|| vec![T::zero(); n], <[T]>::to_vec))
+}
 
 // https://github.com/milanofthe/rslab/issues/287
 pub(super) fn basis<T: Scalar>(cap: usize) -> Vec<T> {

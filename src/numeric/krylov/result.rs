@@ -43,28 +43,31 @@ impl StopReason {
     }
 }
 
-#[inline]
-pub(super) fn stop_reason(converged: bool, iters: usize, max_iter: usize) -> StopReason {
-    if converged {
-        StopReason::Converged
-    } else if iters < max_iter {
-        StopReason::Breakdown
-    } else {
-        StopReason::MaxIter
-    }
-}
-
 /// Outcome of a Krylov solve.
 #[derive(Debug, Clone)]
 pub struct KrylovResult<T> {
     /// The computed solution.
     pub x: Vec<T>,
-    /// Number of iterations actually performed.
+    /// Number of iterations actually performed, zero if the start vector
+    /// already met the tolerance.
     pub iters: usize,
     /// `true` if `||b - Ax|| / ||b|| <= tol` was reached within `max_iter`.
     pub converged: bool,
-    /// Final relative residual `||b - Ax|| / ||b||`.
+    /// Final relative residual `||b - Ax|| / ||b||`, formed from the returned
+    /// `x`.
     pub final_res: f64,
     /// Why the iteration stopped (`converged` is `stop == Converged`).
     pub stop: StopReason,
+}
+
+impl<T: crate::scalar::Scalar> KrylovResult<T> {
+    pub(super) fn zero_rhs(n: usize) -> Self {
+        KrylovResult {
+            x: vec![T::zero(); n],
+            iters: 0,
+            converged: true,
+            final_res: 0.0,
+            stop: StopReason::Converged,
+        }
+    }
 }
