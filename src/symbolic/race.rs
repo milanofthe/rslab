@@ -51,6 +51,16 @@ fn prefix_work(px: &Prefix, workers: usize) -> u64 {
     (prefix_flops(px) / workers.max(1) as u64).max(longest)
 }
 
+/// The least of `candidates` by `size`, the earliest of equals. Every race
+/// of orderings keeps its winner by this rule, so that the winner depends on
+/// the candidates and their order alone and not on which finished first.
+pub(crate) fn least<T, K: Ord>(
+    candidates: impl IntoIterator<Item = T>,
+    size: impl Fn(&T) -> K,
+) -> Option<T> {
+    (candidates.into_iter()).reduce(|a, b| if size(&b) < size(&a) { b } else { a })
+}
+
 pub(super) fn alone(
     graph: &OrderingGraph,
     settings: &Settings,
@@ -196,7 +206,7 @@ pub(super) fn race(
         all
     };
     // https://github.com/milanofthe/rslab/issues/291
-    let (mut best, last_err, seeds) = rspool::scope(scoped, |sc| {
+    let (best, last_err, seeds) = rspool::scope(scoped, |sc| {
         let start = |i: usize| {
             if !started[i].swap(true, Ordering::Relaxed) {
                 let (nd, stop, parts) = (&nd, &stop, &parts);
@@ -240,21 +250,9 @@ pub(super) fn race(
                 ran.next()
             }
         });
-        let mut best: Option<Prefix> = None;
         let mut last_err: Option<RslabError> = None;
-        for r in results {
-            match r {
-                Ok(prefix) => {
-                    if best
-                        .as_ref()
-                        .is_none_or(|b| prefix.factor_nnz < b.factor_nnz)
-                    {
-                        best = Some(prefix);
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
+        let ok = results.filter_map(|r| r.map_err(|e| last_err = Some(e)).ok());
+        let best = least(ok, |px| px.factor_nnz);
         let seeds = match &best {
             Some(champ) if makes_nd_count(champ) => {
                 if settings.ordering.ensemble && prefix_flops(champ) >= r.ensemble_min_flops {
@@ -275,17 +273,9 @@ pub(super) fn race(
         (best, last_err, seeds)
     });
     parts.finish();
-    let nd = nd
-        .into_iter()
-        .take(seeds)
-        .filter_map(|slot| slot.into_inner().flatten())
-        .reduce(|a, b| if b.factor_nnz < a.factor_nnz { b } else { a });
-    if let (Some(nd), Some(champ)) = (nd, &best) {
-        if nd.factor_nnz < champ.factor_nnz {
-            best = Some(nd);
-        }
-    }
-    best.ok_or_else(|| {
+    let nd = (nd.into_iter().take(seeds)).filter_map(|slot| slot.into_inner().flatten());
+    let nd = least(nd, |px| px.factor_nnz);
+    least(best.into_iter().chain(nd), |px| px.factor_nnz).ok_or_else(|| {
         last_err.unwrap_or_else(|| {
             RslabError::InvalidInput("ordering race: no candidate succeeded".to_string())
         })

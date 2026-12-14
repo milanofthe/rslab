@@ -20,6 +20,7 @@ use crate::sparse::csc::CscPattern;
 use ordering_graph::OrderingGraph;
 
 pub use column_counts::{column_counts_gnp, total_factor_nnz};
+pub(crate) use race::least;
 pub use supernode::{
     find_supernodes, pick_amalgamation_strategy, supernode_parents, AmalgamationStrategy,
     RelaxAmalgamation, Supernode,
@@ -191,11 +192,25 @@ pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
     ))
 }
 
-pub(crate) fn minimum_degree(
+/// An order of a pattern with the column counts of its factor, and the work
+/// of the ordering where the method counts it (AMD and AMF).
+pub(crate) struct PlainOrder {
+    pub perm: Vec<usize>,
+    pub col_counts: Vec<usize>,
+    pub work: Option<u64>,
+}
+
+/// Order the full symmetric pattern `full` with `method` alone.
+pub(crate) fn order_plain(
     full: &CscPattern<i32>,
-) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
-    let s = ordering_graph::minimum_degree(full)?;
-    Ok((s.perm, s.col_counts))
+    method: OrderingMethod,
+) -> Result<PlainOrder, RslabError> {
+    let (s, work) = ordering_graph::plain(full, method)?;
+    Ok(PlainOrder {
+        perm: s.perm,
+        col_counts: s.col_counts,
+        work,
+    })
 }
 
 /// Analyze the lower triangle (`col_ptr`, `row_idx`) of an `n x n` pattern.

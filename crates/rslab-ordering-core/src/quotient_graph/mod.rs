@@ -71,6 +71,8 @@ pub struct OrderDiagnostics {
     pub n_supervar_merge: u32,
     pub ndense: i32,
     pub flops: StepFlops,
+    /// The work of the ordering, see [`Workspace::work`].
+    pub work: u64,
 }
 
 /// Run a metric-driven AMD-family ordering on a full-symmetric
@@ -103,6 +105,7 @@ pub fn order<M: Metric>(
         n_supervar_merge: ws.n_supervar_merge,
         ndense: ws.ndense,
         flops,
+        work: ws.work,
     };
     let perm = finalize_permutation(&mut ws);
     Ok((perm, diag))

@@ -519,10 +519,7 @@ impl Settings {
                 if self.ordering.method != OrderingMethod::Auto
                     || self.ordering.permutation.is_some()
                 {
-                    ignored(
-                        "the ordering".to_string(),
-                        "KLU (minimum degree on each block)",
-                    );
+                    ignored("the ordering".to_string(), "KLU (AMD or AMF on each block)");
                 }
             }
             FactorPath::Lu => {}

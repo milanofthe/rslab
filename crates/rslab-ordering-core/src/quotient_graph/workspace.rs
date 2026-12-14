@@ -107,6 +107,10 @@ pub struct Workspace {
     /// Supervariable merges detected during indistinguishable-variable
     /// consolidation.
     pub n_supervar_merge: u32,
+    /// The work of the ordering as a count: the entries of the pattern
+    /// read at initialization, and in every step the entries of the
+    /// index lists and the degree lists that it walks.
+    pub work: u64,
 }
 
 impl Workspace {
@@ -263,6 +267,7 @@ impl Workspace {
             ndense,
             n_mass_elim: 0,
             n_supervar_merge: 0,
+            work: (pattern.row_idx.len() + n) as u64,
         })
     }
 }

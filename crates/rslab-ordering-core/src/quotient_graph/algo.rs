@@ -62,6 +62,7 @@ pub fn select_pivot(ws: &mut Workspace) -> Option<usize> {
     while deg < nbuck && ws.head[deg] == NONE {
         deg += 1;
     }
+    ws.work += (deg - ws.mindeg) as u64;
     if deg >= nbuck {
         return None;
     }
@@ -75,6 +76,7 @@ pub fn select_pivot(ws: &mut Workspace) -> Option<usize> {
         let mut j = ws.next[best];
         while j != NONE {
             let ju = j as usize;
+            ws.work += 1;
             if ws.wf[ju] < best_score {
                 best_score = ws.wf[ju];
                 best = ju;
@@ -154,6 +156,7 @@ pub fn create_element<M: Metric>(
         pme1 = pme1_s as usize;
         let list_start = pme1;
         let list_end = list_start + ws.len[me] as usize;
+        ws.work += (list_end - list_start) as u64;
         let mut pme2_s = pme1_s - 1;
         for p in list_start..list_end {
             let i = ws.iw[p] as usize;
@@ -196,6 +199,7 @@ pub fn create_element<M: Metric>(
                 pj = ws.pe[e] as usize;
                 ln = ws.len[e] as usize;
             }
+            ws.work += ln as u64 + 1;
             for knt2 in 1..=ln {
                 let i = ws.iw[pj] as usize;
                 pj += 1;
@@ -213,6 +217,7 @@ pub fn create_element<M: Metric>(
                             ws.pe[e] = NONE;
                         }
                         ws.ncmpa += 1;
+                        ws.work += (ws.n + ws.pfree) as u64;
                         for j in 0..ws.n {
                             let pn = ws.pe[j];
                             if pn >= 0 {
@@ -353,6 +358,7 @@ pub fn finalize_step<M: Metric>(
             let nvi = -ws.nv[i];
             let wnvi = ws.wflg - nvi;
             let pi = ws.pe[i] as usize;
+            ws.work += eln as u64;
             for k in 0..eln as usize {
                 let e = ws.iw[pi + k] as usize;
                 let mut we = ws.w[e];
@@ -379,6 +385,7 @@ pub fn finalize_step<M: Metric>(
         let mut hash: usize = 0;
         let (mut wf3, mut wf4): (i64, i64) = (0, 0);
         let nvi = -ws.nv[i];
+        ws.work += ws.len[i] as u64 + 1;
 
         if aggressive {
             for p in p1..p2 {
@@ -509,6 +516,7 @@ pub fn finalize_step<M: Metric>(
             let ln = ws.len[i_u];
             let eln = ws.elen[i_u];
             let pi = ws.pe[i_u];
+            ws.work += ln as u64;
             for p in (pi + 1) as usize..(pi + ln) as usize {
                 ws.w[ws.iw[p] as usize] = ws.wflg;
             }
@@ -517,7 +525,9 @@ pub fn finalize_step<M: Metric>(
             while jp != NONE {
                 let jj = jp as usize;
                 let mut ok = ws.len[jj] == ln && ws.elen[jj] == eln;
+                ws.work += 1;
                 if ok {
+                    ws.work += ln as u64;
                     let pj = ws.pe[jj];
                     for p in (pj + 1) as usize..(pj + ln) as usize {
                         if ws.w[ws.iw[p] as usize] != ws.wflg {

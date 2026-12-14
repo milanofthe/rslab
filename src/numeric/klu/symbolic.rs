@@ -5,6 +5,8 @@ use crate::constants::{
     IDX32_BYTES, KLU_DFS_BYTES_PER_COL, KLU_FACTOR_ARRAYS, KLU_F_RESERVE_DIV, KLU_L_RESERVE,
     KLU_PAR_BLOCK_BYTES, KLU_U_RESERVE, WORD_BYTES,
 };
+use crate::sparse::csc::CscPattern;
+use crate::symbolic::OrderingMethod;
 
 impl KluSymbolic {
     /// Heap bytes this analysis holds: the block permutations and the stored
@@ -18,7 +20,7 @@ impl KluSymbolic {
             + vec_bytes(&self.pat_row_idx)
     }
 
-    /// Analyze the pattern of `a`: BTF + per-block AMD.
+    /// Analyze the pattern of `a`: BTF + per-block AMD or AMF.
     /// The values are read only by the row matching.
     ///
     /// Fails with [`RslabError::StructurallySingular`] when no complete
@@ -49,14 +51,14 @@ impl KluSymbolic {
             // https://github.com/milanofthe/rslab/issues/290
             let cands = btf::matching_candidates(n, &a.col_ptr, &a.row_idx)
                 .ok_or(RslabError::StructurallySingular)?;
-            let mut best: Option<OrderedForm> = None;
-            for m in cands {
+            let mut failed = None;
+            let forms = cands.into_iter().map_while(|m| {
                 let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-                let of = order_blocks(a, form)?;
-                best = match best {
-                    Some(b) if b.score <= of.score => Some(b),
-                    _ => Some(of),
-                };
+                order_blocks(a, form).map_err(|e| failed = Some(e)).ok()
+            });
+            let best = crate::symbolic::least(forms, |of| of.score);
+            if let Some(e) = failed {
+                return Err(e);
             }
             best.ok_or_else(|| RslabError::InvalidInput("klu: no matching candidate".to_string()))?
         };
@@ -65,6 +67,7 @@ impl KluSymbolic {
             col_perm,
             block_ptr,
             estimate: mut predicted,
+            blocks,
             ..
         } = ordered;
 
@@ -98,6 +101,7 @@ impl KluSymbolic {
             pat_col_ptr,
             pat_row_idx,
             predicted,
+            blocks,
             fill: std::sync::OnceLock::new(),
         })
     }
@@ -263,7 +267,7 @@ impl KluSymbolic {
 
     /// **A-priori** factor fill (`L` + `U` + diagonal + off-block entries),
     /// from the analysis alone: each block's `L` as the Cholesky factor of
-    /// its symmetrized, AMD-ordered pattern predicts it (Gilbert-Ng-Peyton
+    /// its symmetrized, ordered pattern predicts it (Gilbert-Ng-Peyton
     /// column counts, computed with the ordering at near-linear cost), `U`
     /// as its transpose. Under diagonal pivoting an upper bound on
     /// [`symbolic_factor_nnz`](Self::symbolic_factor_nnz) (George and Ng),
@@ -441,8 +445,8 @@ impl KluSymbolic {
             factor_bytes: nnz * entry,
             estimate,
             decisions: crate::diagnostics::Decisions {
-                ordering_requested: "Amd".to_string(),
-                ordering_used: "Amd".to_string(),
+                ordering_requested: format!("{:?}", settings.ordering.method),
+                ordering_used: self.blocks.used().to_string(),
                 scaling: if settings.row_scaled() {
                     "RowMaxAbs".to_string()
                 } else {
@@ -471,6 +475,75 @@ struct OrderedForm {
     block_ptr: Vec<usize>,
     score: u64,
     estimate: KluEstimate,
+    blocks: BlockOrders,
+}
+
+/// How many blocks AMD and AMF ordered.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BlockOrders {
+    amd: usize,
+    amf: usize,
+}
+
+impl BlockOrders {
+    fn used(&self) -> &'static str {
+        match (self.amd, self.amf) {
+            (_, 0) => "Amd",
+            (0, _) => "Amf",
+            _ => "Amd+Amf",
+        }
+    }
+}
+
+struct BlockOrder {
+    method: OrderingMethod,
+    perm: Vec<usize>,
+    lnz: u64,
+    flops: u64,
+}
+
+impl BlockOrder {
+    fn of(
+        full: &CscPattern<i32>,
+        method: OrderingMethod,
+    ) -> Result<(Self, Option<u64>), RslabError> {
+        let o = crate::symbolic::order_plain(full, method)?;
+        let lnz = o.col_counts.iter().sum::<usize>() as u64;
+        let flops = o.col_counts.iter().map(|&count| column_flops(count)).sum();
+        let order = BlockOrder {
+            method,
+            perm: o.perm,
+            lnz,
+            flops,
+        };
+        Ok((order, o.work))
+    }
+}
+
+/// The predicted flops of a column with `count` entries in `L`, the
+/// diagonal included: `c` divisions and `c^2` multiply-subtract pairs for
+/// the `c` entries below the diagonal.
+fn column_flops(count: usize) -> u64 {
+    let c = count.saturating_sub(1) as u64;
+    c + c * c
+}
+
+/// The order of one block on its symmetrized pattern `full`. AMD orders
+/// every block. AMF orders it as well where the flops that the AMD order
+/// predicts for the factorization of the block are at least the work that
+/// AMD took, both counted in indexed accesses: AMF takes about as much work
+/// as AMD, so only there can a second ordering pay for itself within one
+/// factorization. The order with the smaller predicted factor wins, AMD on
+/// a tie.
+fn order_block(full: &CscPattern<i32>) -> Result<BlockOrder, RslabError> {
+    let (amd, work) = BlockOrder::of(full, OrderingMethod::Amd)?;
+    let amf = match work.is_some_and(|w| amd.flops >= w) {
+        true => Some(BlockOrder::of(full, OrderingMethod::Amf)?.0),
+        false => None,
+    };
+    let candidates = std::iter::once(amd).chain(amf);
+    crate::symbolic::least(candidates, |o| o.lnz)
+        .ok_or_else(|| RslabError::InvalidInput("klu: no block order".to_string()))
 }
 
 // https://github.com/milanofthe/rslab/issues/290
@@ -491,13 +564,13 @@ fn order_blocks<T: Scalar>(
     }
     let mut score = 0u64;
     let mut estimate = KluEstimate::default();
+    let mut blocks = BlockOrders::default();
     for b in 0..block_ptr.len() - 1 {
         let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
         let bn = be - bs;
         if bn <= 2 {
-            let c = (bn - 1) as u64;
             estimate.factor_nnz += (bn * bn) as u64;
-            estimate.flops += c + c * c;
+            estimate.flops += column_flops(bn);
             continue;
         }
         let (full, _) = crate::symbolic::symmetrized(bn, |lj| {
@@ -509,17 +582,17 @@ fn order_blocks<T: Scalar>(
                     (bs..be).contains(&pre).then(|| pre - bs)
                 })
         })?;
-        let (lperm, counts) = crate::symbolic::minimum_degree(&full)?;
-        let lnz = counts.iter().sum::<usize>() as u64;
-        score += lnz;
-        estimate.factor_nnz += 2 * lnz - bn as u64;
-        for &count in &counts {
-            let c = count.saturating_sub(1) as u64;
-            estimate.flops += c + c * c;
+        let order = order_block(&full)?;
+        match order.method {
+            OrderingMethod::Amf => blocks.amf += 1,
+            _ => blocks.amd += 1,
         }
+        score += order.lnz;
+        estimate.factor_nnz += 2 * order.lnz - bn as u64;
+        estimate.flops += order.flops;
         let old_rows: Vec<usize> = pre_row_perm[bs..be].to_vec();
         let old_cols: Vec<usize> = col_perm[bs..be].to_vec();
-        for (i, &lp) in lperm.iter().enumerate() {
+        for (i, &lp) in order.perm.iter().enumerate() {
             pre_row_perm[bs + i] = old_rows[lp];
             col_perm[bs + i] = old_cols[lp];
         }
@@ -530,5 +603,6 @@ fn order_blocks<T: Scalar>(
         block_ptr,
         score,
         estimate,
+        blocks,
     })
 }

@@ -1,6 +1,6 @@
 //! The analysis, first factor, refactor and solve of a real Matrix Market
-//! matrix on the KLU path or on the supernodal LU path, on a lent pool of
-//! `threads` workers.
+//! matrix on the KLU path, on the supernodal LU path or on the automatic
+//! path, on a lent pool of `threads` workers.
 //!
 //! The analysis and the first factor are timed once. The refactors run on
 //! the last factor with two value sets of the pattern in turn, the matrix and
@@ -21,14 +21,17 @@
 //! (its routing quantity), the fill and flops of both paths, and the share
 //! of the supernodal flops in fronts at least 16 and 64 columns wide.
 //!
-//! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--path klu|lu|lu0] [--reps n] [--interleave MB] [--describe]`
+//! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--path klu|lu|lu0|auto] [--reps n] [--interleave MB] [--describe]`
 //!
 //! `lu` is the LU path with its default threshold, `lu0` with threshold 0,
-//! which keeps the diagonal pivot unless it is exactly zero.
+//! which keeps the diagonal pivot unless it is exactly zero. `auto` is the
+//! path that the automatic route selects, analyzed as `AutoSymbolic::analyze`
+//! does it.
 use rslab::{
-    Factorization, GeneralCsc, KluSolver, KluSymbolic, LuSolver, LuSymbolic, MemoryPlan, MtxLoaded,
-    RefineOperator, RslabError, Scalar, Settings,
+    AutoSolver, AutoSymbolic, CscLayout, Factorization, GeneralCsc, KluSolver, KluSymbolic,
+    LuSolver, LuSymbolic, MemoryPlan, MtxLoaded, RefineOperator, RslabError, Scalar, Settings,
 };
+use std::sync::Arc;
 use std::time::Instant;
 
 #[path = "lent.rs"]
@@ -108,6 +111,37 @@ impl Path for LuSymbolic {
     }
 }
 
+impl Path for Arc<AutoSymbolic> {
+    type Factor = AutoSolver<'static, f64>;
+    fn analyze(a: &GeneralCsc<f64>, s: &Settings) -> Result<Self, RslabError> {
+        AutoSymbolic::analyze(CscLayout::of(a)?, &a.values, s).map(Arc::new)
+    }
+    fn factor(&self, a: &GeneralCsc<f64>, s: &Settings) -> Result<Self::Factor, RslabError> {
+        let mut f = AutoSolver::new(self.clone());
+        f.values_mut().copy_from_slice(&a.values);
+        f.refactor(s)?;
+        Ok(f)
+    }
+    fn refactor(
+        &self,
+        a: &GeneralCsc<f64>,
+        s: &Settings,
+        f: &mut Self::Factor,
+    ) -> Result<(), RslabError> {
+        f.values_mut().copy_from_slice(&a.values);
+        f.refactor(s).map(|_| ())
+    }
+    fn plan(&self, s: &Settings) -> MemoryPlan {
+        self.memory_plan::<f64>(s, 1).unwrap_or_default()
+    }
+    fn held(f: &Self::Factor) -> u64 {
+        f.heap_bytes()
+    }
+    fn factor_values_digest(_: &Self::Factor) -> Option<u64> {
+        None
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |name: &str| {
@@ -144,6 +178,7 @@ fn main() {
         let r = match path {
             "klu" => run::<KluSymbolic>(path, &a, &settings, reps, interleave),
             "lu" => run::<LuSymbolic>(path, &a, &settings, reps, interleave),
+            "auto" => run::<Arc<AutoSymbolic>>(path, &a, &settings, reps, interleave),
             "lu0" => {
                 let s = settings.clone().with_pivot_threshold(0.0);
                 run::<LuSymbolic>(path, &a, &s, reps, interleave)

@@ -95,6 +95,7 @@ pub fn amf_order_opts(
         ndiv: diag.flops.ndiv.max(0.0) as u64,
         nms_lu: diag.flops.nms_lu.max(0.0) as u64,
         nms_ldl: diag.flops.nms_ldl.max(0.0) as u64,
+        work: diag.work,
     };
     Ok((perm, amf_stats))
 }
