@@ -204,7 +204,7 @@ fn main() {
         );
 
         let par = Settings::default();
-        rspool::install(
+        let (t_fac_p, t_sweep_p) = rspool::install(
             lent::lend(std::thread::available_parallelism().ok().map(|n| n.get())),
             || {
                 let t = Instant::now();
@@ -244,6 +244,7 @@ fn main() {
                     klu_p.n_blocks() as i64,
                     res,
                 );
+                (t_fac_p, t_sweep_p)
             },
         );
 
