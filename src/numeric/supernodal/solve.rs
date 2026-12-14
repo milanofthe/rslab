@@ -51,7 +51,7 @@ mod dag;
 mod sparse;
 pub use sparse::SparseReach;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Subtree {
     nodes: Vec<u32>,
     // https://github.com/milanofthe/rslab/issues/289
@@ -69,6 +69,7 @@ pub(crate) struct SolvePlan<T> {
     vals: Vec<T>,
     spare_rows: Vec<u32>,
     diag_inv: Vec<T>,
+    parent: Vec<u32>,
     subtrees: Vec<Subtree>,
     pub(crate) top_levels: Vec<Vec<u32>>,
     top_index: Vec<u32>,
@@ -315,9 +316,12 @@ pub(crate) fn layout_size<'r>(
     let row_ptr_bytes = word * (ns + 1);
     let val_rng_bytes = 2 * word * ns;
     let rows_and_ext_slot_bytes = word * rows;
-    let top_index_bytes = idx * ns;
-    let fixed =
-        sn_col_bytes + row_ptr_bytes + val_rng_bytes + rows_and_ext_slot_bytes + top_index_bytes;
+    let top_index_and_parent_bytes = 2 * idx * ns;
+    let fixed = sn_col_bytes
+        + row_ptr_bytes
+        + val_rng_bytes
+        + rows_and_ext_slot_bytes
+        + top_index_and_parent_bytes;
     let subtrees = leaf_roots.len() * std::mem::size_of::<Subtree>()
         + (0..leaf_roots.len())
             .map(|t| idx * pushed(sizes[t]) + idx * ext[t])
@@ -339,7 +343,9 @@ pub(crate) fn layout_size<'r>(
         + top_acc_off
         + pull_ptr
         + std::mem::size_of::<(u32, u32, u32)>() * pulls;
-    let build = idx * n + ns * SOLVE_BUILD_NODE_BYTES;
+    let sn_of_and_slot_of_bytes = 2 * idx * n;
+    let seen_bytes = word * n.div_ceil(u64::BITS as usize);
+    let build = sn_of_and_slot_of_bytes + seen_bytes + ns * SOLVE_BUILD_NODE_BYTES;
     let max_ld = (0..ns).map(|s| w[s] + m[s]).max().unwrap_or(0);
     let solve_per_rhs = ext.iter().sum::<usize>()
         + top.iter().map(|&t| m[t]).sum::<usize>()
@@ -349,6 +355,52 @@ pub(crate) fn layout_size<'r>(
         build: build as u64,
         solve_per_rhs: solve_per_rhs as u64,
     }
+}
+
+/// The supernode of every column.
+fn supernode_of(sn_col: &[u32], n: usize) -> Vec<u32> {
+    let mut sn_of = vec![0u32; n];
+    for (s, c) in sn_col.windows(2).enumerate() {
+        sn_of[c[0] as usize..c[1] as usize].fill(s as u32);
+    }
+    sn_of
+}
+
+/// The parent of every supernode in the analysis's tree `supernode_parent`,
+/// [`NONE`] for a root or an entry that does not name a later supernode.
+fn tree_parent(supernode_parent: &[usize]) -> Vec<u32> {
+    let ns = supernode_parent.len();
+    (supernode_parent.iter().enumerate())
+        .map(|(s, &p)| match p {
+            p if p != usize::MAX && p < ns && p > s => p as u32,
+            _ => NONE,
+        })
+        .collect()
+}
+
+/// The reciprocal diagonal (empty for a `unit` factor) and the value range
+/// of every supernode's panel of `factor`, into the buffers given.
+fn take_values<T: Scalar>(
+    factor: &PanelFactor<T>,
+    unit: bool,
+    diag_inv: &mut Vec<T>,
+    val_rng: &mut Vec<(usize, usize)>,
+) {
+    let ns = factor.n_supernodes();
+    diag_inv.clear();
+    if !unit {
+        diag_inv.reserve_exact(factor.n);
+        for s in 0..ns {
+            let (lay, panel) = (factor.layout(s), factor.panel(s));
+            diag_inv.extend((0..lay.w).map(|k| panel[lay.at(k, k)].recip()));
+        }
+    }
+    val_rng.clear();
+    val_rng.reserve_exact(ns);
+    val_rng.extend((0..ns).map(|s| {
+        let v0 = factor.val_off[s];
+        (v0, v0 + factor.layout(s).len())
+    }));
 }
 
 fn runs(list: &[u32], sn_of: &[u32]) -> usize {
@@ -379,6 +431,7 @@ impl<T: Scalar> SolvePlan<T> {
             + vec_bytes(&self.vals)
             + vec_bytes(&self.spare_rows)
             + vec_bytes(&self.diag_inv)
+            + vec_bytes(&self.parent)
             + vec_bytes(&self.subtrees)
             + self
                 .subtrees
@@ -403,6 +456,14 @@ impl<T: Scalar> SolvePlan<T> {
     /// tree of the analysis (`usize::MAX` for a root); an empty or
     /// mismatched one is replaced by the parent implied by the first
     /// off-block row of every supernode.
+    ///
+    /// The schedule has two parts. Its shape (the cut of the tree into leaf
+    /// subtrees and ancestors, their levels and accumulators) follows from
+    /// the tree, the widths and the row counts of the supernodes; the
+    /// placement of the rows (the accumulator slot of every off-block row and
+    /// the runs the ancestors pull) follows from the rows themselves, which
+    /// row pivoting moves within their supernodes
+    /// ([`refill`](Self::refill)).
     pub fn from_panels(
         factor: PanelFactor<T>,
         supernode_parent: &[usize],
@@ -412,32 +473,10 @@ impl<T: Scalar> SolvePlan<T> {
         let n = factor.n;
         let ns = factor.n_supernodes();
         let sn_col: Vec<u32> = factor.sn_col.clone();
-        let mut sn_of = vec![0u32; n];
-        for s in 0..ns {
-            for c in sn_col[s] as usize..sn_col[s + 1] as usize {
-                sn_of[c] = s as u32;
-            }
-        }
-        let diag_inv: Vec<T> = if unit {
-            Vec::new()
-        } else {
-            let mut d = Vec::with_capacity(n);
-            for s in 0..ns {
-                let lay = factor.layout(s);
-                for k in 0..lay.w {
-                    d.push(factor.panel(s)[lay.at(k, k)].recip());
-                }
-            }
-            d
-        };
-        let val_rng: Vec<(usize, usize)> = (0..ns)
-            .map(|s| {
-                (
-                    factor.val_off[s],
-                    factor.val_off[s] + factor.layout(s).len(),
-                )
-            })
-            .collect();
+        let sn_of = supernode_of(&sn_col, n);
+        let mut diag_inv = Vec::new();
+        let mut val_rng = Vec::new();
+        take_values(&factor, unit, &mut diag_inv, &mut val_rng);
         let PanelFactor {
             rows,
             row_ptr,
@@ -451,25 +490,20 @@ impl<T: Scalar> SolvePlan<T> {
             "off-block rows ascending"
         );
         super::panel::release_room(&mut vals);
-        let known = supernode_parent.len() == ns;
-
-        let mut parent = vec![NONE; ns];
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); ns];
-        if known {
-            for s in 0..ns {
-                let p = supernode_parent[s];
-                if p != usize::MAX && p < ns && p > s {
-                    parent[s] = p as u32;
-                    children[p].push(s as u32);
-                }
-            }
+        let parent = if supernode_parent.len() == ns {
+            tree_parent(supernode_parent)
         } else {
-            for s in 0..ns {
-                if row_ptr[s + 1] > row_ptr[s] {
-                    let p = sn_of[rows[row_ptr[s]] as usize];
-                    parent[s] = p;
-                    children[p as usize].push(s as u32);
-                }
+            (0..ns)
+                .map(|s| match row_ptr[s + 1] > row_ptr[s] {
+                    true => sn_of[rows[row_ptr[s]] as usize],
+                    false => NONE,
+                })
+                .collect()
+        };
+        let mut children: Vec<Vec<u32>> = vec![Vec::new(); ns];
+        for s in 0..ns {
+            if parent[s] != NONE {
+                children[parent[s] as usize].push(s as u32);
             }
         }
         let width = |s: usize| (sn_col[s + 1] - sn_col[s]) as usize;
@@ -478,9 +512,8 @@ impl<T: Scalar> SolvePlan<T> {
             w * (w + (row_ptr[s + 1] - row_ptr[s]) as u64)
         });
 
-        let mut subtree_of = vec![NONE; ns];
         let mut subtrees: Vec<Subtree> = Vec::with_capacity(leaf_roots.len());
-        for (t, &r) in leaf_roots.iter().enumerate() {
+        for &r in &leaf_roots {
             let mut nodes = vec![r];
             let mut stack = vec![r];
             while let Some(s) = stack.pop() {
@@ -490,29 +523,10 @@ impl<T: Scalar> SolvePlan<T> {
                 }
             }
             nodes.sort_unstable();
-            for &s in &nodes {
-                subtree_of[s as usize] = t as u32;
-            }
             subtrees.push(Subtree {
                 nodes,
                 ext: Vec::new(),
             });
-        }
-        for (t, st) in subtrees.iter_mut().enumerate() {
-            let mut ext: Vec<u32> = st
-                .nodes
-                .iter()
-                .flat_map(|&s| {
-                    rows[row_ptr[s as usize]..row_ptr[s as usize + 1]]
-                        .iter()
-                        .copied()
-                })
-                .filter(|&r| subtree_of[sn_of[r as usize] as usize] != t as u32)
-                .collect();
-            ext.sort_unstable();
-            ext.dedup();
-            ext.shrink_to_fit();
-            st.ext = ext;
         }
         let top: Vec<u32> = (0..ns as u32).filter(|&s| is_top[s as usize]).collect();
         let mut depth = vec![0u32; ns];
@@ -527,10 +541,130 @@ impl<T: Scalar> SolvePlan<T> {
         for &t in &top {
             top_levels[depth[t as usize] as usize].push(t);
         }
+        let mut plan = Self {
+            n,
+            sn_col,
+            row_ptr,
+            rows,
+            ext_slot: Vec::new(),
+            val_rng,
+            vals,
+            diag_inv,
+            parent,
+            subtrees,
+            top_levels,
+            top_index: Vec::new(),
+            top_acc_ptr: Vec::new(),
+            top,
+            top_roots: Vec::new(),
+            top_parent: Vec::new(),
+            top_kids_ptr: Vec::new(),
+            top_kids: Vec::new(),
+            top_acc_off: Vec::new(),
+            pull_ptr: Vec::new(),
+            pull: Vec::new(),
+            chain: false,
+            subtree_work: 0,
+            spare_rows: Vec::new(),
+            cfg,
+            timed: SweepTimes::default(),
+        };
+        if plan.place_rows(&sn_of) {
+            plan.index_top();
+            plan.pull_runs(&sn_of);
+        } else {
+            plan.sweep_as_chain();
+        }
+        rsprobe::trace!("{}", plan.describe());
+        plan
+    }
 
-        let mut ext_slot = vec![NONE; rows.len()];
+    pub(crate) fn take_storage(&mut self) -> PanelStorage<T> {
+        PanelStorage {
+            vals: std::mem::take(&mut self.vals),
+            rows: std::mem::take(&mut self.spare_rows),
+        }
+    }
+
+    /// Take `factor`, the next factorization of this plan's analysis, as
+    /// [`from_panels`](Self::from_panels) would, and keep the sweep times:
+    /// the choice between the sweep on the calling thread and the one on the
+    /// pool depends on the tree and the sizes of its nodes, which a
+    /// refactorization of the analysis keeps or changes by a few rows, so a
+    /// Newton step with one solve per refactorization reaches the pool. When
+    /// the tree, the widths and the row counts are the plan's and `cfg` is
+    /// unchanged, the shape of the schedule stays: rows that pivoting moved
+    /// within their supernodes are placed anew, otherwise only the panels and
+    /// the reciprocal diagonal change. Rows a factorization dropped as zero
+    /// change the row counts and give a new shape.
+    pub fn refill(
+        &mut self,
+        factor: PanelFactor<T>,
+        supernode_parent: &[usize],
+        unit: bool,
+        cfg: crate::Sweeps,
+    ) {
+        let shape = cfg == self.cfg
+            && factor.n == self.n
+            && unit == self.diag_inv.is_empty()
+            && !self.chain
+            && factor.sn_col == self.sn_col
+            && factor.row_ptr == self.row_ptr
+            && tree_parent(supernode_parent) == self.parent;
+        if !shape {
+            rsprobe::add!("layouts rebuilt", 1);
+            let timed = std::mem::take(&mut self.timed);
+            let same_cfg = cfg == self.cfg;
+            *self = Self::from_panels(factor, supernode_parent, unit, cfg);
+            if same_cfg {
+                self.timed = timed;
+            }
+            return;
+        }
+        take_values(&factor, unit, &mut self.diag_inv, &mut self.val_rng);
+        let PanelFactor { vals, rows, .. } = factor;
+        self.vals = vals;
+        if rows == self.rows {
+            rsprobe::add!("layouts kept", 1);
+            self.spare_rows = rows;
+            return;
+        }
+        rsprobe::add!("layouts moved", 1);
+        self.spare_rows = std::mem::replace(&mut self.rows, rows);
+        let sn_of = supernode_of(&self.sn_col, self.n);
+        if self.place_rows(&sn_of) {
+            self.pull_runs(&sn_of);
+        } else {
+            self.sweep_as_chain();
+        }
+    }
+
+    /// Place the off-block rows on the shape: every leaf subtree's
+    /// accumulator rows (`ext`, ascending), the slot of every off-block row
+    /// in its subtree's accumulator or its ancestor's, the first write to a
+    /// slot marked. False where a row lies off the path from its supernode to
+    /// the root, which the sweeps cannot reduce (then [`sweep_as_chain`](Self::sweep_as_chain)).
+    fn place_rows(&mut self, sn_of: &[u32]) -> bool {
+        let Self {
+            n,
+            rows,
+            row_ptr,
+            ext_slot,
+            parent,
+            subtrees,
+            top,
+            ..
+        } = self;
+        let ns = parent.len();
+        let mut subtree_of = vec![NONE; ns];
+        for (t, st) in subtrees.iter().enumerate() {
+            for &s in &st.nodes {
+                subtree_of[s as usize] = t as u32;
+            }
+        }
+        ext_slot.clear();
+        ext_slot.resize(rows.len(), NONE);
         let mut on_path = vec![false; ns];
-        let mut degenerate = false;
         let mark = |from: u32, on: bool, on_path: &mut [bool]| {
             let mut a = from;
             while a != NONE {
@@ -538,31 +672,59 @@ impl<T: Scalar> SolvePlan<T> {
                 a = parent[a as usize];
             }
         };
-        for st in &subtrees {
+        let mut seen = vec![0u64; n.div_ceil(u64::BITS as usize)];
+        let mut slot_of = vec![0u32; *n];
+        let bit = |r: u32| (r as usize / u64::BITS as usize, 1u64 << (r % u64::BITS));
+        let mut degenerate = false;
+        for (t, st) in subtrees.iter_mut().enumerate() {
+            let outside = |r: u32| subtree_of[sn_of[r as usize] as usize] != t as u32;
+            let entries =
+                || (st.nodes.iter()).flat_map(|&s| row_ptr[s as usize]..row_ptr[s as usize + 1]);
+            let (mut lo, mut hi) = (usize::MAX, 0);
+            for e in entries() {
+                if outside(rows[e]) {
+                    let (w, b) = bit(rows[e]);
+                    seen[w] |= b;
+                    (lo, hi) = (lo.min(w), hi.max(w));
+                }
+            }
+            let mut ext = std::mem::take(&mut st.ext);
+            ext.clear();
+            for w in lo..hi.saturating_add(1).min(seen.len()) {
+                let mut word = std::mem::take(&mut seen[w]);
+                while word != 0 {
+                    let r = (w * u64::BITS as usize) as u32 + word.trailing_zeros();
+                    slot_of[r as usize] = ext.len() as u32;
+                    ext.push(r);
+                    word &= word - 1;
+                }
+            }
+            ext.shrink_to_fit();
             let Some(&root) = st.nodes.last() else {
+                st.ext = ext;
                 continue;
             };
             mark(parent[root as usize], true, &mut on_path);
-            let mut written = vec![false; st.ext.len()];
-            for &s in &st.nodes {
-                for e in row_ptr[s as usize]..row_ptr[s as usize + 1] {
-                    let r = rows[e];
-                    let a = sn_of[r as usize];
-                    if subtree_of[a as usize] != subtree_of[s as usize] {
-                        if on_path[a as usize] {
-                            let slot = st.ext.partition_point(|&x| x < r);
-                            debug_assert_eq!(st.ext.get(slot), Some(&r));
-                            let first = !std::mem::replace(&mut written[slot], true);
-                            ext_slot[e] = slot as u32 | if first { FIRST_WRITE } else { 0 };
-                        } else {
-                            degenerate = true;
-                        }
+            for e in entries() {
+                let r = rows[e];
+                if outside(r) {
+                    if on_path[sn_of[r as usize] as usize] {
+                        let (w, b) = bit(r);
+                        let first = seen[w] & b == 0;
+                        seen[w] |= b;
+                        ext_slot[e] = slot_of[r as usize] | if first { FIRST_WRITE } else { 0 };
+                    } else {
+                        degenerate = true;
                     }
                 }
             }
+            for &r in &ext {
+                seen[bit(r).0] = 0;
+            }
             mark(parent[root as usize], false, &mut on_path);
+            st.ext = ext;
         }
-        for &t in &top {
+        for &t in top.iter() {
             mark(parent[t as usize], true, &mut on_path);
             let r0 = row_ptr[t as usize];
             for e in r0..row_ptr[t as usize + 1] {
@@ -574,36 +736,47 @@ impl<T: Scalar> SolvePlan<T> {
             }
             mark(parent[t as usize], false, &mut on_path);
         }
-        let chain = degenerate;
-        let (subtrees, top, top_levels, ext_slot) = if degenerate {
-            rsprobe::trace!("solve layout: structure not tree-nested, sequential sweeps");
-            let all: Vec<u32> = (0..ns as u32).collect();
-            let levels: Vec<Vec<u32>> = all.iter().rev().map(|&s| vec![s]).collect();
-            (Vec::new(), all, levels, vec![NONE; rows.len()])
-        } else {
-            (subtrees, top, top_levels, ext_slot)
-        };
-        let top_index = {
-            let mut ix = vec![NONE; ns];
-            for (i, &t) in top.iter().enumerate() {
-                ix[t as usize] = i as u32;
-            }
-            ix
-        };
-        let top_acc_ptr: Vec<Vec<usize>> = top_levels
-            .iter()
+        !degenerate
+    }
+
+    /// The schedule of a structure that is not tree-nested: every supernode
+    /// an ancestor of its own level, in one sequential chain.
+    fn sweep_as_chain(&mut self) {
+        rsprobe::trace!("solve layout: structure not tree-nested, sequential sweeps");
+        let ns = self.parent.len() as u32;
+        self.subtrees = Vec::new();
+        self.top = (0..ns).collect();
+        self.top_levels = (0..ns).rev().map(|s| vec![s]).collect();
+        self.ext_slot.clear();
+        self.ext_slot.resize(self.rows.len(), NONE);
+        self.chain = true;
+        self.index_top();
+        self.pull_runs(&[]);
+    }
+
+    /// The ancestors' indices, tree and accumulators, from `top` and
+    /// `top_levels`.
+    fn index_top(&mut self) {
+        let ns = self.parent.len();
+        let (top, row_ptr) = (&mut self.top, &self.row_ptr);
+        let m = |s: u32| row_ptr[s as usize + 1] - row_ptr[s as usize];
+        let mut top_index = vec![NONE; ns];
+        for (i, &t) in top.iter().enumerate() {
+            top_index[t as usize] = i as u32;
+        }
+        self.top_acc_ptr = (self.top_levels.iter())
             .map(|level| {
                 std::iter::once(0)
                     .chain(level.iter().scan(0usize, |o, &s| {
-                        *o += row_ptr[s as usize + 1] - row_ptr[s as usize];
+                        *o += m(s);
                         Some(*o)
                     }))
                     .collect()
             })
             .collect();
-        let top_parent: Vec<u32> = top
+        let mut top_parent: Vec<u32> = top
             .iter()
-            .map(|&t| match parent[t as usize] {
+            .map(|&t| match self.parent[t as usize] {
                 NONE => NONE,
                 p => top_index[p as usize],
             })
@@ -631,10 +804,30 @@ impl<T: Scalar> SolvePlan<T> {
         top_roots.shrink_to_fit();
         let mut top_acc_off = vec![0usize; top.len() + 1];
         for (i, &t) in top.iter().enumerate() {
-            top_acc_off[i + 1] = top_acc_off[i] + row_ptr[t as usize + 1] - row_ptr[t as usize];
+            top_acc_off[i + 1] = top_acc_off[i] + m(t);
         }
-        let mut pulls: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); top.len()];
-        if !chain {
+        top.shrink_to_fit();
+        top_parent.shrink_to_fit();
+        let entries = |s: u32| self.val_rng[s as usize].1 - self.val_rng[s as usize].0;
+        self.subtree_work = (self.subtrees.iter())
+            .map(|st| st.nodes.iter().map(|&s| entries(s)).sum::<usize>())
+            .sum();
+        self.top_index = top_index;
+        self.top_parent = top_parent;
+        self.top_kids_ptr = top_kids_ptr;
+        self.top_kids = top_kids;
+        self.top_roots = top_roots;
+        self.top_acc_off = top_acc_off;
+    }
+
+    /// The runs of accumulator rows every ancestor pulls: per ancestor, its
+    /// rows in each leaf subtree's accumulator and in each lower ancestor's,
+    /// in the order the level sweeps reduce them.
+    fn pull_runs(&mut self, sn_of: &[u32]) {
+        let top_len = self.top.len();
+        let mut pulls: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); top_len];
+        if !self.chain {
+            let top_index = &self.top_index;
             let runs = |src: u32, list: &[u32], pulls: &mut Vec<Vec<(u32, u32, u32)>>| {
                 debug_assert!(list.windows(2).all(|r| r[0] < r[1]));
                 let mut lo = 0;
@@ -645,119 +838,80 @@ impl<T: Scalar> SolvePlan<T> {
                     lo = hi;
                 }
             };
-            for (t, st) in subtrees.iter().enumerate() {
+            for (t, st) in self.subtrees.iter().enumerate() {
                 runs(t as u32, &st.ext, &mut pulls);
             }
-            for level in top_levels.iter().rev() {
+            for level in self.top_levels.iter().rev() {
                 for &d in level {
-                    let src = (subtrees.len() + top_index[d as usize] as usize) as u32;
-                    runs(
-                        src,
-                        &rows[row_ptr[d as usize]..row_ptr[d as usize + 1]],
-                        &mut pulls,
-                    );
+                    let src = (self.subtrees.len() + top_index[d as usize] as usize) as u32;
+                    let (r0, r1) = (self.row_ptr[d as usize], self.row_ptr[d as usize + 1]);
+                    runs(src, &self.rows[r0..r1], &mut pulls);
                 }
             }
         }
-        let mut pull_ptr = vec![0usize; top.len() + 1];
-        for i in 0..top.len() {
+        let mut pull_ptr = vec![0usize; top_len + 1];
+        for i in 0..top_len {
             pull_ptr[i + 1] = pull_ptr[i] + pulls[i].len();
         }
-        let mut pull: Vec<(u32, u32, u32)> = Vec::with_capacity(pull_ptr[top.len()]);
+        let mut pull: Vec<(u32, u32, u32)> = Vec::with_capacity(pull_ptr[top_len]);
         pull.extend(pulls.into_iter().flatten());
-        let entries = |s: u32| val_rng[s as usize].1 - val_rng[s as usize].0;
-        let subtree_work = (subtrees.iter())
-            .map(|st| st.nodes.iter().map(|&s| entries(s)).sum::<usize>())
-            .sum();
-        let plan = Self {
-            n,
-            sn_col,
-            row_ptr,
-            rows,
-            ext_slot,
-            val_rng,
-            vals,
-            diag_inv,
-            subtrees,
-            top_levels,
-            top_index,
-            top_acc_ptr,
-            top: {
-                let mut top = top;
-                top.shrink_to_fit();
-                top
-            },
-            top_roots,
-            top_parent: {
-                let mut p = top_parent;
-                p.shrink_to_fit();
-                p
-            },
-            top_kids_ptr,
-            top_kids,
-            top_acc_off,
-            pull_ptr,
-            pull,
-            chain,
-            subtree_work,
-            spare_rows: Vec::new(),
-            cfg,
-            timed: SweepTimes::default(),
-        };
-        rsprobe::trace!("{}", plan.describe());
-        plan
+        self.pull_ptr = pull_ptr;
+        self.pull = pull;
     }
 
-    pub(crate) fn take_storage(&mut self) -> PanelStorage<T> {
-        PanelStorage {
-            vals: std::mem::take(&mut self.vals),
-            rows: std::mem::take(&mut self.spare_rows),
-        }
-    }
-
-    /// Take `factor`, the next factorization of this plan's analysis, as
-    /// [`from_panels`](Self::from_panels) would. When its supernodes and rows
-    /// are the plan's and `cfg` is unchanged, only the panels and the
-    /// reciprocal diagonal change and the schedule stays; a factorization
-    /// whose pivoting or cancellation changed the rows gets a new plan.
-    pub fn refill(
-        &mut self,
-        factor: PanelFactor<T>,
-        supernode_parent: &[usize],
-        unit: bool,
-        cfg: crate::Sweeps,
+    /// The schedule without the values and the sweep times, for a test
+    /// that compares two plans.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    fn schedule(
+        &self,
+    ) -> (
+        (&[u32], &[usize], &[u32], &[u32], &[(usize, usize)], &[u32]),
+        (
+            &[Subtree],
+            &[Vec<u32>],
+            &[u32],
+            &[Vec<usize>],
+            &[u32],
+            &[u32],
+        ),
+        (
+            &[u32],
+            &[usize],
+            &[u32],
+            &[usize],
+            &[usize],
+            &[(u32, u32, u32)],
+        ),
+        (bool, usize, usize, crate::Sweeps),
     ) {
-        let cfg_now = cfg;
-        let ns = factor.n_supernodes();
-        let same = cfg_now == self.cfg
-            && factor.n == self.n
-            && unit == self.diag_inv.is_empty()
-            && factor.sn_col == self.sn_col
-            && factor.row_ptr == self.row_ptr
-            && factor.rows == self.rows;
-        if !same {
-            rsprobe::add!("layouts rebuilt", 1);
-            *self = Self::from_panels(factor, supernode_parent, unit, cfg);
-            return;
-        }
-        rsprobe::add!("layouts kept", 1);
-        if !unit {
-            for s in 0..ns {
-                let (c0, lay) = (self.sn_col[s] as usize, factor.layout(s));
-                for k in 0..lay.w {
-                    self.diag_inv[c0 + k] = factor.panel(s)[lay.at(k, k)].recip();
-                }
-            }
-        }
-        for s in 0..ns {
-            self.val_rng[s] = (
-                factor.val_off[s],
-                factor.val_off[s] + factor.layout(s).len(),
-            );
-        }
-        let PanelFactor { vals, rows, .. } = factor;
-        self.vals = vals;
-        self.spare_rows = rows;
+        (
+            (
+                &self.sn_col,
+                &self.row_ptr,
+                &self.rows,
+                &self.ext_slot,
+                &self.val_rng,
+                &self.parent,
+            ),
+            (
+                &self.subtrees,
+                &self.top_levels,
+                &self.top_index,
+                &self.top_acc_ptr,
+                &self.top,
+                &self.top_roots,
+            ),
+            (
+                &self.top_parent,
+                &self.top_kids_ptr,
+                &self.top_kids,
+                &self.top_acc_off,
+                &self.pull_ptr,
+                &self.pull,
+            ),
+            (self.chain, self.subtree_work, self.n, self.cfg),
+        )
     }
 
     fn describe(&self) -> String {
@@ -1884,5 +2038,43 @@ mod tests {
                 assert_eq!(xbt, xb, "block solve on {threads} threads");
             }
         }
+    }
+
+    #[test]
+    fn a_refactorization_that_moves_pivots_keeps_the_schedule_and_the_sweep_times() {
+        use crate::{LuSymbolic, OrderingMethod};
+        let opts = Settings::default().with_ordering(OrderingMethod::MetisND);
+        let a = convdiff(60);
+        let mut moved = a.clone();
+        for j in (0..a.n).step_by(3) {
+            for e in a.col_ptr[j]..a.col_ptr[j + 1] {
+                if a.row_idx[e] == j {
+                    moved.values[e] *= 1e-3;
+                }
+            }
+        }
+        let b: Vec<f64> = (0..a.n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
+        let sym = LuSymbolic::analyze(&a, &opts).unwrap();
+        let fresh = sym.factor(&moved, &opts).unwrap();
+        let x = fresh.solve(&b).unwrap();
+        let threads = 4;
+        crate::test_pool::on(threads, || {
+            let mut lu = sym.factor(&a, &opts).unwrap();
+            lu.solve(&b).unwrap();
+            let (rows, shape) = (lu.plan_l.rows.clone(), lu.plan_l.top_parent.as_ptr());
+            sym.refactor(&moved, &opts, &mut lu).unwrap();
+            assert_ne!(lu.plan_l.rows, rows, "pivoting moved rows of L");
+            assert_eq!(lu.plan_l.top_parent.as_ptr(), shape, "the shape stays");
+            for (kept, new) in [(&lu.plan_l, &fresh.plan_l), (&lu.plan_u, &fresh.plan_u)] {
+                assert!(
+                    kept.schedule() == new.schedule(),
+                    "the schedule of a new plan"
+                );
+                assert_eq!(kept.timed.next(1, threads), 1, "the next sweep on the pool");
+            }
+            assert_eq!(lu.solve(&b).unwrap(), x, "the bits of a new plan");
+            let ways: Vec<usize> = lu.plan_l.timed.lock().iter().map(|f| f.ways()).collect();
+            assert_eq!(ways, [2, 0, 0, 0], "both sweeps timed");
+        });
     }
 }

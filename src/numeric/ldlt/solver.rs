@@ -530,7 +530,7 @@ impl LdltSymbolic {
     /// Factor `a` again into `ldlt`, a factor of this analysis (the next
     /// Newton step): the numeric factorization of [`factor`](Self::factor),
     /// its panels written into `ldlt`'s buffer and `ldlt`'s solve schedule
-    /// kept where pivoting left the rows unchanged. The same bits as a fresh
+    /// and sweep times kept. The same bits as a fresh
     /// [`factor`](Self::factor). After an error `ldlt` holds no factor and
     /// refuses to solve until a refactorization succeeds.
     pub fn refactor<T: Scalar>(

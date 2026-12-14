@@ -206,8 +206,8 @@ impl LuSymbolic {
 
     /// Factor `a` again into `lu`, a factor of this analysis (the next
     /// Newton step): the numeric factorization of [`factor`](Self::factor),
-    /// its panels written into `lu`'s buffers and `lu`'s solve schedule kept
-    /// where pivoting left the rows unchanged. The same bits as a fresh
+    /// its panels written into `lu`'s buffers and `lu`'s solve schedules and
+    /// sweep times kept. The same bits as a fresh
     /// [`factor`](Self::factor). After an error `lu` holds no factor and
     /// refuses to solve until a refactorization succeeds.
     pub fn refactor<T: Scalar>(
@@ -506,7 +506,7 @@ impl LuSymbolic {
 pub struct LuSolver<T> {
     factors: LuPivots<T>,
     pub(crate) plan_l: crate::numeric::supernodal::solve::SolvePlan<T>,
-    plan_u: crate::numeric::supernodal::solve::SolvePlan<T>,
+    pub(crate) plan_u: crate::numeric::supernodal::solve::SolvePlan<T>,
     nnz: usize,
     diagnostics: crate::diagnostics::Diagnostics,
     solves: crate::diagnostics::SolveCounter,
