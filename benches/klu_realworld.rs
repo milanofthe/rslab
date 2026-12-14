@@ -91,8 +91,7 @@ fn emit(
     let Ok(path) = std::env::var("RLA_BENCH_OUT") else {
         return;
     };
-    // A phase that a solver does not run is NaN, which JSON writes as null.
-    let num = |v: f64| {
+    let num_or_null = |v: f64| {
         if v.is_finite() {
             format!("{v:e}")
         } else {
@@ -103,12 +102,12 @@ fn emit(
         "{{\"group\":\"{group}\",\"name\":\"{name}\",\"n\":{n},\"nnz\":{nnz},\"solver\":\"{solver}\",\
          \"ana_s\":{},\"fac_s\":{},\"refac_s\":{},\"slv_s\":{},\"sweep_s\":{},\
          \"fill\":{fill},\"blocks\":{blocks},\"res\":{}}}",
-        num(ana_s),
-        num(fac_s),
-        num(refac_s),
-        num(slv_s),
-        num(sweep_s),
-        num(res)
+        num_or_null(ana_s),
+        num_or_null(fac_s),
+        num_or_null(refac_s),
+        num_or_null(slv_s),
+        num_or_null(sweep_s),
+        num_or_null(res)
     );
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
