@@ -215,14 +215,12 @@ fn orthonormalize_recycle<T: Scalar>(
         if orig == 0.0 {
             continue;
         }
-        for _pass in 0..2 {
-            for j in 0..w {
-                let r = dotc(&lead[j * n..j * n + n], &lcol);
-                for kk in 0..n {
-                    lcol[kk] = lcol[kk] - r * lead[j * n + kk];
-                    fcol[kk] = fcol[kk] - r * f[j * n + kk];
-                    gcol[kk] = gcol[kk] - r * g[j * n + kk];
-                }
+        for j in 0..w {
+            let r = dotc(&lead[j * n..j * n + n], &lcol);
+            for kk in 0..n {
+                lcol[kk] = lcol[kk] - r * lead[j * n + kk];
+                fcol[kk] = fcol[kk] - r * f[j * n + kk];
+                gcol[kk] = gcol[kk] - r * g[j * n + kk];
             }
         }
         let nrm = norm2(&lcol);
