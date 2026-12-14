@@ -58,3 +58,11 @@ jobs:
       # https://github.com/milanofthe/rslab/issues/292
       - name: test (matgen superset)
         run: cargo test --features matgen,rsprobe/alloc
+  aarch64:
+    runs-on: [self-hosted, falllow, cpu-24, mem-32]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -q && apt-get install -y -q gcc-aarch64-linux-gnu qemu-user
+      - run: rustup target add aarch64-unknown-linux-gnu --toolchain stable
+      - run: sh scripts/aarch64.sh
