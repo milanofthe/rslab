@@ -420,6 +420,35 @@ fn klu_estimate_bounds_the_symbolic_fill() {
 }
 
 #[test]
+fn klu_block_keeps_the_order_of_least_predicted_fill() {
+    use super::symbolic::{order_block, BlockOrder};
+    use crate::symbolic::OrderingMethod::{Amd, Amf};
+    let mut raced = Vec::new();
+    for m in [4, 40] {
+        let (a, _) = grid_cd(m);
+        let rows = |j: usize| a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]].iter().copied();
+        let (full, _) = crate::symbolic::symmetrized(a.n, rows).unwrap();
+        let (amd, work) = BlockOrder::of(&full, Amd).unwrap();
+        let (amf, _) = BlockOrder::of(&full, Amf).unwrap();
+        let kept = order_block(&full).unwrap();
+        let least = amd.lnz.min(amf.lnz);
+        let race = work.is_some_and(|w| amd.flops >= w);
+        raced.push(race);
+        match race {
+            true => assert_eq!(kept.lnz, least, "grid {m}: the smaller predicted factor"),
+            false => assert_eq!(kept.method, Amd, "grid {m}: AMD alone"),
+        }
+        assert!(kept.lnz <= amd.lnz);
+        assert_eq!(
+            kept.method == Amf,
+            kept.lnz < amd.lnz,
+            "grid {m}: AMD on a tie"
+        );
+    }
+    assert_eq!(raced, [false, true], "only the larger grid can pay for AMF");
+}
+
+#[test]
 fn klu_parallel_replays_are_bit_identical_to_sequential() {
     let (a, b) = grid_cd(32);
     let mut s_seq = KluSolver::factor(&a, &Settings::default()).unwrap();

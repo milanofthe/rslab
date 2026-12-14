@@ -494,15 +494,15 @@ impl BlockOrders {
     }
 }
 
-struct BlockOrder {
-    method: OrderingMethod,
+pub(super) struct BlockOrder {
+    pub(super) method: OrderingMethod,
     perm: Vec<usize>,
-    lnz: u64,
-    flops: u64,
+    pub(super) lnz: u64,
+    pub(super) flops: u64,
 }
 
 impl BlockOrder {
-    fn of(
+    pub(super) fn of(
         full: &CscPattern<i32>,
         method: OrderingMethod,
     ) -> Result<(Self, Option<u64>), RslabError> {
@@ -525,7 +525,7 @@ fn column_flops(count: usize) -> u64 {
 }
 
 // https://github.com/milanofthe/rslab/issues/290
-fn order_block(full: &CscPattern<i32>) -> Result<BlockOrder, RslabError> {
+pub(super) fn order_block(full: &CscPattern<i32>) -> Result<BlockOrder, RslabError> {
     let (amd, work) = BlockOrder::of(full, OrderingMethod::Amd)?;
     let amf = match work.is_some_and(|w| amd.flops >= w) {
         true => Some(BlockOrder::of(full, OrderingMethod::Amf)?.0),
