@@ -568,7 +568,7 @@ mod tests {
         let mut order: Vec<i32> = (0..n as i32).collect();
         rng.shuffle(&mut order);
         let pairs = rng.gen_range(n as u64 / 2 + 1) as usize;
-        for pair in order.chunks_exact(2).take(pairs) {
+        for pair in order.as_chunks::<2>().0.iter().take(pairs) {
             match_[pair[0] as usize] = pair[1];
             match_[pair[1] as usize] = pair[0];
         }

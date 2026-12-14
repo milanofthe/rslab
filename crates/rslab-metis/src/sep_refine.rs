@@ -371,29 +371,11 @@ pub(crate) fn balance_node_separator(
 }
 
 #[cfg(test)]
-pub(crate) fn is_valid_trisection(graph: &Graph, labels: &[u8]) -> bool {
-    for v in 0..graph.nvtxs as usize {
-        let lv = labels[v];
-        if lv != PART_A && lv != PART_B {
-            continue;
-        }
-        for k in graph.xadj[v] as usize..graph.xadj[v + 1] as usize {
-            let u = graph.adjncy[k] as usize;
-            let lu = labels[u];
-            if (lv == PART_A && lu == PART_B) || (lv == PART_B && lu == PART_A) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fm_refine::separator_weight;
     use crate::initial_partition::initial_bisect_ggp;
-    use crate::separator::construct_separator;
+    use crate::separator::{construct_separator, is_valid_separator};
     use crate::tests::grid;
 
     fn refined_grid_case(m: usize, n: usize, seed: u64) -> (Graph, Vec<u8>, i64) {
@@ -411,12 +393,12 @@ mod tests {
     fn refine_preserves_trisection_and_bookkeeping() {
         for seed in [1u64, 7, 21, 33] {
             let (g, labels, _) = refined_grid_case(12, 12, seed);
-            assert!(is_valid_trisection(&g, &labels), "seed {seed}");
+            assert!(is_valid_separator(&g, &labels), "seed {seed}");
             let mut labels2 = labels.clone();
             let mut rng = SplitMix::new(99);
             let w = refine_node_separator(&g, &mut labels2, &MetisOptions::default(), &mut rng);
             assert_eq!(w, separator_weight(&g, &labels2), "bookkeeping");
-            assert!(is_valid_trisection(&g, &labels2));
+            assert!(is_valid_separator(&g, &labels2));
         }
     }
 
@@ -442,7 +424,7 @@ mod tests {
         assert_eq!(before, 24);
         let mut rng = SplitMix::new(3);
         let after = refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng);
-        assert!(is_valid_trisection(&g, &labels));
+        assert!(is_valid_separator(&g, &labels));
         assert_eq!(after, separator_weight(&g, &labels), "bookkeeping");
         assert!(
             after <= 10,
@@ -460,10 +442,10 @@ mod tests {
                 _ => PART_B,
             })
             .collect();
-        assert!(is_valid_trisection(&g, &labels));
+        assert!(is_valid_separator(&g, &labels));
         let mut rng = SplitMix::new(11);
         balance_node_separator(&g, &mut labels, 0.20, &mut rng);
-        assert!(is_valid_trisection(&g, &labels));
+        assert!(is_valid_separator(&g, &labels));
         let a: i64 = labels
             .iter()
             .enumerate()

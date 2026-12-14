@@ -179,11 +179,8 @@ pub fn is_valid_separator(graph: &Graph, labels: &[u8]) -> bool {
         if lv != PART_A && lv != PART_B {
             continue;
         }
-        let lo = graph.xadj[v] as usize;
-        let hi = graph.xadj[v + 1] as usize;
-        for k in lo..hi {
-            let u = graph.adjncy[k] as usize;
-            let lu = labels[u];
+        for &u in graph.neighbors(v as i32) {
+            let lu = labels[u as usize];
             if (lv == PART_A && lu == PART_B) || (lv == PART_B && lu == PART_A) {
                 return false;
             }

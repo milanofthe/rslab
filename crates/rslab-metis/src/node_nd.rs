@@ -96,24 +96,24 @@ pub(crate) fn nd_order(
     let writer = IpermWriter::new(n, opts.progress.as_ref());
     let acc = AtomicStats::default();
 
-    let (cc_label, ncc) = connected_components(&graph);
-    stats.n_components = ncc as u32;
-    let mut work: Vec<(Graph, Vec<i32>, usize, u64)> = Vec::new();
-    if ncc == 1 {
-        let vtx_map = (0..graph.nvtxs).collect();
-        work.push((graph, vtx_map, 0, child_seed(opts.seed, 0)));
+    let (cc_label, cc_size) = connected_components(&graph);
+    stats.n_components = cc_size.len() as u32;
+    let vtx_map: Vec<i32> = (0..graph.nvtxs).collect();
+    let work: Vec<(Graph, Vec<i32>, usize, u64)> = if cc_size.len() == 1 {
+        vec![(graph, vtx_map, 0, child_seed(opts.seed, 0))]
     } else {
         let mut offset: usize = 0;
-        for c in 0..ncc {
-            let (sub, vtx_map) = extract_by_label(&graph, &cc_label, c as i32);
-            let count = sub.nvtxs as usize;
-            if count > 0 {
-                work.push((sub, vtx_map, offset, child_seed(opts.seed, c as u64)));
-            }
-            offset += count;
-        }
+        let (members, start) = group(&cc_label, &cc_size);
+        let parts = induced_parts(&graph, &vtx_map, &members, &start);
         drop(graph);
-    }
+        (parts.into_iter().enumerate())
+            .map(|(c, (sub, map))| {
+                let off = offset;
+                offset += sub.nvtxs as usize;
+                (sub, map, off, child_seed(opts.seed, c as u64))
+            })
+            .collect()
+    };
     let results: Vec<Result<(), OrderingError>> = rspool::map_owned(
         work,
         rspool::Work::ns(f64::INFINITY),
@@ -153,24 +153,18 @@ fn nd_subproblem(
     }
     let mut local = MetisStats::default();
 
-    let (cc_label, ncc) = connected_components(&subgraph);
-    if ncc > 1 {
-        let mut parts = Vec::with_capacity(ncc);
-        let mut off = offset;
-        for c in 0..ncc {
-            let (sub, map) = extract_by_label(&subgraph, &cc_label, c as i32);
-            let map_to_orig: Vec<i32> = map.iter().map(|&local| vtx_map[local as usize]).collect();
-            let count = sub.nvtxs as usize;
-            if count > 0 {
-                let seed = child_seed(seed, crate::constants::CHILD_SEED_OFFSET + c as u64);
-                parts.push((sub, map_to_orig, off, seed));
-            }
-            off += count;
-        }
+    let (cc_label, cc_size) = connected_components(&subgraph);
+    if cc_size.len() > 1 {
+        let (members, start) = group(&cc_label, &cc_size);
+        let parts = induced_parts(&subgraph, &vtx_map, &members, &start);
         drop(subgraph);
         drop(vtx_map);
-        for (sub, map, off, seed) in parts {
+        let mut off = offset;
+        for (c, (sub, map)) in parts.into_iter().enumerate() {
+            let count = sub.nvtxs as usize;
+            let seed = child_seed(seed, crate::constants::CHILD_SEED_OFFSET + c as u64);
             nd_subproblem(sub, map, off, seed, opts, writer, acc)?;
+            off += count;
         }
         return Ok(());
     }
@@ -183,45 +177,25 @@ fn nd_subproblem(
 
     let mut rng = SplitMix::new(seed);
     let labels = multilevel_node_bisection(&subgraph, opts, &mut rng, &mut local)?;
-    let mut a_verts: Vec<i32> = Vec::new();
-    let mut b_verts: Vec<i32> = Vec::new();
-    let mut s_verts: Vec<i32> = Vec::new();
-    for (v, &l) in labels.iter().enumerate() {
-        match l {
-            PART_A => a_verts.push(v as i32),
-            PART_B => b_verts.push(v as i32),
-            _ => s_verts.push(v as i32),
-        }
-    }
+    let (members, na, separator) = sides(&labels);
+    let nb = members.len() - na;
 
-    let big = a_verts.len().max(b_verts.len());
-    if a_verts.is_empty()
-        || b_verts.is_empty()
-        || big as f64 >= crate::constants::UNBALANCED_SPLIT_FRACTION * n as f64
-    {
+    let big = na.max(nb);
+    if na == 0 || nb == 0 || big as f64 >= crate::constants::UNBALANCED_SPLIT_FRACTION * n as f64 {
         amd_leaf(&subgraph, &vtx_map, offset, writer, &mut local)?;
         acc.add(&local);
         return Ok(());
     }
 
-    local.n_separator_vertices += s_verts.len() as u32;
-    let na = a_verts.len();
-    let nb = b_verts.len();
-    for (i, &v) in s_verts.iter().enumerate() {
+    for (i, &v) in separator.iter().enumerate() {
         writer.set(vtx_map[v as usize] as usize, (offset + na + nb + i) as i32);
     }
-    writer.placed.add(s_verts.len());
+    local.n_separator_vertices += separator.len() as u32;
+    writer.placed.add(separator.len());
 
-    let (sub_a, map_a_local) = extract_by_list(&subgraph, &a_verts);
-    let map_a: Vec<i32> = map_a_local
-        .iter()
-        .map(|&local| vtx_map[local as usize])
-        .collect();
-    let (sub_b, map_b_local) = extract_by_list(&subgraph, &b_verts);
-    let map_b: Vec<i32> = map_b_local
-        .iter()
-        .map(|&local| vtx_map[local as usize])
-        .collect();
+    let mut halves = induced_parts(&subgraph, &vtx_map, &members, &[0, na, na + nb]).into_iter();
+    let (sub_a, map_a) = halves.next().expect("two halves");
+    let (sub_b, map_b) = halves.next().expect("two halves");
     drop(subgraph);
     drop(vtx_map);
     acc.add(&local);
@@ -381,16 +355,18 @@ fn invert_iperm(iperm: &[i32], n: usize) -> Result<Vec<i32>, OrderingError> {
     Ok(perm)
 }
 
-fn connected_components(graph: &Graph) -> (Vec<i32>, usize) {
+fn connected_components(graph: &Graph) -> (Vec<i32>, Vec<usize>) {
     let n = graph.nvtxs as usize;
     let mut cc: Vec<i32> = vec![-1; n];
-    let mut ncc: i32 = 0;
+    let mut size: Vec<usize> = Vec::new();
     let mut queue: Vec<i32> = Vec::new();
     for start in 0..n {
         if cc[start] >= 0 {
             continue;
         }
+        let ncc = size.len() as i32;
         cc[start] = ncc;
+        let mut count = 1;
         queue.clear();
         queue.push(start as i32);
         while let Some(v) = queue.pop() {
@@ -400,57 +376,80 @@ fn connected_components(graph: &Graph) -> (Vec<i32>, usize) {
             for &u in &graph.adjncy[lo..hi] {
                 if cc[u as usize] < 0 {
                     cc[u as usize] = ncc;
+                    count += 1;
                     queue.push(u);
                 }
             }
         }
-        ncc += 1;
+        size.push(count);
     }
-    (cc, ncc as usize)
+    (cc, size)
 }
 
-fn extract_by_label(graph: &Graph, label: &[i32], c: i32) -> (Graph, Vec<i32>) {
-    let n = graph.nvtxs as usize;
-    let mut vtx_map: Vec<i32> = Vec::new();
-    let mut local_id: Vec<i32> = vec![-1; n];
-    for v in 0..n {
-        if label[v] == c {
-            local_id[v] = vtx_map.len() as i32;
-            vtx_map.push(v as i32);
+fn sides(labels: &[u8]) -> (Vec<i32>, usize, Vec<i32>) {
+    let (mut a, mut b, mut separator) = (Vec::new(), Vec::new(), Vec::new());
+    for (v, &l) in labels.iter().enumerate() {
+        match l {
+            PART_A => a.push(v as i32),
+            PART_B => b.push(v as i32),
+            _ => separator.push(v as i32),
         }
     }
-    (build_induced(graph, &vtx_map, &local_id), vtx_map)
+    let na = a.len();
+    a.append(&mut b);
+    (a, na, separator)
 }
 
-fn extract_by_list(graph: &Graph, verts: &[i32]) -> (Graph, Vec<i32>) {
-    let n = graph.nvtxs as usize;
-    let mut local_id: Vec<i32> = vec![-1; n];
-    for (i, &v) in verts.iter().enumerate() {
-        local_id[v as usize] = i as i32;
+fn group(label: &[i32], size: &[usize]) -> (Vec<i32>, Vec<usize>) {
+    let mut start = Vec::with_capacity(size.len() + 1);
+    start.push(0);
+    for &s in size {
+        start.push(start[start.len() - 1] + s);
     }
-    let vtx_map = verts.to_vec();
-    (build_induced(graph, &vtx_map, &local_id), vtx_map)
+    let mut members = vec![0i32; label.len()];
+    let mut next = start.clone();
+    for (v, &p) in label.iter().enumerate() {
+        members[next[p as usize]] = v as i32;
+        next[p as usize] += 1;
+    }
+    (members, start)
 }
 
-fn build_induced(graph: &Graph, vtx_map: &[i32], local_id: &[i32]) -> Graph {
-    let sub_n = vtx_map.len();
-    let bound: usize = vtx_map.iter().map(|&v| graph.degree(v) as usize).sum();
+fn induced_parts(
+    graph: &Graph,
+    vtx_map: &[i32],
+    members: &[i32],
+    start: &[usize],
+) -> Vec<(Graph, Vec<i32>)> {
+    let mut at = vec![-1i32; graph.nvtxs as usize];
+    for (i, &v) in members.iter().enumerate() {
+        at[v as usize] = i as i32;
+    }
+    (start.windows(2))
+        .map(|w| {
+            let verts = &members[w[0]..w[1]];
+            let map = verts.iter().map(|&v| vtx_map[v as usize]).collect();
+            (induced(graph, verts, &at, w[0] as i32), map)
+        })
+        .collect()
+}
+
+fn induced(graph: &Graph, verts: &[i32], at: &[i32], first: i32) -> Graph {
+    let size = verts.len() as u32;
     let unit = graph.adjwgt.is_empty();
-    let mut xadj: Vec<i32> = Vec::with_capacity(sub_n + 1);
+    let bound: usize = verts.iter().map(|&v| graph.degree(v) as usize).sum();
+    let mut xadj: Vec<i32> = Vec::with_capacity(verts.len() + 1);
     let mut adjncy: Vec<i32> = Vec::with_capacity(bound);
     let mut adjwgt: Vec<i32> = Vec::with_capacity(if unit { 0 } else { bound });
-    let mut vwgt: Vec<i32> = Vec::with_capacity(sub_n);
+    let mut vwgt: Vec<i32> = Vec::with_capacity(verts.len());
     xadj.push(0);
-    for &orig in vtx_map {
-        let v = orig as usize;
+    for &v in verts {
+        let v = v as usize;
         vwgt.push(graph.vwgt[v]);
-        let lo = graph.xadj[v] as usize;
-        let hi = graph.xadj[v + 1] as usize;
-        for k in lo..hi {
-            let u = graph.adjncy[k] as usize;
-            let lu = local_id[u];
-            if lu >= 0 {
-                adjncy.push(lu);
+        for k in graph.xadj[v] as usize..graph.xadj[v + 1] as usize {
+            let local = at[graph.adjncy[k] as usize].wrapping_sub(first);
+            if (local as u32) < size {
+                adjncy.push(local);
                 if !unit {
                     adjwgt.push(graph.adjwgt[k]);
                 }
@@ -461,7 +460,7 @@ fn build_induced(graph: &Graph, vtx_map: &[i32], local_id: &[i32]) -> Graph {
     adjncy.shrink_to_fit();
     adjwgt.shrink_to_fit();
     Graph {
-        nvtxs: sub_n as i32,
+        nvtxs: verts.len() as i32,
         xadj,
         adjncy,
         vwgt,
@@ -526,8 +525,8 @@ mod tests {
         let (cp, ri) = csc_from_triples(18, &t);
         let pat = CscPattern::new(18, &cp, &ri).unwrap();
         let g = Graph::from_csc_pattern(&pat).unwrap();
-        let (_, ncc) = connected_components(&g);
-        assert_eq!(ncc, 2);
+        let (_, size) = connected_components(&g);
+        assert_eq!(size, vec![9, 9]);
     }
 
     #[test]
@@ -669,19 +668,11 @@ mod tests {
             }
             let mut st = MetisStats::default();
             let labels = multilevel_node_bisection(&g, &opts, &mut rng, &mut st).unwrap();
-            let mut a_verts: Vec<i32> = Vec::new();
-            let mut b_verts: Vec<i32> = Vec::new();
-            let mut ns = 0usize;
-            for (v, &l) in labels.iter().enumerate() {
-                match l {
-                    PART_A => a_verts.push(v as i32),
-                    PART_B => b_verts.push(v as i32),
-                    _ => ns += 1,
-                }
-            }
-            let big = a_verts.len().max(b_verts.len());
-            if a_verts.is_empty()
-                || b_verts.is_empty()
+            let (members, na, separator) = sides(&labels);
+            let (nb, ns) = (members.len() - na, separator.len());
+            let big = na.max(nb);
+            if na == 0
+                || nb == 0
                 || big as f64 >= crate::constants::UNBALANCED_SPLIT_FRACTION * gn as f64
             {
                 continue;
@@ -700,14 +691,14 @@ mod tests {
                     depth,
                     gn,
                     ns,
-                    a_verts.len().min(b_verts.len()) as f64 / big as f64,
+                    na.min(nb) as f64 / big as f64,
                     ratio
                 );
             }
-            let (sub_a, _) = extract_by_list(&g, &a_verts);
-            let (sub_b, _) = extract_by_list(&g, &b_verts);
-            work.push((sub_a, depth + 1));
-            work.push((sub_b, depth + 1));
+            let ids: Vec<i32> = (0..g.nvtxs).collect();
+            for (sub, _) in induced_parts(&g, &ids, &members, &[0, na, na + nb]) {
+                work.push((sub, depth + 1));
+            }
         }
         for (d, &(cnt, sr, ssep)) in per_depth.iter().enumerate() {
             println!(
@@ -732,15 +723,90 @@ mod tests {
         );
     }
 
+    fn induced_one(graph: &Graph, vtx_map: &[i32], label: &[i32], p: i32) -> (Graph, Vec<i32>) {
+        let verts: Vec<usize> = (0..label.len()).filter(|&v| label[v] == p).collect();
+        let local = |u: usize| verts.iter().position(|&w| w == u).unwrap() as i32;
+        let mut sub = Graph {
+            nvtxs: verts.len() as i32,
+            xadj: vec![0],
+            adjncy: Vec::new(),
+            vwgt: verts.iter().map(|&v| graph.vwgt[v]).collect(),
+            adjwgt: Vec::new(),
+        };
+        for &v in &verts {
+            for k in graph.xadj[v] as usize..graph.xadj[v + 1] as usize {
+                let u = graph.adjncy[k] as usize;
+                if label[u] == p {
+                    sub.adjncy.push(local(u));
+                    if !graph.adjwgt.is_empty() {
+                        sub.adjwgt.push(graph.adjwgt[k]);
+                    }
+                }
+            }
+            sub.xadj.push(sub.adjncy.len() as i32);
+        }
+        (sub, verts.iter().map(|&v| vtx_map[v]).collect())
+    }
+
     #[test]
-    fn extract_induced_preserves_edges() {
-        let t = grid_triples(3, 3);
-        let (cp, ri) = csc_from_triples(9, &t);
-        let pat = CscPattern::new(9, &cp, &ri).unwrap();
-        let g = Graph::from_csc_pattern(&pat).unwrap();
-        let (sub, map) = extract_by_list(&g, &[0, 1, 2]);
-        assert_eq!(sub.nvtxs, 3);
-        assert_eq!(map, vec![0, 1, 2]);
-        assert_eq!(sub.adjncy.len(), 4);
+    fn split_equals_extraction_part_by_part() {
+        let mut rng = SplitMix::new(11);
+        for trial in 0..300 {
+            let n = 1 + rng.gen_range(120) as usize;
+            let hubs = rng.gen_range(3) as usize;
+            let mut t: Vec<(usize, usize)> = (0..n).map(|v| (v, v)).collect();
+            for _ in 0..rng.gen_range(2 * n as u64) {
+                let (u, v) = (rng.gen_range(n as u64), rng.gen_range(n as u64));
+                t.push((u.max(v) as usize, u.min(v) as usize));
+            }
+            for h in 0..hubs.min(n) {
+                for v in h + 1..n {
+                    if rng.gen_range(2) == 0 {
+                        t.push((v, h));
+                    }
+                }
+            }
+            let (cp, ri) = csc_from_triples(n, &t);
+            let pat = CscPattern::new(n, &cp, &ri).unwrap();
+            let mut g = Graph::from_csc_pattern(&pat).unwrap();
+            g.vwgt = (0..n).map(|_| 1 + rng.gen_range(5) as i32).collect();
+            if trial % 2 == 1 {
+                g.adjwgt = (0..g.adjncy.len())
+                    .map(|_| 1 + rng.gen_range(9) as i32)
+                    .collect();
+            }
+            let mut vtx_map: Vec<i32> = (0..n as i32).map(|v| 3 * v + 1).collect();
+            rng.shuffle(&mut vtx_map);
+            let (label, members, start) = match trial % 3 {
+                0 => {
+                    let (label, size) = connected_components(&g);
+                    let (members, start) = group(&label, &size);
+                    (label, members, start)
+                }
+                _ => {
+                    let nparts = 1 + rng.gen_range(n as u64) as i32;
+                    let label: Vec<i32> = (0..n)
+                        .map(|_| rng.gen_range(nparts as u64 + 1) as i32 - 1)
+                        .collect();
+                    let (mut members, mut start) = (Vec::new(), vec![0]);
+                    for p in 0..nparts {
+                        members.extend((0..n as i32).filter(|&v| label[v as usize] == p));
+                        start.push(members.len());
+                    }
+                    (label, members, start)
+                }
+            };
+            let parts = induced_parts(&g, &vtx_map, &members, &start);
+            assert_eq!(parts.len(), start.len() - 1);
+            for (p, (sub, map)) in parts.iter().enumerate() {
+                let (want, want_map) = induced_one(&g, &vtx_map, &label, p as i32);
+                assert_eq!(map, &want_map, "trial {trial} part {p}");
+                assert_eq!(sub.nvtxs, want.nvtxs);
+                assert_eq!(sub.xadj, want.xadj);
+                assert_eq!(sub.adjncy, want.adjncy);
+                assert_eq!(sub.vwgt, want.vwgt);
+                assert_eq!(sub.adjwgt, want.adjwgt);
+            }
+        }
     }
 }
