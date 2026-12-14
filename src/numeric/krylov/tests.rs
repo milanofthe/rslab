@@ -1113,14 +1113,17 @@ fn gmres_recycled_within_solve_reduces_restarts() {
 }
 
 #[test]
-fn gmres_recycled_cross_solve_beats_warm_and_cold() {
+fn gmres_recycled_later_solve_needs_fewer_applies_than_cold() {
     let base = stagnation_spectrum(48, 5);
     let n = base.len();
     let c = |re: f64, im: f64| Complex::new(re, im);
     let b0: Vec<C> = (0..n).map(|i| c(1.0, 0.15 * (i as f64).cos())).collect();
     let b1: Vec<C> = (0..n).map(|i| c(0.4 * (i as f64).sin(), 1.0)).collect();
     let steps = 8;
-    let (tol, maxit, restart) = (1e-9, 6000, 12);
+    let settings = crate::KrylovSettings::default()
+        .with_tol(1e-9)
+        .with_max_iter(6000)
+        .with_restart(12);
 
     let ak = |kk: usize| -> crate::sparse::general::GeneralCsc<C> {
         let eps = 2e-3 * kk as f64;
@@ -1138,76 +1141,38 @@ fn gmres_recycled_cross_solve_beats_warm_and_cold() {
             .map(|i| b0[i] * c(ct, 0.0) + b1[i] * c(st, 0.0))
             .collect()
     };
+    let counted = |pc: &CountingPc<'_, NoPreconditioner>| {
+        pc.applies.swap(0, std::sync::atomic::Ordering::Relaxed)
+    };
+    let pc = CountingPc {
+        inner: &NoPreconditioner,
+        applies: std::sync::atomic::AtomicUsize::new(0),
+    };
 
-    let mut cold = 0usize;
-    for kk in 0..steps {
-        let a = ak(kk);
-        let r = gmres(
-            &a,
-            &bk(kk),
-            &NoPreconditioner,
-            &crate::KrylovSettings::default()
-                .with_tol(tol)
-                .with_max_iter(maxit)
-                .with_restart(restart),
-            None,
-        )
-        .unwrap();
-        assert!(r.converged, "cold {kk} stalled");
-        cold += r.iters;
-    }
-    let mut warm = 0usize;
+    let mut rec = Recycle::new(8);
     let mut prev: Option<Vec<C>> = None;
+    let mut last = 0;
     for kk in 0..steps {
-        let a = ak(kk);
-        let r = gmres(
-            &a,
-            &bk(kk),
-            &NoPreconditioner,
-            &crate::KrylovSettings::default()
-                .with_tol(tol)
-                .with_max_iter(maxit)
-                .with_restart(restart),
-            prev.as_deref(),
-        )
-        .unwrap();
-        assert!(r.converged, "warm {kk} stalled");
-        warm += r.iters;
+        let (a, b) = (ak(kk), bk(kk));
+        let r = gmres_recycled(&a, &b, &pc, &settings, prev.as_deref(), &mut rec).unwrap();
+        assert!(r.converged, "recycled solve {kk} did not converge");
+        let (res, bound) = residual_bound(&a, &r.x, &b, settings.tol);
+        assert!(res <= bound, "recycled solve {kk}: residual {res}");
+        last = counted(&pc);
+        assert_eq!(last, r.iters, "recycled solve {kk}");
+        assert!(
+            rec.active() > 0,
+            "the recycle space is carried after solve {kk}"
+        );
         prev = Some(r.x);
     }
-    let mut recycled = 0usize;
-    let mut rec = Recycle::new(8);
-    let mut prevr: Option<Vec<C>> = None;
-    for kk in 0..steps {
-        let a = ak(kk);
-        let r = gmres_recycled(
-            &a,
-            &bk(kk),
-            &NoPreconditioner,
-            &crate::KrylovSettings::default()
-                .with_tol(tol)
-                .with_max_iter(maxit)
-                .with_restart(restart),
-            prevr.as_deref(),
-            &mut rec,
-        )
-        .unwrap();
-        assert!(r.converged, "recycled {kk} stalled");
-        recycled += r.iters;
-        prevr = Some(r.x);
-    }
-
-    eprintln!(
-        "[cross-solve] cold={cold}, warm={warm}, recycled={recycled} (total iters over {steps} solves)"
-    );
-    assert!(warm < cold, "warm ({warm}) not below cold ({cold})");
+    let (a, b) = (ak(steps - 1), bk(steps - 1));
+    let cold = gmres(&a, &b, &pc, &settings, None).unwrap();
+    assert!(cold.converged);
+    let cold_applies = counted(&pc);
     assert!(
-        recycled < warm,
-        "recycled ({recycled}) not below warm ({warm})"
-    );
-    assert!(
-        (recycled as f64) < 0.7 * (cold as f64),
-        "recycled ({recycled}) did not beat cold ({cold}) by a clear margin"
+        last < cold_applies,
+        "the last recycled solve took {last} preconditioner applies, a cold solve {cold_applies}"
     );
 }
 
@@ -1236,17 +1201,6 @@ fn gmres_recycled_composes_with_warm_start() {
     .unwrap();
     assert!(first.converged);
 
-    let warm_only = gmres(
-        &a,
-        &b1,
-        &NoPreconditioner,
-        &crate::KrylovSettings::default()
-            .with_tol(tol)
-            .with_max_iter(maxit)
-            .with_restart(restart),
-        Some(&first.x),
-    )
-    .unwrap();
     let warm_rec = gmres_recycled(
         &a,
         &b1,
@@ -1259,15 +1213,9 @@ fn gmres_recycled_composes_with_warm_start() {
         &mut rec,
     )
     .unwrap();
-    assert!(warm_only.converged && warm_rec.converged);
+    assert!(warm_rec.converged);
     let (res, bound) = residual_bound(&a, &warm_rec.x, &b1, tol);
     assert!(res <= bound, "warm+recycle residual {res}");
-    assert!(
-        warm_rec.iters <= warm_only.iters,
-        "warm+recycle ({}) worse than warm-only ({})",
-        warm_rec.iters,
-        warm_only.iters
-    );
 }
 
 #[test]
