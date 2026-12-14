@@ -25,7 +25,8 @@ pub const BOOKKEEPING: u64 = 512 << 10;
 /// product of its node runs other ready work meanwhile (rayon's work
 /// stealing), which can be another node (nodes).
 /// Used by: `memory::worker_bytes`, `memory::pooled_bytes`, the heaviest
-/// node set of the memory plan.
+/// node set of the memory plan, the objects a shelf of
+/// `supernodal::store::ScratchPool` keeps.
 /// Why: one node of its own plus one stolen while it waits.
 /// Contract: estimate.
 pub const NODES_PER_WORKER: usize = 2;

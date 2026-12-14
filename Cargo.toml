@@ -66,6 +66,9 @@ gemm = { version = "0.19", default-features = false, features = ["rayon", "x86-v
 # Portable SIMD with runtime dispatch for the complex column kernels of the
 # Schur form; the one `gemm` builds on.
 pulp = "0.22"
+# `CachePadded`: the shelves of a scratch pool on cache lines of their own
+# (already in the tree through rayon).
+crossbeam-utils = "0.8"
 # The fill-reducing orderings behind `OrderingMethod`.
 rslab-ordering-core = { path = "crates/rslab-ordering-core", version = "2.0" }
 rslab-amd = { path = "crates/rslab-amd", version = "2.0" }
