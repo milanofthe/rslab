@@ -1222,6 +1222,7 @@ dependencies = [
 name = "rslab"
 version = "2.0.0"
 dependencies = [
+ "crossbeam-utils",
  "faer",
  "flate2",
  "gemm",
