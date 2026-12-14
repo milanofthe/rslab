@@ -291,7 +291,7 @@ pub(super) fn update_recycle<T: RecycleScalar>(
     jdim: usize,
     p_arn: usize,
     k: usize,
-) -> Option<(Vec<T>, Vec<T>, Vec<T>, usize)> {
+) -> Option<(Vec<T>, Vec<T>, Vec<T>)> {
     let d = ncur + jdim;
     if d == 0 || k == 0 {
         return None;
@@ -368,7 +368,7 @@ pub(super) fn update_recycle<T: RecycleScalar>(
     for v in [&mut newu, &mut newp, &mut newc] {
         v.truncate(kept * n);
     }
-    Some((newu, newp, newc, kept))
+    Some((newu, newp, newc))
 }
 
 /// **GCRO-DR** - flexible right-preconditioned restarted GMRES with **Krylov
@@ -616,9 +616,9 @@ where
             })
             .flatten();
         products = Some(match updated {
-            Some((newu, newp, newc, kept)) => {
+            Some((newu, newp, newc)) => {
+                ncur = newu.len() / n;
                 u = newu;
-                ncur = kept;
                 (newp, newc)
             }
             None => (pmat, cmat),

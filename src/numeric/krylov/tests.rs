@@ -1396,9 +1396,9 @@ fn recycle_update_keeps_c_equal_to_a_p_and_orthonormal() {
                 super::util::axpy(&c[i * n..(i + 1) * n], -s, &mut r);
             }
             let (vb, zb, hbar, bmat) = arnoldi_cycle_orthogonal_to_c(&a, m, &c, kc, &r, steps);
-            (u, p, c, kc) =
-                update_recycle(&u, &p, &c, &vb, &zb, &hbar, &bmat, n, kc, steps, steps, k)
-                    .expect("the cycle gives a recycle space");
+            (u, p, c) = update_recycle(&u, &p, &c, &vb, &zb, &hbar, &bmat, n, kc, steps, steps, k)
+                .expect("the cycle gives a recycle space");
+            kc = u.len() / n;
             let gram_schmidt_per_cycle = (cycle + 1) as f64 * gram_schmidt(kc + steps + 1, n, U64);
             let mut ap = vec![C::default(); n * kc];
             a.apply_block(&p, &mut ap, kc);
