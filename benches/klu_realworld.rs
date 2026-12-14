@@ -91,12 +91,25 @@ fn emit(
     let Ok(path) = std::env::var("RLA_BENCH_OUT") else {
         return;
     };
-    let rec = serde_json::json!({
-        "group": group, "name": name, "n": n, "nnz": nnz, "solver": solver,
-        "ana_s": ana_s, "fac_s": fac_s, "refac_s": refac_s,
-        "slv_s": slv_s, "sweep_s": sweep_s,
-        "fill": fill, "blocks": blocks, "res": res,
-    });
+    // A phase that a solver does not run is NaN, which JSON writes as null.
+    let num = |v: f64| {
+        if v.is_finite() {
+            format!("{v:e}")
+        } else {
+            "null".into()
+        }
+    };
+    let rec = format!(
+        "{{\"group\":\"{group}\",\"name\":\"{name}\",\"n\":{n},\"nnz\":{nnz},\"solver\":\"{solver}\",\
+         \"ana_s\":{},\"fac_s\":{},\"refac_s\":{},\"slv_s\":{},\"sweep_s\":{},\
+         \"fill\":{fill},\"blocks\":{blocks},\"res\":{}}}",
+        num(ana_s),
+        num(fac_s),
+        num(refac_s),
+        num(slv_s),
+        num(sweep_s),
+        num(res)
+    );
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)

@@ -17,6 +17,5 @@ run() { echo "== $*"; "$@"; }
 echo "== $target under qemu-user: the results of AArch64, not its timings and not the memory order of a weakly ordered machine"
 unset RUSTFLAGS
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=generic"
-# https://github.com/sarah-quinones/gemm/issues/31
-run cargo test --no-fail-fast --features matgen,rsprobe/alloc --config profile.dev.package.gemm-f16.opt-level=3
+run cargo test --no-fail-fast --features matgen,rsprobe/alloc
 echo "== aarch64 green"
