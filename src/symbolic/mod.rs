@@ -192,15 +192,12 @@ pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
     ))
 }
 
-/// An order of a pattern with the column counts of its factor, and the work
-/// of the ordering where the method counts it (AMD and AMF).
 pub(crate) struct PlainOrder {
     pub perm: Vec<usize>,
     pub col_counts: Vec<usize>,
     pub work: Option<u64>,
 }
 
-/// Order the full symmetric pattern `full` with `method` alone.
 pub(crate) fn order_plain(
     full: &CscPattern<i32>,
     method: OrderingMethod,

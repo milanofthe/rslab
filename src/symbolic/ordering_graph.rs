@@ -98,10 +98,6 @@ impl<'a> OrderingGraph<'a> {
     }
 }
 
-/// Order the plain `pattern` with `method`, without the compressed graph,
-/// and return the structure of the order with the work of the ordering
-/// where the method counts it ([`rslab_amd::AmdStats::work`] for AMD and
-/// AMF).
 pub(super) fn plain(
     pattern: &CscPattern<i32>,
     method: OrderingMethod,

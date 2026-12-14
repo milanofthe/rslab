@@ -478,7 +478,6 @@ struct OrderedForm {
     blocks: BlockOrders,
 }
 
-/// How many blocks AMD and AMF ordered.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct BlockOrders {
     amd: usize,
@@ -520,21 +519,12 @@ impl BlockOrder {
     }
 }
 
-/// The predicted flops of a column with `count` entries in `L`, the
-/// diagonal included: `c` divisions and `c^2` multiply-subtract pairs for
-/// the `c` entries below the diagonal.
 fn column_flops(count: usize) -> u64 {
     let c = count.saturating_sub(1) as u64;
     c + c * c
 }
 
-/// The order of one block on its symmetrized pattern `full`. AMD orders
-/// every block. AMF orders it as well where the flops that the AMD order
-/// predicts for the factorization of the block are at least the work that
-/// AMD took, both counted in indexed accesses: AMF takes about as much work
-/// as AMD, so only there can a second ordering pay for itself within one
-/// factorization. The order with the smaller predicted factor wins, AMD on
-/// a tie.
+// https://github.com/milanofthe/rslab/issues/290
 fn order_block(full: &CscPattern<i32>) -> Result<BlockOrder, RslabError> {
     let (amd, work) = BlockOrder::of(full, OrderingMethod::Amd)?;
     let amf = match work.is_some_and(|w| amd.flops >= w) {

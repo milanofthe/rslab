@@ -51,9 +51,7 @@ fn prefix_work(px: &Prefix, workers: usize) -> u64 {
     (prefix_flops(px) / workers.max(1) as u64).max(longest)
 }
 
-/// The least of `candidates` by `size`, the earliest of equals. Every race
-/// of orderings keeps its winner by this rule, so that the winner depends on
-/// the candidates and their order alone and not on which finished first.
+// https://github.com/milanofthe/rslab/issues/291
 pub(crate) fn least<T, K: Ord>(
     candidates: impl IntoIterator<Item = T>,
     size: impl Fn(&T) -> K,
