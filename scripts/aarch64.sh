@@ -10,6 +10,7 @@ rustup target list --installed --toolchain stable | grep -qx $target || { echo "
 PATH="$(dirname "$(rustup which cargo --toolchain stable)"):$PATH"
 export PATH CARGO_TERM_COLOR=always
 export CARGO_BUILD_TARGET=$target
+export CARGO_PROFILE_DEV_OPT_LEVEL=1
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
 run() { echo "== $*"; "$@"; }
