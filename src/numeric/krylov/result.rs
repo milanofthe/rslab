@@ -49,7 +49,8 @@ pub struct KrylovResult<T> {
     /// The computed solution.
     pub x: Vec<T>,
     /// Number of iterations actually performed, zero if the start vector
-    /// already met the tolerance.
+    /// already met the tolerance. [`gmres_recycled`](super::gmres_recycled)
+    /// counts the applies that rebuild its recycle space as iterations.
     pub iters: usize,
     /// `true` if `||b - Ax|| / ||b|| <= tol` was reached within `max_iter`.
     pub converged: bool,

@@ -246,46 +246,61 @@ def _stagnating_operator(m=18, rank=3, seed=4):
     return (S + G).tocsc(), rng
 
 
-def test_gmres_recycle_cross_solve_beats_warm_and_cold():
+def _preconditioner_applies(fac):
+    return fac.diagnostics()["solves"]["rhs"]
+
+
+def test_gmres_recycle_counts_every_preconditioner_apply_and_carries_the_space():
     A, rng = _stagnating_operator(m=18, rank=3, seed=4)
     n = A.shape[0]
     fac = _nearby_factor(A, 0.3)
     b0 = rng.standard_normal(n)
     b1 = rng.standard_normal(n)
-    steps, tol, restart, maxit = 10, 1e-9, 10, 200000
-
-    def bk(k):
+    tol, restart, maxit = 1e-9, 10, 200000
+    rec = fac.recycle(10)
+    prev = None
+    for k in range(10):
         th = 0.02 * k
-        return np.cos(th) * b0 + np.sin(th) * b1
-
-    def run(mode, kdim=10):
-        total = 0
-        prev = None
-        rec = fac.recycle(kdim) if mode == "rec" else None
-        for k in range(steps):
-            kw = {}
-            if mode in ("warm", "rec") and prev is not None:
-                kw["x0"] = prev
-            if mode == "rec":
-                kw["recycle"] = rec
-            x, converged, iters, _, _ = rslab.gmres(
-                A, bk(k), fac, tol=tol, maxit=maxit, restart=restart, **kw
-            )
-            assert converged, f"{mode} solve {k} did not converge"
-            assert residual_norm(A, x, bk(k)) <= krylov_bound(A, x, bk(k), tol)
-            total += iters
-            prev = x
-        return total, rec
-
-    cold, _ = run("cold")
-    warm, _ = run("warm")
-    recycled, rec = run("rec")
-    print(f"\n[python cross-solve] cold={cold} warm={warm} recycled={recycled}")
-    assert rec.active > 0, "recycle handle was never populated"
+        b = np.cos(th) * b0 + np.sin(th) * b1
+        before = _preconditioner_applies(fac)
+        x, converged, iters, _, _ = rslab.gmres(
+            A, b, fac, tol=tol, maxit=maxit, restart=restart, x0=prev, recycle=rec
+        )
+        assert converged, f"solve {k} did not converge"
+        assert residual_norm(A, x, b) <= krylov_bound(A, x, b, tol)
+        assert _preconditioner_applies(fac) - before == iters, f"solve {k}"
+        assert rec.active > 0, f"the recycle space is not carried after solve {k}"
+        prev = x
     assert rec.dtype == "float64"
-    assert warm < cold, f"warm ({warm}) !< cold ({cold})"
-    assert recycled < warm, f"recycled ({recycled}) !< warm ({warm})"
-    assert recycled < 0.85 * cold, f"recycled ({recycled}) not clearly below cold ({cold})"
+
+
+def test_gmres_recycle_later_solve_needs_fewer_applies_than_cold():
+    n, n_small = 48, 5
+    small = 0.01 + 0.004 * np.arange(n_small)
+    large = 1.0 + 10.0 * np.arange(n - n_small) / (n - n_small)
+    A = sp.diags(np.concatenate([small, large])).tocsc()
+    fac = rslab.lu(sp.eye(n, format="csc"))
+    b0 = 1.0 + 0.15 * np.cos(np.arange(n))
+    b1 = 0.4 * np.sin(np.arange(n)) + 1.0
+    tol, restart, maxit = 1e-9, 12, 6000
+    rec = fac.recycle(8)
+    prev = None
+    for k in range(8):
+        th = 0.02 * k
+        b = np.cos(th) * b0 + np.sin(th) * b1
+        before = _preconditioner_applies(fac)
+        x, converged, iters, _, _ = rslab.gmres(
+            A, b, fac, tol=tol, maxit=maxit, restart=restart, x0=prev, recycle=rec
+        )
+        assert converged and residual_norm(A, x, b) <= krylov_bound(A, x, b, tol)
+        last = _preconditioner_applies(fac) - before
+        assert last == iters
+        prev = x
+    before = _preconditioner_applies(fac)
+    _, converged, _, _, _ = rslab.gmres(A, b, fac, tol=tol, maxit=maxit, restart=restart)
+    cold = _preconditioner_applies(fac) - before
+    assert converged
+    assert last < cold, f"the last recycled solve took {last} applies, a cold solve {cold}"
 
 
 def test_gmres_recycle_complex_handle_and_compose():

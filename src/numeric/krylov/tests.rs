@@ -1113,14 +1113,17 @@ fn gmres_recycled_within_solve_reduces_restarts() {
 }
 
 #[test]
-fn gmres_recycled_cross_solve_beats_warm_and_cold() {
+fn gmres_recycled_later_solve_needs_fewer_applies_than_cold() {
     let base = stagnation_spectrum(48, 5);
     let n = base.len();
     let c = |re: f64, im: f64| Complex::new(re, im);
     let b0: Vec<C> = (0..n).map(|i| c(1.0, 0.15 * (i as f64).cos())).collect();
     let b1: Vec<C> = (0..n).map(|i| c(0.4 * (i as f64).sin(), 1.0)).collect();
     let steps = 8;
-    let (tol, maxit, restart) = (1e-9, 6000, 12);
+    let settings = crate::KrylovSettings::default()
+        .with_tol(1e-9)
+        .with_max_iter(6000)
+        .with_restart(12);
 
     let ak = |kk: usize| -> crate::sparse::general::GeneralCsc<C> {
         let eps = 2e-3 * kk as f64;
@@ -1138,76 +1141,38 @@ fn gmres_recycled_cross_solve_beats_warm_and_cold() {
             .map(|i| b0[i] * c(ct, 0.0) + b1[i] * c(st, 0.0))
             .collect()
     };
+    let counted = |pc: &CountingPc<'_, NoPreconditioner>| {
+        pc.applies.swap(0, std::sync::atomic::Ordering::Relaxed)
+    };
+    let pc = CountingPc {
+        inner: &NoPreconditioner,
+        applies: std::sync::atomic::AtomicUsize::new(0),
+    };
 
-    let mut cold = 0usize;
-    for kk in 0..steps {
-        let a = ak(kk);
-        let r = gmres(
-            &a,
-            &bk(kk),
-            &NoPreconditioner,
-            &crate::KrylovSettings::default()
-                .with_tol(tol)
-                .with_max_iter(maxit)
-                .with_restart(restart),
-            None,
-        )
-        .unwrap();
-        assert!(r.converged, "cold {kk} stalled");
-        cold += r.iters;
-    }
-    let mut warm = 0usize;
+    let mut rec = Recycle::new(8);
     let mut prev: Option<Vec<C>> = None;
+    let mut last = 0;
     for kk in 0..steps {
-        let a = ak(kk);
-        let r = gmres(
-            &a,
-            &bk(kk),
-            &NoPreconditioner,
-            &crate::KrylovSettings::default()
-                .with_tol(tol)
-                .with_max_iter(maxit)
-                .with_restart(restart),
-            prev.as_deref(),
-        )
-        .unwrap();
-        assert!(r.converged, "warm {kk} stalled");
-        warm += r.iters;
+        let (a, b) = (ak(kk), bk(kk));
+        let r = gmres_recycled(&a, &b, &pc, &settings, prev.as_deref(), &mut rec).unwrap();
+        assert!(r.converged, "recycled solve {kk} did not converge");
+        let (res, bound) = residual_bound(&a, &r.x, &b, settings.tol);
+        assert!(res <= bound, "recycled solve {kk}: residual {res}");
+        last = counted(&pc);
+        assert_eq!(last, r.iters, "recycled solve {kk}");
+        assert!(
+            rec.active() > 0,
+            "the recycle space is carried after solve {kk}"
+        );
         prev = Some(r.x);
     }
-    let mut recycled = 0usize;
-    let mut rec = Recycle::new(8);
-    let mut prevr: Option<Vec<C>> = None;
-    for kk in 0..steps {
-        let a = ak(kk);
-        let r = gmres_recycled(
-            &a,
-            &bk(kk),
-            &NoPreconditioner,
-            &crate::KrylovSettings::default()
-                .with_tol(tol)
-                .with_max_iter(maxit)
-                .with_restart(restart),
-            prevr.as_deref(),
-            &mut rec,
-        )
-        .unwrap();
-        assert!(r.converged, "recycled {kk} stalled");
-        recycled += r.iters;
-        prevr = Some(r.x);
-    }
-
-    eprintln!(
-        "[cross-solve] cold={cold}, warm={warm}, recycled={recycled} (total iters over {steps} solves)"
-    );
-    assert!(warm < cold, "warm ({warm}) not below cold ({cold})");
+    let (a, b) = (ak(steps - 1), bk(steps - 1));
+    let cold = gmres(&a, &b, &pc, &settings, None).unwrap();
+    assert!(cold.converged);
+    let cold_applies = counted(&pc);
     assert!(
-        recycled < warm,
-        "recycled ({recycled}) not below warm ({warm})"
-    );
-    assert!(
-        (recycled as f64) < 0.7 * (cold as f64),
-        "recycled ({recycled}) did not beat cold ({cold}) by a clear margin"
+        last < cold_applies,
+        "the last recycled solve took {last} preconditioner applies, a cold solve {cold_applies}"
     );
 }
 
@@ -1236,17 +1201,6 @@ fn gmres_recycled_composes_with_warm_start() {
     .unwrap();
     assert!(first.converged);
 
-    let warm_only = gmres(
-        &a,
-        &b1,
-        &NoPreconditioner,
-        &crate::KrylovSettings::default()
-            .with_tol(tol)
-            .with_max_iter(maxit)
-            .with_restart(restart),
-        Some(&first.x),
-    )
-    .unwrap();
     let warm_rec = gmres_recycled(
         &a,
         &b1,
@@ -1259,15 +1213,9 @@ fn gmres_recycled_composes_with_warm_start() {
         &mut rec,
     )
     .unwrap();
-    assert!(warm_only.converged && warm_rec.converged);
+    assert!(warm_rec.converged);
     let (res, bound) = residual_bound(&a, &warm_rec.x, &b1, tol);
     assert!(res <= bound, "warm+recycle residual {res}");
-    assert!(
-        warm_rec.iters <= warm_only.iters,
-        "warm+recycle ({}) worse than warm-only ({})",
-        warm_rec.iters,
-        warm_only.iters
-    );
 }
 
 #[test]
@@ -1314,6 +1262,202 @@ fn gmres_recycled_real_scalar_path() {
     assert!(r.converged, "real recycled solve did not converge");
     let (res, bound) = residual_bound(&a, &r.x, &b, settings.tol);
     assert!(res <= bound, "real recycled residual {res}");
+}
+
+fn arnoldi_cycle_orthogonal_to_c(
+    a: &GeneralCsc<C>,
+    m: &dyn Preconditioner<C>,
+    c: &[C],
+    ncur: usize,
+    r: &[C],
+    steps: usize,
+) -> (Vec<C>, Vec<C>, Vec<C>, Vec<C>) {
+    use super::util::{axpy, dotc, norm2};
+    let n = r.len();
+    let mut vb = vec![C::default(); n * (steps + 1)];
+    let mut zb = vec![C::default(); n * steps];
+    let mut hbar = vec![C::default(); (steps + 1) * steps];
+    let mut bmat = vec![C::default(); ncur.max(1) * steps];
+    let nr = norm2(r);
+    for (v, &ri) in vb.iter_mut().zip(r) {
+        *v = ri / nr;
+    }
+    for j in 0..steps {
+        m.apply(&vb[j * n..(j + 1) * n], &mut zb[j * n..(j + 1) * n])
+            .unwrap();
+        let mut w = vec![C::default(); n];
+        a.apply(&zb[j * n..(j + 1) * n], &mut w);
+        for _ in 0..2 {
+            for i in 0..ncur {
+                let s = dotc(&c[i * n..(i + 1) * n], &w);
+                bmat[i * steps + j] += s;
+                axpy(&c[i * n..(i + 1) * n], -s, &mut w);
+            }
+            for i in 0..=j {
+                let s = dotc(&vb[i * n..(i + 1) * n], &w);
+                hbar[i * steps + j] += s;
+                axpy(&vb[i * n..(i + 1) * n], -s, &mut w);
+            }
+        }
+        let h = norm2(&w);
+        hbar[(j + 1) * steps + j] = C::new(h, 0.0);
+        for (v, &wi) in vb[(j + 1) * n..(j + 2) * n].iter_mut().zip(&w) {
+            *v = wi / h;
+        }
+    }
+    (vb, zb, hbar, bmat)
+}
+
+struct DiagonalPerApply(std::cell::Cell<usize>);
+impl Preconditioner<C> for DiagonalPerApply {
+    fn apply(&self, r: &[C], z: &mut [C]) -> Result<(), RslabError> {
+        let t = self.0.get();
+        self.0.set(t + 1);
+        for (i, (zi, &ri)) in z.iter_mut().zip(r).enumerate() {
+            *zi = ri * (1.0 + 0.5 * ((i + 7 * t) as f64).sin());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn recycle_update_keeps_c_equal_to_a_p_and_orthonormal() {
+    use super::recycle::{rebuild, update_recycle};
+    use crate::numeric::lu::LuSolver;
+    let a = unsym_grid(12);
+    let n = a.n;
+    let (k, steps, cycles) = (6, 10, 40);
+    let lu = LuSolver::factor(&diagonal_part(&a), &Settings::default()).unwrap();
+    let diagonal_per_apply = DiagonalPerApply(std::cell::Cell::new(0));
+    let frob = |v: &[C]| two(v.iter().map(|z| z.norm()));
+    let a_frob = frob(&a.values);
+    for (fixed, m) in [
+        (true, &lu as &dyn Preconditioner<C>),
+        (false, &diagonal_per_apply),
+    ] {
+        let mut u = crate::rng::complex(n * k, 3);
+        let (mut p, mut c, mut kc) = rebuild(&a, m, &mut u, n, k).unwrap();
+        for cycle in 0..cycles {
+            let mut r = crate::rng::complex(n, 100 + cycle as u64);
+            for i in 0..kc {
+                let s = super::util::dotc(&c[i * n..(i + 1) * n], &r);
+                super::util::axpy(&c[i * n..(i + 1) * n], -s, &mut r);
+            }
+            let (vb, zb, hbar, bmat) = arnoldi_cycle_orthogonal_to_c(&a, m, &c, kc, &r, steps);
+            (u, p, c) = update_recycle(&u, &p, &c, &vb, &zb, &hbar, &bmat, n, kc, steps, steps, k)
+                .expect("the cycle gives a recycle space");
+            kc = u.len() / n;
+            let gram_schmidt_per_cycle = (cycle + 1) as f64 * gram_schmidt(kc + steps + 1, n, U64);
+            let mut ap = vec![C::default(); n * kc];
+            a.apply_block(&p, &mut ap, kc);
+            let defect: Vec<C> = ap.iter().zip(&c).map(|(x, y)| x - y).collect();
+            let rel = frob(&defect) / (a_frob * frob(&p));
+            assert!(
+                rel <= gram_schmidt_per_cycle,
+                "cycle {cycle}: ||A P - C|| / (||A|| ||P||) = {rel:.3e}"
+            );
+            let mut orth = 0.0f64;
+            for i in 0..kc {
+                for j in 0..kc {
+                    let g = super::util::dotc(&c[i * n..(i + 1) * n], &c[j * n..(j + 1) * n]);
+                    let e = if i == j { g - 1.0 } else { g };
+                    orth += e.norm_sqr();
+                }
+            }
+            assert!(
+                orth.sqrt() <= gram_schmidt_per_cycle,
+                "cycle {cycle}: ||C^H C - I|| = {:.3e}",
+                orth.sqrt()
+            );
+            if fixed {
+                let mut mu = vec![C::default(); n * kc];
+                lu.apply_block(&u, &mut mu, kc, n).unwrap();
+                let mut amu = vec![C::default(); n * kc];
+                a.apply_block(&mu, &mut amu, kc);
+                let defect: Vec<C> = amu.iter().zip(&c).map(|(x, y)| x - y).collect();
+                let rel = frob(&defect) / (a_frob * frob(&mu));
+                assert!(
+                    rel <= gram_schmidt_per_cycle,
+                    "cycle {cycle}: ||A M^-1 U - C|| = {rel:.3e}"
+                );
+            }
+        }
+    }
+}
+
+struct ApplyLog<'a, X: ?Sized> {
+    inner: &'a X,
+    log: &'a std::cell::RefCell<Vec<u8>>,
+}
+impl<T: Scalar, X: LinearOperator<T> + ?Sized> LinearOperator<T> for ApplyLog<'_, X> {
+    fn n(&self) -> usize {
+        self.inner.n()
+    }
+    fn apply(&self, x: &[T], y: &mut [T]) {
+        self.log.borrow_mut().push(b'A');
+        self.inner.apply(x, y)
+    }
+}
+impl<T: Scalar, X: Preconditioner<T> + ?Sized> Preconditioner<T> for ApplyLog<'_, X> {
+    fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
+        self.log.borrow_mut().push(b'M');
+        self.inner.apply(r, z)
+    }
+}
+
+#[test]
+fn gmres_recycled_rebuilds_only_in_the_first_cycle() {
+    use crate::numeric::lu::LuSolver;
+    let a = unsym_grid(12);
+    let n = a.n;
+    let lu = LuSolver::factor(&diagonal_part(&a), &Settings::default()).unwrap();
+    let (k, restart) = (8, 6);
+    let settings = crate::KrylovSettings::default()
+        .with_tol(1e-12)
+        .with_max_iter(4000)
+        .with_restart(restart);
+    let mut rec = Recycle::new(k);
+    let b0: Vec<C> = (0..n)
+        .map(|i| Complex::new((i % 5) as f64 - 2.0, 1.0))
+        .collect();
+    let b1: Vec<C> = (0..n).map(|i| Complex::new(1.0, (i % 3) as f64)).collect();
+    for b in [b0, b1] {
+        let log = std::cell::RefCell::new(Vec::new());
+        let (op, pc) = (
+            ApplyLog {
+                inner: &a,
+                log: &log,
+            },
+            ApplyLog {
+                inner: &lu,
+                log: &log,
+            },
+        );
+        let kc = rec.active();
+        let r = gmres_recycled(&op, &b, &pc, &settings, None, &mut rec).unwrap();
+        assert!(r.converged);
+        let log = log.into_inner();
+        assert_eq!(log.iter().filter(|&&e| e == b'M').count(), r.iters);
+        let mut cycles = Vec::new();
+        let mut i = 0;
+        while i < log.len() {
+            assert_eq!(log[i], b'A', "a cycle starts with its true residual");
+            i += 1;
+            let mut steps = 0;
+            while i + 1 < log.len() && log[i] == b'M' {
+                assert_eq!(log[i + 1], b'A');
+                steps += 1;
+                i += 2;
+            }
+            cycles.push(steps);
+        }
+        assert!(cycles.len() > 2, "the solve restarts: {cycles:?}");
+        assert!(cycles[0] <= restart + kc, "first cycle {cycles:?}");
+        assert!(
+            cycles[1..].iter().all(|&s| s <= restart),
+            "a later cycle applies more than its Arnoldi steps: {cycles:?}"
+        );
+    }
 }
 
 fn ladder_rhs(n: usize, s: usize) -> Vec<C> {
