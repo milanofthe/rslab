@@ -9,7 +9,7 @@
 /// relatively or taken the logarithm of, so a zero never divides and no
 /// logarithm is infinite (1).
 /// Used by: `dense::Schur`'s eigenvectors (the floor of a back substitution's denominator),
-/// `krylov::recycle::combine_ritz_real` (Ritz value magnitude),
+/// `krylov::recycle::ritz_coefficients_real` (Ritz value magnitude),
 /// `matgen::Rng::normal` (the uniform sample under the Box-Muller logarithm).
 /// Why: far below any meaningful magnitude, far above the subnormals.
 /// Contract: results (only where a magnitude would be zero).
@@ -79,15 +79,14 @@ pub const INVERSE_ITERATION_SHIFT: f64 = 1e-10;
 
 /// A harmonic-Ritz value with `|Im| <= RITZ_REAL_TOL * |theta|` counts as
 /// real and contributes one real vector (1).
-/// Used by: `krylov::recycle::combine_ritz_real`.
+/// Used by: `krylov::recycle::ritz_coefficients_real`.
 /// Why: tuned default, well above the eigenvalue routine's roundoff.
 /// Contract: results.
 pub const RITZ_REAL_TOL: f64 = 1e-8;
 
 /// A recycle direction whose norm falls below this fraction of its norm
 /// before orthogonalization is rank-deficient and dropped (1).
-/// Used by: `krylov::recycle::orthonormalize_columns`,
-/// `krylov::recycle::orthonormalize_recycle`.
+/// Used by: `krylov::recycle::orthonormalize_recycle`.
 /// Why: about 4500 units of double roundoff: what is left is cancellation.
 /// Contract: results.
 pub const RECYCLE_RANK_TOL: f64 = 1e-12;

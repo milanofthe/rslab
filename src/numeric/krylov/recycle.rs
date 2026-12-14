@@ -20,7 +20,7 @@ mod recycle_sealed {
 /// eigenproblem is always solved in `Complex<f64>` (see the `dense::eig`
 /// internals); this trait provides the two field-specific
 /// bridges: promoting a scalar to `Complex<f64>` for the small matrices, and
-/// reconstructing the recycle vectors from complex coefficient vectors - which
+/// the coefficients of the recycle vectors in the search space, which
 /// for the **real** field must split a complex conjugate Ritz pair into its real
 /// and imaginary parts (two real recycle vectors), since a real `U` cannot store
 /// a complex eigenvector directly. A sealed trait (impls for the four scalar
@@ -29,90 +29,64 @@ pub trait RecycleScalar: Scalar + recycle_sealed::Sealed {
     /// Promote to `Complex<f64>` for the small dense harmonic-Ritz problem.
     #[doc(hidden)]
     fn to_c(self) -> Complex<f64>;
-    /// Reconstruct up to `kmax` recycle vectors (column-major, length `n` each)
-    /// from the `d` search-space columns (`col(j, a, out)`: `out += a` times column
-    /// `j`, of length `n`) and the harmonic-Ritz
-    /// `(theta, g)` pairs (coefficient vectors of length `d`, sorted by ascending
-    /// `|theta|`). Real fields split each complex conjugate pair into `Re g`, `Im g`.
+    /// The coefficients of up to `kmax` recycle vectors in the `d` columns of the
+    /// search space (column-major `d x cnt`), from the harmonic-Ritz `(theta, g)`
+    /// pairs (coefficient vectors of length `d`, sorted by ascending `|theta|`).
+    /// Real fields split each complex conjugate pair into `Re g`, `Im g`.
     #[doc(hidden)]
-    fn combine_ritz(
-        col: &dyn Fn(usize, Self, &mut [Self]),
-        n: usize,
+    fn ritz_coefficients(
         d: usize,
         pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
         kmax: usize,
     ) -> Vec<Self>;
 }
 
-fn combine_ritz_real<T: Scalar>(
-    col: &dyn Fn(usize, T, &mut [T]),
-    n: usize,
+fn ritz_coefficients_real<T: Scalar>(
     d: usize,
     pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
     kmax: usize,
 ) -> Vec<T> {
     let mut out: Vec<T> = Vec::new();
     for (theta, g) in pairs {
-        if out.len() / n >= kmax {
+        if out.len() / d >= kmax {
             break;
         }
         let mag = theta.norm().max(crate::constants::TINY);
         if theta.im.abs() <= crate::constants::RITZ_REAL_TOL * mag {
-            let mut v = vec![T::zero(); n];
-            for (j, gj) in g.iter().enumerate().take(d) {
-                col(j, T::from_real(gj.re), &mut v);
-            }
-            out.extend_from_slice(&v);
+            out.extend(g[..d].iter().map(|gj| T::from_real(gj.re)));
         } else if theta.im > 0.0 {
-            let mut vr = vec![T::zero(); n];
-            let mut vi = vec![T::zero(); n];
-            for (j, gj) in g.iter().enumerate().take(d) {
-                col(j, T::from_real(gj.re), &mut vr);
-                col(j, T::from_real(gj.im), &mut vi);
-            }
-            out.extend_from_slice(&vr);
-            if out.len() / n < kmax {
-                out.extend_from_slice(&vi);
+            out.extend(g[..d].iter().map(|gj| T::from_real(gj.re)));
+            if out.len() / d < kmax {
+                out.extend(g[..d].iter().map(|gj| T::from_real(gj.im)));
             }
         }
     }
     out
 }
 
-fn combine_ritz_complex<T: Scalar>(
-    col: &dyn Fn(usize, T, &mut [T]),
-    n: usize,
+fn ritz_coefficients_complex<T: Scalar>(
     d: usize,
     pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
     kmax: usize,
     mk: impl Fn(Complex<f64>) -> T,
 ) -> Vec<T> {
-    let mut out: Vec<T> = Vec::new();
-    for (i, (_theta, g)) in pairs.iter().enumerate() {
-        if i >= kmax {
-            break;
-        }
-        let mut v = vec![T::zero(); n];
-        for (j, &gj) in g.iter().enumerate().take(d) {
-            col(j, mk(gj), &mut v);
-        }
-        out.extend_from_slice(&v);
-    }
-    out
+    pairs
+        .iter()
+        .take(kmax)
+        .flat_map(|(_theta, g)| g[..d].iter().map(|&gj| mk(gj)))
+        .collect()
 }
 
 impl RecycleScalar for f64 {
     fn to_c(self) -> Complex<f64> {
         Complex::new(self, 0.0)
     }
-    fn combine_ritz(
-        col: &dyn Fn(usize, f64, &mut [f64]),
-        n: usize,
+    fn ritz_coefficients(
         d: usize,
         pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
         kmax: usize,
     ) -> Vec<f64> {
-        combine_ritz_real(col, n, d, pairs, kmax)
+        ritz_coefficients_real(d, pairs, kmax)
     }
 }
 
@@ -120,14 +94,12 @@ impl RecycleScalar for f32 {
     fn to_c(self) -> Complex<f64> {
         Complex::new(self as f64, 0.0)
     }
-    fn combine_ritz(
-        col: &dyn Fn(usize, f32, &mut [f32]),
-        n: usize,
+    fn ritz_coefficients(
         d: usize,
         pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
         kmax: usize,
     ) -> Vec<f32> {
-        combine_ritz_real(col, n, d, pairs, kmax)
+        ritz_coefficients_real(d, pairs, kmax)
     }
 }
 
@@ -135,14 +107,12 @@ impl RecycleScalar for Complex<f64> {
     fn to_c(self) -> Complex<f64> {
         self
     }
-    fn combine_ritz(
-        col: &dyn Fn(usize, Complex<f64>, &mut [Complex<f64>]),
-        n: usize,
+    fn ritz_coefficients(
         d: usize,
         pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
         kmax: usize,
     ) -> Vec<Complex<f64>> {
-        combine_ritz_complex(col, n, d, pairs, kmax, |z| z)
+        ritz_coefficients_complex(d, pairs, kmax, |z| z)
     }
 }
 
@@ -150,14 +120,12 @@ impl RecycleScalar for Complex<f32> {
     fn to_c(self) -> Complex<f64> {
         Complex::<f64>::promote(self)
     }
-    fn combine_ritz(
-        col: &dyn Fn(usize, Complex<f32>, &mut [Complex<f32>]),
-        n: usize,
+    fn ritz_coefficients(
         d: usize,
         pairs: &[(Complex<f64>, Vec<Complex<f64>>)],
         kmax: usize,
     ) -> Vec<Complex<f32>> {
-        combine_ritz_complex(col, n, d, pairs, kmax, Scalar::demote)
+        ritz_coefficients_complex(d, pairs, kmax, Scalar::demote)
     }
 }
 
@@ -172,8 +140,10 @@ impl RecycleScalar for Complex<f32> {
 /// end of every solve with the freshest harmonic-Ritz vectors. It stays useful
 /// across solves with the **same or slowly varying** `A` and `M`: the invariant
 /// subspace it tracks drifts slowly, and `C = A M^-1 U` is recomputed from `U`
-/// every solve (`k` matvecs + `k` M-solves), so a changed operator is handled
-/// exactly with no stale `C`. If the dimension `n` changes the handle resets
+/// in the first cycle of every solve (`k` matvecs + `k` M-solves), so a changed
+/// operator is handled exactly with no stale `C`. The later cycles of a solve
+/// take `C` from the Arnoldi relation of the cycle before, without an apply.
+/// If the dimension `n` changes the handle resets
 /// itself. Reusing it on an *unrelated* system is safe (never wrong) but may not
 /// help. Call [`Recycle::clear`] to forget the accumulated subspace.
 ///
@@ -228,79 +198,92 @@ impl<T: Scalar> Recycle<T> {
     }
 }
 
+// https://github.com/milanofthe/rslab/issues/287
 fn orthonormalize_recycle<T: Scalar>(
-    c: &mut [T],
-    p: &mut [T],
-    u: &mut [T],
+    lead: &mut [T],
+    f: &mut [T],
+    g: &mut [T],
     n: usize,
     kc: usize,
 ) -> usize {
     let mut w = 0usize;
     for src in 0..kc {
-        let mut ccol: Vec<T> = c[src * n..src * n + n].to_vec();
-        let mut pcol: Vec<T> = p[src * n..src * n + n].to_vec();
-        let mut ucol: Vec<T> = u[src * n..src * n + n].to_vec();
-        let orig = norm2(&ccol);
+        let mut lcol: Vec<T> = lead[src * n..src * n + n].to_vec();
+        let mut fcol: Vec<T> = f[src * n..src * n + n].to_vec();
+        let mut gcol: Vec<T> = g[src * n..src * n + n].to_vec();
+        let orig = norm2(&lcol);
         if orig == 0.0 {
             continue;
         }
-        for j in 0..w {
-            let r = dotc(&c[j * n..j * n + n], &ccol);
-            for kk in 0..n {
-                ccol[kk] = ccol[kk] - r * c[j * n + kk];
-                pcol[kk] = pcol[kk] - r * p[j * n + kk];
-                ucol[kk] = ucol[kk] - r * u[j * n + kk];
+        for _pass in 0..2 {
+            for j in 0..w {
+                let r = dotc(&lead[j * n..j * n + n], &lcol);
+                for kk in 0..n {
+                    lcol[kk] = lcol[kk] - r * lead[j * n + kk];
+                    fcol[kk] = fcol[kk] - r * f[j * n + kk];
+                    gcol[kk] = gcol[kk] - r * g[j * n + kk];
+                }
             }
         }
-        let nrm = norm2(&ccol);
+        let nrm = norm2(&lcol);
         if nrm <= crate::constants::RECYCLE_RANK_TOL * orig {
             continue;
         }
         let inv = T::from_real(1.0 / nrm);
         for kk in 0..n {
-            c[w * n + kk] = ccol[kk] * inv;
-            p[w * n + kk] = pcol[kk] * inv;
-            u[w * n + kk] = ucol[kk] * inv;
+            lead[w * n + kk] = lcol[kk] * inv;
+            f[w * n + kk] = fcol[kk] * inv;
+            g[w * n + kk] = gcol[kk] * inv;
         }
         w += 1;
     }
     w
 }
 
-fn orthonormalize_columns<T: Scalar>(v: &mut [T], n: usize, nc: usize) -> usize {
-    let mut w = 0usize;
-    for src in 0..nc {
-        let mut col: Vec<T> = v[src * n..src * n + n].to_vec();
-        let orig = norm2(&col);
-        if orig == 0.0 {
-            continue;
+fn span<T: Scalar>(head: &[T], tail: &[T], n: usize, coef: &[T], rows: usize) -> Vec<T> {
+    let mut out = vec![T::zero(); coef.len() / rows * n];
+    for (a, o) in coef.chunks_exact(rows).zip(out.chunks_exact_mut(n)) {
+        for (col, &aj) in head.chunks_exact(n).chain(tail.chunks_exact(n)).zip(a) {
+            axpy(col, aj, o);
         }
-        for j in 0..w {
-            let r = dotc(&v[j * n..j * n + n], &col);
-            for kk in 0..n {
-                col[kk] = col[kk] - r * v[j * n + kk];
-            }
-        }
-        let nrm = norm2(&col);
-        if nrm <= crate::constants::RECYCLE_RANK_TOL * orig {
-            continue;
-        }
-        let inv = T::from_real(1.0 / nrm);
-        for kk in 0..n {
-            v[w * n + kk] = col[kk] * inv;
-        }
-        w += 1;
     }
-    w
+    out
+}
+
+pub(super) fn rebuild<T, A, M>(
+    op: &A,
+    precond: &M,
+    u: &mut Vec<T>,
+    n: usize,
+    ncur: usize,
+) -> Result<(Vec<T>, Vec<T>, usize), RslabError>
+where
+    T: Scalar,
+    A: LinearOperator<T> + ?Sized,
+    M: Preconditioner<T> + ?Sized,
+{
+    let mut pmat = vec![T::zero(); n * ncur];
+    let mut cmat = vec![T::zero(); n * ncur];
+    for i in 0..ncur {
+        precond.apply(&u[i * n..i * n + n], &mut pmat[i * n..i * n + n])?;
+        op.apply(&pmat[i * n..i * n + n], &mut cmat[i * n..i * n + n]);
+    }
+    let kept = orthonormalize_recycle(&mut cmat, &mut pmat, u, n, ncur);
+    for v in [&mut *u, &mut pmat, &mut cmat] {
+        v.truncate(kept * n);
+    }
+    Ok((pmat, cmat, kept))
 }
 
 // https://doi.org/10.1137/040607277
 // https://github.com/milanofthe/rslab/issues/287
 #[allow(clippy::too_many_arguments)]
-fn recompute_recycle<T: RecycleScalar>(
-    cmat: &[T],
+pub(super) fn update_recycle<T: RecycleScalar>(
     u: &[T],
+    pmat: &[T],
+    cmat: &[T],
     vb: &[T],
+    zb: &[T],
     hbar: &[T],
     bmat: &[T],
     n: usize,
@@ -308,7 +291,7 @@ fn recompute_recycle<T: RecycleScalar>(
     jdim: usize,
     p_arn: usize,
     k: usize,
-) -> Option<(Vec<T>, usize)> {
+) -> Option<(Vec<T>, Vec<T>, Vec<T>, usize)> {
     let d = ncur + jdim;
     if d == 0 || k == 0 {
         return None;
@@ -360,25 +343,32 @@ fn recompute_recycle<T: RecycleScalar>(
         }
     }
     let pairs = crate::dense::eig::harmonic_ritz_smallest(&m1, &m2, d, k);
-    if pairs.is_empty() {
+    let coef = T::ritz_coefficients(d, &pairs, k);
+    if coef.is_empty() {
         return None;
     }
-    let mut space = vec![T::zero(); n * d];
-    for a in 0..ncur {
-        space[a * n..a * n + n].copy_from_slice(&u[a * n..a * n + n]);
+    let mut gcoef = vec![T::zero(); coef.len() / d * rows];
+    for (a, ga) in coef.chunks_exact(d).zip(gcoef.chunks_exact_mut(rows)) {
+        let (au, av) = a.split_at(ncur);
+        for i in 0..ncur {
+            ga[i] = (0..jdim).fold(au[i], |s, j| s + bmat[i * p_arn + j] * av[j]);
+        }
+        for r in 0..=jdim {
+            ga[ncur + r] = (0..jdim).fold(T::zero(), |s, j| s + hbar[r * p_arn + j] * av[j]);
+        }
     }
-    for j in 0..jdim {
-        space[(ncur + j) * n..(ncur + j) * n + n].copy_from_slice(&vb[j * n..j * n + n]);
-    }
-    let col = |j: usize, a: T, out: &mut [T]| axpy(&space[j * n..(j + 1) * n], a, out);
-    let mut newu = T::combine_ritz(&col, n, d, &pairs, k);
-    let cnt = newu.len() / n;
-    let cnt2 = orthonormalize_columns(&mut newu, n, cnt);
-    if cnt2 == 0 {
+    let mut newu = span(u, &vb[..jdim * n], n, &coef, d);
+    let mut newp = span(pmat, &zb[..jdim * n], n, &coef, d);
+    let mut newc = span(cmat, &vb[..(jdim + 1) * n], n, &gcoef, rows);
+    let independent = orthonormalize_recycle(&mut newu, &mut newp, &mut newc, n, coef.len() / d);
+    let kept = orthonormalize_recycle(&mut newc, &mut newp, &mut newu, n, independent);
+    if kept == 0 {
         return None;
     }
-    newu.truncate(cnt2 * n);
-    Some((newu, cnt2))
+    for v in [&mut newu, &mut newp, &mut newc] {
+        v.truncate(kept * n);
+    }
+    Some((newu, newp, newc, kept))
 }
 
 /// **GCRO-DR** - flexible right-preconditioned restarted GMRES with **Krylov
@@ -396,6 +386,10 @@ fn recompute_recycle<T: RecycleScalar>(
 /// optional `x0` warm start composes with recycling (seed from the previous
 /// solution *and* recycle its stagnation subspace). With an empty handle and
 /// `k = 0` this reduces to plain [`gmres`].
+///
+/// `iters` counts the preconditioned operator applies: one per Arnoldi step and
+/// one per recycled vector whose `C = A M^-1 u` the first cycle rebuilds. The
+/// rebuild counts against `max_iter` as well.
 #[allow(clippy::too_many_arguments)]
 pub fn gmres_recycled<T, A, M>(
     op: &A,
@@ -443,6 +437,8 @@ where
     let mut ax = vec![T::zero(); n];
     let mut total = 0usize;
     let mut final_res;
+    let mut products: Option<(Vec<T>, Vec<T>)> = None;
+    let mut predicted_residual: Option<Vec<T>> = None;
 
     loop {
         op.apply(&x, &mut ax);
@@ -452,26 +448,38 @@ where
         if final_res <= tol || total >= max_iter {
             break;
         }
-
-        let mut cmat = vec![T::zero(); n * ncur];
-        let mut pmat = vec![T::zero(); n * ncur];
-        if ncur > 0 {
-            for i in 0..ncur {
-                precond.apply(&u[i * n..i * n + n], &mut pmat[i * n..i * n + n])?;
-                op.apply(&pmat[i * n..i * n + n], &mut cmat[i * n..i * n + n]);
+        // https://github.com/milanofthe/rslab/issues/287
+        if let Some(rp) = predicted_residual.take() {
+            let gap = (0..n)
+                .map(|i| (r[i] - rp[i]).magnitude_sq())
+                .sum::<f64>()
+                .sqrt();
+            if gap > tol * bnorm {
+                products = None;
             }
-            ncur = orthonormalize_recycle(&mut cmat, &mut pmat, &mut u, n, ncur);
-            u.truncate(ncur * n);
-            for i in 0..ncur {
-                let di = dotc(&cmat[i * n..i * n + n], &r);
-                for kk in 0..n {
-                    x[kk] = x[kk] + pmat[i * n + kk] * di;
-                    r[kk] = r[kk] - cmat[i * n + kk] * di;
-                }
+        }
+
+        let from_update = products.is_some();
+        let (pmat, cmat) = match products.take() {
+            Some(built) => built,
+            None => {
+                let want = ncur.min(max_iter - total);
+                let (pmat, cmat, kept) = rebuild(op, precond, &mut u, n, want)?;
+                total += want;
+                ncur = kept;
+                (pmat, cmat)
+            }
+        };
+        for i in 0..ncur {
+            let di = dotc(&cmat[i * n..i * n + n], &r);
+            for kk in 0..n {
+                x[kk] = x[kk] + pmat[i * n + kk] * di;
+                r[kk] = r[kk] - cmat[i * n + kk] * di;
             }
         }
         let beta = norm2(&r);
         if beta == 0.0 {
+            products = Some((pmat, cmat));
             continue;
         }
 
@@ -582,6 +590,14 @@ where
                 x[kk] = x[kk] + zb[i * n + kk] * yi;
             }
         }
+        if from_update {
+            let mut rp = r;
+            for i in 0..=jd {
+                let hy = (0..jd).fold(T::zero(), |s, j| s + hbar[i * p_arn + j] * y[j]);
+                axpy(&vb[i * n..i * n + n], -hy, &mut rp);
+            }
+            predicted_residual = Some(rp);
+        }
         for i in 0..ncur {
             let mut z1i = T::zero();
             for j in 0..jd {
@@ -592,14 +608,21 @@ where
             }
         }
 
-        if k > 0 && jdim > 0 {
-            if let Some((newu, cnt)) =
-                recompute_recycle(&cmat, &u, &vb, &hbar, &bmat, n, ncur, jdim, p_arn, k)
-            {
+        let updated = (k > 0 && jdim > 0)
+            .then(|| {
+                update_recycle(
+                    &u, &pmat, &cmat, &vb, &zb, &hbar, &bmat, n, ncur, jdim, p_arn, k,
+                )
+            })
+            .flatten();
+        products = Some(match updated {
+            Some((newu, newp, newc, kept)) => {
                 u = newu;
-                ncur = cnt;
+                ncur = kept;
+                (newp, newc)
             }
-        }
+            None => (pmat, cmat),
+        });
     }
 
     debug_assert_eq!(
