@@ -357,7 +357,6 @@ pub(crate) fn layout_size<'r>(
     }
 }
 
-/// The supernode of every column.
 fn supernode_of(sn_col: &[u32], n: usize) -> Vec<u32> {
     let mut sn_of = vec![0u32; n];
     for (s, c) in sn_col.windows(2).enumerate() {
@@ -366,8 +365,6 @@ fn supernode_of(sn_col: &[u32], n: usize) -> Vec<u32> {
     sn_of
 }
 
-/// The parent of every supernode in the analysis's tree `supernode_parent`,
-/// [`NONE`] for a root or an entry that does not name a later supernode.
 fn tree_parent(supernode_parent: &[usize]) -> Vec<u32> {
     let ns = supernode_parent.len();
     (supernode_parent.iter().enumerate())
@@ -378,8 +375,6 @@ fn tree_parent(supernode_parent: &[usize]) -> Vec<u32> {
         .collect()
 }
 
-/// The reciprocal diagonal (empty for a `unit` factor) and the value range
-/// of every supernode's panel of `factor`, into the buffers given.
 fn take_values<T: Scalar>(
     factor: &PanelFactor<T>,
     unit: bool,
@@ -639,11 +634,6 @@ impl<T: Scalar> SolvePlan<T> {
         }
     }
 
-    /// Place the off-block rows on the shape: every leaf subtree's
-    /// accumulator rows (`ext`, ascending), the slot of every off-block row
-    /// in its subtree's accumulator or its ancestor's, the first write to a
-    /// slot marked. False where a row lies off the path from its supernode to
-    /// the root, which the sweeps cannot reduce (then [`sweep_as_chain`](Self::sweep_as_chain)).
     fn place_rows(&mut self, sn_of: &[u32]) -> bool {
         let Self {
             n,
@@ -739,8 +729,6 @@ impl<T: Scalar> SolvePlan<T> {
         !degenerate
     }
 
-    /// The schedule of a structure that is not tree-nested: every supernode
-    /// an ancestor of its own level, in one sequential chain.
     fn sweep_as_chain(&mut self) {
         rsprobe::trace!("solve layout: structure not tree-nested, sequential sweeps");
         let ns = self.parent.len() as u32;
@@ -754,8 +742,6 @@ impl<T: Scalar> SolvePlan<T> {
         self.pull_runs(&[]);
     }
 
-    /// The ancestors' indices, tree and accumulators, from `top` and
-    /// `top_levels`.
     fn index_top(&mut self) {
         let ns = self.parent.len();
         let (top, row_ptr) = (&mut self.top, &self.row_ptr);
@@ -820,9 +806,6 @@ impl<T: Scalar> SolvePlan<T> {
         self.top_acc_off = top_acc_off;
     }
 
-    /// The runs of accumulator rows every ancestor pulls: per ancestor, its
-    /// rows in each leaf subtree's accumulator and in each lower ancestor's,
-    /// in the order the level sweeps reduce them.
     fn pull_runs(&mut self, sn_of: &[u32]) {
         let top_len = self.top.len();
         let mut pulls: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); top_len];
@@ -859,59 +842,40 @@ impl<T: Scalar> SolvePlan<T> {
         self.pull = pull;
     }
 
-    /// The schedule without the values and the sweep times, for a test
-    /// that compares two plans.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    fn schedule(
-        &self,
-    ) -> (
-        (&[u32], &[usize], &[u32], &[u32], &[(usize, usize)], &[u32]),
+    fn same_schedule(&self, o: &Self) -> bool {
         (
-            &[Subtree],
-            &[Vec<u32>],
-            &[u32],
-            &[Vec<usize>],
-            &[u32],
-            &[u32],
-        ),
-        (
-            &[u32],
-            &[usize],
-            &[u32],
-            &[usize],
-            &[usize],
-            &[(u32, u32, u32)],
-        ),
-        (bool, usize, usize, crate::Sweeps),
-    ) {
-        (
-            (
-                &self.sn_col,
-                &self.row_ptr,
-                &self.rows,
-                &self.ext_slot,
+            self.n,
+            &self.sn_col,
+            &self.row_ptr,
+            &self.rows,
+            &self.ext_slot,
+        ) == (o.n, &o.sn_col, &o.row_ptr, &o.rows, &o.ext_slot)
+            && (
                 &self.val_rng,
                 &self.parent,
-            ),
-            (
                 &self.subtrees,
                 &self.top_levels,
+            ) == (&o.val_rng, &o.parent, &o.subtrees, &o.top_levels)
+            && (
                 &self.top_index,
                 &self.top_acc_ptr,
                 &self.top,
                 &self.top_roots,
-            ),
-            (
+            ) == (&o.top_index, &o.top_acc_ptr, &o.top, &o.top_roots)
+            && (
                 &self.top_parent,
                 &self.top_kids_ptr,
                 &self.top_kids,
                 &self.top_acc_off,
+            ) == (&o.top_parent, &o.top_kids_ptr, &o.top_kids, &o.top_acc_off)
+            && (
                 &self.pull_ptr,
                 &self.pull,
-            ),
-            (self.chain, self.subtree_work, self.n, self.cfg),
-        )
+                self.chain,
+                self.subtree_work,
+                self.cfg,
+            ) == (&o.pull_ptr, &o.pull, o.chain, o.subtree_work, o.cfg)
     }
 
     fn describe(&self) -> String {
@@ -2066,10 +2030,7 @@ mod tests {
             assert_ne!(lu.plan_l.rows, rows, "pivoting moved rows of L");
             assert_eq!(lu.plan_l.top_parent.as_ptr(), shape, "the shape stays");
             for (kept, new) in [(&lu.plan_l, &fresh.plan_l), (&lu.plan_u, &fresh.plan_u)] {
-                assert!(
-                    kept.schedule() == new.schedule(),
-                    "the schedule of a new plan"
-                );
+                assert!(kept.same_schedule(new), "the schedule of a new plan");
                 assert_eq!(kept.timed.next(1, threads), 1, "the next sweep on the pool");
             }
             assert_eq!(lu.solve(&b).unwrap(), x, "the bits of a new plan");
