@@ -37,16 +37,13 @@ impl KluSymbolic {
         let n = a.n;
         let (predicted, blocks) = (ordering.estimate(), ordering.used());
         let (pre_row_perm, col_perm, block_ptr) = ordering.permutations();
-        let mut pinv_pre = vec![0 as Ki; n];
-        for (k, &r) in pre_row_perm.iter().enumerate() {
-            pinv_pre[r] = k as Ki;
-        }
+        let pinv_pre = crate::ordering::inverse(&pre_row_perm);
         let mut pat_col_ptr = Vec::with_capacity(n + 1);
         let mut pat_row_idx = Vec::with_capacity(a.nnz());
         pat_col_ptr.push(0);
         for &c in &col_perm {
             for &r in &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]] {
-                pat_row_idx.push(pinv_pre[r] as usize);
+                pat_row_idx.push(pinv_pre[r]);
             }
             pat_col_ptr.push(pat_row_idx.len());
         }
@@ -471,7 +468,7 @@ impl KluOrdering {
     // https://github.com/milanofthe/rslab/issues/290
     fn of_form<T: Scalar>(a: &GeneralCsc<T>, form: btf::BtfForm) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!(DEBUG, "ordering");
-        let pinv = inverse(&form.row_perm);
+        let pinv = crate::ordering::inverse(&form.row_perm);
         let nblocks = form.block_ptr.len() - 1;
         let mut orders = Vec::with_capacity(nblocks);
         let mut off_block = 0u64;
@@ -479,7 +476,7 @@ impl KluOrdering {
             let (bs, be) = (form.block_ptr[b], form.block_ptr[b + 1]);
             for &c in &form.col_perm[bs..be] {
                 let rows = &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]];
-                off_block += rows.iter().filter(|&&r| (pinv[r] as usize) < bs).count() as u64;
+                off_block += rows.iter().filter(|&&r| pinv[r] < bs).count() as u64;
             }
             orders.push(match be - bs {
                 bn if bn <= 2 => None,
@@ -495,7 +492,7 @@ impl KluOrdering {
 
     pub(crate) fn race<T: Scalar>(mut self, a: &GeneralCsc<T>) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!("race");
-        let pinv = inverse(&self.form.row_perm);
+        let pinv = crate::ordering::inverse(&self.form.row_perm);
         for b in 0..self.orders.len() {
             let Some(order) = self.orders[b].take_if(|o| o.has_fill()) else {
                 continue;
@@ -566,18 +563,10 @@ impl KluOrdering {
     }
 }
 
-fn inverse(perm: &[usize]) -> Vec<Ki> {
-    let mut pinv = vec![0 as Ki; perm.len()];
-    for (k, &r) in perm.iter().enumerate() {
-        pinv[r] = k as Ki;
-    }
-    pinv
-}
-
 fn block_pattern<T: Scalar>(
     a: &GeneralCsc<T>,
     form: &btf::BtfForm,
-    pinv: &[Ki],
+    pinv: &[usize],
     b: usize,
 ) -> Result<(CscPattern<i32>, usize), RslabError> {
     let (bs, be) = (form.block_ptr[b], form.block_ptr[b + 1]);
@@ -586,7 +575,7 @@ fn block_pattern<T: Scalar>(
         a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]]
             .iter()
             .filter_map(move |&r| {
-                let pre = pinv[r] as usize;
+                let pre = pinv[r];
                 (bs..be).contains(&pre).then(|| pre - bs)
             })
     })
