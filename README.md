@@ -11,6 +11,12 @@ LAPACK or MKL. Three paths:
 An automatic path over them factors one pattern for many value sets (Newton
 loops, sweeps) in the path its predicted work calls for, refactoring in place.
 
+The five-point stencil on a 4 by 4 Dirichlet grid gives a matrix with
+64 nonzeros. With the nodes numbered row by row, the unit lower triangular
+factor has 40 nonzeros in the original positions and 27 new ones (green).
+
+![The grid, its sparse matrix and the fill in the LDL factorization in natural order.](docs/figures/fill.svg)
+
 Generic over `f64`, `f32`, `Complex<f64>` and `Complex<f32>`. The factor is
 reproducible for a fixed thread count, memory and flops are estimated from the
 analysis before any numeric work, and every factor doubles as a preconditioner
