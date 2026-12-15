@@ -21,8 +21,9 @@ impl KluSymbolic {
     }
 
     /// Analyze the pattern of `a`: BTF, AMD on every block, and AMF next to
-    /// it on the blocks where another order can have a smaller factor (see
-    /// [`KluOrdering::race`]). The values are read only by the row matching.
+    /// it on every block whose AMD order has fill; the order with the smaller
+    /// predicted factor is kept, AMD on a tie. The values are read only by
+    /// the row matching.
     ///
     /// Fails with [`RslabError::StructurallySingular`] when no complete
     /// matching exists (some set of `k` columns has entries in fewer than `k`
