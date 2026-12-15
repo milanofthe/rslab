@@ -347,7 +347,6 @@ impl<T: Scalar> KluSolver<T> {
             f_v: &'s mut [T],
         }
         let nblocks = f.block_ptr.len() - 1;
-        let mut x = std::mem::take(&mut f.replay_x);
         let threads = rspool::threads();
         let at = f.tuned.fastest.next(threads);
         let way = at.checked_sub(1).map_or(Way::Serial, |w| f.tuned.ways[w]);
@@ -380,16 +379,15 @@ impl<T: Scalar> KluSolver<T> {
             "factor_nnz",
             f.l_val.len() + f.u_val.len() + f.udiag.len()
         );
-        let mut ready = std::mem::take(&mut f.ready);
-        let mut kept_xs = std::mem::take(&mut f.replay_xs);
+        let mut scratch = std::mem::take(&mut f.scratch);
         if modes.iter().any(|m| matches!(m, Mode::Pipelined(_))) {
-            ready.next(f.n);
+            scratch.next(f.n);
         }
-        if wide && kept_xs.len() < decide.threads {
-            kept_xs.resize_with(decide.threads, Vec::new);
+        if wide && scratch.workers.len() < decide.threads {
+            scratch
+                .workers
+                .resize_with(decide.threads, Default::default);
         }
-        let xs: Vec<std::sync::Mutex<Vec<T>>> =
-            kept_xs.into_iter().map(std::sync::Mutex::new).collect();
         let mut next_job = {
             let (mut lv, mut uv) = (f.l_val.as_mut_slice(), f.u_val.as_mut_slice());
             let (mut ud, mut fv) = (f.udiag.as_mut_slice(), f.f_val.as_mut_slice());
@@ -446,7 +444,7 @@ impl<T: Scalar> KluSolver<T> {
                 *slot = Some(e);
             }
         };
-        let xs_ref = &xs;
+        let xs_ref = &scratch.workers;
         let with_work = |k: usize, run: &mut dyn FnMut(&mut Vec<T>)| {
             let free =
                 (xs_ref.iter().cycle().skip(k).take(xs_ref.len())).find_map(|m| m.try_lock().ok());
@@ -498,14 +496,13 @@ impl<T: Scalar> KluSolver<T> {
             Ok(())
         };
         // https://doi.org/10.1109/TCAD.2012.2217964
-        let ready_ref = &ready;
         let replay_pipelined = |(bs, be): (usize, usize),
                                 bases: (usize, usize, usize),
                                 p: BlockPtrs<T>,
                                 k: usize|
          -> Result<(), RslabError> {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrd};
-            let (bn, epoch, done) = (be - bs + l_widest, ready_ref.epoch, &ready_ref.done);
+            let (bn, epoch, done) = (be - bs + l_widest, scratch.epoch, &scratch.done);
             let next = AtomicUsize::new(bs);
             let stop = AtomicBool::new(false);
             let failed: std::sync::Mutex<Option<RslabError>> = std::sync::Mutex::new(None);
@@ -633,7 +630,7 @@ impl<T: Scalar> KluSolver<T> {
             for b in 0..nblocks {
                 interrupt_check(int_flag)?;
                 let at = plan_at(&mut cursor, b);
-                replay_block(next_job(b), &mut x, at)?;
+                replay_block(next_job(b), &mut scratch.serial, at)?;
             }
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -643,11 +640,7 @@ impl<T: Scalar> KluSolver<T> {
             f.tuned.fastest.offer(f.tuned.ways.len());
         }
         f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
-        f.replay_x = x;
-        f.replay_xs = (xs.into_iter())
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-            .collect();
-        f.ready = ready;
+        f.scratch = scratch;
         f.modes = modes;
         Ok(())
     }

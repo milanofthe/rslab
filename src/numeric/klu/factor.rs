@@ -935,9 +935,7 @@ pub(super) fn factor_impl<T: Scalar>(
         scatter_target,
         plan,
         rs_next: Vec::new(),
-        replay_x: Vec::new(),
-        replay_xs: Vec::new(),
-        ready: Ready::default(),
+        scratch: ReplayScratch::default(),
         modes: Vec::new(),
         tuned: Tuned::default(),
     };

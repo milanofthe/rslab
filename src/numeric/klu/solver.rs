@@ -91,7 +91,7 @@ impl<T: Scalar> KluSolver<T> {
                     vec_bytes(&p.level_ptr) + vec_bytes(&p.level_cols) + vec_bytes(&p.level_work)
                 })
                 .sum::<u64>()
-            + vec_bytes(&f.ready.done)
+            + vec_bytes(&f.scratch.done)
             + vec_bytes(&f.modes)
     }
 
