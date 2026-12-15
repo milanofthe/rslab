@@ -2,8 +2,10 @@
 //! cells of the emit state, the raw panel pointer for disjoint parallel
 //! writes, and the scratch pool the node kernels borrow from.
 
-use crate::constants::SCRATCH_KEEP;
+use crate::constants::{NODES_PER_WORKER, SCRATCH_KEEP};
 use crate::memory::HeapBytes;
+use crossbeam_utils::CachePadded;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) struct PanelPtr<T>(pub *mut T);
 impl<T> Clone for PanelPtr<T> {
@@ -95,23 +97,33 @@ impl<V> Cells<V> {
     }
 }
 
-pub(crate) struct ScratchPool<S>(std::sync::Mutex<Vec<S>>);
+pub(crate) struct ScratchPool<S>(Box<[CachePadded<std::sync::Mutex<Vec<S>>>]>);
+
+static SHELVES_GIVEN: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static SHELF: usize = SHELVES_GIVEN.fetch_add(1, Ordering::Relaxed);
+}
 
 impl<S: Default + HeapBytes> ScratchPool<S> {
     pub fn new() -> Self {
-        ScratchPool(std::sync::Mutex::new(Vec::new()))
+        let shelves = (0..rspool::threads().max(1))
+            .map(|_| CachePadded::new(std::sync::Mutex::new(Vec::new())))
+            .collect();
+        ScratchPool(shelves)
     }
 
     /// A scratch object for the caller until the guard drops.
     pub fn take(&self) -> Lent<'_, S> {
-        let s = self
-            .0
+        let shelf = SHELF.with(|k| *k) % self.0.len();
+        let s = self.0[shelf]
             .lock()
             .ok()
             .and_then(|mut v| v.pop())
             .unwrap_or_default();
         Lent {
             pool: self,
+            shelf,
             s: std::mem::ManuallyDrop::new(s),
         }
     }
@@ -119,6 +131,7 @@ impl<S: Default + HeapBytes> ScratchPool<S> {
 
 pub(crate) struct Lent<'p, S: HeapBytes> {
     pool: &'p ScratchPool<S>,
+    shelf: usize,
     s: std::mem::ManuallyDrop<S>,
 }
 
@@ -142,8 +155,33 @@ impl<S: HeapBytes> Drop for Lent<'_, S> {
         if s.heap_bytes() > SCRATCH_KEEP {
             return;
         }
-        if let Ok(mut v) = self.pool.0.lock() {
-            v.push(s);
+        if let Ok(mut v) = self.pool.0[self.shelf].lock() {
+            if v.len() < NODES_PER_WORKER {
+                v.push(s);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pool_keeps_at_most_the_objects_its_workers_have_in_flight() {
+        let workers = 4;
+        let threads = std::sync::Arc::new(crate::parallel::FreeTestPool::new(workers));
+        rspool::install(threads as std::sync::Arc<dyn rspool::Pool>, || {
+            let pool = ScratchPool::<Vec<f64>>::new();
+            assert_eq!(pool.0.len(), workers, "one shelf per thread");
+            rspool::ranges(64, rspool::Work::ns(f64::INFINITY), |r| {
+                r.for_each(|i| {
+                    let nested: Vec<_> = (0..=NODES_PER_WORKER).map(|_| pool.take()).collect();
+                    nested.into_iter().for_each(|mut s| s.push(i as f64));
+                })
+            });
+            let kept: usize = pool.0.iter().map(|s| s.lock().unwrap().len()).sum();
+            assert!(kept <= workers * NODES_PER_WORKER, "{kept} objects kept");
+        });
     }
 }

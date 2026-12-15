@@ -91,12 +91,24 @@ fn emit(
     let Ok(path) = std::env::var("RLA_BENCH_OUT") else {
         return;
     };
-    let rec = serde_json::json!({
-        "group": group, "name": name, "n": n, "nnz": nnz, "solver": solver,
-        "ana_s": ana_s, "fac_s": fac_s, "refac_s": refac_s,
-        "slv_s": slv_s, "sweep_s": sweep_s,
-        "fill": fill, "blocks": blocks, "res": res,
-    });
+    let num_or_null = |v: f64| {
+        if v.is_finite() {
+            format!("{v:e}")
+        } else {
+            "null".into()
+        }
+    };
+    let rec = format!(
+        "{{\"group\":\"{group}\",\"name\":\"{name}\",\"n\":{n},\"nnz\":{nnz},\"solver\":\"{solver}\",\
+         \"ana_s\":{},\"fac_s\":{},\"refac_s\":{},\"slv_s\":{},\"sweep_s\":{},\
+         \"fill\":{fill},\"blocks\":{blocks},\"res\":{}}}",
+        num_or_null(ana_s),
+        num_or_null(fac_s),
+        num_or_null(refac_s),
+        num_or_null(slv_s),
+        num_or_null(sweep_s),
+        num_or_null(res)
+    );
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -192,7 +204,7 @@ fn main() {
         );
 
         let par = Settings::default();
-        rspool::install(
+        let (t_fac_p, t_sweep_p) = rspool::install(
             lent::lend(std::thread::available_parallelism().ok().map(|n| n.get())),
             || {
                 let t = Instant::now();
@@ -232,6 +244,7 @@ fn main() {
                     klu_p.n_blocks() as i64,
                     res,
                 );
+                (t_fac_p, t_sweep_p)
             },
         );
 

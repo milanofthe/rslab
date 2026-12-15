@@ -151,7 +151,7 @@ pub trait Scalar:
 
 #[inline(always)]
 pub(crate) fn fmadd<T: Scalar>(a: T, b: T, c: T) -> T {
-    if cfg!(target_feature = "fma") {
+    if cfg!(any(target_feature = "fma", target_arch = "aarch64")) {
         a.mul_add(b, c)
     } else {
         a * b + c
@@ -510,6 +510,13 @@ mod tests {
         assert_eq!(2.0_f64.mul_add(3.0, 1.0), 7.0);
         assert!(<f64 as Scalar>::one().is_finite());
         assert!(!(1.0_f64 / 0.0).is_finite());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_multiply_add_rounds_once_on_aarch64() {
+        let e = 2.0_f64.powi(-30);
+        assert_eq!(fmadd(1.0 + e, 1.0 - e, -1.0), -e * e);
     }
 
     #[test]

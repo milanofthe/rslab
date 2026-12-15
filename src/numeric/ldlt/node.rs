@@ -27,6 +27,36 @@ fn local_of(
     gloc[g as usize] as usize
 }
 
+fn times_d<T: Scalar>(
+    vd: &mut [T],
+    pk: &[T],
+    off: usize,
+    nok: usize,
+    npk: usize,
+    (dk, dsub, two): (&[T], &[T], &[bool]),
+) {
+    let col = |ck: usize| &pk[off + ck * nok..][..npk];
+    let mut ck = 0;
+    while ck < dk.len() {
+        if two[ck] {
+            let (d11, d21, d22) = (dk[ck], dsub[ck], dk[ck + 1]);
+            let (v1, v2) = vd[ck * npk..(ck + 2) * npk].split_at_mut(npk);
+            let pairs = v1.iter_mut().zip(v2.iter_mut());
+            for ((v1, v2), (&x, &y)) in pairs.zip(col(ck).iter().zip(col(ck + 1))) {
+                *v1 = d11 * x + d21 * y;
+                *v2 = d21 * x + d22 * y;
+            }
+            ck += 2;
+        } else {
+            let d = dk[ck];
+            for (v, &x) in vd[ck * npk..(ck + 1) * npk].iter_mut().zip(col(ck)) {
+                *v = x * d;
+            }
+            ck += 1;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ll_factor_node<T: Scalar>(
     s: usize,
@@ -192,27 +222,9 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     // SAFETY: `kk` is a factored descendant of `s`, its cells
                     // are written and never mutated again.
                     let pk: &[T] = unsafe { emit.arena.slot(kk) };
-                    let (dk, dsub_k, two_k) = unsafe { emit.d_of(kk, nck) };
+                    let d = unsafe { emit.d_of(kk, nck) };
                     crate::memory::grow(vd_buf, npk * nck);
-                    let mut ck = 0;
-                    while ck < nck {
-                        if two_k[ck] {
-                            let (d11, d21, d22) = (dk[ck], dsub_k[ck], dk[ck + 1]);
-                            for i in 0..npk {
-                                let x = pk[rk + q0 + i + ck * nok];
-                                let y = pk[rk + q0 + i + (ck + 1) * nok];
-                                vd_buf[i + ck * npk] = d11 * x + d21 * y;
-                                vd_buf[i + (ck + 1) * npk] = d21 * x + d22 * y;
-                            }
-                            ck += 2;
-                        } else {
-                            let dkc = dk[ck];
-                            for i in 0..npk {
-                                vd_buf[i + ck * npk] = pk[rk + q0 + i + ck * nok] * dkc;
-                            }
-                            ck += 1;
-                        }
-                    }
+                    times_d(&mut vd_buf[..npk * nck], pk, rk + q0, nok, npk, d);
                     let mrows = b - a;
                     crate::memory::grow(u_buf, mrows * npk);
                     // SAFETY: lhs (read), rhs (read), dst (write) pairwise
@@ -317,25 +329,8 @@ pub(super) fn ll_factor_node<T: Scalar>(
             } else {
                 crate::memory::grow(vd_buf, npk * nck);
                 // https://github.com/milanofthe/rslab/issues/288
-                let mut ck = 0;
-                while ck < nck {
-                    if two_k[ck] {
-                        let (d11, d21, d22) = (dk[ck], dsub_k[ck], dk[ck + 1]);
-                        for i in 0..npk {
-                            let a = pk[rk + p0 + i + ck * nok];
-                            let b = pk[rk + p0 + i + (ck + 1) * nok];
-                            vd_buf[i + ck * npk] = d11 * a + d21 * b;
-                            vd_buf[i + (ck + 1) * npk] = d21 * a + d22 * b;
-                        }
-                        ck += 2;
-                    } else {
-                        let dkc = dk[ck];
-                        for i in 0..npk {
-                            vd_buf[i + ck * npk] = pk[rk + p0 + i + ck * nok] * dkc;
-                        }
-                        ck += 1;
-                    }
-                }
+                let d = (dk, dsub_k, two_k);
+                times_d(&mut vd_buf[..npk * nck], pk, rk + p0, nok, npk, d);
                 // https://github.com/milanofthe/rslab/issues/288
                 let mrows = nok - p0;
                 crate::memory::grow(u_buf, mrows * npk);

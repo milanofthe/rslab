@@ -2,7 +2,8 @@
 //! matrix on the KLU path, on the supernodal LU path or on the automatic
 //! path, on a lent pool of `threads` workers.
 //!
-//! The analysis and the first factor are timed once. The refactors run on
+//! The analysis and the first factor are timed once, then `--reps` solves
+//! after it, as a caller with many right-hand sides runs them. The refactors run on
 //! the last factor with two value sets of the pattern in turn, the matrix and
 //! a perturbed copy, so that every refactor works on new values: `--reps`
 //! refactors first, over which a KLU refactor on a pool tries its ways, then
@@ -225,6 +226,12 @@ fn run<P: Path>(
         Some(bits) => bits,
         None => digest(&f.solve(&b)?),
     };
+    let mut tf = Vec::new();
+    for _ in 0..reps {
+        let t = Instant::now();
+        f.solve(&b)?;
+        tf.push(ms(t));
+    }
     for i in 0..reps {
         sym.refactor(sets[(i + 1) % 2], s, &mut f)?;
     }
@@ -245,13 +252,15 @@ fn run<P: Path>(
     let berr = residual::backward_error(sets[last], &x, &b);
     let mb = |v: u64| v as f64 / (1u64 << 20) as f64;
     println!(
-        "path={} n={} nnz={} threads={} analyze {:.3} ms  factor {:.3} ms  refactor {:.3} ms (min {:.3})  solve {:.3} ms (min {:.3})  fill {}  plan factor {:.1} MB peak {:.1} MB  held {:.1} MB  berr {:.1e}",
+        "path={} n={} nnz={} threads={} analyze {:.3} ms  factor {:.3} ms  solves after it {:.3} ms (min {:.3})  refactor {:.3} ms (min {:.3})  solve {:.3} ms (min {:.3})  fill {}  plan factor {:.1} MB peak {:.1} MB  held {:.1} MB  berr {:.1e}",
         path,
         a.n,
         a.nnz(),
         rspool::threads(),
         t_ana,
         t_fac,
+        median(&tf),
+        min(&tf),
         median(&tr),
         min(&tr),
         median(&ts),
