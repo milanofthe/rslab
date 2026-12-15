@@ -1,7 +1,7 @@
 //! The numeric factorization: per-block Gilbert-Peierls LU with threshold
 //! pivoting, and the replay plan of the refactorization.
 
-use super::supernode::LayoutScratch;
+use super::supernode::{LayoutScratch, SupernodeLayout};
 use super::*;
 use crate::constants::{
     COL_WORK, KLU_FACTOR_NS_PER_ENTRY, KLU_F_RESERVE_DIV, KLU_L_RESERVE, KLU_U_RESERVE,
@@ -153,8 +153,6 @@ pub(super) struct BlockOut<T> {
     f_val: Vec<T>,
     f_k: Vec<Ki>,
     prog_in: Vec<(Ki, Ki)>,
-    sn_last: Vec<Ki>,
-    u_dense: Vec<bool>,
 }
 
 impl<T> Default for BlockOut<T> {
@@ -173,8 +171,6 @@ impl<T> Default for BlockOut<T> {
             f_val: Vec::new(),
             f_k: Vec::new(),
             prog_in: Vec::new(),
-            sn_last: Vec::new(),
-            u_dense: Vec::new(),
         }
     }
 }
@@ -206,23 +202,40 @@ impl<T: Scalar> BlockOut<T> {
         self.prog_in.clear();
         self.prog_in.reserve(annz);
     }
+}
 
+pub(super) struct BlockFactor<T> {
+    out: BlockOut<T>,
+    supernodes: SupernodeLayout,
+}
+
+impl<T> Default for BlockFactor<T> {
+    fn default() -> Self {
+        BlockFactor {
+            out: BlockOut::default(),
+            supernodes: SupernodeLayout::default(),
+        }
+    }
+}
+
+impl<T: Scalar> BlockFactor<T> {
     fn layout(&mut self, bs: usize, scratch: &mut LayoutScratch<T>) {
+        let out = &mut self.out;
         super::supernode::layout(
             bs,
-            (&self.l_colptr, &mut self.l_rowidx, &mut self.l_val),
-            (&self.u_colptr, &mut self.u_rowidx, &mut self.u_val),
+            (&out.l_colptr, &mut out.l_rowidx, &mut out.l_val),
+            (&out.u_colptr, &mut out.u_rowidx, &mut out.u_val),
             scratch,
-            (&mut self.sn_last, &mut self.u_dense),
+            &mut self.supernodes,
         );
     }
 
     fn accesses(&self, bs: usize) -> u64 {
         super::supernode::accesses(
             bs,
-            &self.l_colptr,
-            (&self.u_colptr, &self.u_rowidx),
-            (&self.sn_last, &self.u_dense),
+            &self.out.l_colptr,
+            (&self.out.u_colptr, &self.out.u_rowidx),
+            (&self.supernodes.sn_last, &self.supernodes.u_dense),
         )
     }
 }
@@ -256,6 +269,10 @@ impl<T: Scalar> KluScratch<T> {
     fn reset(&mut self, bn: usize) {
         self.mark[..bn].fill([0, KI_UNSET]);
         self.prune_end[..bn].fill(KI_UNSET);
+    }
+
+    fn zero_work_after_failure(&mut self, bn: usize) {
+        self.x[..bn].fill(T::zero());
     }
 }
 
@@ -559,9 +576,6 @@ pub(super) fn factor_block<T: Scalar>(
     Ok(())
 }
 
-/// One order of the analysis as the block factorization reads it: the
-/// original row and column at each position, and the position of each
-/// original row.
 #[derive(Clone, Copy)]
 pub(super) struct Order<'a> {
     rows: &'a [usize],
@@ -569,66 +583,55 @@ pub(super) struct Order<'a> {
     pinv: &'a [Ki],
 }
 
-/// The orders of a factorization: the first, and the second with the
-/// blocks it contests.
 #[derive(Clone, Copy)]
 struct Orders<'a> {
     first: Order<'a>,
-    second: Option<(Order<'a>, &'a [bool])>,
+    second_and_contested: Option<(Order<'a>, &'a [bool])>,
 }
 
 impl<'a> Orders<'a> {
     fn kept(&self, second: bool) -> Order<'a> {
-        match self.second {
+        match self.second_and_contested {
             Some((order, _)) if second => order,
             _ => self.first,
         }
     }
 }
 
-fn positions(perm: &[usize]) -> Vec<Ki> {
-    let mut pinv = vec![0 as Ki; perm.len()];
-    for (k, &r) in perm.iter().enumerate() {
-        pinv[r] = k as Ki;
-    }
-    pinv
-}
-
-/// Factor the block `bs..be` (block `b`) in the first order into
-/// `outs[0]` and, where the second order contests it, in the second into
-/// `outs[1]`, and lay out the supernodes of each. Returns whether the
-/// second order is kept: where the refactorization reads its factor with
-/// fewer memory accesses than that of the first. A second order that meets
-/// a zero pivot is not kept.
-#[allow(clippy::too_many_arguments)]
+// https://github.com/milanofthe/rslab/issues/372
 fn factor_kept<T: Scalar>(
     orders: Orders<'_>,
     a: &GeneralCsc<T>,
     settings: &Settings,
     rs_inv: &[f64],
-    b: usize,
-    (bs, be): (usize, usize),
+    (b, bs, be): (usize, usize, usize),
     scratch: &mut KluScratch<T>,
-    outs: &mut [BlockOut<T>; 2],
+    outs: &mut [BlockFactor<T>; 2],
 ) -> Result<bool, RslabError> {
     let [first, second] = outs;
-    factor_block(orders.first, a, settings, rs_inv, bs, be, scratch, first)?;
+    factor_block(
+        orders.first,
+        a,
+        settings,
+        rs_inv,
+        bs,
+        be,
+        scratch,
+        &mut first.out,
+    )?;
     first.layout(bs, &mut scratch.layout);
-    let Some((order, _)) = orders.second.filter(|(_, contested)| contested[b]) else {
+    let contested = orders.second_and_contested;
+    let Some((order, _)) = contested.filter(|(_, contested)| contested[b]) else {
         return Ok(false);
     };
-    if factor_block(order, a, settings, rs_inv, bs, be, scratch, second).is_err() {
-        // The next block reads the work vector as zero, which a failed
-        // pivot search may leave non-finite.
-        scratch.x[..be - bs].fill(T::zero());
+    if factor_block(order, a, settings, rs_inv, bs, be, scratch, &mut second.out).is_err() {
+        scratch.zero_work_after_failure(be - bs);
         return Ok(false);
     }
     second.layout(bs, &mut scratch.layout);
     Ok(second.accesses(bs) < first.accesses(bs))
 }
 
-/// The numeric factorization, and the number of contested blocks that kept
-/// their second order.
 pub(super) fn factor_impl<T: Scalar>(
     sym: &KluSymbolic,
     a: &GeneralCsc<T>,
@@ -652,6 +655,7 @@ pub(super) fn factor_impl<T: Scalar>(
     }
 
     let rs_inv = row_scale_inv(a, settings.row_scaled());
+    let positions = |perm: &[usize]| crate::ordering::inverse_as(perm, |k| k as Ki);
     let pinv_first = positions(&sym.pre_row_perm);
     let pinv_second = sym.second.as_ref().map(|s| positions(&s.pre_row_perm));
     let orders = Orders {
@@ -660,7 +664,7 @@ pub(super) fn factor_impl<T: Scalar>(
             cols: &sym.col_perm,
             pinv: &pinv_first,
         },
-        second: (sym.second.as_ref().zip(pinv_second.as_deref())).map(|(s, pinv)| {
+        second_and_contested: (sym.second.as_ref().zip(pinv_second.as_deref())).map(|(s, pinv)| {
             let order = Order {
                 rows: &s.pre_row_perm,
                 cols: &s.col_perm,
@@ -677,16 +681,14 @@ pub(super) fn factor_impl<T: Scalar>(
     let entries = sym.nnz as f64;
     let side = parallel;
 
-    // A single block factored on the calling thread hands its own `L` and
-    // `U` columns and pivots over, which then replace these.
-    let columns = if !side && nblocks == 1 { 0 } else { n };
-    let mut l_colptr: Vec<usize> = Vec::with_capacity(columns + 1);
+    let spliced_columns = if !side && nblocks == 1 { 0 } else { n };
+    let mut l_colptr: Vec<usize> = Vec::with_capacity(spliced_columns + 1);
     l_colptr.push(0);
-    let mut u_colptr: Vec<usize> = Vec::with_capacity(columns + 1);
+    let mut u_colptr: Vec<usize> = Vec::with_capacity(spliced_columns + 1);
     u_colptr.push(0);
     let mut f_colptr: Vec<usize> = Vec::with_capacity(n + 1);
     f_colptr.push(0);
-    let mut udiag: Vec<T> = Vec::with_capacity(columns);
+    let mut udiag: Vec<T> = Vec::with_capacity(spliced_columns);
     let mut l_rowidx: Vec<Ki> = Vec::new();
     let mut l_val: Vec<T> = Vec::new();
     let mut u_rowidx: Vec<Ki> = Vec::new();
@@ -721,7 +723,7 @@ pub(super) fn factor_impl<T: Scalar>(
             f_val.reserve(sym.nnz / KLU_F_RESERVE_DIV);
         }
         let mut scratch = KluScratch::<T>::new(max_bn);
-        let mut outs = [BlockOut::<T>::default(), BlockOut::<T>::default()];
+        let mut outs = [BlockFactor::<T>::default(), BlockFactor::<T>::default()];
         for b in 0..nblocks {
             settings.interrupted()?;
             let bs = sym.block_ptr[b];
@@ -731,12 +733,11 @@ pub(super) fn factor_impl<T: Scalar>(
                 a,
                 settings,
                 &rs_inv,
-                b,
-                (bs, be),
+                (b, bs, be),
                 &mut scratch,
                 &mut outs,
             )?;
-            let out = &mut outs[second as usize];
+            let BlockFactor { out, supernodes } = &mut outs[second as usize];
             keep(b, second, out, &mut fin_of_row);
             let (lo, uo, fo) = (l_rowidx.len(), u_rowidx.len(), f_rowidx.len());
             if nblocks == 1 {
@@ -756,8 +757,8 @@ pub(super) fn factor_impl<T: Scalar>(
                 u_colptr.extend(out.u_colptr[1..].iter().map(|&p| uo + p));
                 udiag.extend_from_slice(&out.udiag);
             }
-            sn_last.extend_from_slice(&out.sn_last);
-            u_dense.extend_from_slice(&out.u_dense);
+            sn_last.extend_from_slice(&supernodes.sn_last);
+            u_dense.extend_from_slice(&supernodes.u_dense);
             f_rowidx.extend(out.f_row.iter().map(|&r| fin_of_row[r as usize]));
             f_val.extend_from_slice(&out.f_val);
             f_colptr.extend(out.f_colptr[1..].iter().map(|&p| fo + p));
@@ -772,29 +773,29 @@ pub(super) fn factor_impl<T: Scalar>(
         }
     } else {
         // https://github.com/milanofthe/rslab/issues/290
-        let blocks: Vec<Result<(bool, BlockOut<T>), RslabError>> = rspool::map_init(
+        let blocks: Vec<Result<(bool, BlockFactor<T>), RslabError>> = rspool::map_init(
             nblocks,
             Work::of(entries, rate),
             || KluScratch::<T>::new(max_bn),
             |scratch, b| {
                 settings.interrupted()?;
-                let mut outs = [BlockOut::<T>::default(), BlockOut::<T>::default()];
-                let range = (sym.block_ptr[b], sym.block_ptr[b + 1]);
-                let second =
-                    factor_kept(orders, a, settings, &rs_inv, b, range, scratch, &mut outs)?;
+                let mut outs = [BlockFactor::<T>::default(), BlockFactor::<T>::default()];
+                let range = (b, sym.block_ptr[b], sym.block_ptr[b + 1]);
+                let second = factor_kept(orders, a, settings, &rs_inv, range, scratch, &mut outs)?;
                 let [first, other] = outs;
                 Ok((second, if second { other } else { first }))
             },
         );
 
-        let outs: Vec<BlockOut<T>> = {
-            let mut v = Vec::with_capacity(nblocks);
+        let (outs, layouts): (Vec<BlockOut<T>>, Vec<SupernodeLayout>) = {
+            let (mut v, mut w) = (Vec::with_capacity(nblocks), Vec::with_capacity(nblocks));
             for (b, o) in blocks.into_iter().enumerate() {
-                let (second, out) = o?;
+                let (second, BlockFactor { out, supernodes }) = o?;
                 keep(b, second, &out, &mut fin_of_row);
                 v.push(out);
+                w.push(supernodes);
             }
-            v
+            (v, w)
         };
         let mut l_off = vec![0usize; nblocks + 1];
         let mut u_off = vec![0usize; nblocks + 1];
@@ -864,13 +865,13 @@ pub(super) fn factor_impl<T: Scalar>(
             crate::parallel::for_each_owned(jobs, Work::of(copied, &SPLICE_RATE), copy_one);
         }
 
-        for (b, out) in outs.iter().enumerate() {
+        for (b, (out, supernodes)) in outs.iter().zip(&layouts).enumerate() {
             l_colptr.extend(out.l_colptr[1..].iter().map(|&p| l_off[b] + p));
             u_colptr.extend(out.u_colptr[1..].iter().map(|&p| u_off[b] + p));
             f_colptr.extend(out.f_colptr[1..].iter().map(|&p| f_off[b] + p));
             udiag.extend_from_slice(&out.udiag);
-            sn_last.extend_from_slice(&out.sn_last);
-            u_dense.extend_from_slice(&out.u_dense);
+            sn_last.extend_from_slice(&supernodes.sn_last);
+            u_dense.extend_from_slice(&supernodes.u_dense);
             for (i, &k) in out.f_k.iter().enumerate() {
                 let k = k as usize;
                 scatter_expect[k] = f_rowidx[f_off[b] + i];

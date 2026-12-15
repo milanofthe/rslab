@@ -1,6 +1,10 @@
 //! The supernodes of `L`, the dense kernel the refactorization and the
 //! solve apply them with, and the memory accesses of the refactorization's
-//! elimination, by which the factorization chooses between two orders.
+//! elimination: a run of `w` columns of a supernode over `s` shared rows
+//! costs `KLU_SN_COLUMN_ACCESSES (t + w s)` column by column and the counts
+//! of `apply` with the dense kernel, `t = w (w - 1) / 2`; a column outside
+//! a run costs the first with `w = 1`. The factorization keeps, of the two
+//! orders of a contested block, the one with fewer accesses.
 //!
 //! Columns `c` and `c + 1` of one block are in one supernode when the rows
 //! of `L(:, c)` are `c + 1` and the rows of `L(:, c + 1)`; a supernode
@@ -23,10 +27,7 @@ use crate::constants::{
 };
 use crate::scalar::{fmadd, Scalar};
 
-// The memory accesses with which the elimination applies a run of `w`
-// columns of one supernode over `s` shared rows: column by column, and with
-// the dense kernel.
-fn run_accesses(w: usize, s: usize) -> (usize, usize) {
+fn run_accesses_by_column_and_dense(w: usize, s: usize) -> (usize, usize) {
     let (t, p) = (w * (w - 1) / 2, KLU_SN_PASS);
     let column = KLU_SN_COLUMN_ACCESSES * (t + w * s);
     let dense = KLU_SN_TRIANGLE_ACCESSES * t
@@ -37,15 +38,11 @@ fn run_accesses(w: usize, s: usize) -> (usize, usize) {
 }
 
 fn dense_pays(w: usize, s: usize) -> bool {
-    let (column, dense) = run_accesses(w, s);
+    let (column, dense) = run_accesses_by_column_and_dense(w, s);
     dense < column
 }
 
-/// The memory accesses with which the refactorization's elimination reads
-/// the `L` of one block that starts at `bs`: its runs as [`eliminate`]
-/// takes them, each counted as [`dense_pays`] counts it. `l_colptr` and
-/// `u_colptr` hold the block's columns, `sn_last` and `u_dense` the layout
-/// of its columns.
+// https://github.com/milanofthe/rslab/issues/372
 pub(super) fn accesses(
     bs: usize,
     l_colptr: &[usize],
@@ -62,7 +59,8 @@ pub(super) fn accesses(
             } else {
                 p
             };
-            let (column, dense) = run_accesses(e - p + 1, l_colptr[e + 1] - l_colptr[e]);
+            let (column, dense) =
+                run_accesses_by_column_and_dense(e - p + 1, l_colptr[e + 1] - l_colptr[e]);
             total += if e > p { dense } else { column } as u64;
             k += e - p + 1;
         }
@@ -70,7 +68,12 @@ pub(super) fn accesses(
     total
 }
 
-/// The scratch of [`layout`], for blocks up to the size it was made for.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SupernodeLayout {
+    pub(super) sn_last: Vec<Ki>,
+    pub(super) u_dense: Vec<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct LayoutScratch<T> {
     mark: Vec<bool>,
@@ -88,18 +91,13 @@ impl<T> LayoutScratch<T> {
     }
 }
 
-/// The supernodes of the block that starts at `bs` (its `L` and `U`
-/// columns, rows in final positions): `sn_last` receives the last column of
-/// each column's supernode and `u_dense` whether a column reads a run of
-/// one, and the rows of `L` and of the dense `U` columns are laid out as
-/// the kernels read them.
 // https://github.com/milanofthe/rslab/issues/290
 pub(super) fn layout<T: Scalar>(
     bs: usize,
     (l_colptr, l_rowidx, l_val): (&[usize], &mut [Ki], &mut [T]),
     (u_colptr, u_rowidx, u_val): (&[usize], &mut [Ki], &mut [T]),
     scratch: &mut LayoutScratch<T>,
-    (sn_last, u_dense): (&mut Vec<Ki>, &mut Vec<bool>),
+    SupernodeLayout { sn_last, u_dense }: &mut SupernodeLayout,
 ) {
     let bn = l_colptr.len() - 1;
     let loc = |r: Ki| r as usize - bs;

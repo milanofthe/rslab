@@ -28,8 +28,10 @@ impl KluSymbolic {
     /// differs from its AMD order is contested and keeps both; each
     /// factorization from this analysis factors a contested block in both
     /// orders and keeps the one its refactorization reads with fewer memory
-    /// accesses, AMD on a tie (see [`factor`](Self::factor)). The values are
-    /// read only by the row matching.
+    /// accesses, AMD on a tie (see [`factor`](Self::factor)). A block whose
+    /// AMD order has no fill is not contested: under diagonal pivots no
+    /// order factors it with fewer entries than its own pattern. The values
+    /// are read only by the row matching.
     ///
     /// Fails with [`RslabError::StructurallySingular`] when no complete
     /// matching exists (some set of `k` columns has entries in fewer than `k`
@@ -63,10 +65,7 @@ impl KluSymbolic {
         self.fill.get_or_init(|| self.symbolic_fill_uncached())
     }
 
-    // The fill of every block under diagonal pivots; on a contested block
-    // the fill of both of its orders: the larger of the two bounds what the
-    // factor keeps, and both are held at once while the factorization
-    // decides between them.
+    // https://github.com/milanofthe/rslab/issues/372
     fn symbolic_fill_uncached(&self) -> KluFill {
         let n = self.n;
         let nblocks = self.block_ptr.len() - 1;
@@ -275,9 +274,6 @@ impl KluSymbolic {
         let max_bn = self.max_block_size() as u64;
         let sort_entry = std::mem::size_of::<(Ki, T)>() as u64;
         let scratch = max_bn * (KLU_DFS_BYTES_PER_COL + vb + sort_entry);
-        // Next to the blocks' own buffers: the row scaling, the row
-        // positions of each order and the final rows, the scatter program,
-        // and the supernode layout the blocks hand over one by one.
         let second_pinv = self.second.as_ref().map_or(0, |_| idx * n);
         let base = word * n + word * nnz + word * n + second_pinv + supernode_layout;
         let during = if parallel {
@@ -323,8 +319,6 @@ impl KluSymbolic {
         &self.block_ptr
     }
 
-    /// The orderings a factor used: `Amd`, `Amf`, or `Amd+Amf` where some of
-    /// the ordered blocks (those of more than two columns) kept each.
     fn ordering_used(&self, second_kept: usize) -> &'static str {
         let ordered = (self.block_ptr.windows(2))
             .filter(|w| w[1] - w[0] > 2)
@@ -467,12 +461,6 @@ impl KluOrdering {
         })
     }
 
-    /// Order AMF next to AMD on every block whose AMD order has fill, and
-    /// keep it as the block's second order where its permutation differs
-    /// from the AMD one: those blocks are contested, and each numerical
-    /// factorization decides between their two orders. A block whose AMD
-    /// order has no fill is not contested, because no order of it factors
-    /// with fewer entries than its own pattern under diagonal pivots.
     pub(crate) fn contest<T: Scalar>(mut self, a: &GeneralCsc<T>) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!("second ordering");
         let pinv = crate::ordering::inverse(&self.form.row_perm);
@@ -493,9 +481,6 @@ impl KluOrdering {
         self.orders.iter().flatten().map(|o| o.lnz).sum()
     }
 
-    /// The prediction of the factor: on a contested block the larger of
-    /// the predictions of its two orders, a bound for the order that the
-    /// factorization keeps.
     pub(crate) fn estimate(&self) -> KluEstimate {
         let mut estimate = KluEstimate {
             factor_nnz: self.off_block,
@@ -520,9 +505,6 @@ impl KluOrdering {
         estimate
     }
 
-    /// The row and column permutations of the first order (AMD on every
-    /// block) and, where a block is contested, of the second (AMF on the
-    /// contested blocks, AMD on the others), and the block boundaries.
     fn permutations(self) -> (Vec<usize>, Vec<usize>, Vec<usize>, Option<SecondOrder>) {
         let form = self.form;
         let place = |rows: &mut [usize], cols: &mut [usize], b: usize, o: &BlockOrder| {
@@ -559,8 +541,6 @@ impl KluOrdering {
     }
 }
 
-/// The pattern of `a` in an order: its columns in the order `col_perm`,
-/// their rows as positions of `pre_row_perm`.
 pub(super) fn stored_pattern<T: Scalar>(
     a: &GeneralCsc<T>,
     pre_row_perm: &[usize],
@@ -597,8 +577,6 @@ fn block_pattern<T: Scalar>(
     })
 }
 
-/// The second order of an analysis with contested blocks: AMF on the
-/// contested blocks and AMD on the others, with the same blocks.
 #[derive(Debug, Clone)]
 pub(super) struct SecondOrder {
     pub(super) pre_row_perm: Vec<usize>,
@@ -637,9 +615,6 @@ fn column_flops(count: usize) -> u64 {
     c + c * c
 }
 
-/// The fill of one block in one order under diagonal pivots: the entries of
-/// `L`, `U` and the off-block part (`got`), the flops, the replay's work
-/// and its number of levels.
 #[derive(Debug, Clone, Copy)]
 struct BlockFill {
     got: [usize; KLU_FACTOR_ARRAYS],
@@ -685,9 +660,6 @@ impl FillDfs {
         }
     }
 
-    /// The fill of the block that starts at `bs`, its columns `ptr` (into
-    /// `rows`) in one of its orders, their rows as positions of that order:
-    /// `bs` and above inside the block, below `bs` off-block.
     fn block(&mut self, bs: usize, ptr: &[usize], rows: &[usize]) -> BlockFill {
         let FillDfs {
             stamp,
@@ -782,8 +754,6 @@ impl FillDfs {
     }
 }
 
-/// The stored pattern (columns and rows in the first order) read in the
-/// second order, one contested block at a time.
 struct SecondPattern<'a> {
     sym: &'a KluSymbolic,
     second: &'a SecondOrder,

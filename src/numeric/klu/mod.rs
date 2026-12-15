@@ -104,9 +104,7 @@ struct BlockCaps {
     f: usize,
     diag: usize,
     prog: usize,
-    // Per column of the block: its final row, its supernode's last column
-    // and whether its `U` column is read densely.
-    fin: usize,
+    per_column: usize,
     colptr: [usize; 3],
 }
 
@@ -121,7 +119,7 @@ impl BlockCaps {
             c
         };
         let reserve = if bn == 1 { 0 } else { annz };
-        self.fin = grown(self.fin, bn);
+        self.per_column = grown(self.per_column, bn);
         self.l = push(grown(self.l, KLU_L_RESERVE * reserve), l);
         self.u = push(grown(self.u, KLU_U_RESERVE * reserve), u);
         self.f = push(self.f, f);
@@ -136,7 +134,7 @@ impl BlockCaps {
         let vals = self.l + self.u + self.f + self.diag;
         let other = IDX32_BYTES * (self.l + self.u + 2 * self.f)
             + WORD_BYTES * self.prog
-            + (2 * IDX32_BYTES + 1) * self.fin
+            + (2 * IDX32_BYTES + 1) * self.per_column
             + WORD_BYTES * self.colptr.iter().sum::<usize>();
         (vals as u64, other as u64)
     }
