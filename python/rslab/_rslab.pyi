@@ -31,6 +31,7 @@ class Settings:
         *,
         ordering: str | None = ...,
         nd_ensemble: bool | None = ...,
+        klu_contest: bool | None = ...,
         pivot_threshold: float | None = ...,
         delayed_pivots: bool | None = ...,
         scaling: str | NDArray[Any] | None = ...,

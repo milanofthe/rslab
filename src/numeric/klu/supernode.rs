@@ -1,5 +1,10 @@
-//! The supernodes of `L` and the dense kernel the refactorization and the
-//! solve apply them with.
+//! The supernodes of `L`, the dense kernel the refactorization and the
+//! solve apply them with, and the memory accesses of the refactorization's
+//! elimination: a run of `w` columns of a supernode over `s` shared rows
+//! costs `KLU_SN_COLUMN_ACCESSES (t + w s)` column by column and the counts
+//! of `apply` with the dense kernel, `t = w (w - 1) / 2`; a column outside
+//! a run costs the first with `w = 1`. The factorization keeps, of the two
+//! orders of a contested block, the one with fewer accesses.
 //!
 //! Columns `c` and `c + 1` of one block are in one supernode when the rows
 //! of `L(:, c)` are `c + 1` and the rows of `L(:, c + 1)`; a supernode
@@ -22,103 +27,154 @@ use crate::constants::{
 };
 use crate::scalar::{fmadd, Scalar};
 
-fn dense_pays(w: usize, s: usize) -> bool {
+fn run_accesses_by_column_and_dense(w: usize, s: usize) -> (usize, usize) {
     let (t, p) = (w * (w - 1) / 2, KLU_SN_PASS);
     let column = KLU_SN_COLUMN_ACCESSES * (t + w * s);
     let dense = KLU_SN_TRIANGLE_ACCESSES * t
         + w * s
         + KLU_SN_PASS_ACCESSES * s * (w / p + w % p)
         + KLU_SN_GATHER_SCATTER_ACCESSES * s;
+    (column, dense)
+}
+
+fn dense_pays(w: usize, s: usize) -> bool {
+    let (column, dense) = run_accesses_by_column_and_dense(w, s);
     dense < column
+}
+
+// https://github.com/milanofthe/rslab/issues/372
+pub(super) fn accesses(
+    bs: usize,
+    l_colptr: &[usize],
+    (u_colptr, u_rowidx): (&[usize], &[Ki]),
+    (sn_last, u_dense): (&[Ki], &[bool]),
+) -> u64 {
+    let mut total = 0u64;
+    for j in 0..u_colptr.len() - 1 {
+        let mut k = u_colptr[j];
+        while k < u_colptr[j + 1] {
+            let p = u_rowidx[k] as usize - bs;
+            let e = if u_dense[j] {
+                (sn_last[p] as usize - bs).min(j - 1)
+            } else {
+                p
+            };
+            let (column, dense) =
+                run_accesses_by_column_and_dense(e - p + 1, l_colptr[e + 1] - l_colptr[e]);
+            total += if e > p { dense } else { column } as u64;
+            k += e - p + 1;
+        }
+    }
+    total
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SupernodeLayout {
+    pub(super) sn_last: Vec<Ki>,
+    pub(super) u_dense: Vec<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LayoutScratch<T> {
+    mark: Vec<bool>,
+    shared_rank: Vec<Ki>,
+    pairs: Vec<(Ki, T)>,
+}
+
+impl<T> LayoutScratch<T> {
+    pub(super) fn new(max_bn: usize) -> Self {
+        LayoutScratch {
+            mark: vec![false; max_bn],
+            shared_rank: vec![0; max_bn],
+            pairs: Vec::new(),
+        }
+    }
 }
 
 // https://github.com/milanofthe/rslab/issues/290
 pub(super) fn layout<T: Scalar>(
-    block_ptr: &[usize],
-    l_colptr: &[usize],
-    l_rowidx: &mut [Ki],
-    l_val: &mut [T],
-    u_colptr: &[usize],
-    u_rowidx: &mut [Ki],
-    u_val: &mut [T],
-) -> (Vec<Ki>, Vec<bool>) {
-    let n = l_colptr.len() - 1;
-    let mut sn_last: Vec<Ki> = (0..n as Ki).collect();
-    let mut mark = vec![false; n];
-    let mut pairs: Vec<(Ki, T)> = Vec::new();
-    let mut shared_rank = vec![0 as Ki; n];
-    for b in 0..block_ptr.len() - 1 {
-        let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
-        let mut c = be;
-        while c > bs {
-            c -= 1;
-            if c + 1 < be {
-                let (lo, hi) = (l_colptr[c], l_colptr[c + 1]);
-                let (lo1, hi1) = (l_colptr[c + 1], l_colptr[c + 2]);
-                let joins = hi - lo == hi1 - lo1 + 1 && {
-                    for &r in &l_rowidx[lo1..hi1] {
-                        mark[r as usize] = true;
-                    }
-                    let inside =
-                        (l_rowidx[lo..hi].iter()).all(|&r| r as usize == c + 1 || mark[r as usize]);
-                    for &r in &l_rowidx[lo1..hi1] {
-                        mark[r as usize] = false;
-                    }
-                    inside
-                };
-                if joins {
-                    sn_last[c] = sn_last[c + 1];
+    bs: usize,
+    (l_colptr, l_rowidx, l_val): (&[usize], &mut [Ki], &mut [T]),
+    (u_colptr, u_rowidx, u_val): (&[usize], &mut [Ki], &mut [T]),
+    scratch: &mut LayoutScratch<T>,
+    SupernodeLayout { sn_last, u_dense }: &mut SupernodeLayout,
+) {
+    let bn = l_colptr.len() - 1;
+    let loc = |r: Ki| r as usize - bs;
+    let LayoutScratch {
+        mark,
+        shared_rank,
+        pairs,
+    } = scratch;
+    sn_last.clear();
+    sn_last.extend((bs..bs + bn).map(|k| k as Ki));
+    let mut c = bn;
+    while c > 0 {
+        c -= 1;
+        if c + 1 < bn {
+            let (lo, hi) = (l_colptr[c], l_colptr[c + 1]);
+            let (lo1, hi1) = (l_colptr[c + 1], l_colptr[c + 2]);
+            let joins = hi - lo == hi1 - lo1 + 1 && {
+                for &r in &l_rowidx[lo1..hi1] {
+                    mark[loc(r)] = true;
                 }
+                let inside = (l_rowidx[lo..hi].iter()).all(|&r| loc(r) == c + 1 || mark[loc(r)]);
+                for &r in &l_rowidx[lo1..hi1] {
+                    mark[loc(r)] = false;
+                }
+                inside
+            };
+            if joins {
+                sn_last[c] = sn_last[c + 1];
             }
-        }
-        let mut c = bs;
-        while c < be {
-            let q = sn_last[c] as usize;
-            if !dense_pays(q + 1 - c, l_colptr[q + 1] - l_colptr[q]) {
-                for (l, k) in sn_last[c..=q].iter_mut().zip(c..) {
-                    *l = k as Ki;
-                }
-            } else {
-                for (i, &r) in l_rowidx[l_colptr[q]..l_colptr[q + 1]].iter().enumerate() {
-                    shared_rank[r as usize] = (q - c + 1 + i) as Ki;
-                }
-                for p in c..q {
-                    let (lo, hi) = (l_colptr[p], l_colptr[p + 1]);
-                    pairs.clear();
-                    pairs.extend((lo..hi).map(|k| (l_rowidx[k], l_val[k])));
-                    pairs.sort_unstable_by_key(|&(r, _)| {
-                        if (r as usize) <= q {
-                            r as usize - c
-                        } else {
-                            shared_rank[r as usize] as usize
-                        }
-                    });
-                    for (k, &(r, v)) in (lo..hi).zip(&pairs) {
-                        l_rowidx[k] = r;
-                        l_val[k] = v;
-                    }
-                }
-            }
-            c = q + 1;
         }
     }
-    let u_dense: Vec<bool> = (0..n)
-        .map(|j| {
-            (u_rowidx[u_colptr[j]..u_colptr[j + 1]].iter())
-                .any(|&p| (sn_last[p as usize] as usize).min(j - 1) > p as usize)
-        })
-        .collect();
-    for j in (0..n).filter(|&j| u_dense[j]) {
+    let mut c = 0;
+    while c < bn {
+        let q = loc(sn_last[c]);
+        if !dense_pays(q + 1 - c, l_colptr[q + 1] - l_colptr[q]) {
+            for (l, k) in sn_last[c..=q].iter_mut().zip(bs + c..) {
+                *l = k as Ki;
+            }
+        } else {
+            for (i, &r) in l_rowidx[l_colptr[q]..l_colptr[q + 1]].iter().enumerate() {
+                shared_rank[loc(r)] = (q - c + 1 + i) as Ki;
+            }
+            for p in c..q {
+                let (lo, hi) = (l_colptr[p], l_colptr[p + 1]);
+                pairs.clear();
+                pairs.extend((lo..hi).map(|k| (l_rowidx[k], l_val[k])));
+                pairs.sort_unstable_by_key(|&(r, _)| {
+                    let r = loc(r);
+                    if r <= q {
+                        r - c
+                    } else {
+                        shared_rank[r] as usize
+                    }
+                });
+                for (k, &(r, v)) in (lo..hi).zip(pairs.iter()) {
+                    l_rowidx[k] = r;
+                    l_val[k] = v;
+                }
+            }
+        }
+        c = q + 1;
+    }
+    u_dense.clear();
+    u_dense.extend((0..bn).map(|j| {
+        (u_rowidx[u_colptr[j]..u_colptr[j + 1]].iter())
+            .any(|&p| loc(sn_last[loc(p)]).min(j - 1) > loc(p))
+    }));
+    for j in (0..bn).filter(|&j| u_dense[j]) {
         let (lo, hi) = (u_colptr[j], u_colptr[j + 1]);
         pairs.clear();
         pairs.extend((lo..hi).map(|k| (u_rowidx[k], u_val[k])));
         pairs.sort_unstable_by_key(|&(r, _)| r);
-        for (k, &(r, v)) in (lo..hi).zip(&pairs) {
+        for (k, &(r, v)) in (lo..hi).zip(pairs.iter()) {
             u_rowidx[k] = r;
             u_val[k] = v;
         }
     }
-    (sn_last, u_dense)
 }
 
 #[inline(never)]

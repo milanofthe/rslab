@@ -98,16 +98,13 @@ impl<'a> OrderingGraph<'a> {
     }
 }
 
-pub(super) fn minimum_degree(pattern: &CscPattern<i32>) -> Result<Structure, RslabError> {
+pub(super) fn plain(
+    pattern: &CscPattern<i32>,
+    method: OrderingMethod,
+) -> Result<Structure, RslabError> {
     let reports = Reports::default();
-    let order = ordered(
-        pattern,
-        None,
-        OrderingMethod::Amd,
-        rslab_metis::constants::SEED,
-        None,
-        &reports,
-    )?;
+    let seed = rslab_metis::constants::SEED;
+    let order = ordered(pattern, None, method, seed, None, &reports)?;
     let _s = rsprobe::scope!(DEBUG, "etree");
     Ok(structure(pattern, order, None))
 }

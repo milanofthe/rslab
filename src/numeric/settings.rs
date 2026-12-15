@@ -108,8 +108,8 @@ pub struct Settings {
 pub struct Ordering {
     /// The method of the supernodal paths. Default
     /// [`Auto`](OrderingMethod::Auto), a race of the orderings on exact
-    /// fill. KLU orders each block of its block triangular form by minimum
-    /// degree.
+    /// fill. KLU orders each block of its block triangular form by AMD (see
+    /// [`contest`](Self::contest)).
     pub method: OrderingMethod,
     /// An ordering to use instead of computing one (`perm[k]` the column that
     /// becomes column `k`). For a sequence of nearby patterns the previous
@@ -123,6 +123,15 @@ pub struct Ordering {
     /// percent of fill (15 percent on 3D meshes) for more dissections, which
     /// pays over many refactorizations of one analysis. Default `false`.
     pub ensemble: bool,
+    /// On the KLU path, order every block whose AMD order has fill with AMF
+    /// as well, and keep per block the order that the first numerical
+    /// factorization shows its refactorization to read with fewer memory
+    /// accesses. Buys a faster refactorization and solve on the matrices
+    /// where AMF wins for a second ordering in the analysis and a second
+    /// factorization of these blocks in the first numerical factorization,
+    /// which pays over many refactorizations of one analysis. Default
+    /// `false`.
+    pub contest: bool,
 }
 
 /// Pivot selection.
@@ -393,6 +402,13 @@ impl Settings {
         self
     }
 
+    /// Keep AMD or AMF per block on the KLU path (see
+    /// [`Ordering::contest`]).
+    pub fn with_klu_contest(mut self, on: bool) -> Self {
+        self.ordering.contest = on;
+        self
+    }
+
     /// Set the equilibration (see [`scaling`](Self::scaling)).
     pub fn with_scaling(mut self, scaling: ScalingStrategy) -> Self {
         self.scaling = Some(scaling);
@@ -519,10 +535,7 @@ impl Settings {
                 if self.ordering.method != OrderingMethod::Auto
                     || self.ordering.permutation.is_some()
                 {
-                    ignored(
-                        "the ordering".to_string(),
-                        "KLU (minimum degree on each block)",
-                    );
+                    ignored("the ordering".to_string(), "KLU (AMD or AMF on each block)");
                 }
             }
             FactorPath::Lu => {}

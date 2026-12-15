@@ -12,12 +12,17 @@
 //!    ([`crate::ordering::btf`]) permute the matrix to block *upper* triangular
 //!    form with a zero-free diagonal (structural singularity is detected here),
 //!    then AMD orders each irreducible diagonal block on its symmetrized
-//!    pattern.
+//!    pattern. With [`Ordering::contest`](crate::Ordering::contest) AMF
+//!    orders every block whose AMD order has fill as well, and a block
+//!    whose AMF order differs keeps both orders (it is contested).
 //! 2. **Factor** ([`KluSymbolic::factor`]): each diagonal block is factored by
 //!    a left-looking Gilbert-Peierls LU, per-column depth-first reach on the
 //!    growing L pattern, so the numeric work is proportional to the flop count,
 //!    with threshold partial pivoting that prefers the (structurally nonzero)
-//!    diagonal. Off-block entries are not factored; they only enter the block
+//!    diagonal. A contested block is factored in both of its orders, and the
+//!    factor keeps the one that its refactorization reads with fewer memory
+//!    accesses (the cost model of the supernode kernel), AMD on a tie.
+//!    Off-block entries are not factored; they only enter the block
 //!    back-substitution. Optional row-max scaling equilibrates the rows first.
 //! 3. **Refactor** ([`KluSolver::refactor`]): numeric-only re-factorization for
 //!    a matrix with the *same* pattern (frequency sweeps, Newton steps): the
@@ -30,7 +35,9 @@
 //! parallel on the workers the caller lends; the results are bit-identical across runs and
 //! thread counts.
 
-use crate::constants::{IDX32_BYTES, KLU_L_RESERVE, KLU_U_RESERVE, VEC_MIN_CAP, WORD_BYTES};
+use crate::constants::{
+    IDX32_BYTES, KLU_FACTOR_ARRAYS, KLU_L_RESERVE, KLU_U_RESERVE, VEC_MIN_CAP, WORD_BYTES,
+};
 use crate::error::RslabError;
 use crate::numeric::supernodal::PanelPtr;
 use crate::ordering::btf;
@@ -47,6 +54,7 @@ mod tests;
 
 use crate::numeric::settings::{FactorPath, Settings};
 use factor::{factor_csc, factor_impl, row_scale_inv_into};
+pub(crate) use symbolic::KluOrdering;
 
 const UNSET: usize = usize::MAX;
 
@@ -68,13 +76,14 @@ pub struct KluSymbolic {
     pat_col_ptr: Vec<usize>,
     pat_row_idx: Vec<usize>,
     predicted: KluEstimate,
+    second: Option<symbolic::SecondOrder>,
     fill: std::sync::OnceLock<KluFill>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct KluEstimate {
-    factor_nnz: u64,
-    flops: u64,
+pub(crate) struct KluEstimate {
+    pub(crate) factor_nnz: u64,
+    pub(crate) flops: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -96,12 +105,12 @@ struct BlockCaps {
     f: usize,
     diag: usize,
     prog: usize,
-    fin: usize,
+    per_column: usize,
     colptr: [usize; 3],
 }
 
 impl BlockCaps {
-    fn fill(&mut self, bn: usize, annz: usize, l: usize, u: usize, f: usize) {
+    fn fill(&mut self, bn: usize, annz: usize, [l, u, f]: [usize; KLU_FACTOR_ARRAYS]) {
         use crate::memory::grown;
         let push = |cap: usize, len: usize| {
             let mut c = cap;
@@ -111,7 +120,7 @@ impl BlockCaps {
             c
         };
         let reserve = if bn == 1 { 0 } else { annz };
-        self.fin = grown(self.fin, bn);
+        self.per_column = grown(self.per_column, bn);
         self.l = push(grown(self.l, KLU_L_RESERVE * reserve), l);
         self.u = push(grown(self.u, KLU_U_RESERVE * reserve), u);
         self.f = push(self.f, f);
@@ -126,7 +135,7 @@ impl BlockCaps {
         let vals = self.l + self.u + self.f + self.diag;
         let other = IDX32_BYTES * (self.l + self.u + 2 * self.f)
             + WORD_BYTES * self.prog
-            + IDX32_BYTES * self.fin
+            + (2 * IDX32_BYTES + 1) * self.per_column
             + WORD_BYTES * self.colptr.iter().sum::<usize>();
         (vals as u64, other as u64)
     }

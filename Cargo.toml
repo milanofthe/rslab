@@ -107,6 +107,10 @@ required-features = ["matgen-download"]
 name = "alloc_free"
 required-features = ["rsprobe/alloc"]
 
+[[test]]
+name = "memory_peak"
+required-features = ["rsprobe/alloc"]
+
 # The scopes, measures and events land in the record only with `rsprobe/on`.
 [[test]]
 name = "probe"

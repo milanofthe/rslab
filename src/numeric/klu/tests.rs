@@ -42,9 +42,10 @@ fn klu_matching_keeps_fill_at_the_symbolic_estimate() {
     let s = sym.factor(&a, &with).unwrap();
     assert_eq!(
         s.factor_nnz(),
-        sym.symbolic_factor_nnz(),
+        with_kept_orders(&sym, &s, &a).symbolic_factor_nnz(),
         "no pivot-induced fill"
     );
+    assert!(s.factor_nnz() <= sym.symbolic_factor_nnz());
     let x = s.solve(&b).unwrap();
     let omega = componentwise(&a, &x, &b);
     assert!(
@@ -419,6 +420,210 @@ fn klu_estimate_bounds_the_symbolic_fill() {
     assert_eq!(s.estimated_flops(), 2 * (n as u64 - 1));
 }
 
+fn chain(n: usize) -> GeneralCsc<f64> {
+    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..n {
+        r.push(i);
+        c.push(i);
+        v.push(4.0 + 0.1 * (i % 3) as f64);
+        if i + 1 < n {
+            r.extend([i, i + 1]);
+            c.extend([i + 1, i]);
+            v.extend([-1.0, -0.7]);
+        }
+    }
+    GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
+}
+
+fn block_upper_triangular(parts: &[GeneralCsc<f64>]) -> GeneralCsc<f64> {
+    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    let mut off = 0;
+    for (k, p) in parts.iter().enumerate() {
+        for j in 0..p.n {
+            for e in p.col_ptr[j]..p.col_ptr[j + 1] {
+                r.push(off + p.row_idx[e]);
+                c.push(off + j);
+                v.push(p.values[e]);
+            }
+        }
+        if k > 0 {
+            r.push(off - 1);
+            c.push(off);
+            v.push(0.3);
+        }
+        off += p.n;
+    }
+    GeneralCsc::from_triplets(off, &r, &c, &v).unwrap()
+}
+
+fn with_one_order(sym: &KluSymbolic, second: bool) -> KluSymbolic {
+    let mut s = sym.clone();
+    if let Some(o) = s.second.take().filter(|_| second) {
+        s.pre_row_perm = o.pre_row_perm;
+        s.col_perm = o.col_perm;
+    }
+    s
+}
+
+fn with_kept_orders(sym: &KluSymbolic, f: &KluSolver<f64>, a: &GeneralCsc<f64>) -> KluSymbolic {
+    let mut k = with_one_order(sym, false);
+    if let Some(second) = &sym.second {
+        for b in (0..sym.n_blocks()).filter(|&b| second.contested[b]) {
+            let (bs, be) = (sym.block_ptr[b], sym.block_ptr[b + 1]);
+            if f.factors.col_perm[bs..be] == second.col_perm[bs..be] {
+                k.pre_row_perm[bs..be].copy_from_slice(&second.pre_row_perm[bs..be]);
+                k.col_perm[bs..be].copy_from_slice(&second.col_perm[bs..be]);
+            }
+        }
+    }
+    (k.pat_col_ptr, k.pat_row_idx) = symbolic::stored_pattern(a, &k.pre_row_perm, &k.col_perm);
+    k.fill = Default::default();
+    k
+}
+
+fn block_accesses(f: &KluSolver<f64>, b: usize) -> u64 {
+    let f = &f.factors;
+    let (bs, be) = (f.block_ptr[b], f.block_ptr[b + 1]);
+    super::supernode::accesses(
+        bs,
+        &f.l_colptr[bs..=be],
+        (&f.u_colptr[bs..=be], &f.u_rowidx),
+        (&f.sn_last[bs..be], &f.u_dense[bs..be]),
+    )
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn block_bits(f: &KluSolver<f64>, b: usize) -> Vec<Vec<u64>> {
+    let f = &f.factors;
+    let (bs, be) = (f.block_ptr[b], f.block_ptr[b + 1]);
+    let (l, u, fo) = (
+        f.l_colptr[bs]..f.l_colptr[be],
+        f.u_colptr[bs]..f.u_colptr[be],
+        f.f_colptr[bs]..f.f_colptr[be],
+    );
+    let rows = |r: &[Ki]| r.iter().map(|&x| x as u64).collect::<Vec<_>>();
+    vec![
+        bits(&f.l_val[l.clone()]),
+        rows(&f.l_rowidx[l]),
+        bits(&f.u_val[u.clone()]),
+        rows(&f.u_rowidx[u]),
+        bits(&f.udiag[bs..be]),
+        bits(&f.f_val[fo]),
+        f.row_perm[bs..be].iter().map(|&x| x as u64).collect(),
+    ]
+}
+
+#[test]
+fn klu_contested_blocks_keep_the_order_read_with_fewer_accesses() {
+    let s = Settings::default().with_klu_contest(true);
+    let a = block_upper_triangular(&[
+        grid_cd(40).0,
+        chain(30),
+        grid_cd(12).0,
+        circuit_like(400, 7),
+        grid_cd(20).0,
+    ]);
+    let sym = KluSymbolic::analyze(&a, &s).unwrap();
+    let second = sym.second.as_ref().expect("a contested block");
+    let f = sym.factor(&a, &s).unwrap();
+    let first_f = with_one_order(&sym, false).factor(&a, &s).unwrap();
+    let second_f = with_one_order(&sym, true).factor(&a, &s).unwrap();
+    let (mut contested, mut other) = (0, 0);
+    for b in 0..sym.n_blocks() {
+        let (bs, be) = (sym.block_ptr[b], sym.block_ptr[b + 1]);
+        let kept = &f.factors.col_perm[bs..be];
+        if second.contested[b] {
+            assert_ne!(sym.col_perm[bs..be], second.col_perm[bs..be]);
+            let (x1, x2) = (block_accesses(&first_f, b), block_accesses(&second_f, b));
+            let (expect, like) = match x2 < x1 {
+                true => (&second.col_perm[bs..be], &second_f),
+                false => (&sym.col_perm[bs..be], &first_f),
+            };
+            assert_eq!(kept, expect, "block {b}: {x1} and {x2} accesses");
+            assert_eq!(block_accesses(&f, b), x1.min(x2), "block {b}");
+            assert_eq!(block_bits(&f, b), block_bits(like, b), "block {b}");
+            contested += 1;
+        } else {
+            assert_eq!(kept, &sym.col_perm[bs..be], "block {b}: AMD");
+            assert_eq!(block_bits(&f, b), block_bits(&first_f, b), "block {b}");
+            other += 1;
+        }
+    }
+    assert!(contested > 0 && other > 0, "{contested} and {other} blocks");
+}
+
+#[test]
+fn klu_contests_blocks_only_on_request() {
+    let a = block_upper_triangular(&[grid_cd(40).0, chain(30), grid_cd(20).0]);
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+    assert!(sym.second.is_none(), "AMD alone by default");
+}
+
+#[test]
+fn klu_copies_keep_the_order_of_their_factor() {
+    let s = Settings::default().with_klu_contest(true);
+    let a = block_upper_triangular(&[grid_cd(40).0, chain(30), grid_cd(20).0]);
+    let sym = KluSymbolic::analyze(&a, &s).unwrap();
+    assert!(sym.second.is_some(), "a contested block");
+    let f = sym.factor(&a, &s).unwrap();
+    let a2 = GeneralCsc {
+        values: (a.values.iter().enumerate())
+            .map(|(k, &v)| v * (1.0 + 0.05 * (k % 3) as f64))
+            .collect(),
+        ..a.clone()
+    };
+    let (mut g, mut h) = (f.clone(), f.clone());
+    g.refactor(&a2).unwrap();
+    h.refactor(&a2).unwrap();
+    for c in [&g, &h] {
+        assert_eq!(c.col_perm(), f.col_perm());
+        assert_eq!(c.row_perm(), f.row_perm());
+    }
+    let b: Vec<f64> = (0..a.n).map(|i| (i % 5) as f64 - 2.0).collect();
+    assert_eq!(bits(&g.solve(&b).unwrap()), bits(&h.solve(&b).unwrap()));
+}
+
+#[test]
+fn klu_kept_orders_do_not_depend_on_the_threads() {
+    let s = Settings::default().with_klu_contest(true);
+    let a = block_upper_triangular(&[
+        grid_cd(24).0,
+        chain(40),
+        grid_cd(20).0,
+        circuit_like(300, 3),
+        grid_cd(22).0,
+        grid_cd(18).0,
+    ]);
+    let sym = KluSymbolic::analyze(&a, &s).unwrap();
+    assert!(sym.second.is_some(), "a contested block");
+    let lent = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
+    let at = |threads: usize| {
+        let run = || {
+            let mut f = sym.factor(&a, &s).unwrap();
+            let b: Vec<f64> = (0..a.n).map(|i| (i % 5) as f64 - 2.0).collect();
+            let x = f.solve(&b).unwrap();
+            let a2 = GeneralCsc {
+                values: a.values.iter().map(|&v| v * 1.25).collect(),
+                ..a.clone()
+            };
+            f.refactor(&a2).unwrap();
+            let y = f.solve(&b).unwrap();
+            let blocks: Vec<_> = (0..sym.n_blocks()).map(|b| block_bits(&f, b)).collect();
+            (f.col_perm().to_vec(), blocks, bits(&x), bits(&y))
+        };
+        match threads {
+            1 => run(),
+            _ => rspool::install(lent.clone(), run),
+        }
+    };
+    let (one, four) = (at(1), at(4));
+    assert!(lent.widest() > 1, "the blocks factor side by side");
+    assert!(one == four, "1 and 4 threads keep the same orders and bits");
+}
+
 #[test]
 fn klu_parallel_replays_are_bit_identical_to_sequential() {
     let (a, b) = grid_cd(32);
@@ -714,10 +919,10 @@ fn klu_empty_matrix() {
 fn klu_estimate_matches_actual_fill_on_dominant_matrix() {
     let a = circuit_like(150, 33);
     let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
-    let est = sym.estimate_memory::<f64>();
     let s = sym.factor(&a, &Settings::default()).unwrap();
+    let est = with_kept_orders(&sym, &s, &a).estimate_memory::<f64>();
     assert_eq!(est.factor_nnz as usize, s.factor_nnz());
-    assert_eq!(sym.symbolic_factor_nnz(), s.factor_nnz());
+    assert!(sym.symbolic_factor_nnz() >= s.factor_nnz());
     assert!(est.factor_flops > 0);
     assert_eq!(est.critical_path_flops, est.factor_flops);
     assert!(est.transient_peak_bytes >= est.factor_bytes);

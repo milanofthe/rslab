@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::RslabError;
 use crate::numeric::direct::{SolveCore, SolveWork};
-use crate::numeric::klu::{KluSolver, KluSymbolic};
+use crate::numeric::klu::{KluOrdering, KluSolver, KluSymbolic};
 use crate::numeric::ldlt::{LdltSolver, LdltSymbolic};
 use crate::numeric::lu::{LuSolver, LuSymbolic};
 use crate::numeric::settings::Settings;
@@ -254,8 +254,9 @@ impl AutoSymbolic {
         settings: &Settings,
         eager: bool,
     ) -> Result<Route, RslabError> {
-        let klu = KluSymbolic::analyze(a, settings)?;
-        let per_entry = klu.estimated_flops() as f64 / klu.estimated_factor_nnz().max(1) as f64;
+        let ordering = KluOrdering::amd(a, settings)?;
+        let predicted = ordering.estimate();
+        let per_entry = predicted.flops as f64 / predicted.factor_nnz.max(1) as f64;
         let supernodal = per_entry >= crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY
             || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
         rsprobe::trace!(
@@ -265,9 +266,10 @@ impl AutoSymbolic {
             if supernodal { "supernodal" } else { "klu" }
         );
         if !supernodal {
+            let klu = KluSymbolic::from_ordering(a, ordering.contest(a, settings)?);
             return Ok(Route::Klu(Box::new(klu)));
         }
-        let amd = klu.into_ordering();
+        let amd = ordering.into_col_perm();
         let opts = settings;
         let lu = OnceLock::new();
         if eager {

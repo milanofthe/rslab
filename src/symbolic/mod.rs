@@ -20,6 +20,7 @@ use crate::sparse::csc::CscPattern;
 use ordering_graph::OrderingGraph;
 
 pub use column_counts::{column_counts_gnp, total_factor_nnz};
+pub(crate) use race::least;
 pub use supernode::{
     find_supernodes, pick_amalgamation_strategy, supernode_parents, AmalgamationStrategy,
     RelaxAmalgamation, Supernode,
@@ -191,10 +192,11 @@ pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
     ))
 }
 
-pub(crate) fn minimum_degree(
+pub(crate) fn order_plain(
     full: &CscPattern<i32>,
+    method: OrderingMethod,
 ) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
-    let s = ordering_graph::minimum_degree(full)?;
+    let s = ordering_graph::plain(full, method)?;
     Ok((s.perm, s.col_counts))
 }
 
