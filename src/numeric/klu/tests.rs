@@ -682,30 +682,32 @@ fn klu_parallel_replays_are_bit_identical_to_sequential() {
 }
 
 #[test]
-fn klu_refactor_rejects_changed_pattern() {
-    let a = circuit_like(60, 5);
-    let mut s = KluSolver::factor(&a, &Settings::default()).unwrap();
-    let (mut rows, mut cols, vals): (Vec<usize>, Vec<usize>, Vec<f64>) = {
-        let mut rr = Vec::new();
-        let mut cc = Vec::new();
-        let mut vv = Vec::new();
-        for j in 0..a.n {
-            for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-                rr.push(a.row_idx[k]);
-                cc.push(j);
-                vv.push(a.values[k]);
-            }
-        }
-        (rr, cc, vv)
+fn klu_rejects_changed_rows_and_column_boundaries() {
+    let a = GeneralCsc {
+        n: 5,
+        col_ptr: vec![0, 2, 4, 6, 8, 10],
+        row_idx: vec![0, 1, 2, 3, 0, 4, 1, 2, 3, 4],
+        values: vec![10., 1., 10., 1., 1., 10., 10., 1., 10., 1.],
     };
-    let moved = rows.iter().zip(&cols).position(|(&r, &c)| r != c).unwrap();
-    rows[moved] = (rows[moved] + 1) % a.n;
-    cols[moved] = (cols[moved] + 1) % a.n;
-    let a2 = GeneralCsc::from_triplets(a.n, &rows, &cols, &vals).unwrap();
-    if a2.nnz() != a.nnz() {
-        return;
+    let settings = Settings::default();
+    let sym = KluSymbolic::analyze(&a, &settings).unwrap();
+    let mut solver = sym.factor(&a, &settings).unwrap();
+    let mut shifted = a.clone();
+    shifted.col_ptr[1] += 1;
+    let mut moved = a.clone();
+    moved.row_idx[1] = 2;
+    for changed in [shifted, moved] {
+        KluSolver::factor(&changed, &settings).unwrap();
+        assert!(matches!(
+            sym.factor(&changed, &settings),
+            Err(RslabError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            solver.refactor(&changed),
+            Err(RslabError::InvalidInput(_))
+        ));
+        solver.refactor(&a).unwrap();
     }
-    assert!(s.refactor(&a2).is_err(), "changed pattern must be rejected");
 }
 
 fn resid_t<T: Scalar>(a: &GeneralCsc<T>, x: &[T], b: &[T]) -> f64 {
@@ -1048,7 +1050,7 @@ fn klu_parallel_factor_bit_identical() {
     assert_eq!(bits(&s1.factors.l_val), bits(&s2.factors.l_val));
     assert_eq!(bits(&s1.factors.u_val), bits(&s2.factors.u_val));
     assert_eq!(bits(&s1.factors.udiag), bits(&s2.factors.udiag));
-    assert_eq!(s1.factors.scatter_expect, s2.factors.scatter_expect);
+    assert_eq!(s1.factors.input_rows, s2.factors.input_rows);
     assert_eq!(s1.factors.scatter_target, s2.factors.scatter_target);
     let b: Vec<f64> = (0..a.n).map(|i| (i % 5) as f64 - 2.0).collect();
     let x1 = s1.solve(&b).unwrap();

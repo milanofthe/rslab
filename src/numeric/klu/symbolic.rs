@@ -248,13 +248,13 @@ impl KluSymbolic {
         };
         let supernode_layout = (idx + 1) * n;
         let row_scaling = word * n;
-        let row_perm_and_inverse = 2 * word * n;
+        let row_perm_and_input_columns = word * (2 * n + 1);
         let col_perm = word * n;
         let block_ptr = word * (nblocks + 1);
-        let scatter_program = word * nnz;
+        let scatter_program = 2 * idx * nnz;
         let around = supernode_layout
             + row_scaling
-            + row_perm_and_inverse
+            + row_perm_and_input_columns
             + col_perm
             + block_ptr
             + scatter_program

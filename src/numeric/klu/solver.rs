@@ -68,7 +68,7 @@ impl<T: Scalar> KluSolver<T> {
         let f = &self.factors;
         vec_bytes(&f.block_ptr)
             + vec_bytes(&f.row_perm)
-            + vec_bytes(&f.pinv)
+            + vec_bytes(&f.input_col_ptr)
             + vec_bytes(&f.col_perm)
             + vec_bytes(&f.rs_inv)
             + vec_bytes(&f.l_colptr)
@@ -83,7 +83,7 @@ impl<T: Scalar> KluSolver<T> {
             + vec_bytes(&f.f_colptr)
             + vec_bytes(&f.f_rowidx)
             + vec_bytes(&f.f_val)
-            + vec_bytes(&f.scatter_expect)
+            + vec_bytes(&f.input_rows)
             + vec_bytes(&f.scatter_target)
             + vec_bytes(&f.plan.blocks)
             + (f.plan.blocks.iter())

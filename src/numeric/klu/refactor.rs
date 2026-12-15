@@ -322,24 +322,21 @@ impl<T: Scalar> KluSolver<T> {
                 got: a.n,
             });
         }
-        if a.nnz() != f.nnz_a {
-            return Err(pattern_mismatch());
+        {
+            let _s = rsprobe::scope!(DEBUG, "pattern check");
+            if a.col_ptr != f.input_col_ptr
+                || a.row_idx
+                    .iter()
+                    .zip(&f.input_rows)
+                    .any(|(&r, &expected)| r != expected as usize)
+            {
+                return Err(pattern_mismatch());
+            }
         }
         let mut rs_inv = std::mem::take(&mut f.rs_next);
         {
             let _s = rsprobe::scope!(DEBUG, "row scaling");
             row_scale_inv_into(a, f.scaled, &mut rs_inv);
-        }
-
-        {
-            let _s = rsprobe::scope!(DEBUG, "pattern check");
-            let mut acc: Ki = 0;
-            for (k, &r) in a.row_idx.iter().enumerate() {
-                acc |= (f.pinv[r] as Ki) ^ f.scatter_expect[k];
-            }
-            if acc != 0 {
-                return Err(pattern_mismatch());
-            }
         }
 
         struct RJob<'s, T> {
