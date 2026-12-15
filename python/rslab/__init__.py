@@ -415,7 +415,7 @@ def analyze(A, path: str = "auto", *, settings=None, **kwargs):
         :func:`auto`): the analysis routes the pattern by its predicted work,
         and each factorization takes ``L D L^T`` or ``L U`` by its values.
     settings : Settings, optional
-        The settings of the analysis (``ordering``, ``nd_ensemble``,
+        The settings of the analysis (``ordering``, ``nd_ensemble``, ``klu_contest``,
         ``matching``). Numeric settings given here become the defaults of
         ``factor``.
     **kwargs

@@ -23,8 +23,9 @@ impl KluSymbolic {
             })
     }
 
-    /// Analyze the pattern of `a`: BTF, AMD on every block, and AMF next to
-    /// it on every block whose AMD order has fill. A block whose AMF order
+    /// Analyze the pattern of `a`: BTF and AMD on every block. With
+    /// [`Ordering::contest`](crate::Ordering::contest) also AMF on every
+    /// block whose AMD order has fill: a block whose AMF order
     /// differs from its AMD order is contested and keeps both; each
     /// factorization from this analysis factors a contested block in both
     /// orders and keeps the one its refactorization reads with fewer memory
@@ -37,7 +38,7 @@ impl KluSymbolic {
     /// matching exists (some set of `k` columns has entries in fewer than `k`
     /// rows), such a matrix is singular for *every* value assignment.
     pub fn analyze<T: Scalar>(a: &GeneralCsc<T>, settings: &Settings) -> Result<Self, RslabError> {
-        let ordering = KluOrdering::amd(a, settings)?.contest(a)?;
+        let ordering = KluOrdering::amd(a, settings)?.contest(a, settings)?;
         Ok(Self::from_ordering(a, ordering))
     }
 
@@ -461,7 +462,14 @@ impl KluOrdering {
         })
     }
 
-    pub(crate) fn contest<T: Scalar>(mut self, a: &GeneralCsc<T>) -> Result<Self, RslabError> {
+    pub(crate) fn contest<T: Scalar>(
+        mut self,
+        a: &GeneralCsc<T>,
+        settings: &Settings,
+    ) -> Result<Self, RslabError> {
+        if !settings.ordering.contest {
+            return Ok(self);
+        }
         let _s = rsprobe::scope!("second ordering");
         let pinv = crate::ordering::inverse(&self.form.row_perm);
         for (b, order) in self.orders.iter().enumerate() {

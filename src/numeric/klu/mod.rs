@@ -12,8 +12,9 @@
 //!    ([`crate::ordering::btf`]) permute the matrix to block *upper* triangular
 //!    form with a zero-free diagonal (structural singularity is detected here),
 //!    then AMD orders each irreducible diagonal block on its symmetrized
-//!    pattern, and AMF as well on every block whose AMD order has fill; a
-//!    block whose AMF order differs keeps both orders (it is contested).
+//!    pattern. With [`Ordering::contest`](crate::Ordering::contest) AMF
+//!    orders every block whose AMD order has fill as well, and a block
+//!    whose AMF order differs keeps both orders (it is contested).
 //! 2. **Factor** ([`KluSymbolic::factor`]): each diagonal block is factored by
 //!    a left-looking Gilbert-Peierls LU, per-column depth-first reach on the
 //!    growing L pattern, so the numeric work is proportional to the flop count,

@@ -148,12 +148,20 @@ fn scaling_name(s: &ScalingStrategy) -> &'static str {
 ///     on large systems (with a seed ensemble under ``nd_ensemble``). An
 ///     explicit value analyzes with exactly that ordering, ``'metis'`` being
 ///     one nested-dissection run. KLU orders each block of its block
-///     triangular form by minimum degree. The ordering used is reported in
-///     ``diagnostics()['decisions']``.
+///     triangular form by minimum degree (see ``klu_contest``). The ordering
+///     used is reported in ``diagnostics()['decisions']``.
 /// nd_ensemble : bool, default False
 ///     Keep the best of several nested-dissection seeds on heavy
 ///     factorizations: up to a few percent less fill for more dissections in
 ///     the analysis. Pays over long sweeps that refactor one analysis.
+/// klu_contest : bool, default False
+///     On the KLU path, order every block with minimum fill as well and keep
+///     per block the order that the first factorization shows the
+///     refactorization to read with fewer memory accesses: a faster
+///     refactorization and solve where minimum fill wins, for a second
+///     ordering in the analysis and a second factorization of these blocks
+///     in the first factorization. Pays over long sweeps that refactor one
+///     analysis.
 /// pivot_threshold : float, optional
 ///     Threshold partial pivoting of KLU and of the LU path in ``[0, 1]``:
 ///     the diagonal stays the pivot unless it is below ``pivot_threshold``
@@ -228,6 +236,7 @@ impl PySettings {
         match key {
             "ordering" => o.ordering.method = parse_ordering(&lower(key, v)?)?,
             "nd_ensemble" => o.ordering.ensemble = flag(v)?,
+            "klu_contest" => o.ordering.contest = flag(v)?,
             "pivot_threshold" => o.pivoting.threshold = Some(float(v)?.clamp(0.0, 1.0)),
             "delayed_pivots" => o.pivoting.delayed = flag(v)?,
             "matching" => o.matching = flag(v)?,
@@ -307,6 +316,7 @@ impl PySettings {
         let d = PyDict::new_bound(py);
         d.set_item("ordering", ordering_name(&o.ordering.method))?;
         d.set_item("nd_ensemble", o.ordering.ensemble)?;
+        d.set_item("klu_contest", o.ordering.contest)?;
         d.set_item("pivot_threshold", o.pivoting.threshold)?;
         d.set_item("delayed_pivots", o.pivoting.delayed)?;
         d.set_item("scaling", o.scaling.as_ref().map(scaling_name))?;

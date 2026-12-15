@@ -518,7 +518,7 @@ fn block_bits(f: &KluSolver<f64>, b: usize) -> Vec<Vec<u64>> {
 
 #[test]
 fn klu_contested_blocks_keep_the_order_read_with_fewer_accesses() {
-    let s = Settings::default();
+    let s = Settings::default().with_klu_contest(true);
     let a = block_upper_triangular(&[
         grid_cd(40).0,
         chain(30),
@@ -556,8 +556,15 @@ fn klu_contested_blocks_keep_the_order_read_with_fewer_accesses() {
 }
 
 #[test]
+fn klu_contests_blocks_only_on_request() {
+    let a = block_upper_triangular(&[grid_cd(40).0, chain(30), grid_cd(20).0]);
+    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
+    assert!(sym.second.is_none(), "AMD alone by default");
+}
+
+#[test]
 fn klu_copies_keep_the_order_of_their_factor() {
-    let s = Settings::default();
+    let s = Settings::default().with_klu_contest(true);
     let a = block_upper_triangular(&[grid_cd(40).0, chain(30), grid_cd(20).0]);
     let sym = KluSymbolic::analyze(&a, &s).unwrap();
     assert!(sym.second.is_some(), "a contested block");
@@ -581,7 +588,7 @@ fn klu_copies_keep_the_order_of_their_factor() {
 
 #[test]
 fn klu_kept_orders_do_not_depend_on_the_threads() {
-    let s = Settings::default();
+    let s = Settings::default().with_klu_contest(true);
     let a = block_upper_triangular(&[
         grid_cd(24).0,
         chain(40),

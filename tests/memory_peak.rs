@@ -17,7 +17,7 @@ static ALLOC: rsprobe::Alloc = rsprobe::Alloc::new();
 
 #[test]
 fn klu_plan_bounds_the_first_factorization() {
-    let s = Settings::default();
+    let s = Settings::default().with_klu_contest(true);
     common::on(1, || {
         for m in [30, 60] {
             let (rows, cols) = grid::grid(m);

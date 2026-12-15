@@ -22,12 +22,13 @@
 //! (its routing quantity), the fill and flops of both paths, and the share
 //! of the supernodal flops in fronts at least 16 and 64 columns wide.
 //!
-//! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--path klu|lu|lu0|auto] [--reps n] [--interleave MB] [--describe]`
+//! `cargo run --release --example klu_refactor -- <file.mtx> [threads] [--path klu|lu|lu0|auto] [--contest] [--reps n] [--interleave MB] [--describe]`
 //!
 //! `lu` is the LU path with its default threshold, `lu0` with threshold 0,
 //! which keeps the diagonal pivot unless it is exactly zero. `auto` is the
 //! path that the automatic route selects, analyzed as `AutoSymbolic::analyze`
-//! does it.
+//! does it. `--contest` sets `Ordering::contest`, with which KLU keeps AMD
+//! or AMF per block.
 use rslab::{
     AutoSolver, AutoSymbolic, CscLayout, Factorization, GeneralCsc, KluSolver, KluSymbolic,
     LuSolver, LuSymbolic, MemoryPlan, MtxLoaded, RefineOperator, RslabError, Scalar, Settings,
@@ -175,7 +176,8 @@ fn main() {
         if args.iter().any(|a| a == "--describe") {
             return describe(&a);
         }
-        let settings = Settings::default();
+        let contest = args.iter().any(|a| a == "--contest");
+        let settings = Settings::default().with_klu_contest(contest);
         let r = match path {
             "klu" => run::<KluSymbolic>(path, &a, &settings, reps, interleave),
             "lu" => run::<LuSymbolic>(path, &a, &settings, reps, interleave),

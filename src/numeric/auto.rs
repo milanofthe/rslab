@@ -266,7 +266,7 @@ impl AutoSymbolic {
             if supernodal { "supernodal" } else { "klu" }
         );
         if !supernodal {
-            let klu = KluSymbolic::from_ordering(a, ordering.contest(a)?);
+            let klu = KluSymbolic::from_ordering(a, ordering.contest(a, settings)?);
             return Ok(Route::Klu(Box::new(klu)));
         }
         let amd = ordering.into_col_perm();
