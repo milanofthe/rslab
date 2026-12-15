@@ -12,8 +12,8 @@
 //!    ([`crate::ordering::btf`]) permute the matrix to block *upper* triangular
 //!    form with a zero-free diagonal (structural singularity is detected here),
 //!    then AMD orders each irreducible diagonal block on its symmetrized
-//!    pattern, and AMF as well where the predicted factorization can pay for
-//!    a second ordering; the order with the smaller predicted factor wins.
+//!    pattern, and AMF as well on every block whose AMD order has fill; the
+//!    order with the smaller predicted factor wins.
 //! 2. **Factor** ([`KluSymbolic::factor`]): each diagonal block is factored by
 //!    a left-looking Gilbert-Peierls LU, per-column depth-first reach on the
 //!    growing L pattern, so the numeric work is proportional to the flop count,
@@ -48,6 +48,7 @@ mod tests;
 
 use crate::numeric::settings::{FactorPath, Settings};
 use factor::{factor_csc, factor_impl, row_scale_inv_into};
+pub(crate) use symbolic::KluOrdering;
 
 const UNSET: usize = usize::MAX;
 
@@ -74,9 +75,9 @@ pub struct KluSymbolic {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct KluEstimate {
-    factor_nnz: u64,
-    flops: u64,
+pub(crate) struct KluEstimate {
+    pub(crate) factor_nnz: u64,
+    pub(crate) flops: u64,
 }
 
 #[derive(Debug, Clone)]

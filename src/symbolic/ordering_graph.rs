@@ -88,7 +88,7 @@ impl<'a> OrderingGraph<'a> {
         let c = self.compressed();
         let g = c.map_or(self.pattern, |c| &c.graph);
         let weights = c.map(|c| &c.weights[..]);
-        let (order, _) = ordered(g, weights, method, nd_seed, stop, reports)?;
+        let order = ordered(g, weights, method, nd_seed, stop, reports)?;
         let _s = rsprobe::scope!(DEBUG, "etree");
         let progress = reports.structure.as_ref();
         Ok(match c {
@@ -101,12 +101,12 @@ impl<'a> OrderingGraph<'a> {
 pub(super) fn plain(
     pattern: &CscPattern<i32>,
     method: OrderingMethod,
-) -> Result<(Structure, Option<u64>), RslabError> {
+) -> Result<Structure, RslabError> {
     let reports = Reports::default();
     let seed = rslab_metis::constants::SEED;
-    let (order, work) = ordered(pattern, None, method, seed, None, &reports)?;
+    let order = ordered(pattern, None, method, seed, None, &reports)?;
     let _s = rsprobe::scope!(DEBUG, "etree");
-    Ok((structure(pattern, order, None), work))
+    Ok(structure(pattern, order, None))
 }
 
 fn ordered(
@@ -116,12 +116,12 @@ fn ordered(
     nd_seed: u64,
     stop: Option<&Arc<AtomicBool>>,
     reports: &Reports,
-) -> Result<(Vec<usize>, Option<u64>), RslabError> {
+) -> Result<Vec<usize>, RslabError> {
     let pat = rslab_ordering_core::CscPattern::new(g.n, &g.col_ptr, &g.row_idx)
         .ok_or_else(|| RslabError::InvalidInput("malformed CSC pattern".to_string()))?;
     let entries = g.row_idx.len() as f64;
     let progress = &reports.ordering;
-    let (order, work) = match method {
+    let order = match method {
         OrderingMethod::Amd => {
             let _s = rsprobe::scope!(DEBUG, "amd");
             rsprobe::add!(DEBUG, "entries", entries);
@@ -129,7 +129,7 @@ fn ordered(
                 progress: progress.clone(),
                 ..Default::default()
             };
-            rslab_amd::amd_order_opts(&pat, &opts).map(|(perm, s)| (perm, Some(s.work)))
+            rslab_amd::amd_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
         OrderingMethod::Amf => {
             let _s = rsprobe::scope!(DEBUG, "amf");
@@ -138,7 +138,7 @@ fn ordered(
                 progress: progress.clone(),
                 ..Default::default()
             };
-            rslab_amf::amf_order_opts(&pat, &opts).map(|(perm, s)| (perm, Some(s.work)))
+            rslab_amf::amf_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
         OrderingMethod::MetisND => {
             let _s = rsprobe::scope!(DEBUG, "nested dissection");
@@ -160,11 +160,11 @@ fn ordered(
                 Some(w) => rslab_metis::metis_order_weighted(&pat, w, &opts),
                 None => rslab_metis::metis_order_opts(&pat, &opts),
             }
-            .map(|(perm, _)| (perm, None))
+            .map(|(perm, _)| perm)
         }
         OrderingMethod::Rcm => {
             let _s = rsprobe::scope!(DEBUG, "rcm");
-            rslab_ordering_core::rcm_order(&pat).map(|perm| (perm, None))
+            rslab_ordering_core::rcm_order(&pat)
         }
         OrderingMethod::Auto => unreachable!("the race resolves Auto"),
     }
@@ -173,7 +173,7 @@ fn ordered(
     if let Some(p) = progress {
         p.report(g.n, g.n);
     }
-    Ok((order, work))
+    Ok(order)
 }
 
 pub(super) struct Structure {

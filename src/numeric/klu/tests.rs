@@ -420,32 +420,29 @@ fn klu_estimate_bounds_the_symbolic_fill() {
 }
 
 #[test]
-fn klu_block_keeps_the_order_of_least_predicted_fill() {
-    use super::symbolic::{order_block, BlockOrder};
-    use crate::symbolic::OrderingMethod::{Amd, Amf};
-    let mut raced = Vec::new();
+fn klu_race_keeps_amd_unless_another_order_predicts_less() {
+    let s = Settings::default();
+    let mut used = Vec::new();
     for m in [4, 40] {
         let (a, _) = grid_cd(m);
-        let rows = |j: usize| a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]].iter().copied();
-        let (full, _) = crate::symbolic::symmetrized(a.n, rows).unwrap();
-        let (amd, work) = BlockOrder::of(&full, Amd).unwrap();
-        let (amf, _) = BlockOrder::of(&full, Amf).unwrap();
-        let kept = order_block(&full).unwrap();
-        let least = amd.lnz.min(amf.lnz);
-        let race = work.is_some_and(|w| amd.flops >= w);
-        raced.push(race);
-        match race {
-            true => assert_eq!(kept.lnz, least, "grid {m}: the smaller predicted factor"),
-            false => assert_eq!(kept.method, Amd, "grid {m}: AMD alone"),
-        }
-        assert!(kept.lnz <= amd.lnz);
-        assert_eq!(
-            kept.method == Amf,
-            kept.lnz < amd.lnz,
-            "grid {m}: AMD on a tie"
+        let amd = KluOrdering::amd(&a, &s).unwrap();
+        let before = amd.estimate();
+        let amd = amd.into_col_perm();
+        let raced = KluSymbolic::analyze(&a, &s).unwrap();
+        let f = raced.factor(&a, &s).unwrap();
+        let method = f.diagnostics().decisions.ordering_used;
+        assert!(
+            raced.estimated_factor_nnz() as u64 <= before.factor_nnz,
+            "grid {m}"
         );
+        assert_eq!(
+            raced.col_perm == amd,
+            method == "Amd",
+            "grid {m}: AMD bit for bit"
+        );
+        used.push(method);
     }
-    assert_eq!(raced, [false, true], "only the larger grid can pay for AMF");
+    assert_eq!(used, ["Amd", "Amf"]);
 }
 
 #[test]

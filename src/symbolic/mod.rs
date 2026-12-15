@@ -192,22 +192,12 @@ pub(crate) fn symmetrized<R: Iterator<Item = usize>>(
     ))
 }
 
-pub(crate) struct PlainOrder {
-    pub perm: Vec<usize>,
-    pub col_counts: Vec<usize>,
-    pub work: Option<u64>,
-}
-
 pub(crate) fn order_plain(
     full: &CscPattern<i32>,
     method: OrderingMethod,
-) -> Result<PlainOrder, RslabError> {
-    let (s, work) = ordering_graph::plain(full, method)?;
-    Ok(PlainOrder {
-        perm: s.perm,
-        col_counts: s.col_counts,
-        work,
-    })
+) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
+    let s = ordering_graph::plain(full, method)?;
+    Ok((s.perm, s.col_counts))
 }
 
 /// Analyze the lower triangle (`col_ptr`, `row_idx`) of an `n x n` pattern.

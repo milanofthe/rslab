@@ -6,7 +6,7 @@ use crate::constants::{
     KLU_PAR_BLOCK_BYTES, KLU_U_RESERVE, WORD_BYTES,
 };
 use crate::sparse::csc::CscPattern;
-use crate::symbolic::OrderingMethod;
+use crate::symbolic::OrderingMethod::{self, Amd, Amf};
 
 impl KluSymbolic {
     /// Heap bytes this analysis holds: the block permutations and the stored
@@ -20,57 +20,23 @@ impl KluSymbolic {
             + vec_bytes(&self.pat_row_idx)
     }
 
-    /// Analyze the pattern of `a`: BTF + per-block AMD or AMF.
-    /// The values are read only by the row matching.
+    /// Analyze the pattern of `a`: BTF, AMD on every block, and AMF next to
+    /// it on the blocks where another order can have a smaller factor (see
+    /// [`KluOrdering::race`]). The values are read only by the row matching.
     ///
     /// Fails with [`RslabError::StructurallySingular`] when no complete
     /// matching exists (some set of `k` columns has entries in fewer than `k`
     /// rows), such a matrix is singular for *every* value assignment.
     pub fn analyze<T: Scalar>(a: &GeneralCsc<T>, settings: &Settings) -> Result<Self, RslabError> {
-        a.validate()?;
-        let _s = rsprobe::scope!("analyze");
-        rsprobe::add!("nonzeros", a.nnz());
+        let ordering = KluOrdering::amd(a, settings)?.race(a)?;
+        Ok(Self::from_ordering(a, ordering))
+    }
+
+    /// The analysis of `a` with the block orders of `ordering`.
+    pub(crate) fn from_ordering<T: Scalar>(a: &GeneralCsc<T>, ordering: KluOrdering) -> Self {
         let n = a.n;
-        if n as u64 >= KI_FBIT as u64 || a.nnz() as u64 >= KI_FBIT as u64 {
-            return Err(RslabError::InvalidInput(
-                "klu: dimension/nnz exceeds the 31-bit index range of this path".to_string(),
-            ));
-        }
-
-        let weighted = if settings.matching {
-            let _s = rsprobe::scope!(DEBUG, "matching");
-            let cache = crate::scaling::mc64::compute_matching_general(a)?;
-            (cache.n_matched == n).then_some(cache.perm)
-        } else {
-            None
-        };
-        let ordered = if let Some(m) = weighted {
-            let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-            order_blocks(a, form)?
-        } else {
-            // https://github.com/milanofthe/rslab/issues/290
-            let cands = btf::matching_candidates(n, &a.col_ptr, &a.row_idx)
-                .ok_or(RslabError::StructurallySingular)?;
-            let mut failed = None;
-            let forms = cands.into_iter().map_while(|m| {
-                let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
-                order_blocks(a, form).map_err(|e| failed = Some(e)).ok()
-            });
-            let best = crate::symbolic::least(forms, |of| of.score);
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            best.ok_or_else(|| RslabError::InvalidInput("klu: no matching candidate".to_string()))?
-        };
-        let OrderedForm {
-            pre_row_perm,
-            col_perm,
-            block_ptr,
-            estimate: mut predicted,
-            blocks,
-            ..
-        } = ordered;
-
+        let (predicted, blocks) = (ordering.estimate(), ordering.used());
+        let (pre_row_perm, col_perm, block_ptr) = ordering.permutations();
         let mut pinv_pre = vec![0 as Ki; n];
         for (k, &r) in pre_row_perm.iter().enumerate() {
             pinv_pre[r] = k as Ki;
@@ -84,15 +50,7 @@ impl KluSymbolic {
             }
             pat_col_ptr.push(pat_row_idx.len());
         }
-        for b in 0..block_ptr.len() - 1 {
-            let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
-            for k in bs..be {
-                let rows = &pat_row_idx[pat_col_ptr[k]..pat_col_ptr[k + 1]];
-                predicted.factor_nnz += rows.iter().filter(|&&r| r < bs).count() as u64;
-            }
-        }
-
-        Ok(Self {
+        Self {
             n,
             nnz: a.nnz(),
             pre_row_perm,
@@ -103,7 +61,7 @@ impl KluSymbolic {
             predicted,
             blocks,
             fill: std::sync::OnceLock::new(),
-        })
+        }
     }
 
     // https://github.com/milanofthe/rslab/issues/290
@@ -409,10 +367,6 @@ impl KluSymbolic {
             .unwrap_or(0)
     }
 
-    pub(crate) fn into_ordering(self) -> Vec<usize> {
-        self.col_perm
-    }
-
     /// Diagonal-block boundaries (`n_blocks + 1` entries).
     pub fn block_ptr(&self) -> &[usize] {
         &self.block_ptr
@@ -469,13 +423,190 @@ impl KluSymbolic {
     }
 }
 
-struct OrderedForm {
-    pre_row_perm: Vec<usize>,
-    col_perm: Vec<usize>,
-    block_ptr: Vec<usize>,
-    score: u64,
-    estimate: KluEstimate,
-    blocks: BlockOrders,
+/// The block orders of the analysis: the block triangular form of the
+/// matching that the analysis takes, and one order per block of more than
+/// two columns, as a permutation of its columns in that form.
+pub(crate) struct KluOrdering {
+    form: btf::BtfForm,
+    orders: Vec<Option<BlockOrder>>,
+    off_block: u64,
+}
+
+impl KluOrdering {
+    /// AMD on every block. Without a weighted matching, of the forms of the
+    /// candidate matchings the one with the least predicted factor, the
+    /// earliest of equals.
+    pub(crate) fn amd<T: Scalar>(
+        a: &GeneralCsc<T>,
+        settings: &Settings,
+    ) -> Result<Self, RslabError> {
+        a.validate()?;
+        let _s = rsprobe::scope!("analyze");
+        rsprobe::add!("nonzeros", a.nnz());
+        let n = a.n;
+        if n as u64 >= KI_FBIT as u64 || a.nnz() as u64 >= KI_FBIT as u64 {
+            return Err(RslabError::InvalidInput(
+                "klu: dimension/nnz exceeds the 31-bit index range of this path".to_string(),
+            ));
+        }
+        let weighted = if settings.matching {
+            let _s = rsprobe::scope!(DEBUG, "matching");
+            let cache = crate::scaling::mc64::compute_matching_general(a)?;
+            (cache.n_matched == n).then_some(cache.perm)
+        } else {
+            None
+        };
+        if let Some(m) = weighted {
+            return Self::of_form(a, btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m));
+        }
+        // https://github.com/milanofthe/rslab/issues/290
+        let cands = btf::matching_candidates(n, &a.col_ptr, &a.row_idx)
+            .ok_or(RslabError::StructurallySingular)?;
+        let mut failed = None;
+        let forms = cands.into_iter().map_while(|m| {
+            let form = btf::btf_from_matching(n, &a.col_ptr, &a.row_idx, m);
+            Self::of_form(a, form).map_err(|e| failed = Some(e)).ok()
+        });
+        let best = crate::symbolic::least(forms, Self::score);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        best.ok_or_else(|| RslabError::InvalidInput("klu: no matching candidate".to_string()))
+    }
+
+    // https://github.com/milanofthe/rslab/issues/290
+    fn of_form<T: Scalar>(a: &GeneralCsc<T>, form: btf::BtfForm) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!(DEBUG, "ordering");
+        let pinv = inverse(&form.row_perm);
+        let nblocks = form.block_ptr.len() - 1;
+        let mut orders = Vec::with_capacity(nblocks);
+        let mut off_block = 0u64;
+        for b in 0..nblocks {
+            let (bs, be) = (form.block_ptr[b], form.block_ptr[b + 1]);
+            for &c in &form.col_perm[bs..be] {
+                let rows = &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]];
+                off_block += rows.iter().filter(|&&r| (pinv[r] as usize) < bs).count() as u64;
+            }
+            orders.push(match be - bs {
+                bn if bn <= 2 => None,
+                _ => Some(BlockOrder::of(&block_pattern(a, &form, &pinv, b)?, Amd)?),
+            });
+        }
+        Ok(Self {
+            form,
+            orders,
+            off_block,
+        })
+    }
+
+    /// AMF next to the order of every block that another order can improve,
+    /// keeping the smaller predicted factor and AMD on a tie
+    /// ([`BlockOrder::least`]). A block whose order has no fill is kept as it
+    /// is: the factor of every order holds the pattern, so none is smaller.
+    pub(crate) fn race<T: Scalar>(mut self, a: &GeneralCsc<T>) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!("race");
+        let pinv = inverse(&self.form.row_perm);
+        for b in 0..self.orders.len() {
+            let Some(order) = self.orders[b].take_if(|o| o.lnz > o.no_fill) else {
+                continue;
+            };
+            let amf = BlockOrder::of(&block_pattern(a, &self.form, &pinv, b)?, Amf)?;
+            self.orders[b] = BlockOrder::least([order, amf]);
+        }
+        Ok(self)
+    }
+
+    fn score(&self) -> u64 {
+        self.orders.iter().flatten().map(|o| o.lnz).sum()
+    }
+
+    /// The predicted factor and flops, see
+    /// [`KluSymbolic::estimated_factor_nnz`].
+    pub(crate) fn estimate(&self) -> KluEstimate {
+        let mut estimate = KluEstimate {
+            factor_nnz: self.off_block,
+            flops: 0,
+        };
+        for (b, order) in self.orders.iter().enumerate() {
+            let bn = self.form.block_ptr[b + 1] - self.form.block_ptr[b];
+            match order {
+                Some(o) => {
+                    estimate.factor_nnz += 2 * o.lnz - bn as u64;
+                    estimate.flops += o.flops;
+                }
+                None => {
+                    estimate.factor_nnz += (bn * bn) as u64;
+                    estimate.flops += column_flops(bn);
+                }
+            }
+        }
+        estimate
+    }
+
+    fn used(&self) -> BlockOrders {
+        let mut used = BlockOrders::default();
+        for o in self.orders.iter().flatten() {
+            match o.method {
+                Amf => used.amf += 1,
+                _ => used.amd += 1,
+            }
+        }
+        used
+    }
+
+    /// The row permutation (before pivoting), the column permutation and the
+    /// block boundaries of the ordered form.
+    fn permutations(self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let btf::BtfForm {
+            row_perm: mut rows,
+            col_perm: mut cols,
+            block_ptr,
+        } = self.form;
+        for (b, order) in self.orders.iter().enumerate() {
+            let Some(o) = order else { continue };
+            let bs = block_ptr[b];
+            let be = bs + o.perm.len();
+            let (old_rows, old_cols) = (rows[bs..be].to_vec(), cols[bs..be].to_vec());
+            for (i, &lp) in o.perm.iter().enumerate() {
+                rows[bs + i] = old_rows[lp];
+                cols[bs + i] = old_cols[lp];
+            }
+        }
+        (rows, cols, block_ptr)
+    }
+
+    /// The column permutation of the ordered form.
+    pub(crate) fn into_col_perm(self) -> Vec<usize> {
+        self.permutations().1
+    }
+}
+
+fn inverse(perm: &[usize]) -> Vec<Ki> {
+    let mut pinv = vec![0 as Ki; perm.len()];
+    for (k, &r) in perm.iter().enumerate() {
+        pinv[r] = k as Ki;
+    }
+    pinv
+}
+
+/// The symmetrized pattern of block `b` of `form`, in the positions of the
+/// block.
+fn block_pattern<T: Scalar>(
+    a: &GeneralCsc<T>,
+    form: &btf::BtfForm,
+    pinv: &[Ki],
+    b: usize,
+) -> Result<(CscPattern<i32>, usize), RslabError> {
+    let (bs, be) = (form.block_ptr[b], form.block_ptr[b + 1]);
+    crate::symbolic::symmetrized(be - bs, |lj| {
+        let c = form.col_perm[bs + lj];
+        a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]]
+            .iter()
+            .filter_map(move |&r| {
+                let pre = pinv[r] as usize;
+                (bs..be).contains(&pre).then(|| pre - bs)
+            })
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -494,105 +625,41 @@ impl BlockOrders {
     }
 }
 
+/// An order of one block and the factor that it predicts: the column counts
+/// of the Cholesky factor of the symmetrized pattern of the block.
 pub(super) struct BlockOrder {
     pub(super) method: OrderingMethod,
     perm: Vec<usize>,
     pub(super) lnz: u64,
     pub(super) flops: u64,
+    /// The entries of the lower triangle of the pattern, diagonal included:
+    /// the `lnz` of an order without fill, the least of any order.
+    pub(super) no_fill: u64,
 }
 
 impl BlockOrder {
     pub(super) fn of(
-        full: &CscPattern<i32>,
+        (full, lower): &(CscPattern<i32>, usize),
         method: OrderingMethod,
-    ) -> Result<(Self, Option<u64>), RslabError> {
-        let o = crate::symbolic::order_plain(full, method)?;
-        let lnz = o.col_counts.iter().sum::<usize>() as u64;
-        let flops = o.col_counts.iter().map(|&count| column_flops(count)).sum();
-        let order = BlockOrder {
+    ) -> Result<Self, RslabError> {
+        let (perm, counts) = crate::symbolic::order_plain(full, method)?;
+        Ok(BlockOrder {
             method,
-            perm: o.perm,
-            lnz,
-            flops,
-        };
-        Ok((order, o.work))
+            lnz: counts.iter().sum::<usize>() as u64,
+            flops: counts.iter().map(|&count| column_flops(count)).sum(),
+            perm,
+            no_fill: *lower as u64,
+        })
+    }
+
+    /// The order with the smaller predicted factor, the earlier of equals.
+    // https://github.com/milanofthe/rslab/issues/291
+    pub(super) fn least(orders: impl IntoIterator<Item = Self>) -> Option<Self> {
+        crate::symbolic::least(orders, |o| o.lnz)
     }
 }
 
 fn column_flops(count: usize) -> u64 {
     let c = count.saturating_sub(1) as u64;
     c + c * c
-}
-
-// https://github.com/milanofthe/rslab/issues/290
-pub(super) fn order_block(full: &CscPattern<i32>) -> Result<BlockOrder, RslabError> {
-    let (amd, work) = BlockOrder::of(full, OrderingMethod::Amd)?;
-    let amf = match work.is_some_and(|w| amd.flops >= w) {
-        true => Some(BlockOrder::of(full, OrderingMethod::Amf)?.0),
-        false => None,
-    };
-    let candidates = std::iter::once(amd).chain(amf);
-    crate::symbolic::least(candidates, |o| o.lnz)
-        .ok_or_else(|| RslabError::InvalidInput("klu: no block order".to_string()))
-}
-
-// https://github.com/milanofthe/rslab/issues/290
-fn order_blocks<T: Scalar>(
-    a: &GeneralCsc<T>,
-    form: btf::BtfForm,
-) -> Result<OrderedForm, RslabError> {
-    let _s = rsprobe::scope!(DEBUG, "ordering");
-    let n = a.n;
-    let btf::BtfForm {
-        row_perm: mut pre_row_perm,
-        mut col_perm,
-        block_ptr,
-    } = form;
-    let mut pinv0 = vec![0 as Ki; n];
-    for (k, &r) in pre_row_perm.iter().enumerate() {
-        pinv0[r] = k as Ki;
-    }
-    let mut score = 0u64;
-    let mut estimate = KluEstimate::default();
-    let mut blocks = BlockOrders::default();
-    for b in 0..block_ptr.len() - 1 {
-        let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
-        let bn = be - bs;
-        if bn <= 2 {
-            estimate.factor_nnz += (bn * bn) as u64;
-            estimate.flops += column_flops(bn);
-            continue;
-        }
-        let (full, _) = crate::symbolic::symmetrized(bn, |lj| {
-            let c = col_perm[bs + lj];
-            a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]]
-                .iter()
-                .filter_map(|&r| {
-                    let pre = pinv0[r] as usize;
-                    (bs..be).contains(&pre).then(|| pre - bs)
-                })
-        })?;
-        let order = order_block(&full)?;
-        match order.method {
-            OrderingMethod::Amf => blocks.amf += 1,
-            _ => blocks.amd += 1,
-        }
-        score += order.lnz;
-        estimate.factor_nnz += 2 * order.lnz - bn as u64;
-        estimate.flops += order.flops;
-        let old_rows: Vec<usize> = pre_row_perm[bs..be].to_vec();
-        let old_cols: Vec<usize> = col_perm[bs..be].to_vec();
-        for (i, &lp) in order.perm.iter().enumerate() {
-            pre_row_perm[bs + i] = old_rows[lp];
-            col_perm[bs + i] = old_cols[lp];
-        }
-    }
-    Ok(OrderedForm {
-        pre_row_perm,
-        col_perm,
-        block_ptr,
-        score,
-        estimate,
-        blocks,
-    })
 }

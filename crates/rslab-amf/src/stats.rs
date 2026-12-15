@@ -30,8 +30,4 @@ pub struct AmfStats {
     pub nms_lu: u64,
     /// Flop counter: LDL^T multiply-subtracts.
     pub nms_ldl: u64,
-    /// The work of the ordering as a count: the entries of the pattern
-    /// read at initialization, and in every elimination step the entries
-    /// of the index lists and the degree lists that it walks.
-    pub work: u64,
 }
