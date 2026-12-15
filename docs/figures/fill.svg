@@ -1,19 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460" role="img" aria-labelledby="title desc">
   <title id="title">Fill in the LDL factorization of a five-point stencil</title>
   <desc id="desc">The 4 by 4 Dirichlet grid is numbered by rows. The matrix has 64 nonzeros. In natural order the unit lower triangular factor has 40 original positions in blue and 27 new positions in green.</desc>
-  <rect width="800" height="460" fill="#0f0f0f"/>
-  <g font-family="monospace" text-anchor="middle" font-size="26" fill="#f0efe9">
+  <g font-family="DejaVu Sans, Arial, sans-serif" text-anchor="middle" font-size="26" fill="#808080">
     <text x="400" y="46">A = LDL<tspan dy="-10" font-size="19">T</tspan><tspan dy="10"> / natural order</tspan></text>
     <text x="142" y="108">4 x 4 grid</text>
     <text x="400" y="108">Matrix A</text>
     <text x="658" y="108">Factor L</text>
     <text x="142" y="405">16 unknowns</text>
-    <text x="400" y="405" fill="#95c7ff">64 nonzeros</text>
-    <text x="658" y="405" fill="#8deacb">27 fill-ins</text>
+    <text x="400" y="405">64 nonzeros</text>
+    <text x="658" y="405">27 fill-ins</text>
   </g>
   <g transform="translate(52 164)">
-    <path d="M0 0H180M0 60H180M0 120H180M0 180H180M0 0V180M60 0V180M120 0V180M180 0V180" fill="none" stroke="#71839a" stroke-width="4"/>
-    <g fill="#69adff">
+    <path d="M0 0H180M0 60H180M0 120H180M0 180H180M0 0V180M60 0V180M120 0V180M180 0V180" fill="none" stroke="#808080" stroke-width="3"/>
+    <g fill="#3b82f6">
       <circle cx="0" cy="0" r="11"/>
       <circle cx="60" cy="0" r="11"/>
       <circle cx="120" cy="0" r="11"/>
@@ -32,8 +31,8 @@
       <circle cx="180" cy="180" r="11"/>
     </g>
   </g>
-  <path d="M292 146h-8v216h8M514 146h8v216h-8M550 146h-8v216h8M772 146h8v216h-8" stroke="#71839a" stroke-width="3" fill="none"/>
-  <path fill="#69adff" transform="translate(298 152)" d="M0 0h10v10h-10zM13 0h10v10h-10zM52 0h10v10h-10z
+  <path d="M292 146h-8v216h8M514 146h8v216h-8M550 146h-8v216h8M772 146h8v216h-8" stroke="#808080" stroke-width="3" fill="none"/>
+  <path fill="#3b82f6" transform="translate(298 152)" d="M0 0h10v10h-10zM13 0h10v10h-10zM52 0h10v10h-10z
       M0 13h10v10h-10zM13 13h10v10h-10zM26 13h10v10h-10zM65 13h10v10h-10z
       M13 26h10v10h-10zM26 26h10v10h-10zM39 26h10v10h-10zM78 26h10v10h-10z
       M26 39h10v10h-10zM39 39h10v10h-10zM91 39h10v10h-10z
@@ -50,7 +49,7 @@
       M130 182h10v10h-10zM169 182h10v10h-10zM182 182h10v10h-10zM195 182h10v10h-10z
       M143 195h10v10h-10zM182 195h10v10h-10zM195 195h10v10h-10z"/>
   <g transform="translate(556 152)">
-    <path fill="#69adff" d="M0 0h10v10h-10z
+    <path fill="#3b82f6" d="M0 0h10v10h-10z
       M0 13h10v10h-10zM13 13h10v10h-10z
       M13 26h10v10h-10zM26 26h10v10h-10z
       M26 39h10v10h-10zM39 39h10v10h-10z
@@ -66,7 +65,7 @@
       M117 169h10v10h-10zM156 169h10v10h-10zM169 169h10v10h-10z
       M130 182h10v10h-10zM169 182h10v10h-10zM182 182h10v10h-10z
       M143 195h10v10h-10zM182 195h10v10h-10zM195 195h10v10h-10z"/>
-    <path fill="#68dbaf" d="M13 52h10v10h-10zM26 52h10v10h-10zM39 52h10v10h-10z
+    <path fill="#22c55e" d="M13 52h10v10h-10zM26 52h10v10h-10zM39 52h10v10h-10z
       M26 65h10v10h-10zM39 65h10v10h-10z
       M39 78h10v10h-10zM52 78h10v10h-10z
       M52 91h10v10h-10zM65 91h10v10h-10z
