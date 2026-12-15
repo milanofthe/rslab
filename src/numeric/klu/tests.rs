@@ -42,7 +42,7 @@ fn klu_matching_keeps_fill_at_the_symbolic_estimate() {
     let s = sym.factor(&a, &with).unwrap();
     assert_eq!(
         s.factor_nnz(),
-        with_kept_orders(&sym, &s, &a).symbolic_factor_nnz(),
+        with_order(&sym, &s.factors.col_perm, &a).symbolic_factor_nnz(),
         "no pivot-induced fill"
     );
     assert!(s.factor_nnz() <= sym.symbolic_factor_nnz());
@@ -456,26 +456,18 @@ fn block_upper_triangular(parts: &[GeneralCsc<f64>]) -> GeneralCsc<f64> {
     GeneralCsc::from_triplets(off, &r, &c, &v).unwrap()
 }
 
-fn with_one_order(sym: &KluSymbolic, second: bool) -> KluSymbolic {
-    let mut s = sym.clone();
-    if let Some(o) = s.second.take().filter(|_| second) {
-        s.pre_row_perm = o.pre_row_perm;
-        s.col_perm = o.col_perm;
-    }
-    s
-}
-
-fn with_kept_orders(sym: &KluSymbolic, f: &KluSolver<f64>, a: &GeneralCsc<f64>) -> KluSymbolic {
-    let mut k = with_one_order(sym, false);
-    if let Some(second) = &sym.second {
+fn with_order(sym: &KluSymbolic, cols: &[usize], a: &GeneralCsc<f64>) -> KluSymbolic {
+    let mut k = sym.clone();
+    if let Some(second) = k.second.take() {
         for b in (0..sym.n_blocks()).filter(|&b| second.contested[b]) {
             let (bs, be) = (sym.block_ptr[b], sym.block_ptr[b + 1]);
-            if f.factors.col_perm[bs..be] == second.col_perm[bs..be] {
+            if cols[bs..be] == second.col_perm[bs..be] {
                 k.pre_row_perm[bs..be].copy_from_slice(&second.pre_row_perm[bs..be]);
                 k.col_perm[bs..be].copy_from_slice(&second.col_perm[bs..be]);
             }
         }
     }
+    assert_eq!(k.col_perm, cols);
     (k.pat_col_ptr, k.pat_row_idx) = symbolic::stored_pattern(a, &k.pre_row_perm, &k.col_perm);
     k.fill = Default::default();
     k
@@ -529,8 +521,10 @@ fn klu_contested_blocks_keep_the_order_read_with_fewer_accesses() {
     let sym = KluSymbolic::analyze(&a, &s).unwrap();
     let second = sym.second.as_ref().expect("a contested block");
     let f = sym.factor(&a, &s).unwrap();
-    let first_f = with_one_order(&sym, false).factor(&a, &s).unwrap();
-    let second_f = with_one_order(&sym, true).factor(&a, &s).unwrap();
+    let first_f = with_order(&sym, &sym.col_perm, &a).factor(&a, &s).unwrap();
+    let second_f = with_order(&sym, &second.col_perm, &a)
+        .factor(&a, &s)
+        .unwrap();
     let (mut contested, mut other) = (0, 0);
     for b in 0..sym.n_blocks() {
         let (bs, be) = (sym.block_ptr[b], sym.block_ptr[b + 1]);
@@ -922,7 +916,7 @@ fn klu_estimate_matches_actual_fill_on_dominant_matrix() {
     let a = circuit_like(150, 33);
     let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
     let s = sym.factor(&a, &Settings::default()).unwrap();
-    let est = with_kept_orders(&sym, &s, &a).estimate_memory::<f64>();
+    let est = with_order(&sym, &s.factors.col_perm, &a).estimate_memory::<f64>();
     assert_eq!(est.factor_nnz as usize, s.factor_nnz());
     assert!(sym.symbolic_factor_nnz() >= s.factor_nnz());
     assert!(est.factor_flops > 0);
