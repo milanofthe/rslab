@@ -29,7 +29,7 @@ impl rspool::Pool for Free {
     fn join(&self, a: &mut (dyn FnMut() + Send), b: &mut (dyn FnMut() + Send)) {
         rspool::Pool::join(&self.0, a, b)
     }
-    fn scope<'s>(&self, body: &mut (dyn FnMut(&dyn rspool::Spawn<'s>) + Send)) {
-        rspool::Pool::scope(&self.0, body)
+    fn scope<'s>(&self, width: usize, body: &mut (dyn FnMut(&dyn rspool::Spawn<'s>) + Send)) {
+        rspool::Pool::scope(&self.0, width, body)
     }
 }

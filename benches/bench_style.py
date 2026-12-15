@@ -13,20 +13,6 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 GRAY = "#808080"
-
-SOLVERS = {
-    "default": ("RSLAB (fixed default cfg)", "#94a3b8", "x"),
-    "auto": ("RSLAB (heuristic pick)", "#3b82f6", "o"),
-    "ll": ("RSLAB left-looking", "#60a5fa", "o"),
-    "mf": ("RSLAB multifrontal", "#06b6d4", "s"),
-    "faer": ("faer LU", "#f59e0b", "^"),
-    "pardiso": ("MKL PARDISO", "#6b7280", "D"),
-    "superlu": ("SuperLU (scipy)", "#ef4444", "P"),
-    "pc": ("RSLAB precond+GMRES", "#a855f7", "v"),
-    "accel": ("Apple Accelerate", "#ec4899", "h"),
-    "klu": ("RSLAB KLU", "#14b8a6", "p"),
-}
-
 BLUE = "#3b82f6"
 CYAN = "#06b6d4"
 AMBER = "#f59e0b"
@@ -34,7 +20,20 @@ GREEN = "#22c55e"
 RED = "#ef4444"
 PURPLE = "#a855f7"
 DARKGRAY = "#4b5563"
-BLUE_SHADES = ["#93c5fd", "#3b82f6", "#1d4ed8"]
+BLUE_SHADES = ["#93c5fd", BLUE, "#1d4ed8"]
+
+SOLVERS = {
+    "default": ("RSLAB (fixed default cfg)", "#94a3b8", "x"),
+    "auto": ("RSLAB (heuristic pick)", BLUE, "o"),
+    "ll": ("RSLAB left-looking", "#60a5fa", "o"),
+    "mf": ("RSLAB multifrontal", CYAN, "s"),
+    "faer": ("faer LU", AMBER, "^"),
+    "pardiso": ("MKL PARDISO", "#6b7280", "D"),
+    "superlu": ("SuperLU (scipy)", RED, "P"),
+    "pc": ("RSLAB precond+GMRES", PURPLE, "v"),
+    "accel": ("Apple Accelerate", "#ec4899", "h"),
+    "klu": ("RSLAB KLU", "#14b8a6", "p"),
+}
 
 
 def setup():
