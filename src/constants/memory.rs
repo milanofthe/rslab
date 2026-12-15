@@ -176,12 +176,14 @@ pub const KLU_U_RESERVE: usize = 2;
 /// Contract: timing.
 pub const KLU_F_RESERVE_DIV: usize = 4;
 
-/// Per column of the largest block, a KLU worker's DFS scratch besides one
-/// value (bytes per column).
+/// Per column of the largest block, a KLU worker's DFS and supernode layout
+/// scratch besides one value and one sort entry (bytes per column).
 /// Used by: `KluSymbolic::memory_plan`.
-/// Why: the scratch arrays as the model counts them.
+/// Why: the scratch arrays as the model counts them: the DFS (marks,
+/// prune ends, stacks, topological order, nonpivotal rows, diagonal map)
+/// and the supernode layout (row mark and shared-row rank).
 /// Contract: estimate.
-pub const KLU_DFS_BYTES_PER_COL: u64 = 8 + 4 + 4 + 8 + 4 + 4 + 8;
+pub const KLU_DFS_BYTES_PER_COL: u64 = 8 + 4 + 4 + 8 + 4 + 4 + 8 + 1 + 4;
 
 /// Per BTF block, what the parallel driver adds besides the block's own
 /// buffers (bytes per block).
