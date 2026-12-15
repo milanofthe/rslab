@@ -1,81 +1,143 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460" role="img" aria-labelledby="title desc">
-  <title id="title">Fill in the LDL factorization of a five-point stencil</title>
-  <desc id="desc">The 4 by 4 Dirichlet grid is numbered by rows. The matrix has 64 nonzeros. In natural order the unit lower triangular factor has 40 original positions in blue and 27 new positions in green.</desc>
-  <g font-family="DejaVu Sans, Arial, sans-serif" text-anchor="middle" font-size="26" fill="#808080">
-    <text x="400" y="46">A = LDL<tspan dy="-10" font-size="19">T</tspan><tspan dy="10"> / natural order</tspan></text>
-    <text x="142" y="108">4 x 4 grid</text>
-    <text x="400" y="108">Matrix A</text>
-    <text x="658" y="108">Factor L</text>
-    <text x="142" y="405">16 unknowns</text>
-    <text x="400" y="405">64 nonzeros</text>
-    <text x="658" y="405">27 fill-ins</text>
-  </g>
-  <g transform="translate(52 164)">
-    <path d="M0 0H180M0 60H180M0 120H180M0 180H180M0 0V180M60 0V180M120 0V180M180 0V180" fill="none" stroke="#808080" stroke-width="3"/>
-    <g fill="#3b82f6">
-      <circle cx="0" cy="0" r="11"/>
-      <circle cx="60" cy="0" r="11"/>
-      <circle cx="120" cy="0" r="11"/>
-      <circle cx="180" cy="0" r="11"/>
-      <circle cx="0" cy="60" r="11"/>
-      <circle cx="60" cy="60" r="11"/>
-      <circle cx="120" cy="60" r="11"/>
-      <circle cx="180" cy="60" r="11"/>
-      <circle cx="0" cy="120" r="11"/>
-      <circle cx="60" cy="120" r="11"/>
-      <circle cx="120" cy="120" r="11"/>
-      <circle cx="180" cy="120" r="11"/>
-      <circle cx="0" cy="180" r="11"/>
-      <circle cx="60" cy="180" r="11"/>
-      <circle cx="120" cy="180" r="11"/>
-      <circle cx="180" cy="180" r="11"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="800" height="460" viewBox="0 0 800 460" role="img" aria-labelledby="title desc">
+  <title id="title">Fill in the unit lower triangular factor of the five-point Laplacian</title>
+  <desc id="desc">The numbered grids show the elimination order on a 4 by 4 Dirichlet grid. Each factor L has 40 blue squares at the original lower triangular positions, including its diagonal. The amber circles show 27 new entries in natural order and 18 in approximate minimum degree order.</desc>
+  <defs>
+    <g id="grid" stroke="#808080" stroke-width="2.5" stroke-opacity=".7">
+      <path d="M0 0H120M0 40H120M0 80H120M0 120H120M0 0V120M40 0V120M80 0V120M120 0V120"/>
+      <g fill="#808080" stroke="none">
+        <circle cx="0" cy="0" r="16"/>
+        <circle cx="40" cy="0" r="16"/>
+        <circle cx="80" cy="0" r="16"/>
+        <circle cx="120" cy="0" r="16"/>
+        <circle cx="0" cy="40" r="16"/>
+        <circle cx="40" cy="40" r="16"/>
+        <circle cx="80" cy="40" r="16"/>
+        <circle cx="120" cy="40" r="16"/>
+        <circle cx="0" cy="80" r="16"/>
+        <circle cx="40" cy="80" r="16"/>
+        <circle cx="80" cy="80" r="16"/>
+        <circle cx="120" cy="80" r="16"/>
+        <circle cx="0" cy="120" r="16"/>
+        <circle cx="40" cy="120" r="16"/>
+        <circle cx="80" cy="120" r="16"/>
+        <circle cx="120" cy="120" r="16"/>
+      </g>
     </g>
-  </g>
-  <path d="M292 146h-8v216h8M514 146h8v216h-8M550 146h-8v216h8M772 146h8v216h-8" stroke="#808080" stroke-width="3" fill="none"/>
-  <path fill="#3b82f6" transform="translate(298 152)" d="M0 0h10v10h-10zM13 0h10v10h-10zM52 0h10v10h-10z
-      M0 13h10v10h-10zM13 13h10v10h-10zM26 13h10v10h-10zM65 13h10v10h-10z
-      M13 26h10v10h-10zM26 26h10v10h-10zM39 26h10v10h-10zM78 26h10v10h-10z
-      M26 39h10v10h-10zM39 39h10v10h-10zM91 39h10v10h-10z
-      M0 52h10v10h-10zM52 52h10v10h-10zM65 52h10v10h-10zM104 52h10v10h-10z
-      M13 65h10v10h-10zM52 65h10v10h-10zM65 65h10v10h-10zM78 65h10v10h-10zM117 65h10v10h-10z
-      M26 78h10v10h-10zM65 78h10v10h-10zM78 78h10v10h-10zM91 78h10v10h-10zM130 78h10v10h-10z
-      M39 91h10v10h-10zM78 91h10v10h-10zM91 91h10v10h-10zM143 91h10v10h-10z
-      M52 104h10v10h-10zM104 104h10v10h-10zM117 104h10v10h-10zM156 104h10v10h-10z
-      M65 117h10v10h-10zM104 117h10v10h-10zM117 117h10v10h-10zM130 117h10v10h-10zM169 117h10v10h-10z
-      M78 130h10v10h-10zM117 130h10v10h-10zM130 130h10v10h-10zM143 130h10v10h-10zM182 130h10v10h-10z
-      M91 143h10v10h-10zM130 143h10v10h-10zM143 143h10v10h-10zM195 143h10v10h-10z
-      M104 156h10v10h-10zM156 156h10v10h-10zM169 156h10v10h-10z
-      M117 169h10v10h-10zM156 169h10v10h-10zM169 169h10v10h-10zM182 169h10v10h-10z
-      M130 182h10v10h-10zM169 182h10v10h-10zM182 182h10v10h-10zM195 182h10v10h-10z
-      M143 195h10v10h-10zM182 195h10v10h-10zM195 195h10v10h-10z"/>
-  <g transform="translate(556 152)">
-    <path fill="#3b82f6" d="M0 0h10v10h-10z
-      M0 13h10v10h-10zM13 13h10v10h-10z
-      M13 26h10v10h-10zM26 26h10v10h-10z
-      M26 39h10v10h-10zM39 39h10v10h-10z
-      M0 52h10v10h-10zM52 52h10v10h-10z
-      M13 65h10v10h-10zM52 65h10v10h-10zM65 65h10v10h-10z
-      M26 78h10v10h-10zM65 78h10v10h-10zM78 78h10v10h-10z
-      M39 91h10v10h-10zM78 91h10v10h-10zM91 91h10v10h-10z
-      M52 104h10v10h-10zM104 104h10v10h-10z
-      M65 117h10v10h-10zM104 117h10v10h-10zM117 117h10v10h-10z
-      M78 130h10v10h-10zM117 130h10v10h-10zM130 130h10v10h-10z
-      M91 143h10v10h-10zM130 143h10v10h-10zM143 143h10v10h-10z
-      M104 156h10v10h-10zM156 156h10v10h-10z
-      M117 169h10v10h-10zM156 169h10v10h-10zM169 169h10v10h-10z
-      M130 182h10v10h-10zM169 182h10v10h-10zM182 182h10v10h-10z
-      M143 195h10v10h-10zM182 195h10v10h-10zM195 195h10v10h-10z"/>
-    <path fill="#22c55e" d="M13 52h10v10h-10zM26 52h10v10h-10zM39 52h10v10h-10z
-      M26 65h10v10h-10zM39 65h10v10h-10z
-      M39 78h10v10h-10zM52 78h10v10h-10z
-      M52 91h10v10h-10zM65 91h10v10h-10z
-      M65 104h10v10h-10zM78 104h10v10h-10zM91 104h10v10h-10z
-      M78 117h10v10h-10zM91 117h10v10h-10z
-      M91 130h10v10h-10zM104 130h10v10h-10z
-      M104 143h10v10h-10zM117 143h10v10h-10z
-      M117 156h10v10h-10zM130 156h10v10h-10zM143 156h10v10h-10z
-      M130 169h10v10h-10zM143 169h10v10h-10z
-      M143 182h10v10h-10zM156 182h10v10h-10z
-      M156 195h10v10h-10zM169 195h10v10h-10z"/>
+    <g id="triangle" fill="none" stroke="#808080">
+      <path d="M0 0L336 336H0Z" fill="#808080" fill-opacity=".06" stroke="none"/>
+      <path d="M0 84H84V336M0 168H168V336M0 252H252V336" stroke-opacity=".28"/>
+      <path d="M0 0V336H336" stroke-opacity=".6" stroke-width="2"/>
+    </g>
+  </defs>
+  <g text-anchor="middle" fill="#808080" font-family="DejaVu Sans, Arial, sans-serif" font-size="21" font-weight="bold">
+    <g transform="translate(32 56)">
+      <text x="168" y="-22">Natural order</text>
+      <use xlink:href="#triangle"/>
+      <g transform="translate(206 22)" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="18">
+        <use xlink:href="#grid"/>
+        <text fill="white" y="6"><tspan x="0">1</tspan><tspan x="40">2</tspan><tspan x="80">3</tspan><tspan x="120">4</tspan></text>
+        <text fill="white" y="46"><tspan x="0">5</tspan><tspan x="40">6</tspan><tspan x="80">7</tspan><tspan x="120">8</tspan></text>
+        <text fill="white" y="86"><tspan x="0">9</tspan><tspan x="40">10</tspan><tspan x="80">11</tspan><tspan x="120">12</tspan></text>
+        <text fill="white" y="126"><tspan x="0">13</tspan><tspan x="40">14</tspan><tspan x="80">15</tspan><tspan x="120">16</tspan></text>
+      </g>
+      <g fill="#3b82f6">
+        <path d="M2.5 2.5h16v16h-16Z"/>
+        <path d="M2.5 23.5h16v16h-16Z M23.5 23.5h16v16h-16Z"/>
+        <path d="M23.5 44.5h16v16h-16Z M44.5 44.5h16v16h-16Z"/>
+        <path d="M44.5 65.5h16v16h-16Z M65.5 65.5h16v16h-16Z"/>
+        <path d="M2.5 86.5h16v16h-16Z M86.5 86.5h16v16h-16Z"/>
+        <path d="M23.5 107.5h16v16h-16Z M86.5 107.5h16v16h-16Z M107.5 107.5h16v16h-16Z"/>
+        <path d="M44.5 128.5h16v16h-16Z M107.5 128.5h16v16h-16Z M128.5 128.5h16v16h-16Z"/>
+        <path d="M65.5 149.5h16v16h-16Z M128.5 149.5h16v16h-16Z M149.5 149.5h16v16h-16Z"/>
+        <path d="M86.5 170.5h16v16h-16Z M170.5 170.5h16v16h-16Z"/>
+        <path d="M107.5 191.5h16v16h-16Z M170.5 191.5h16v16h-16Z M191.5 191.5h16v16h-16Z"/>
+        <path d="M128.5 212.5h16v16h-16Z M191.5 212.5h16v16h-16Z M212.5 212.5h16v16h-16Z"/>
+        <path d="M149.5 233.5h16v16h-16Z M212.5 233.5h16v16h-16Z M233.5 233.5h16v16h-16Z"/>
+        <path d="M170.5 254.5h16v16h-16Z M254.5 254.5h16v16h-16Z"/>
+        <path d="M191.5 275.5h16v16h-16Z M254.5 275.5h16v16h-16Z M275.5 275.5h16v16h-16Z"/>
+        <path d="M212.5 296.5h16v16h-16Z M275.5 296.5h16v16h-16Z M296.5 296.5h16v16h-16Z"/>
+        <path d="M233.5 317.5h16v16h-16Z M296.5 317.5h16v16h-16Z M317.5 317.5h16v16h-16Z"/>
+      </g>
+      <g fill="#f59e0b">
+        <circle cx="31.5" cy="94.5" r="8"/>
+        <circle cx="52.5" cy="94.5" r="8"/>
+        <circle cx="73.5" cy="94.5" r="8"/>
+        <circle cx="52.5" cy="115.5" r="8"/>
+        <circle cx="73.5" cy="115.5" r="8"/>
+        <circle cx="73.5" cy="136.5" r="8"/>
+        <circle cx="94.5" cy="136.5" r="8"/>
+        <circle cx="94.5" cy="157.5" r="8"/>
+        <circle cx="115.5" cy="157.5" r="8"/>
+        <circle cx="115.5" cy="178.5" r="8"/>
+        <circle cx="136.5" cy="178.5" r="8"/>
+        <circle cx="157.5" cy="178.5" r="8"/>
+        <circle cx="136.5" cy="199.5" r="8"/>
+        <circle cx="157.5" cy="199.5" r="8"/>
+        <circle cx="157.5" cy="220.5" r="8"/>
+        <circle cx="178.5" cy="220.5" r="8"/>
+        <circle cx="178.5" cy="241.5" r="8"/>
+        <circle cx="199.5" cy="241.5" r="8"/>
+        <circle cx="199.5" cy="262.5" r="8"/>
+        <circle cx="220.5" cy="262.5" r="8"/>
+        <circle cx="241.5" cy="262.5" r="8"/>
+        <circle cx="220.5" cy="283.5" r="8"/>
+        <circle cx="241.5" cy="283.5" r="8"/>
+        <circle cx="241.5" cy="304.5" r="8"/>
+        <circle cx="262.5" cy="304.5" r="8"/>
+        <circle cx="262.5" cy="325.5" r="8"/>
+        <circle cx="283.5" cy="325.5" r="8"/>
+      </g>
+      <text x="168" y="382" font-family="Consolas, DejaVu Sans Mono, monospace">nnz(L) = <tspan fill="#3b82f6">40</tspan> + <tspan fill="#f59e0b">27</tspan> = 67</text>
+    </g>
+    <g transform="translate(432 56)">
+      <text x="168" y="-22">AMD</text>
+      <use xlink:href="#triangle"/>
+      <g transform="translate(206 22)" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="18">
+        <use xlink:href="#grid"/>
+        <text fill="white" y="6"><tspan x="0">1</tspan><tspan x="40">3</tspan><tspan x="80">12</tspan><tspan x="120">4</tspan></text>
+        <text fill="white" y="46"><tspan x="0">2</tspan><tspan x="40">13</tspan><tspan x="80">16</tspan><tspan x="120">5</tspan></text>
+        <text fill="white" y="86"><tspan x="0">14</tspan><tspan x="40">9</tspan><tspan x="80">11</tspan><tspan x="120">15</tspan></text>
+        <text fill="white" y="126"><tspan x="0">7</tspan><tspan x="40">8</tspan><tspan x="80">10</tspan><tspan x="120">6</tspan></text>
+      </g>
+      <g fill="#3b82f6">
+        <path d="M2.5 2.5h16v16h-16Z"/>
+        <path d="M2.5 23.5h16v16h-16Z M23.5 23.5h16v16h-16Z"/>
+        <path d="M2.5 44.5h16v16h-16Z M44.5 44.5h16v16h-16Z"/>
+        <path d="M65.5 65.5h16v16h-16Z"/>
+        <path d="M65.5 86.5h16v16h-16Z M86.5 86.5h16v16h-16Z"/>
+        <path d="M107.5 107.5h16v16h-16Z"/>
+        <path d="M128.5 128.5h16v16h-16Z"/>
+        <path d="M128.5 149.5h16v16h-16Z M149.5 149.5h16v16h-16Z"/>
+        <path d="M149.5 170.5h16v16h-16Z M170.5 170.5h16v16h-16Z"/>
+        <path d="M107.5 191.5h16v16h-16Z M149.5 191.5h16v16h-16Z M191.5 191.5h16v16h-16Z"/>
+        <path d="M170.5 212.5h16v16h-16Z M191.5 212.5h16v16h-16Z M212.5 212.5h16v16h-16Z"/>
+        <path d="M44.5 233.5h16v16h-16Z M65.5 233.5h16v16h-16Z M233.5 233.5h16v16h-16Z"/>
+        <path d="M23.5 254.5h16v16h-16Z M44.5 254.5h16v16h-16Z M170.5 254.5h16v16h-16Z M254.5 254.5h16v16h-16Z"/>
+        <path d="M23.5 275.5h16v16h-16Z M128.5 275.5h16v16h-16Z M170.5 275.5h16v16h-16Z M275.5 275.5h16v16h-16Z"/>
+        <path d="M86.5 296.5h16v16h-16Z M107.5 296.5h16v16h-16Z M212.5 296.5h16v16h-16Z M296.5 296.5h16v16h-16Z"/>
+        <path d="M86.5 317.5h16v16h-16Z M212.5 317.5h16v16h-16Z M233.5 317.5h16v16h-16Z M254.5 317.5h16v16h-16Z M317.5 317.5h16v16h-16Z"/>
+      </g>
+      <g fill="#f59e0b">
+        <circle cx="31.5" cy="52.5" r="8"/>
+        <circle cx="178.5" cy="199.5" r="8"/>
+        <circle cx="94.5" cy="241.5" r="8"/>
+        <circle cx="199.5" cy="262.5" r="8"/>
+        <circle cx="220.5" cy="262.5" r="8"/>
+        <circle cx="241.5" cy="262.5" r="8"/>
+        <circle cx="52.5" cy="283.5" r="8"/>
+        <circle cx="157.5" cy="283.5" r="8"/>
+        <circle cx="199.5" cy="283.5" r="8"/>
+        <circle cx="220.5" cy="283.5" r="8"/>
+        <circle cx="241.5" cy="283.5" r="8"/>
+        <circle cx="262.5" cy="283.5" r="8"/>
+        <circle cx="199.5" cy="304.5" r="8"/>
+        <circle cx="241.5" cy="304.5" r="8"/>
+        <circle cx="262.5" cy="304.5" r="8"/>
+        <circle cx="283.5" cy="304.5" r="8"/>
+        <circle cx="283.5" cy="325.5" r="8"/>
+        <circle cx="304.5" cy="325.5" r="8"/>
+      </g>
+      <text x="168" y="382" font-family="Consolas, DejaVu Sans Mono, monospace">nnz(L) = <tspan fill="#3b82f6">40</tspan> + <tspan fill="#f59e0b">18</tspan> = 58</text>
+    </g>
   </g>
 </svg>

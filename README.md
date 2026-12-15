@@ -11,11 +11,13 @@ LAPACK or MKL. Three paths:
 An automatic path over them factors one pattern for many value sets (Newton
 loops, sweeps) in the path its predicted work calls for, refactoring in place.
 
-The five-point stencil on a 4 by 4 Dirichlet grid gives a matrix with
-64 nonzeros. With the nodes numbered row by row, the unit lower triangular
-factor has 40 nonzeros in the original positions and 27 new ones (green).
+The five-point Laplacian on a 4 by 4 Dirichlet grid has 64 nonzeros.
+The grids show the elimination order for each LDL^T factorization.
+Blue squares mark the 40 original positions in the lower triangle, including
+the diagonal. Approximate minimum degree (AMD) ordering reduces the fill
+in L from 27 to 18 entries (amber circles).
 
-![The grid, its sparse matrix and the fill in the LDL factorization in natural order.](docs/figures/fill.svg)
+![The unit lower triangular factor L has 67 nonzeros in natural order and 58 in AMD order.](docs/figures/fill.svg)
 
 Generic over `f64`, `f32`, `Complex<f64>` and `Complex<f32>`. The factor is
 reproducible for a fixed thread count, memory and flops are estimated from the
