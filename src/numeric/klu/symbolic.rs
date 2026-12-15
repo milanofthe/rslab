@@ -32,7 +32,6 @@ impl KluSymbolic {
         Ok(Self::from_ordering(a, ordering))
     }
 
-    /// The analysis of `a` with the block orders of `ordering`.
     pub(crate) fn from_ordering<T: Scalar>(a: &GeneralCsc<T>, ordering: KluOrdering) -> Self {
         let n = a.n;
         let (predicted, blocks) = (ordering.estimate(), ordering.used());
@@ -423,9 +422,6 @@ impl KluSymbolic {
     }
 }
 
-/// The block orders of the analysis: the block triangular form of the
-/// matching that the analysis takes, and one order per block of more than
-/// two columns, as a permutation of its columns in that form.
 pub(crate) struct KluOrdering {
     form: btf::BtfForm,
     orders: Vec<Option<BlockOrder>>,
@@ -433,9 +429,6 @@ pub(crate) struct KluOrdering {
 }
 
 impl KluOrdering {
-    /// AMD on every block. Without a weighted matching, of the forms of the
-    /// candidate matchings the one with the least predicted factor, the
-    /// earliest of equals.
     pub(crate) fn amd<T: Scalar>(
         a: &GeneralCsc<T>,
         settings: &Settings,
@@ -499,15 +492,11 @@ impl KluOrdering {
         })
     }
 
-    /// AMF next to the order of every block that another order can improve,
-    /// keeping the smaller predicted factor and AMD on a tie
-    /// ([`BlockOrder::least`]). A block whose order has no fill is kept as it
-    /// is: the factor of every order holds the pattern, so none is smaller.
     pub(crate) fn race<T: Scalar>(mut self, a: &GeneralCsc<T>) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!("race");
         let pinv = inverse(&self.form.row_perm);
         for b in 0..self.orders.len() {
-            let Some(order) = self.orders[b].take_if(|o| o.lnz > o.no_fill) else {
+            let Some(order) = self.orders[b].take_if(|o| o.has_fill()) else {
                 continue;
             };
             let amf = BlockOrder::of(&block_pattern(a, &self.form, &pinv, b)?, Amf)?;
@@ -520,8 +509,6 @@ impl KluOrdering {
         self.orders.iter().flatten().map(|o| o.lnz).sum()
     }
 
-    /// The predicted factor and flops, see
-    /// [`KluSymbolic::estimated_factor_nnz`].
     pub(crate) fn estimate(&self) -> KluEstimate {
         let mut estimate = KluEstimate {
             factor_nnz: self.off_block,
@@ -554,8 +541,6 @@ impl KluOrdering {
         used
     }
 
-    /// The row permutation (before pivoting), the column permutation and the
-    /// block boundaries of the ordered form.
     fn permutations(self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let btf::BtfForm {
             row_perm: mut rows,
@@ -575,7 +560,6 @@ impl KluOrdering {
         (rows, cols, block_ptr)
     }
 
-    /// The column permutation of the ordered form.
     pub(crate) fn into_col_perm(self) -> Vec<usize> {
         self.permutations().1
     }
@@ -589,8 +573,6 @@ fn inverse(perm: &[usize]) -> Vec<Ki> {
     pinv
 }
 
-/// The symmetrized pattern of block `b` of `form`, in the positions of the
-/// block.
 fn block_pattern<T: Scalar>(
     a: &GeneralCsc<T>,
     form: &btf::BtfForm,
@@ -625,20 +607,16 @@ impl BlockOrders {
     }
 }
 
-/// An order of one block and the factor that it predicts: the column counts
-/// of the Cholesky factor of the symmetrized pattern of the block.
-pub(super) struct BlockOrder {
-    pub(super) method: OrderingMethod,
+struct BlockOrder {
+    method: OrderingMethod,
     perm: Vec<usize>,
-    pub(super) lnz: u64,
-    pub(super) flops: u64,
-    /// The entries of the lower triangle of the pattern, diagonal included:
-    /// the `lnz` of an order without fill, the least of any order.
-    pub(super) no_fill: u64,
+    lnz: u64,
+    flops: u64,
+    lnz_without_fill: u64,
 }
 
 impl BlockOrder {
-    pub(super) fn of(
+    fn of(
         (full, lower): &(CscPattern<i32>, usize),
         method: OrderingMethod,
     ) -> Result<Self, RslabError> {
@@ -648,13 +626,16 @@ impl BlockOrder {
             lnz: counts.iter().sum::<usize>() as u64,
             flops: counts.iter().map(|&count| column_flops(count)).sum(),
             perm,
-            no_fill: *lower as u64,
+            lnz_without_fill: *lower as u64,
         })
     }
 
-    /// The order with the smaller predicted factor, the earlier of equals.
+    fn has_fill(&self) -> bool {
+        self.lnz > self.lnz_without_fill
+    }
+
     // https://github.com/milanofthe/rslab/issues/291
-    pub(super) fn least(orders: impl IntoIterator<Item = Self>) -> Option<Self> {
+    fn least(orders: impl IntoIterator<Item = Self>) -> Option<Self> {
         crate::symbolic::least(orders, |o| o.lnz)
     }
 }
