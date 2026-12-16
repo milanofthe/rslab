@@ -69,6 +69,11 @@ impl<T: Scalar> Sum<T> {
             return Ok(());
         }
         let (rows, cols) = self.dims();
+        if let Sum::Factored { terms, .. } = self {
+            if dense_is_smaller(rows, cols, terms.rank() + u.cols()) {
+                *self = Sum::Dense(entries_of(terms));
+            }
+        }
         let (terms, settled) = match self {
             Sum::Dense(entries) => {
                 let part = entries.as_mut().sub(at.0, u.rows(), at.1, v.rows());

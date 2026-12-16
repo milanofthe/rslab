@@ -703,6 +703,30 @@ fn the_lu_preconditions_gmres() {
     on_every_scalar!(preconditioned_gmres);
 }
 
+#[test]
+fn a_sum_preserves_earlier_terms_when_a_partial_update_makes_it_dense() {
+    let (m, n) = (24, 16);
+    let mut sum = Sum::<f64>::zero(m, n);
+    let bound = Bound::Absolute(0.0);
+    let u = Mat::from_fn(m, 1, |i, _| i as f64);
+    let v = Mat::from_fn(n, 1, |j, _| j as f64);
+    sum.add(1.0, (0, 0), u.as_ref(), v.as_ref(), bound)
+        .expect("finite factors");
+    let eye = Mat::identity(n);
+    let offset = m - n;
+    sum.add(-1.0, (offset, 0), eye.as_ref(), eye.as_ref(), bound)
+        .expect("finite factors");
+    let mut leaf = Leaf::Dense(Mat::zeros(m, n));
+    sum.add_to(&mut leaf, bound).expect("a dense leaf");
+    let Leaf::Dense(entries) = leaf else {
+        unreachable!()
+    };
+    let expected = Mat::from_fn(m, n, |i, j| {
+        (i * j) as f64 - if i == offset + j { 1.0 } else { 0.0 }
+    });
+    assert_eq!(entries, expected);
+}
+
 fn weak_half_of_a_sum<T: Sample>() {
     let mut rng = Rng::new(53);
     let (m, one) = (12, T::one());
