@@ -42,11 +42,11 @@ impl<T> SolveWork<T> {
 }
 
 // https://github.com/milanofthe/rslab/issues/290
-pub(crate) struct WorkPool<T>(std::sync::Mutex<Vec<SolveWork<T>>>);
+pub(crate) struct WorkPool<T>(std::sync::Mutex<Option<Box<SolveWork<T>>>>);
 
 impl<T> Default for WorkPool<T> {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(Vec::new()))
+        Self(std::sync::Mutex::new(None))
     }
 }
 
@@ -68,12 +68,25 @@ impl<T> WorkPool<T> {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pop()
+            .take()
             .unwrap_or_default();
         let r = f(&mut w);
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(w);
+        let _previous = self.0.lock().unwrap_or_else(|e| e.into_inner()).replace(w);
         r
     }
+}
+
+#[test]
+fn overlapping_solves_leave_one_warm_workspace() {
+    let pool = WorkPool::<f64>::default();
+    pool.with(|first| {
+        first.y.push(1.0);
+        pool.with(|second| second.y.push(2.0));
+    });
+    pool.with(|warm| {
+        assert!(warm.y.capacity() > 0);
+        pool.with(|fresh| assert_eq!(fresh.y.capacity(), 0));
+    });
 }
 
 pub(crate) trait SolveCore<T: Scalar> {

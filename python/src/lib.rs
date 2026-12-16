@@ -70,69 +70,19 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
-static GLOBAL: counting::Counting = counting::Counting;
-
-#[cfg(feature = "alloc-stats")]
-mod counting {
-    use std::alloc::{GlobalAlloc, Layout};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-    /// Bytes currently allocated, and the most at any point since the last reset.
-    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
-    pub static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-    pub struct Counting;
-
-    fn grow(bytes: usize) {
-        let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
-        PEAK.fetch_max(live, Relaxed);
-    }
-
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let p = mimalloc::MiMalloc.alloc(layout);
-            if !p.is_null() {
-                grow(layout.size());
-            }
-            p
-        }
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let p = mimalloc::MiMalloc.alloc_zeroed(layout);
-            if !p.is_null() {
-                grow(layout.size());
-            }
-            p
-        }
-        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-            mimalloc::MiMalloc.dealloc(p, layout);
-            LIVE.fetch_sub(layout.size(), Relaxed);
-        }
-        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            let q = mimalloc::MiMalloc.realloc(p, layout, size);
-            if !q.is_null() {
-                if size >= layout.size() {
-                    grow(size - layout.size());
-                } else {
-                    LIVE.fetch_sub(layout.size() - size, Relaxed);
-                }
-            }
-            q
-        }
-    }
-}
+static GLOBAL: rslab::rsprobe::Heap<mimalloc::MiMalloc> =
+    rslab::rsprobe::Heap::track(mimalloc::MiMalloc);
 
 /// `(live, peak)` bytes of the Rust heap (feature `alloc-stats` only).
 #[cfg(feature = "alloc-stats")]
 #[pyfunction]
 fn _alloc_stats() -> (usize, usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (counting::LIVE.load(Relaxed), counting::PEAK.load(Relaxed))
+    (GLOBAL.live(), GLOBAL.peak())
 }
 
 /// Restarts the peak at the current live bytes (feature `alloc-stats` only).
 #[cfg(feature = "alloc-stats")]
 #[pyfunction]
 fn _reset_alloc_peak() {
-    use std::sync::atomic::Ordering::Relaxed;
-    counting::PEAK.store(counting::LIVE.load(Relaxed), Relaxed);
+    GLOBAL.reset_peak();
 }
