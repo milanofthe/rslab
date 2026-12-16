@@ -2,8 +2,8 @@
 //! pattern of a planar MoM system (`matgen::bem::near_field`), analysed as
 //! a MoM solver does: nested dissection, no row matching, zero `f32` values.
 //!
-//! A counting allocator tracks the live heap and its peak above the input
-//! matrix, behind `rsprobe::Alloc`: built with `--features rsprobe/alloc`,
+//! `rsprobe::Heap` tracks the live heap and its peak above the input
+//! matrix. With `--features rsprobe/alloc`,
 //! the first analysis records its stages at DEBUG with the bytes allocated
 //! and freed in each, written to the path in `RSPROBE_RECORD` for
 //! `python -m rsprobe report`. The timed reps run without a context.
@@ -12,58 +12,16 @@
 //!
 //! `cargo run --release --features matgen,rsprobe/alloc --example analysis_memory -- <n> <per_col> [reps] [threads] [ordering]`
 use rslab::{GeneralCsc, LuSymbolic, OrderingMethod, Settings};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct Counting;
-
-impl Counting {
-    fn grow(by: usize) {
-        let live = LIVE.fetch_add(by, Relaxed) + by;
-        PEAK.fetch_max(live, Relaxed);
-    }
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        Counting::grow(l.size());
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        Counting::grow(l.size());
-        System.alloc_zeroed(l)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size(), Relaxed);
-        System.dealloc(p, l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
-        if size >= l.size() {
-            Counting::grow(size - l.size());
-        } else {
-            LIVE.fetch_sub(l.size() - size, Relaxed);
-        }
-        System.realloc(p, l, size)
-    }
-}
-
 #[global_allocator]
-static COUNTING: rsprobe::Alloc<Counting> = rsprobe::Alloc::wrap(Counting);
+static HEAP: rsprobe::Heap = rsprobe::Heap::track(std::alloc::System);
 
 const GB: f64 = (1u64 << 30) as f64;
 
-static INPUT_HEAP: AtomicUsize = AtomicUsize::new(0);
-
-fn restart_peak() -> (f64, f64) {
-    let base = INPUT_HEAP.load(Relaxed);
-    let live = LIVE.load(Relaxed);
-    let peak = PEAK.swap(live, Relaxed);
+fn restart_peak(base: usize) -> (f64, f64) {
     let above = |b: usize| b.saturating_sub(base) as f64 / GB;
-    (above(peak), above(live))
+    (above(HEAP.reset_peak()), above(HEAP.live()))
 }
 
 fn rss(key: &str) -> f64 {
@@ -115,14 +73,14 @@ fn main() {
             "pattern n={n} nnz={nnz} ({:.0} per column) in {:.1} s, input {:.2} GB",
             nnz as f64 / n as f64,
             t.elapsed().as_secs_f64(),
-            LIVE.load(Relaxed) as f64 / GB
+            HEAP.live() as f64 / GB
         );
         let opts = Settings::exact()
             .with_matching(false)
             .with_ordering(ordering);
 
-        INPUT_HEAP.store(LIVE.load(Relaxed), Relaxed);
-        restart_peak();
+        let base = HEAP.live();
+        HEAP.reset_peak();
         let ctx = rsprobe::Context::builder()
             .threshold(rsprobe::Level::DEBUG)
             .build();
@@ -138,7 +96,7 @@ fn main() {
         if let Some(path) = std::env::var_os("RSPROBE_RECORD") {
             std::fs::write(path, ctx.record().to_string()).expect("writing the record");
         }
-        let (peak, held) = restart_peak();
+        let (peak, held) = restart_peak(base);
         println!(
         "analysis {ms:.0} ms (recorded), peak {peak:.2} GB, holds {held:.2} GB (heap_bytes {:.2} GB), \
          VmHWM {:.2} GB, VmRSS {:.2} GB, fingerprint {:016x}",
@@ -149,14 +107,14 @@ fn main() {
     );
         drop(s);
 
-        INPUT_HEAP.store(LIVE.load(Relaxed), Relaxed);
-        restart_peak();
+        let base = HEAP.live();
+        HEAP.reset_peak();
         let mut times = Vec::new();
         for r in 0..reps {
             let t = Instant::now();
             let s = LuSymbolic::analyze(&a, &opts).unwrap();
             times.push(t.elapsed().as_secs_f64() * 1e3);
-            let (peak, _) = restart_peak();
+            let (peak, _) = restart_peak(base);
             println!(
                 "rep {r}: {:.0} ms, peak {peak:.2} GB above the input, fingerprint {:016x}",
                 times[r],

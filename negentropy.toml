@@ -7,7 +7,6 @@ environment = [
 ]
 print = ['^python/src/logging\.rs: .*eprintln!\("rslab \{\}", event\.line\(&path\)\)']
 duplicate = [
-    '^python/src/lib\.rs: .*fn grow\(bytes: usize\)',
     '^examples/pool_bench\.rs: .*fn lu<T: Scalar>\(a: &GeneralCsc<T>, s: &SolverSettings, reps: usize\) -> f64',
     '^src/io/mtx\.rs: .*pub fn to_general_csc\(&self\) -> Result<GeneralCsc<T>, RslabError>',
     '^src/sparse/general\.rs: .*pub fn demoted\(&self\) -> GeneralCsc<T::Low>',
