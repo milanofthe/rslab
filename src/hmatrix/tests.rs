@@ -1268,6 +1268,30 @@ fn the_cross_approximation_finds_a_part_that_its_rows_do_not_touch() {
     on_every_scalar!(a_block_of_two_parts);
 }
 
+fn a_block_with_a_tiny_second_pivot<T: Sample>() {
+    // The first column and the remaining identical columns span rank two.
+    // In the second row, 7 * (1 / 3) * 3 leaves a rounding error in the
+    // first column. Dividing by the tiny entry in any other column would
+    // spread that error to every row below it.
+    let tiny = T::EPSILON * T::EPSILON;
+    let entry = |i, j| {
+        T::from_real(match (i, j) {
+            (0, 0) => 3.0,
+            (1, 0) => 7.0,
+            (0, _) | (_, 0) => 0.0,
+            (1, _) => tiny,
+            _ => 1.0,
+        })
+    };
+    let (_, error) = crossed((16, 16), entry).expect("a block of rank two");
+    assert!(error <= CROSS_TOL, "{error:e}");
+}
+
+#[test]
+fn the_cross_approximation_recovers_from_a_pivot_below_roundoff() {
+    on_every_scalar!(a_block_with_a_tiny_second_pivot);
+}
+
 fn a_block_with_empty_rows<T: Sample>() {
     let entry = |i: usize, j: usize| {
         if i < 30 {

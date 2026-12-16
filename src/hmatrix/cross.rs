@@ -199,6 +199,17 @@ impl<S: ?Sized> Block<'_, S> {
                 }
                 continue;
             };
+            // At the roundoff scale of the approximation, dividing by a
+            // residual can amplify cancellation errors across the column.
+            // Probe the remaining rows before declaring convergence.
+            if row[j].magnitude_sq() <= T::EPSILON * T::EPSILON * norm_sq {
+                let Some(worst) = self.unexplained(&factors, &used_rows, norm_sq) else {
+                    return (factors, true);
+                };
+                i = worst;
+                from_probe = true;
+                continue;
+            }
             used_cols[j] = true;
             let mut column = vec![T::zero(); m];
             self.source.col(self.cols[j], self.rows, &mut column);
