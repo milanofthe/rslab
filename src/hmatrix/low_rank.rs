@@ -108,9 +108,19 @@ impl<T: Scalar> LowRank<T> {
         self.u.col_major()
     }
 
+    /// Returns the entries of the `m x k` factor `U` in column-major order for in-place updates.
+    pub fn u_mut(&mut self) -> &mut [T] {
+        self.u.col_major_mut()
+    }
+
     /// The factor `V`, `n x k` column-major.
     pub fn v(&self) -> &[T] {
         self.v.col_major()
+    }
+
+    /// Returns the entries of the `n x k` factor `V` in column-major order for in-place updates.
+    pub fn v_mut(&mut self) -> &mut [T] {
+        self.v.col_major_mut()
     }
 
     /// `Y <- Y + alpha U V^T X` for the `s` columns of `x` (`n x s`) and `y`
