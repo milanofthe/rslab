@@ -73,8 +73,6 @@ impl<X> PerScalar<X> {
     }
 }
 
-/// Gather each column in the given row order, with an optional operation
-/// on each source entry. The input and the result are column-major.
 pub(crate) fn gather_columns<T: crate::scalar::Scalar>(
     x: &[T],
     order: &[usize],
