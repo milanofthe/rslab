@@ -194,18 +194,23 @@ impl<T: Scalar> Qr<T> {
         upper
     }
 
+    fn apply_reflectors(&self, x: &mut Mat<T>, order: impl Iterator<Item = usize>) {
+        let (m, n) = (x.rows(), x.cols());
+        let mut scratch = Mat::zeros(1, n);
+        for j in order.filter(|&j| self.reflects[j]) {
+            reflect(
+                self.reduced.as_ref().sub(j, m - j, j, 1),
+                x.as_mut().sub(j, m - j, 0, n),
+                &mut scratch,
+            );
+        }
+    }
+
     pub(crate) fn least_squares(&self, b: MatRef<'_, T>) -> Mat<T> {
         let (m, k, rank) = (self.reduced.rows(), self.reduced.cols(), self.rank());
         assert_eq!(b.rows(), m, "a row for each row of the matrix");
         let mut z = b.to_mat();
-        let mut scratch = Mat::zeros(1, b.cols());
-        for j in (0..rank).filter(|&j| self.reflects[j]) {
-            reflect(
-                self.reduced.as_ref().sub(j, m - j, j, 1),
-                z.as_mut().sub(j, m - j, 0, b.cols()),
-                &mut scratch,
-            );
-        }
+        self.apply_reflectors(&mut z, 0..rank);
         let mut x = Mat::zeros(k, b.cols());
         for c in 0..b.cols() {
             for i in (0..rank).rev() {
@@ -228,14 +233,7 @@ impl<T: Scalar> Qr<T> {
                 T::zero()
             }
         });
-        let mut scratch = Mat::zeros(1, x.cols());
-        for j in (0..self.rank()).rev().filter(|&j| self.reflects[j]) {
-            reflect(
-                self.reduced.as_ref().sub(j, m - j, j, 1),
-                product.as_mut().sub(j, m - j, 0, x.cols()),
-                &mut scratch,
-            );
-        }
+        self.apply_reflectors(&mut product, (0..self.rank()).rev());
         product
     }
 }
