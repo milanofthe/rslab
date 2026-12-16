@@ -8,10 +8,10 @@
 //!
 //! The factorization and the triangular solves split their matrix in two
 //! halves joined by a product on the GEMM entry, down to
-//! [`DENSE_LU_BLOCK`] columns, where they run as scalar loops. `L` is unit
+//! [`DENSE_LU_BLOCK`] columns, where they run as scalar loops.
 //! A solve with an upper triangle is the solve with the lower triangle that
 //! its rows and columns make in reverse.
-//! lower triangular and shares the storage of `U`; row `k` was exchanged
+//! `L` is unit lower triangular and shares the storage of `U`. Row `k` was exchanged
 //! with row `swaps[k]` in step `k`. A pivot that is not finite ends the
 //! factorization. A pivot whose magnitude is at most the caller's floor ends
 //! it as well ([`Lu::factor`]), or is raised to the floor in its own
@@ -130,10 +130,22 @@ fn reduce<T: Scalar>(a: MatMut<'_, T>, swaps: &mut [usize], small: &mut Small) -
 fn lower<T: Scalar>(l: MatRef<'_, T>, unit: bool, mut x: MatMut<'_, T>) {
     let n = l.rows();
     if n <= DENSE_LU_BLOCK {
+        let mut column = [T::zero(); DENSE_LU_BLOCK];
+        let column = &mut column[..n];
         for c in 0..x.cols() {
-            for i in 0..n {
-                let rest = (0..i).fold(x.get(i, c), |s, k| s - l.get(i, k) * x.get(k, c));
-                x.set(i, c, if unit { rest } else { rest / l.get(i, i) });
+            for (i, entry) in column.iter_mut().enumerate() {
+                *entry = x.get(i, c);
+            }
+            for k in 0..n {
+                let value = if unit {
+                    column[k]
+                } else {
+                    column[k] / l.get(k, k)
+                };
+                x.set(k, c, value);
+                for (i, entry) in column.iter_mut().enumerate().skip(k + 1) {
+                    *entry = *entry - l.get(i, k) * value;
+                }
             }
         }
         return;
