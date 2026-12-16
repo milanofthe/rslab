@@ -122,30 +122,28 @@ pub(super) fn delayed_project<'v, T: Scalar>(
     scratch: &mut [T],
 ) {
     let width = off[off.len() - 1];
-    debug_assert!(off
+    assert!(off
         .windows(2)
-        .all(|span| span[1] >= span[0] + 2 && (span[1] - span[0]) % 2 == 0));
+        .all(|span| span[1].saturating_sub(span[0]) >= 2 && (span[1] - span[0]) % 2 == 0));
     if width == 0 || n == 0 {
         proj[..width].iter_mut().for_each(|p| *p = T::zero());
         return;
     }
     let nchunks = n.div_ceil(chunk);
+    assert!(nchunks <= scratch.len() / width);
     let part = &mut scratch[..nchunks * width];
-    let work = rspool::Work::of((n * width) as f64, ORTHO_RATE.of::<T>());
-    rspool::chunks_mut(part, width, work, |c0, outs| {
-        for (ci, out) in (c0..).zip(outs.chunks_mut(width)) {
-            let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(n));
-            for a in 0..off.len() - 1 {
-                let v = layers(a);
-                let k = (off[a + 1] - off[a]) / 2 - 1;
-                let (ua, wa) = (&u[a * n + r0..a * n + r1], &w[a * n + r0..a * n + r1]);
-                let o = &mut out[off[a]..off[a + 1]];
-                for i in 0..k {
-                    (o[i], o[k + i]) = v.dotc2(i * n + r0, ua, wa);
-                }
-                (o[2 * k], o[2 * k + 1]) = (dotc(ua, ua), dotc(ua, wa));
-            }
+    let sums = Disjoint::new(part);
+    column_chunks::<T>(off.len() - 1, n, chunk, n * width, |a, r0, r1| {
+        let v = layers(a);
+        let k = (off[a + 1] - off[a]) / 2 - 1;
+        let (ua, wa) = (&u[a * n + r0..a * n + r1], &w[a * n + r0..a * n + r1]);
+        let base = (r0 / chunk) * width;
+        // SAFETY: the checked offsets partition each chunk into disjoint columns.
+        let o = unsafe { sums.range(base + off[a]..base + off[a + 1]) };
+        for i in 0..k {
+            (o[i], o[k + i]) = v.dotc2(i * n + r0, ua, wa);
         }
+        (o[2 * k], o[2 * k + 1]) = (dotc(ua, ua), dotc(ua, wa));
     });
     fold(part, width, proj);
 }

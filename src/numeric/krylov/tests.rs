@@ -628,7 +628,6 @@ fn gmres_block_within_cycle_deflation_shrinks_applies() {
 
 #[test]
 fn gmres_block_dcgs2_bit_identical_across_thread_counts() {
-    use crate::numeric::lu::LuSolver;
     let c = |re, im| Complex::new(re, im);
     let a = unsym_grid(60);
     let n = a.n;
@@ -639,13 +638,12 @@ fn gmres_block_dcgs2_bit_identical_across_thread_counts() {
             bblk[k * n + i] = c(((i + k) % 7) as f64 - 3.0, ((i + 2 * k) % 5) as f64 - 2.0);
         }
     }
-    let lu = LuSolver::factor(&a, &Settings::default()).unwrap();
     let solve = || {
         gmres_block(
             &a,
             &bblk,
             s,
-            &lu,
+            &NoPreconditioner,
             &crate::KrylovSettings::default()
                 .with_tol(1e-10)
                 .with_max_iter(300)
@@ -657,6 +655,7 @@ fn gmres_block_dcgs2_bit_identical_across_thread_counts() {
     };
     let x1 = crate::test_pool::on(1, solve);
     let x8 = crate::test_pool::on(8, solve);
+    assert!(x1.converged && x8.converged);
     assert_eq!(
         x1.iters, x8.iters,
         "iteration count must not depend on threads"
