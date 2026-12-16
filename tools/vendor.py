@@ -143,15 +143,20 @@ def vendor_git_dep(dest, name, url, rev):
         for f in (target / member).iterdir():
             f.rename(target / f.name)
         (target / member).rmdir()
-    crate = (target / "Cargo.toml").read_text(encoding="utf-8")
-    if member:
+    return short, vendor_manifest(target, workspace if member else None)
+
+
+def vendor_manifest(target, workspace=None):
+    path = target / "Cargo.toml"
+    crate = path.read_text(encoding="utf-8")
+    if workspace is not None:
         crate = re.sub(r'^readme\s*=\s*"\.\./.*\n', "", inherited(crate, workspace), flags=re.M)
     # https://github.com/milanofthe/rslab/issues/292
     crate = re.sub(r"^\[(dev-dependencies|workspace)\]\n.*?(?=^\[|\Z)", "", crate, flags=re.M | re.S)
     deps = git_deps(section(crate, "dependencies"))
     crate = by_path(crate, [d[0] for d in deps], "..")
-    (target / "Cargo.toml").write_text(crate, encoding="utf-8")
-    return short, deps
+    path.write_text(crate, encoding="utf-8")
+    return deps
 
 
 def vendor_git_deps(dest, deps):
@@ -296,12 +301,11 @@ def main():
     for d in DROP:
         shutil.rmtree(dest / d, ignore_errors=True)
     path_modules(dest, rev, ["src", *[f"crates/{c}" for c in CRATES]])
+    dependencies = git_deps(section(upstream, "dependencies"))
     for c in CRATES:
-        crate = (dest / "crates" / c / "Cargo.toml").read_text(encoding="utf-8")
-        crate = re.sub(r"^\[dev-dependencies\]\n.*?(?=^\[|\Z)", "", crate, flags=re.M | re.S)
-        (dest / "crates" / c / "Cargo.toml").write_text(crate, encoding="utf-8")
+        dependencies.extend(vendor_manifest(dest / "crates" / c))
     version = field(section(upstream, "package"), "version").strip('"')
-    deps = vendor_git_deps(dest, git_deps(section(upstream, "dependencies")))
+    deps = vendor_git_deps(dest, dependencies)
     patches = vendor_git_deps(dest, git_deps(section(upstream, "patch.crates-io")))
     along = "".join(
         f"\n- Vendored along: `crates/{name}` from {url} at commit `{short}`, taken by path."
