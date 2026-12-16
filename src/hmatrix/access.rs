@@ -22,7 +22,7 @@ use super::product::Place;
 #[derive(Clone, Debug)]
 pub(super) struct Index {
     col_at: Option<Vec<usize>>,
-    bands: Vec<usize>,
+    band_of: Vec<usize>,
     across: Vec<Vec<(usize, usize)>>,
 }
 
@@ -47,10 +47,17 @@ impl Index {
         let mut bands: Vec<usize> = places.iter().map(|place| place.row).chain(ends).collect();
         bands.sort_unstable();
         bands.dedup();
+        let mut band_of = vec![0; bands.last().copied().unwrap_or(0) + 1];
+        for (band, ends) in bands.windows(2).enumerate() {
+            band_of[ends[0]..ends[1]].fill(band);
+        }
+        if let Some(&end) = bands.last() {
+            band_of[end] = bands.len() - 1;
+        }
         let mut across = vec![Vec::new(); bands.len()];
         for (leaf, place) in places.iter().enumerate() {
-            let first = bands.partition_point(|&start| start < place.row);
-            let last = bands.partition_point(|&start| start < place.row + leaves[leaf].rows());
+            let first = band_of[place.row];
+            let last = band_of[place.row + leaves[leaf].rows()];
             for band in &mut across[first..last] {
                 band.push((place.col, leaf));
             }
@@ -58,23 +65,9 @@ impl Index {
         across.iter_mut().for_each(|band| band.sort_unstable());
         Index {
             col_at: columns.map(inverse),
-            bands,
+            band_of,
             across,
         }
-    }
-
-    fn leaf<T: Scalar>(&self, leaves: &[Held<T>], row: usize, col: usize) -> Option<usize> {
-        let band = self
-            .bands
-            .partition_point(|&start| start <= row)
-            .checked_sub(1)?;
-        let across = &self.across[band];
-        let (first, leaf) = *across.get(
-            across
-                .partition_point(|&(first, _)| first <= col)
-                .checked_sub(1)?,
-        )?;
-        (col < first + leaves[leaf].cols()).then_some(leaf)
     }
 
     pub(super) fn entry<T: Scalar>(
@@ -84,18 +77,19 @@ impl Index {
         position: &[usize],
         (i, j): (usize, usize),
     ) -> T {
-        let positions = (position[i], self.col_at.as_deref().unwrap_or(position)[j]);
-        let found = |(row, col): (usize, usize)| {
-            let leaf = self.leaf(leaves, row, col)?;
-            let (row, col) = (row - places[leaf].row, col - places[leaf].col);
-            Some(match &leaves[leaf] {
-                Held::Full(leaf) => at(leaf, row, col, |entry| entry),
-                Held::Low(leaf) => at(leaf, row, col, T::promote),
-            })
-        };
-        found(positions)
-            .or_else(|| found((positions.1, positions.0)))
-            .unwrap_or_else(T::zero)
+        let (mut row, mut col) = (position[i], self.col_at.as_deref().unwrap_or(position)[j]);
+        let mut across = &self.across[self.band_of[row]];
+        if col < across[0].0 {
+            std::mem::swap(&mut row, &mut col);
+            across = &self.across[self.band_of[row]];
+        }
+        let index = across.partition_point(|&(first, _)| first <= col) - 1;
+        let (first, leaf) = across[index];
+        let (row, col) = (row - places[leaf].row, col - first);
+        match &leaves[leaf] {
+            Held::Full(leaf) => at(leaf, row, col, |entry| entry),
+            Held::Low(leaf) => at(leaf, row, col, T::promote),
+        }
     }
 }
 
@@ -228,13 +222,9 @@ impl Index {
         let (Some(&(left, _)), Some(&(right, _))) = (cols.first(), cols.last()) else {
             return Vec::new();
         };
-        let first = self
-            .bands
-            .partition_point(|&start| start <= top)
-            .saturating_sub(1);
-        let last = self.bands.partition_point(|&start| start <= bottom);
+        let (first, last) = (self.band_of[top], self.band_of[bottom]);
         let mut found: Vec<usize> = Vec::new();
-        for across in &self.across[first..last] {
+        for across in &self.across[first..=last] {
             let reach = across.partition_point(|&(start, _)| start <= right);
             found.extend(
                 across[..reach]
