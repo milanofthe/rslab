@@ -4,6 +4,7 @@
 use super::mc64::{compute_matching_general, unsymmetric_scaling, Mc64Cache};
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
+use crate::parallel::{gather_columns, ScalarRates};
 use crate::scalar::Scalar;
 use crate::sparse::general::GeneralCsc;
 
@@ -155,20 +156,17 @@ impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for Matched<F> {
         if n == 0 {
             return Ok(());
         }
-        let mut matched = Vec::with_capacity(n * s);
-        for column in r.chunks(n) {
-            matched.extend(
-                row_of
-                    .iter()
-                    .map(|&row| column[row] * T::from_real(row_scale[row])),
-            );
-        }
+        let matched = gather_columns(r, row_of, |row, entry| entry * T::from_real(row_scale[row]));
         self.factors.apply_block(&matched, z, s, n)?;
-        for column in z.chunks_mut(n) {
-            for (entry, &scale) in column.iter_mut().zip(col_scale) {
-                *entry = *entry * T::from_real(scale);
+        static RATE: ScalarRates = ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
+        let work = rspool::Work::of(z.len() as f64, RATE.of::<T>());
+        rspool::chunks_mut(z, n, work, |_, part| {
+            for column in part.chunks_mut(n) {
+                for (entry, &scale) in column.iter_mut().zip(col_scale) {
+                    *entry = *entry * T::from_real(scale);
+                }
             }
-        }
+        });
         Ok(())
     }
 }
