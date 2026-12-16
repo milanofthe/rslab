@@ -87,11 +87,15 @@ pub struct StepProgress<'p> {
     pub basis: BlockBasis,
 }
 
+fn packed_offset(j: usize) -> usize {
+    j * (j + 1) / 2
+}
+
 struct Column<T: Scalar> {
     v: Stored<T>,
     zb: Stored<T>,
     h: Vec<T>,
-    hraw: Vec<T>,
+    raw_column: Vec<T>,
     su: Vec<T>,
     gp: T,
     cs: Vec<T>,
@@ -108,9 +112,9 @@ impl<T: Scalar> Column<T> {
         Column {
             v: Stored::default(),
             zb: Stored::default(),
-            h: vec![T::zero(); (m + 1) * m],
-            hraw: vec![T::zero(); (m + 1) * m],
-            su: vec![T::zero(); m * m],
+            h: vec![T::zero(); packed_offset(m)],
+            raw_column: vec![T::zero(); m + 1],
+            su: vec![T::zero(); packed_offset(m)],
             gp: T::zero(),
             cs: vec![T::zero(); m],
             sn: vec![T::zero(); m],
@@ -155,7 +159,6 @@ impl<T: Scalar> Column<T> {
                 self.zb = Stored::with_capacity(n * m, basis.single);
             }
         }
-        self.h.iter_mut().for_each(|e| *e = T::zero());
         self.g.iter_mut().for_each(|e| *e = T::zero());
         self.g[0] = T::from_real(beta);
         self.v.write(0, r);
@@ -163,38 +166,37 @@ impl<T: Scalar> Column<T> {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn coefficients(&self, m: usize, y: &mut [T]) -> usize {
-        let jd = well_conditioned_dim(&self.h, m, self.steps.unwrap_or(0));
+    fn coefficients(&self, y: &mut [T]) -> usize {
+        let jd = well_conditioned_dim(self.steps.unwrap_or(0), |i| self.h[packed_offset(i) + i]);
         for i in (0..jd).rev() {
             let mut acc = self.g[i];
             for k in (i + 1)..jd {
-                acc = acc - self.h[i * m + k] * y[k];
+                acc = acc - self.h[packed_offset(k) + i] * y[k];
             }
-            y[i] = acc * self.h[i * m + i].recip();
+            y[i] = acc * self.h[packed_offset(i) + i].recip();
         }
         jd
     }
 
-    fn lift(&self, m: usize, jd: usize, y: &mut [T]) {
+    fn lift(&self, jd: usize, y: &mut [T]) {
         for i in 0..jd {
-            y[i] = (i..jd).fold(T::zero(), |a, k| a + self.su[i * m + k] * y[k]);
+            y[i] = (i..jd).fold(T::zero(), |a, k| a + self.su[packed_offset(k) + i] * y[k]);
         }
     }
 
-    fn rotate(&mut self, m: usize, j: usize) {
-        for i in 0..=j + 1 {
-            self.h[i * m + j] = self.hraw[i * m + j];
-        }
+    fn rotate(&mut self, j: usize) {
+        let h = &mut self.h[packed_offset(j)..packed_offset(j + 1)];
+        h.copy_from_slice(&self.raw_column[..=j]);
         for i in 0..j {
-            let (hi, hi1) = (self.h[i * m + j], self.h[(i + 1) * m + j]);
-            self.h[i * m + j] = self.cs[i].conj() * hi + self.sn[i].conj() * hi1;
-            self.h[(i + 1) * m + j] = -self.sn[i] * hi + self.cs[i] * hi1;
+            let (hi, hi1) = (h[i], h[i + 1]);
+            h[i] = self.cs[i].conj() * hi + self.sn[i].conj() * hi1;
+            h[i + 1] = -self.sn[i] * hi + self.cs[i] * hi1;
         }
-        let (cj, sj) = givens(self.h[j * m + j], self.h[(j + 1) * m + j]);
+        let sub = self.raw_column[j + 1];
+        let (cj, sj) = givens(h[j], sub);
         self.cs[j] = cj;
         self.sn[j] = sj;
-        self.h[j * m + j] = cj.conj() * self.h[j * m + j] + sj.conj() * self.h[(j + 1) * m + j];
-        self.h[(j + 1) * m + j] = T::zero();
+        h[j] = cj.conj() * h[j] + sj.conj() * sub;
         self.g[j + 1] = -sj * self.gp;
         self.g[j] = cj.conj() * self.gp;
     }
@@ -394,7 +396,7 @@ where
             .iter()
             .map(|c| {
                 c.basis_bytes()
-                    + [&c.h, &c.hraw, &c.su, &c.cs, &c.sn, &c.g]
+                    + [&c.h, &c.raw_column, &c.su, &c.cs, &c.sn, &c.g]
                         .into_iter()
                         .map(vec_bytes)
                         .sum::<u64>()
@@ -777,10 +779,10 @@ where
         for (a, &c) in self.chk.iter().enumerate() {
             let col = &self.cols[c];
             let y = &mut self.y[a * m..(a + 1) * m];
-            let jd = col.coefficients(m, y);
+            let jd = col.coefficients(y);
             self.jd[a] = jd;
             if !self.basis.flexible {
-                col.lift(m, jd, y);
+                col.lift(jd, y);
             }
         }
         let (cols, chk, jds, y, x) = (&self.cols, &self.chk, &self.jd, &self.y, &self.x);
@@ -894,7 +896,7 @@ where
 
     #[allow(clippy::needless_range_loop)]
     fn step(&mut self) -> Result<(), RslabError> {
-        let (n, m, sa, chunk) = (self.n, self.m, self.act.len(), self.chunk);
+        let (n, sa, chunk) = (self.n, self.act.len(), self.chunk);
         {
             let (cols, act) = (&self.cols, &self.act);
             let pp = Disjoint::new(&mut self.panel[..sa * n]);
@@ -948,23 +950,24 @@ where
             let sq = (0..k).fold(T::zero(), |acc, i| acc + o[i].conj() * o[k + i]);
             let h = (o[2 * k + 1] - sq) * T::from_real(inv_u * inv_u * inv_nrm);
             let col = &mut cols[c];
+            let su = &mut col.su[packed_offset(k)..packed_offset(k + 1)];
             for i in 0..k {
-                col.su[i * m + k] = o[i] * iu;
+                su[i] = o[i] * iu;
             }
-            col.su[k * m + k] = T::from_real(nrm);
+            su[k] = T::from_real(nrm);
             if k == 0 {
                 col.g[0] = T::from_real(unorm);
             } else {
                 for i in 0..k {
-                    col.hraw[i * m + k - 1] = col.hraw[i * m + k - 1] + o[i];
+                    col.raw_column[i] = col.raw_column[i] + o[i];
                 }
-                col.hraw[k * m + k - 1] = T::from_real(unorm * nrm);
-                col.rotate(m, k - 1);
+                col.raw_column[k] = T::from_real(unorm * nrm);
+                col.rotate(k - 1);
             }
             for i in 0..k {
-                col.hraw[i * m + k] = o[k + i] * iu;
+                col.raw_column[i] = o[k + i] * iu;
             }
-            col.hraw[k * m + k] = h;
+            col.raw_column[k] = h;
             delayed.push(Delayed {
                 k,
                 inv_u,
@@ -1001,9 +1004,9 @@ where
                     col.zb.written((k + 1) * n);
                 }
             }
-            col.hraw[(k + 1) * m + k] = T::from_real(self.norms[a]);
+            col.raw_column[k + 1] = T::from_real(self.norms[a]);
             col.gp = col.g[k];
-            col.rotate(m, k);
+            col.rotate(k);
             col.steps = Some(k + 1);
             col.stepped += 1;
             self.res[c] = None;
@@ -1062,7 +1065,7 @@ pub(super) fn block_bytes<T: Scalar>(
         0
     };
     let bases = n * depth + z;
-    let column = 2 * (m + 1) * m + m * m + 2 * m + (m + 1);
+    let column = 2 * packed_offset(m) + (m + 1) + 2 * m + (m + 1);
     let panels = BLOCK_GMRES_PANELS * n * s;
     let nchunks = n.div_ceil(chunk.max(1));
     let shared = panels + 2 * s * (m + 1) * (1 + nchunks) + s * m;

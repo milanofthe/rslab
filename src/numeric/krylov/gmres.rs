@@ -148,7 +148,7 @@ where
                 break;
             }
         }
-        let jd = well_conditioned_dim(&h, m, jdim);
+        let jd = well_conditioned_dim(jdim, |i| h[i * m + i]);
         for i in (0..jd).rev() {
             let mut s = g[i];
             for k in (i + 1)..jd {

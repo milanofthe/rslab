@@ -574,7 +574,7 @@ where
             }
         }
 
-        let jd = well_conditioned_dim(&rmat, p_arn, jdim);
+        let jd = well_conditioned_dim(jdim, |i| rmat[i * p_arn + i]);
         for i in (0..jd).rev() {
             let mut s = g[i];
             for kk in (i + 1)..jd {
