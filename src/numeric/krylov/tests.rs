@@ -1549,6 +1549,35 @@ fn block_gmres_continued_rung_beats_a_restart() {
 
 // https://doi.org/10.1016/j.camwa.2005.08.009
 #[test]
+fn block_gmres_checks_a_zero_start_without_an_operator_product() {
+    let a = unsym_grid(4);
+    let log = std::cell::RefCell::new(Vec::new());
+    let op = ApplyLog {
+        inner: &a,
+        log: &log,
+    };
+    let mut b = vec![C::default(); 2 * a.n];
+    b[0] = C::new(1.0, 0.0);
+    let set = crate::KrylovSettings::default();
+    for x0 in [None, Some(b.as_slice())] {
+        let mut gm = BlockGmres::new(&op, &b, 2, &NoPreconditioner, &set, x0).unwrap();
+        let mut checked = false;
+        let mut monitor = |p: &BlockProgress<'_>| {
+            checked = true;
+            assert_eq!(p.iterations, 0);
+            assert_eq!(p.residuals[1], Some(0.0));
+            if x0.is_none() {
+                assert_eq!(p.residuals[0], Some(1.0));
+            }
+            false
+        };
+        gm.solve(1e-8, Some(&mut monitor)).unwrap();
+        assert!(checked);
+        assert_eq!(log.borrow().is_empty(), x0.is_none());
+    }
+}
+
+#[test]
 fn block_gmres_delayed_cgs2_keeps_the_basis_orthonormal() {
     let c = |re, im| Complex::new(re, im);
     let a = grid(20, c(0.6, 0.02), c(-1.0, 0.0));

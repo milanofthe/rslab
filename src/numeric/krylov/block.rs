@@ -749,7 +749,7 @@ where
     }
 
     fn check(&mut self, all: bool) -> Result<bool, RslabError> {
-        let (n, m) = (self.n, self.m);
+        let m = self.m;
         self.chk.clear();
         for c in 0..self.s {
             let col = &self.cols[c];
@@ -763,7 +763,17 @@ where
         if k == 0 {
             return Ok(false);
         }
-        let chunk = self.chunk;
+        if self.iters == 0 && self.x.iter().all(|&x| x == T::zero()) {
+            self.w[..k * self.n].fill(T::zero());
+        } else {
+            self.check_product()?;
+        }
+        self.check_residuals();
+        Ok(true)
+    }
+
+    fn check_product(&mut self) -> Result<(), RslabError> {
+        let (n, m, k, chunk) = (self.n, self.m, self.chk.len(), self.chunk);
         for (a, &c) in self.chk.iter().enumerate() {
             let col = &self.cols[c];
             let y = &mut self.y[a * m..(a + 1) * m];
@@ -828,6 +838,12 @@ where
         }
         self.op
             .apply_block(&self.panel[..k * n], &mut self.w[..k * n], k);
+        Ok(())
+    }
+
+    fn check_residuals(&mut self) {
+        let (n, k, chunk) = (self.n, self.chk.len(), self.chunk);
+        let chk = &self.chk;
         let nchunks = n.div_ceil(chunk);
         let (b, wp) = (self.b, Disjoint::new(&mut self.w));
         let sp = Disjoint::new(&mut self.norm_scratch[..k * nchunks]);
@@ -849,7 +865,6 @@ where
                 .sum();
             self.res[c] = Some(rn.sqrt() / self.bnorm[c]);
         }
-        Ok(true)
     }
 
     fn restart_above(&mut self, tol: f64) {
