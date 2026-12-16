@@ -199,6 +199,15 @@ impl<S: ?Sized> Block<'_, S> {
                 }
                 continue;
             };
+            let roundoff_sq = T::EPSILON * T::EPSILON * norm_sq;
+            if row[j].magnitude_sq() <= roundoff_sq {
+                let Some(worst) = self.unexplained(&factors, &used_rows, norm_sq) else {
+                    return (factors, true);
+                };
+                i = worst;
+                from_probe = true;
+                continue;
+            }
             used_cols[j] = true;
             let mut column = vec![T::zero(); m];
             self.source.col(self.cols[j], self.rows, &mut column);
