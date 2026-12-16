@@ -1610,12 +1610,18 @@ fn block_gmres_delayed_cgs2_keeps_the_basis_orthonormal() {
 fn block_gmres_memory_plan_matches_the_solve() {
     let a = unsym_grid(16);
     let n = a.n;
-    let set = crate::KrylovSettings::default()
-        .with_max_iter(2000)
-        .with_restart(300);
-    for (s, single) in [(1usize, false), (4, false), (1, true), (4, true)] {
+    for (s, single, restart, budget) in [
+        (1, false, 1, 2),
+        (1, false, 300, 2000),
+        (4, false, 300, 2000),
+        (1, true, 300, 2000),
+        (4, true, 300, 2000),
+    ] {
         let b = ladder_rhs(n, s);
-        let set = set.clone().with_basis_single(single);
+        let set = crate::KrylovSettings::default()
+            .with_max_iter(budget)
+            .with_restart(restart)
+            .with_basis_single(single);
         let mut g = BlockGmres::new(&a, &b, s, &NoPreconditioner, &set, None).unwrap();
         g.solve(1e-9, None).unwrap();
         let plan = set.block_bytes::<C>(n, s, g.deepest());

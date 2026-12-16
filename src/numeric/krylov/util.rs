@@ -61,17 +61,17 @@ pub(super) fn givens<T: Scalar>(f: T, g: T) -> (T, T) {
 
 // https://github.com/milanofthe/rslab/issues/287
 #[inline]
-pub(super) fn well_conditioned_dim<T: Scalar>(h: &[T], stride: usize, jdim: usize) -> usize {
+pub(super) fn well_conditioned_dim<T: Scalar>(jdim: usize, diagonal: impl Fn(usize) -> T) -> usize {
     if jdim == 0 {
         return 0;
     }
     let mut hmax = 0.0f64;
     for i in 0..jdim {
-        hmax = hmax.max(h[i * stride + i].magnitude());
+        hmax = hmax.max(diagonal(i).magnitude());
     }
     let thresh = f64::EPSILON * hmax;
     for i in 0..jdim {
-        if h[i * stride + i].magnitude() <= thresh {
+        if diagonal(i).magnitude() <= thresh {
             return i;
         }
     }
