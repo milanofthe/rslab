@@ -73,6 +73,21 @@ impl<X> PerScalar<X> {
     }
 }
 
+pub(crate) fn gather_columns<T: crate::scalar::Scalar>(
+    x: &[T],
+    order: &[usize],
+    transform: impl Fn(usize, T) -> T + Sync,
+) -> Vec<T> {
+    static RATE: ScalarRates = ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
+    let n = order.len();
+    let work = Work::of(x.len() as f64, RATE.of::<T>());
+    rspool::map(x.len(), work, |at| {
+        let p = at % n;
+        let row = order[p];
+        transform(row, x[at - p + row])
+    })
+}
+
 pub(crate) fn zip_mut<A: Sync, S: Send>(
     items: &[A],
     scratch: &mut [S],

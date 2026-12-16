@@ -7,7 +7,7 @@ use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{Ordered, ScalarRates};
+use crate::parallel::{gather_columns, Ordered, ScalarRates};
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, join, map, map_owned, Work};
 
@@ -773,13 +773,16 @@ pub(super) fn in_the_order_of<T: Scalar>(
             return Err(RslabError::DimensionMismatch { expected, got });
         }
     }
-    let mut columns = Mat::from_fn(n, s, |p, c| x[c * n + order[p]]);
+    let mut columns = Mat::from_col_major(n, s, gather_columns(x, order, |_, entry| entry));
     solved(&mut columns)?;
-    for c in 0..s {
-        for (p, &unknown) in order.iter().enumerate() {
-            y[c * n + unknown] = columns[(p, c)];
+    let work = Work::of(y.len() as f64, COPY_RATE.of::<T>());
+    chunks_mut(y, n, work, |first, part| {
+        for (c, column) in (first..).zip(part.chunks_mut(n)) {
+            for (p, &unknown) in order.iter().enumerate() {
+                column[unknown] = columns[(p, c)];
+            }
         }
-    }
+    });
     Ok(())
 }
 
@@ -799,12 +802,7 @@ impl<T: Scalar> HMatrix<T> {
             }
         }
         let moved = |entries: usize| Work::of(entries as f64, COPY_RATE.of::<T>());
-        let mut columns = Mat::zeros(n, s);
-        chunks_mut(columns.col_major_mut(), 1, moved(n * s), |first, part| {
-            for (at, entry) in (first..).zip(part) {
-                *entry = x[at - at % n + from[at % n]];
-            }
-        });
+        let columns = Mat::from_col_major(n, s, gather_columns(x, from, |_, entry| entry));
         let mut product = Mat::zeros(m, s);
         let (places, leaves) = (&self.places, &self.leaves);
         self.schedule

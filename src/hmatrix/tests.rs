@@ -623,12 +623,20 @@ fn matched_lu<T: Sample>() {
     assert!(h.max_rank() > 0, "the factorization meets low-rank blocks");
     let factors = h.lu(0.0, 0.0).expect("a pivot in every leaf");
     let solve = transversal.around(factors);
-    let columns = 3;
+    let columns = 2 * crate::constants::SWEEP_GROUP_COLS + 1;
     let b: Mat<T> = random(n, columns, &mut Rng::new(43));
-    let mut x = vec![T::zero(); n * columns];
-    solve
-        .apply_block(b.col_major(), &mut x, columns, n)
-        .expect("right-hand sides of the order of the matrix");
+    let solved = || {
+        let mut x = vec![T::zero(); n * columns];
+        solve
+            .apply_block(b.col_major(), &mut x, columns, n)
+            .expect("right-hand sides of the order of the matrix");
+        x
+    };
+    let x = solved();
+    for threads in THREADS {
+        let workers = Workers::new(threads).expect("the workers start");
+        assert!(install(std::sync::Arc::new(workers), solved) == x);
+    }
     let ax = triple_sum(&a, &Mat::from_col_major(n, columns, x));
     let (error, bound) = (
         distance(&ax, &b) / frobenius(&b),
