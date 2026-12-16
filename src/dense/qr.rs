@@ -57,13 +57,13 @@ pub(crate) struct Qr<T> {
     remainder: f64,
 }
 
-fn reflect<T: Scalar>(w: MatRef<'_, T>, x: MatMut<'_, T>) {
+fn reflect<T: Scalar>(w: MatRef<'_, T>, x: MatMut<'_, T>, scratch: &mut Mat<T>) {
     if x.cols() == 0 {
         return;
     }
-    let mut w_h_x = Mat::zeros(1, x.cols());
-    gemm_conj(w_h_x.as_mut(), false, w.t(), x.rb(), T::one());
-    gemm(x, true, w, w_h_x.as_ref(), -T::one());
+    let mut w_h_x = scratch.as_mut().sub(0, 1, 0, x.cols());
+    gemm_conj(w_h_x.rb_mut(), false, w.t(), x.rb(), T::one());
+    gemm(x, true, w, w_h_x.rb(), -T::one());
 }
 
 fn times<T: Scalar>(x: T, factor: f64) -> T {
@@ -90,12 +90,16 @@ impl<T: Scalar> Qr<T> {
     fn reduce(mut reduced: Mat<T>, pivoting: Option<Bound>) -> Self {
         let (m, k) = (reduced.rows(), reduced.cols());
         let mut order: Vec<usize> = (0..k).collect();
-        let mut partial: Vec<f64> = (0..k).map(|c| norm(reduced.col(c))).collect();
+        let mut partial = Vec::new();
+        let floor = pivoting.map(|bound| {
+            partial.extend((0..k).map(|c| norm(reduced.col(c))));
+            let largest = partial.iter().copied().fold(0.0, f64::max);
+            bound.at(largest).max(T::EPSILON * norm(&partial))
+        });
         let mut reference = partial.clone();
-        let largest = partial.iter().copied().fold(0.0, f64::max);
-        let rounding = T::EPSILON * norm(&partial);
-        let floor = pivoting.map(|bound| bound.at(largest).max(rounding));
-        let (mut reflects, mut diagonal) = (Vec::new(), Vec::new());
+        let mut scratch = Mat::zeros(1, k.saturating_sub(1));
+        let mut reflects = Vec::with_capacity(m.min(k));
+        let mut diagonal = Vec::with_capacity(m.min(k));
         for j in 0..m.min(k) {
             if let Some(floor) = floor {
                 if norm(&partial[j..]) <= floor {
@@ -129,6 +133,7 @@ impl<T: Scalar> Qr<T> {
                 reflect(
                     left.rb().sub(j, m - j, j, 1),
                     right.sub(j, m - j, 0, k - j - 1),
+                    &mut scratch,
                 );
             }
             if floor.is_none() {
@@ -189,16 +194,23 @@ impl<T: Scalar> Qr<T> {
         upper
     }
 
+    fn apply_reflectors(&self, x: &mut Mat<T>, order: impl Iterator<Item = usize>) {
+        let (m, n) = (x.rows(), x.cols());
+        let mut scratch = Mat::zeros(1, n);
+        for j in order.filter(|&j| self.reflects[j]) {
+            reflect(
+                self.reduced.as_ref().sub(j, m - j, j, 1),
+                x.as_mut().sub(j, m - j, 0, n),
+                &mut scratch,
+            );
+        }
+    }
+
     pub(crate) fn least_squares(&self, b: MatRef<'_, T>) -> Mat<T> {
         let (m, k, rank) = (self.reduced.rows(), self.reduced.cols(), self.rank());
         assert_eq!(b.rows(), m, "a row for each row of the matrix");
         let mut z = b.to_mat();
-        for j in (0..rank).filter(|&j| self.reflects[j]) {
-            reflect(
-                self.reduced.as_ref().sub(j, m - j, j, 1),
-                z.as_mut().sub(j, m - j, 0, b.cols()),
-            );
-        }
+        self.apply_reflectors(&mut z, 0..rank);
         let mut x = Mat::zeros(k, b.cols());
         for c in 0..b.cols() {
             for i in (0..rank).rev() {
@@ -221,12 +233,7 @@ impl<T: Scalar> Qr<T> {
                 T::zero()
             }
         });
-        for j in (0..self.rank()).rev().filter(|&j| self.reflects[j]) {
-            reflect(
-                self.reduced.as_ref().sub(j, m - j, j, 1),
-                product.as_mut().sub(j, m - j, 0, x.cols()),
-            );
-        }
+        self.apply_reflectors(&mut product, (0..self.rank()).rev());
         product
     }
 }
