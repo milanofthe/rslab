@@ -657,6 +657,18 @@ pub(super) fn factor_impl<T: Scalar>(
     let rs_inv = row_scale_inv(a, settings.row_scaled());
     let positions = |perm: &[usize]| crate::ordering::inverse_as(perm, |k| k as Ki);
     let pinv_first = positions(&sym.pre_row_perm);
+    for (j, &c) in sym.col_perm.iter().enumerate() {
+        let expected = &sym.pat_row_idx[sym.pat_col_ptr[j]..sym.pat_col_ptr[j + 1]];
+        let rows = &a.row_idx[a.col_ptr[c]..a.col_ptr[c + 1]];
+        if rows.len() != expected.len()
+            || rows
+                .iter()
+                .zip(expected)
+                .any(|(&r, &i)| pinv_first[r] as usize != i)
+        {
+            return Err(pattern_mismatch());
+        }
+    }
     let pinv_second = sym.second.as_ref().map(|s| positions(&s.pre_row_perm));
     let orders = Orders {
         first: Order {
@@ -697,7 +709,6 @@ pub(super) fn factor_impl<T: Scalar>(
     let mut f_val: Vec<T> = Vec::new();
     let mut sn_last: Vec<Ki> = Vec::with_capacity(n);
     let mut u_dense: Vec<bool> = Vec::with_capacity(n);
-    let mut scatter_expect = vec![0 as Ki; sym.nnz];
     let mut scatter_target = vec![0 as Ki; sym.nnz];
     let mut fin_of_row = vec![0 as Ki; n];
     let mut second_kept: Vec<usize> = Vec::new();
@@ -763,11 +774,9 @@ pub(super) fn factor_impl<T: Scalar>(
             f_val.extend_from_slice(&out.f_val);
             f_colptr.extend(out.f_colptr[1..].iter().map(|&p| fo + p));
             for (i, &k) in out.f_k.iter().enumerate() {
-                scatter_expect[k as usize] = f_rowidx[fo + i];
                 scatter_target[k as usize] = KI_FBIT | (fo + i) as Ki;
             }
             for &(k, fin) in &out.prog_in {
-                scatter_expect[k as usize] = fin;
                 scatter_target[k as usize] = fin;
             }
         }
@@ -874,11 +883,9 @@ pub(super) fn factor_impl<T: Scalar>(
             u_dense.extend_from_slice(&supernodes.u_dense);
             for (i, &k) in out.f_k.iter().enumerate() {
                 let k = k as usize;
-                scatter_expect[k] = f_rowidx[f_off[b] + i];
                 scatter_target[k] = KI_FBIT | (f_off[b] + i) as Ki;
             }
             for &(k, fin) in &out.prog_in {
-                scatter_expect[k as usize] = fin;
                 scatter_target[k as usize] = fin;
             }
         }
@@ -891,10 +898,8 @@ pub(super) fn factor_impl<T: Scalar>(
     }
 
     let mut row_perm = vec![0usize; n];
-    let mut pinv = vec![0usize; n];
     for (orig, &fin) in fin_of_row.iter().enumerate() {
         row_perm[fin as usize] = orig;
-        pinv[orig] = fin as usize;
     }
 
     let l_widest = (0..n)
@@ -907,10 +912,9 @@ pub(super) fn factor_impl<T: Scalar>(
     let factors = KluFactors {
         interrupt: settings.interrupt.clone(),
         n,
-        nnz_a: sym.nnz,
         block_ptr: sym.block_ptr.clone(),
         row_perm,
-        pinv,
+        input_col_ptr: a.col_ptr.clone(),
         col_perm,
         rs_inv,
         scaled: settings.row_scaled(),
@@ -927,13 +931,11 @@ pub(super) fn factor_impl<T: Scalar>(
         f_colptr,
         f_rowidx,
         f_val,
-        scatter_expect,
+        input_rows: a.row_idx.iter().map(|&r| r as Ki).collect(),
         scatter_target,
         plan,
         rs_next: Vec::new(),
-        replay_x: Vec::new(),
-        replay_xs: Vec::new(),
-        ready: Ready::default(),
+        scratch: ReplayScratch::default(),
         modes: Vec::new(),
         tuned: Tuned::default(),
     };

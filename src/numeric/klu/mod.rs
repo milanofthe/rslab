@@ -145,10 +145,9 @@ impl BlockCaps {
 struct KluFactors<T> {
     interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     n: usize,
-    nnz_a: usize,
     block_ptr: Vec<usize>,
     row_perm: Vec<usize>,
-    pinv: Vec<usize>,
+    input_col_ptr: Vec<usize>,
     col_perm: Vec<usize>,
     rs_inv: Vec<f64>,
     scaled: bool,
@@ -165,13 +164,11 @@ struct KluFactors<T> {
     f_colptr: Vec<usize>,
     f_rowidx: Vec<Ki>,
     f_val: Vec<T>,
-    scatter_expect: Vec<Ki>,
+    input_rows: Vec<Ki>,
     scatter_target: Vec<Ki>,
     plan: ReplayPlan,
     rs_next: Vec<f64>,
-    replay_x: Vec<T>,
-    replay_xs: Vec<Vec<T>>,
-    ready: Ready,
+    scratch: ReplayScratch<T>,
     modes: Vec<Mode>,
     tuned: Tuned,
 }
@@ -217,19 +214,32 @@ struct BlockPlan {
 }
 
 // https://github.com/milanofthe/rslab/issues/290
-#[derive(Debug, Default)]
-struct Ready {
+#[derive(Debug)]
+struct ReplayScratch<T> {
+    serial: Vec<T>,
+    workers: Vec<std::sync::Mutex<Vec<T>>>,
     epoch: u32,
     done: Vec<std::sync::atomic::AtomicU32>,
 }
 
-impl Clone for Ready {
-    fn clone(&self) -> Self {
-        Ready::default()
+impl<T> Default for ReplayScratch<T> {
+    fn default() -> Self {
+        Self {
+            serial: Vec::new(),
+            workers: Vec::new(),
+            epoch: 0,
+            done: Vec::new(),
+        }
     }
 }
 
-impl Ready {
+impl<T> Clone for ReplayScratch<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<T> ReplayScratch<T> {
     fn next(&mut self, n: usize) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {

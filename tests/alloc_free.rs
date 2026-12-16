@@ -111,6 +111,19 @@ macro_rules! check_solves {
 }
 
 #[test]
+fn klu_reuses_the_workspace_after_parallel_replay() {
+    let (n, r, c, v) = five_point_grid(10, false);
+    let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
+    let mut klu = KluSolver::factor(&a, &Settings::default()).unwrap();
+    common::on(2, || {
+        for _ in 0..10 {
+            klu.refactor(&a).unwrap();
+        }
+    });
+    assert_eq!(allocs(Level::INFO, || klu.refactor(&a).unwrap()), 0);
+}
+
+#[test]
 fn a_warm_newton_loop_allocates_nothing() {
     let opts = Settings::default();
     for m in [6, 40] {
