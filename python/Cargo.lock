@@ -618,8 +618,9 @@ dependencies = [
 [[package]]
 name = "rspool"
 version = "0.1.0"
-source = "git+https://github.com/milanofthe/rspool?rev=4661ae9#4661ae9efb39a680eaff1e72f2df0725e91e267b"
+source = "git+https://github.com/milanofthe/rspool?rev=cc99f4e#cc99f4e67ae2c135e97cccbaec2aa9396f058db0"
 dependencies = [
+ "libc",
  "rsprobe",
 ]
 
