@@ -28,15 +28,40 @@ pub struct LowRank<T> {
     v: Mat<T>,
 }
 
-fn cut<T: Scalar>(left: &Qr<T>, bound: Bound) -> Result<(Mat<T>, Mat<T>), RslabError> {
+#[derive(Clone, Copy)]
+enum Norm {
+    Spectral,
+    Frobenius,
+}
+
+fn cut<T: Scalar>(left: &Qr<T>, bound: Bound, norm: Norm) -> Result<(Mat<T>, Mat<T>), RslabError> {
     let right = Qr::of(left.r().as_ref().t().to_mat());
     let svd = {
         let _s = rsprobe::scope!(TRACE, "svd");
         jacobi_svd(right.r().as_ref().t())?
     };
-    let largest = svd.s.first().copied().unwrap_or(0.0);
-    let bound = (bound.at(largest) - left.remainder()).max(0.0);
-    let keep = svd.s.iter().take_while(|&&s| s > bound).count();
+    let keep = match norm {
+        Norm::Spectral => {
+            let largest = svd.s.first().copied().unwrap_or(0.0);
+            let limit = (bound.at(largest) - left.remainder()).max(0.0);
+            svd.s.iter().take_while(|&&s| s > limit).count()
+        }
+        Norm::Frobenius => {
+            let total = svd.s.iter().fold(0.0_f64, |acc, &s| acc.hypot(s));
+            let limit = bound.at(total.hypot(left.remainder()));
+            let mut keep = svd.s.len();
+            let mut tail = left.remainder();
+            while keep > 0 {
+                let next = tail.hypot(svd.s[keep - 1]);
+                if next > limit {
+                    break;
+                }
+                tail = next;
+                keep -= 1;
+            }
+            keep
+        }
+    };
     let scaled = Mat::from_fn(left.rank(), keep, |i, c| {
         svd.u[(i, c)] * T::from_real(svd.s[c])
     });
@@ -197,7 +222,7 @@ impl<T: Scalar> LowRank<T> {
 
     pub(crate) fn compressed(entries: Mat<T>, bound: Bound) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!(TRACE, "compress");
-        let (u, v) = cut(&Qr::pivoted(entries, bound.halved()), bound)?;
+        let (u, v) = cut(&Qr::pivoted(entries, bound.halved()), bound, Norm::Spectral)?;
         Ok(LowRank { u, v })
     }
 
@@ -231,6 +256,14 @@ impl<T: Scalar> LowRank<T> {
     }
 
     pub(crate) fn truncate_to(&mut self, bound: Bound) -> Result<(), RslabError> {
+        self.truncate_in(bound, Norm::Spectral)
+    }
+
+    pub(crate) fn truncate_frobenius(&mut self, bound: Bound) -> Result<(), RslabError> {
+        self.truncate_in(bound, Norm::Frobenius)
+    }
+
+    fn truncate_in(&mut self, bound: Bound, norm: Norm) -> Result<(), RslabError> {
         if self.rank() == 0 {
             return Ok(());
         }
@@ -246,7 +279,7 @@ impl<T: Scalar> LowRank<T> {
             triangle.as_ref().t(),
             T::one(),
         );
-        let (u, v) = cut(&Qr::pivoted(scaled, bound.halved()), bound)?;
+        let (u, v) = cut(&Qr::pivoted(scaled, bound.halved()), bound, norm)?;
         if u.cols() < self.rank() {
             self.u = u;
             self.v = right.q_times(v.as_ref());

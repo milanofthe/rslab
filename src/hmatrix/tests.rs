@@ -8,7 +8,7 @@ use super::plan::{Op, Plan};
 use super::sum::Sum;
 use super::{cross, BlockSource, Bounds, Cluster, ClusterTree, Entries, HMatrix, Halving, LowRank};
 use crate::dense::mat::Mat;
-use crate::dense::qr::Bound;
+use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::jacobi_svd;
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_sum, Sample};
 use crate::error::RslabError;
@@ -954,6 +954,132 @@ fn cross_approximation_properties<T: Sample>() {
 #[test]
 fn cross_approximation_handles_kernels_bounds_and_edge_cases() {
     on_every_scalar!(cross_approximation_properties);
+}
+
+fn orthonormal<T: Sample>(rows: usize, cols: usize, rng: &mut Rng) -> Mat<T> {
+    let qr = Qr::of(random::<T>(rows, cols, rng));
+    qr.q_times(Mat::<T>::identity(cols).as_ref())
+}
+
+fn cross_frobenius_and_probing<T: Sample>() {
+    let tol = CROSS_TOL;
+    let mut rng = Rng::new(71);
+
+    let (m, n, k) = (36, 36, 18);
+    let u_orth: Mat<T> = orthonormal(m, k, &mut rng);
+    let v_orth: Mat<T> = orthonormal(n, k, &mut rng);
+    let mut singular = vec![0.5 * tol; k];
+    singular[0] = 1.0;
+    singular[1] = 0.8;
+    let u_scaled = Mat::from_fn(m, k, |i, c| u_orth[(i, c)] * T::from_real(singular[c]));
+    let full = of_factors(&u_scaled, &v_orth);
+    let exact = dense(&full);
+    let exact_fro = frobenius(&exact);
+    let rounding = rounding_over_the_norm::<T>(m, n) * exact_fro;
+
+    let mut fro_cut = full.clone();
+    fro_cut.truncate_frobenius(Bound::Relative(tol)).unwrap();
+    assert!(fro_cut.rank() > 2 && fro_cut.rank() < k);
+    assert!(distance(&dense(&fro_cut), &exact) <= tol * exact_fro + rounding);
+
+    let mut abs_cut = full.clone();
+    abs_cut.truncate_frobenius(Bound::Absolute(tol)).unwrap();
+    assert!(abs_cut.rank() > 2 && abs_cut.rank() < k);
+    assert!(distance(&dense(&abs_cut), &exact) <= tol + rounding);
+
+    let mut dropped = full.clone();
+    dropped
+        .truncate_frobenius(Bound::Absolute(2.0 * exact_fro))
+        .unwrap();
+    assert_eq!(dropped.rank(), 0);
+
+    let exact_cut = dense(&fro_cut);
+    let times =
+        |a: &Mat<T>, f: f64| Mat::from_fn(a.rows(), a.cols(), |i, j| a[(i, j)] * T::from_real(f));
+    for exponent in [-70, 30] {
+        let scale = 2f64.powi(exponent);
+        let mut block = of_factors(&times(&u_scaled, scale), &v_orth);
+        block.truncate_frobenius(Bound::Relative(tol)).unwrap();
+        assert_eq!(block.rank(), fro_cut.rank());
+        let err = distance(&times(&dense(&block), 1.0 / scale), &exact_cut);
+        assert!(err <= rounding_over_the_norm::<T>(m, n) * frobenius(&exact_cut));
+    }
+
+    let (m_out, n_out) = (32, 24);
+    let smooth_norm = frobenius(&Mat::from_fn(m_out - 1, n_out, |i, j| {
+        between_two_segments::<T>(i, j)
+    }));
+    let outlier = |i: usize, j: usize| {
+        if i + 1 < m_out {
+            between_two_segments::<T>(i, j) * T::from_real(1.0 / smooth_norm)
+        } else {
+            let sign = if j.is_multiple_of(2) { 1.0 } else { -1.0 };
+            T::from_real(sign * 5.0 * tol / (n_out as f64).sqrt())
+        }
+    };
+    let (rank_out, err_out) = crossed((m_out, n_out), outlier).unwrap();
+    assert!(rank_out >= 2 && err_out <= tol);
+
+    let (m_sub, n_sub) = (14, 14);
+    let small_rows = |i: usize, j: usize| {
+        if i < 8 && j < 2 {
+            T::from_real(0.25)
+        } else if i >= 8 {
+            let k = i - 8;
+            if j == 2 + 2 * k || j == 3 + 2 * k {
+                T::from_real(0.45 * tol / 2.0_f64.sqrt())
+            } else {
+                T::zero()
+            }
+        } else {
+            T::zero()
+        }
+    };
+    let (rank_sub, err_sub) = crossed((m_sub, n_sub), small_rows).unwrap();
+    assert!(rank_sub >= 4 && err_sub <= tol);
+
+    let (m_sp, n_sp, k_sp) = (48, 48, 16);
+    let u_sp: Mat<T> = orthonormal(m_sp, k_sp, &mut rng);
+    let v_sp: Mat<T> = orthonormal(n_sp, k_sp, &mut rng);
+    let mut s_sp = vec![0.7 * tol; k_sp];
+    s_sp[0] = 1.0;
+    s_sp[1] = 0.8;
+    s_sp[2] = 0.2;
+    s_sp[3] = 0.05;
+    let u_sp_s = Mat::from_fn(m_sp, k_sp, |i, c| u_sp[(i, c)] * T::from_real(s_sp[c]));
+    let plateau = dense(&of_factors(&u_sp_s, &v_sp));
+    let (rank_sp, err_sp) = crossed((m_sp, n_sp), |i, j| plateau[(i, j)]).unwrap();
+    assert!(rank_sp > 4 && err_sp <= tol);
+
+    let (m_g, n_g, k_g) = (48, 48, 24);
+    let u_g: Mat<T> = orthonormal(m_g, k_g, &mut rng);
+    let v_g: Mat<T> = orthonormal(n_g, k_g, &mut rng);
+    let u_g_s = Mat::from_fn(m_g, k_g, |i, c| {
+        u_g[(i, c)] * T::from_real(0.55_f64.powi(c as i32))
+    });
+    let geom = dense(&of_factors(&u_g_s, &v_g));
+    let rows_g: Vec<usize> = (0..m_g).collect();
+    let cols_g: Vec<usize> = (0..n_g).collect();
+    let geom_fro = frobenius(&geom);
+    for test_tol in [1e-3, 1e-4, 1e-5] {
+        if test_tol < 100.0 * T::EPSILON {
+            continue;
+        }
+        let src = Crossed(|i, j| geom[(i, j)], test_tol);
+        if let Some(block) = cross(&src, &rows_g, &cols_g, Bound::Relative(test_tol)) {
+            let rel_err = distance(&dense(&block), &geom) / geom_fro;
+            assert!(
+                rel_err <= test_tol,
+                "tol={test_tol:e} rank={} rel_err={rel_err:e}",
+                block.rank()
+            );
+        }
+    }
+}
+
+#[test]
+fn cross_approximation_enforces_frobenius_bound_and_probing() {
+    on_every_scalar!(cross_frobenius_and_probing);
 }
 
 struct Symmetric {
