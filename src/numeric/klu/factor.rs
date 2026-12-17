@@ -19,10 +19,10 @@ pub(super) fn planned(bn: usize, nlev: usize) -> bool {
 }
 
 impl BlockPlan {
-    fn new(b: usize, bs: usize, level: &[Ki], colw: &[u64], nlev: usize) -> Self {
+    fn new(b: usize, items: &[(Ki, Ki, u64)], work: u64, has_wide: bool, nlev: usize) -> Self {
         let mut level_ptr = vec![0u32; nlev + 1];
         let mut level_work = vec![0u64; nlev];
-        for (&l, &w) in level.iter().zip(colw) {
+        for &(_, l, w) in items {
             level_ptr[l as usize + 1] += 1;
             level_work[l as usize] += w;
         }
@@ -30,14 +30,15 @@ impl BlockPlan {
             level_ptr[l + 1] += level_ptr[l];
         }
         let mut fill = level_ptr.clone();
-        let mut level_cols = vec![0 as Ki; level.len()];
-        for (k, &l) in level.iter().enumerate() {
-            level_cols[fill[l as usize] as usize] = (bs + k) as Ki;
+        let mut level_cols = vec![0 as Ki; items.len()];
+        for &(col, l, _) in items {
+            level_cols[fill[l as usize] as usize] = col;
             fill[l as usize] += 1;
         }
         BlockPlan {
             block: b,
-            work: colw.iter().sum(),
+            work,
+            has_wide,
             level_ptr,
             level_cols,
             level_work,
@@ -50,33 +51,63 @@ fn compute_replay_plan(
     l_colptr: &[usize],
     u_colptr: &[usize],
     u_rowidx: &[Ki],
+    sn_last: &[Ki],
 ) -> ReplayPlan {
     let mut plan = ReplayPlan::default();
-    let (mut level, mut colw): (Vec<Ki>, Vec<u64>) = Default::default();
+    let (mut level, mut items): (Vec<Ki>, Vec<(Ki, Ki, u64)>) = Default::default();
     for b in 0..block_ptr.len() - 1 {
         let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
         let bn = be - bs;
-        colw.clear();
-        colw.resize(bn, 0);
         level.clear();
         level.resize(bn, 0);
+        items.clear();
         let mut nlev = 1usize;
-        for j in bs..be {
-            let (mut l, mut w): (Ki, u64) = (0, COL_WORK);
-            for &pk in &u_rowidx[u_colptr[j]..u_colptr[j + 1]] {
-                let p = pk as usize;
-                w += (l_colptr[p + 1] - l_colptr[p]) as u64;
-                l = l.max(level[p - bs] + 1);
+        let mut w_b = 0u64;
+        let mut has_wide = false;
+        let mut j = bs;
+        while j < be {
+            let q = sn_last[j] as usize;
+            let wide = q + 1 - j >= crate::constants::DENSE_LU_BLOCK
+                && (j == bs || sn_last[j - 1] != sn_last[j]);
+            if wide {
+                has_wide = true;
+                let (mut l, mut w): (Ki, u64) = (0, 0);
+                for c in j..=q {
+                    w += COL_WORK;
+                    for &pk in &u_rowidx[u_colptr[c]..u_colptr[c + 1]] {
+                        let p = pk as usize;
+                        w += (l_colptr[p + 1] - l_colptr[p]) as u64;
+                        if p < j {
+                            l = l.max(level[p - bs] + 1);
+                        }
+                    }
+                }
+                for c in j..=q {
+                    level[c - bs] = l;
+                }
+                items.push((j as Ki, l, w));
+                w_b += w;
+                nlev = nlev.max(l as usize + 1);
+                j = q + 1;
+            } else {
+                let (mut l, mut w): (Ki, u64) = (0, COL_WORK);
+                for &pk in &u_rowidx[u_colptr[j]..u_colptr[j + 1]] {
+                    let p = pk as usize;
+                    w += (l_colptr[p + 1] - l_colptr[p]) as u64;
+                    l = l.max(level[p - bs] + 1);
+                }
+                level[j - bs] = l;
+                items.push((j as Ki, l, w));
+                w_b += w;
+                nlev = nlev.max(l as usize + 1);
+                j += 1;
             }
-            level[j - bs] = l;
-            colw[j - bs] = w;
-            nlev = nlev.max(l as usize + 1);
         }
-        let w_b: u64 = colw.iter().sum();
         plan.total += w_b;
         plan.largest = plan.largest.max(w_b);
-        if planned(bn, nlev) {
-            plan.blocks.push(BlockPlan::new(b, bs, &level, &colw, nlev));
+        if planned(bn, nlev) || has_wide {
+            plan.blocks
+                .push(BlockPlan::new(b, &items, w_b, has_wide, nlev));
         }
     }
     plan
@@ -733,6 +764,7 @@ pub(super) fn factor_impl<T: Scalar>(
     let mut f_rowidx: Vec<Ki> = Vec::new();
     let mut f_val: Vec<T> = Vec::new();
     let mut sn_last: Vec<Ki> = Vec::with_capacity(n);
+    let mut u_sn_first: Vec<Ki> = Vec::with_capacity(n);
     let mut u_dense: Vec<bool> = Vec::with_capacity(n);
     let mut scatter_target = vec![0 as Ki; sym.nnz];
     let mut fin_of_row = vec![0 as Ki; n];
@@ -794,6 +826,7 @@ pub(super) fn factor_impl<T: Scalar>(
                 udiag.extend_from_slice(&out.udiag);
             }
             sn_last.extend_from_slice(&supernodes.sn_last);
+            u_sn_first.extend_from_slice(&supernodes.u_sn_first);
             u_dense.extend_from_slice(&supernodes.u_dense);
             f_rowidx.extend(out.f_row.iter().map(|&r| fin_of_row[r as usize]));
             f_val.extend_from_slice(&out.f_val);
@@ -893,6 +926,7 @@ pub(super) fn factor_impl<T: Scalar>(
             f_colptr.extend(out.f_colptr[1..].iter().map(|&p| f_off[b] + p));
             udiag.extend_from_slice(&out.udiag);
             sn_last.extend_from_slice(&supernodes.sn_last);
+            u_sn_first.extend_from_slice(&supernodes.u_sn_first);
             u_dense.extend_from_slice(&supernodes.u_dense);
             for (i, &k) in out.f_k.iter().enumerate() {
                 let k = k as usize;
@@ -919,8 +953,23 @@ pub(super) fn factor_impl<T: Scalar>(
         .map(|j| l_colptr[j + 1] - l_colptr[j])
         .max()
         .unwrap_or(0);
+    let u_widest = (0..n)
+        .map(|j| u_colptr[j + 1] - u_colptr[j])
+        .max()
+        .unwrap_or(0);
 
-    let plan = compute_replay_plan(&sym.block_ptr, &l_colptr, &u_colptr, &u_rowidx);
+    let plan = compute_replay_plan(&sym.block_ptr, &l_colptr, &u_colptr, &u_rowidx, &sn_last);
+    let btf_solve =
+        solve_plan::BtfSolvePlan::build(&sym.block_ptr, &l_colptr, &u_colptr, &f_colptr, &f_rowidx);
+    let solve_trees = solve_plan::SolveTree::build_all(
+        &sym.block_ptr,
+        &l_colptr,
+        &l_rowidx,
+        &u_colptr,
+        &u_rowidx,
+        &sn_last,
+        &u_sn_first,
+    );
 
     let factors = KluFactors {
         interrupt: settings.interrupt.clone(),
@@ -939,14 +988,18 @@ pub(super) fn factor_impl<T: Scalar>(
         u_val,
         udiag,
         sn_last,
+        u_sn_first,
         u_dense,
         l_widest,
+        u_widest,
         f_colptr,
         f_rowidx,
         f_val,
         input_rows: a.row_idx.iter().map(|&r| r as Ki).collect(),
         scatter_target,
         plan,
+        btf_solve,
+        solve_trees,
         rs_next: Vec::new(),
         scratch: ReplayScratch::default(),
         modes: Vec::new(),

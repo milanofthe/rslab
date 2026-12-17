@@ -44,6 +44,7 @@ use crate::sparse::general::GeneralCsc;
 
 mod factor;
 mod refactor;
+mod solve_plan;
 mod solver;
 mod supernode;
 mod symbolic;
@@ -134,7 +135,7 @@ impl BlockCaps {
         let vals = self.l + self.u + self.f + self.diag;
         let other = idx * (self.l + self.u + 2 * self.f)
             + word * self.prog
-            + (2 * idx + std::mem::size_of::<bool>()) * self.per_column
+            + (2 * idx + idx + std::mem::size_of::<bool>()) * self.per_column
             + word * self.colptr.iter().sum::<usize>();
         (vals as u64, other as u64)
     }
@@ -158,14 +159,18 @@ struct KluFactors<T> {
     u_val: Vec<T>,
     udiag: Vec<T>,
     sn_last: Vec<Ki>,
+    u_sn_first: Vec<Ki>,
     u_dense: Vec<bool>,
     l_widest: usize,
+    u_widest: usize,
     f_colptr: Vec<usize>,
     f_rowidx: Vec<Ki>,
     f_val: Vec<T>,
     input_rows: Vec<Ki>,
     scatter_target: Vec<Ki>,
     plan: ReplayPlan,
+    btf_solve: solve_plan::BtfSolvePlan,
+    solve_trees: Vec<solve_plan::SolveTree>,
     rs_next: Vec<f64>,
     scratch: ReplayScratch<T>,
     modes: Vec<Mode>,
@@ -188,6 +193,7 @@ enum Way {
 
 #[derive(Debug, Clone, Default)]
 struct Tuned {
+    threads: usize,
     fastest: crate::parallel::Fastest,
     ways: Vec<Way>,
     ns_per_work: f64,
@@ -207,6 +213,7 @@ struct ReplayPlan {
 struct BlockPlan {
     block: usize,
     work: u64,
+    has_wide: bool,
     level_ptr: Vec<u32>,
     level_cols: Vec<Ki>,
     level_work: Vec<u64>,
@@ -214,9 +221,25 @@ struct BlockPlan {
 
 // https://github.com/milanofthe/rslab/issues/290
 #[derive(Debug)]
+struct WorkerBuf<T> {
+    x: Vec<T>,
+    panel: Vec<T>,
+}
+
+impl<T> Default for WorkerBuf<T> {
+    fn default() -> Self {
+        Self {
+            x: Vec::new(),
+            panel: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ReplayScratch<T> {
     serial: Vec<T>,
-    workers: Vec<std::sync::Mutex<Vec<T>>>,
+    serial_panel: Vec<T>,
+    workers: Vec<std::sync::Mutex<WorkerBuf<T>>>,
     epoch: u32,
     done: Vec<std::sync::atomic::AtomicU32>,
 }
@@ -225,6 +248,7 @@ impl<T> Default for ReplayScratch<T> {
     fn default() -> Self {
         Self {
             serial: Vec::new(),
+            serial_panel: Vec::new(),
             workers: Vec::new(),
             epoch: 0,
             done: Vec::new(),

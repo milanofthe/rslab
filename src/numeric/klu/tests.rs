@@ -783,3 +783,102 @@ fn exported_factors_reproduce_real_and_complex_matrices() {
         .collect();
     check_exported_factors(&ac, &Settings::default(), &xc, UC64);
 }
+
+#[test]
+fn klu_wide_panel_parallel_solve_and_btf_levels() {
+    use rspool::install;
+
+    let n = 48;
+    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    for j in 0..n {
+        for i in 0..n {
+            r.push(i);
+            c.push(j);
+            v.push(if i == j {
+                (2 * n) as f64 + (j % 5) as f64
+            } else {
+                ((i * 7 + j * 11) % 13) as f64 / 13.0 - 0.5
+            });
+        }
+    }
+    let dense_a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
+    let dense_a2 = perturb_values(&dense_a);
+    let mut seq = KluSolver::factor(&dense_a, &Settings::default()).unwrap();
+    let mut par = seq.clone();
+    assert!(seq.factors.plan.blocks[0].has_wide);
+    seq.refactor(&dense_a2).unwrap();
+    let pool: std::sync::Arc<dyn rspool::Pool> =
+        std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
+    for mode in [Mode::Levels, Mode::Pipelined(4)] {
+        par.factors.plan.forced = Some(mode);
+        install(pool.clone(), || par.refactor(&dense_a2)).unwrap();
+        assert_eq!(
+            (&seq.factors.l_val, &seq.factors.u_val, &seq.factors.udiag),
+            (&par.factors.l_val, &par.factors.u_val, &par.factors.udiag)
+        );
+    }
+    let b9: Vec<f64> = (0..n * 9).map(|k| ((k * 5) % 17) as f64 - 8.0).collect();
+    let x9_seq = seq.solve_many(&b9, 9).unwrap();
+    let x9_par = install(pool.clone(), || par.solve_many(&b9, 9).unwrap());
+    assert_eq!(x9_seq, x9_par);
+    for col in 0..9 {
+        let xc = seq.solve(&b9[col * n..(col + 1) * n]).unwrap();
+        assert_eq!(&x9_seq[col * n..(col + 1) * n], &xc[..]);
+        assert!(resid(&dense_a2, &xc, &b9[col * n..(col + 1) * n]) <= solve_backward_error(n, U64));
+    }
+    let mut sing = dense_a.clone();
+    for k in sing.col_ptr[0]..sing.col_ptr[1] {
+        sing.values[k] = 0.0;
+    }
+    assert!(matches!(
+        par.refactor(&sing),
+        Err(RslabError::SingularBasis { .. })
+    ));
+
+    let parts = [grid_cd(10).0, grid_cd(10).0, grid_cd(10).0, grid_cd(10).0];
+    let (mut br, mut bc, mut bv) = (Vec::new(), Vec::new(), Vec::new());
+    let mut off = 0;
+    for p in &parts {
+        for j in 0..p.n {
+            for e in p.col_ptr[j]..p.col_ptr[j + 1] {
+                br.push(off + p.row_idx[e]);
+                bc.push(off + j);
+                bv.push(p.values[e]);
+            }
+        }
+        off += p.n;
+    }
+    let indep = GeneralCsc::from_triplets(off, &br, &bc, &bv).unwrap();
+    let ind_s = KluSolver::factor(&indep, &Settings::default()).unwrap();
+    assert!(ind_s.factors.btf_solve.is_active());
+    let bi: Vec<f64> = (0..off).map(|i| ((i * 3) % 11) as f64 - 5.0).collect();
+    let xi_seq = ind_s.solve(&bi).unwrap();
+    let xi_par = install(pool.clone(), || ind_s.solve(&bi).unwrap());
+    assert_eq!(xi_seq, xi_par);
+    assert!(resid(&indep, &xi_par, &bi) <= solve_backward_error(off, U64));
+
+    let (ga, gb) = grid_cd(32);
+    let mut gs = KluSolver::factor(&ga, &Settings::default()).unwrap();
+    let f = &gs.factors;
+    if let Some(tree) = solve_plan::SolveTree::build_block_for_test(
+        0,
+        (f.block_ptr[0], f.block_ptr[1]),
+        (&f.l_colptr, &f.l_rowidx),
+        (&f.u_colptr, &f.u_rowidx),
+        (&f.sn_last, &f.u_sn_first),
+    ) {
+        gs.factors.solve_trees.push(tree);
+        let xg1 = gs.solve(&gb).unwrap();
+        let xg4 = install(pool.clone(), || gs.solve(&gb).unwrap());
+        assert_eq!(xg1, xg4);
+        assert!(resid(&ga, &xg4, &gb) <= solve_backward_error(ga.n, U64));
+        let gm: Vec<f64> = (0..ga.n * 8).map(|k| ((k * 7) % 13) as f64 - 6.0).collect();
+        let xm1 = gs.solve_many(&gm, 8).unwrap();
+        let xm4 = install(pool.clone(), || gs.solve_many(&gm, 8).unwrap());
+        assert_eq!(xm1, xm4);
+        for col in 0..8 {
+            let xc = gs.solve(&gm[col * ga.n..(col + 1) * ga.n]).unwrap();
+            assert_eq!(&xm4[col * ga.n..(col + 1) * ga.n], &xc[..]);
+        }
+    }
+}

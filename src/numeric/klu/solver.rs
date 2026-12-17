@@ -1,6 +1,12 @@
 //! The factored solver: the block substitutions and the factor exports.
 
 use super::*;
+use crate::constants::{KLU_SN_PASS, KLU_SOLVE_NS_PER_ENTRY, SCAN_NS_PER_ENTRY, SOLVE_RHS_TILE};
+
+static SOLVE_RATE: crate::parallel::ScalarRates =
+    crate::parallel::ScalarRates::new(KLU_SOLVE_NS_PER_ENTRY);
+
+static PERM_RATE: rspool::Rate = rspool::Rate::new(SCAN_NS_PER_ENTRY);
 
 #[inline(always)]
 fn sub_dot<T: Scalar>(mut acc: T, w: &[T], rows: &[Ki], vals: &[T]) -> T {
@@ -8,14 +14,6 @@ fn sub_dot<T: Scalar>(mut acc: T, w: &[T], rows: &[Ki], vals: &[T]) -> T {
         acc = acc - v * w[r as usize];
     }
     acc
-}
-
-#[inline(always)]
-fn sub_col<T: Scalar>(w: &mut [T], xj: T, rows: &[Ki], vals: &[T]) {
-    if xj != T::zero() {
-        // SAFETY: factor row indices are `< n == w.len()`.
-        unsafe { axpy(w, 0, rows, vals.as_ptr(), T::zero() - xj) };
-    }
 }
 
 impl<T: Scalar> crate::numeric::direct::SolveCore<T> for KluSolver<T> {
@@ -58,12 +56,8 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for KluSolver<T> {
         x: &mut [T],
         work: &mut crate::SolveWork<T>,
     ) -> Result<(), RslabError> {
-        let n = self.factors.n;
         if transpose {
-            for c in 0..nrhs {
-                let cols = c * n..(c + 1) * n;
-                self.solve_transpose_one(&b[cols.clone()], &mut x[cols], &mut work.y);
-            }
+            self.solve_transpose_block(b, nrhs, x, &mut work.y);
         } else if nrhs == 1 {
             self.solve_one(b, x, work);
         } else {
@@ -95,6 +89,7 @@ impl<T: Scalar> KluSolver<T> {
             + vec_bytes(&f.u_val)
             + vec_bytes(&f.udiag)
             + vec_bytes(&f.sn_last)
+            + vec_bytes(&f.u_sn_first)
             + vec_bytes(&f.u_dense)
             + vec_bytes(&f.f_colptr)
             + vec_bytes(&f.f_rowidx)
@@ -109,6 +104,11 @@ impl<T: Scalar> KluSolver<T> {
                 .sum::<u64>()
             + vec_bytes(&f.scratch.done)
             + vec_bytes(&f.modes)
+            + f.btf_solve.heap_bytes()
+            + f.solve_trees
+                .iter()
+                .map(solve_plan::SolveTree::heap_bytes)
+                .sum::<u64>()
     }
 
     /// One-shot analyze + factor with the given settings. Skips the a-priori
@@ -211,33 +211,64 @@ impl<T: Scalar> KluSolver<T> {
         &self.factors.rs_inv
     }
 
-    fn solve_one(&self, b: &[T], x: &mut [T], work: &mut crate::SolveWork<T>) {
+    fn solve_work_entries(&self) -> usize {
         let f = &self.factors;
-        let w = &mut work.y;
-        w.clear();
+        f.l_val.len() + f.u_val.len() + f.f_val.len() + f.n
+    }
+
+    fn solve_one_buf(&self, b: &[T], x: &mut [T], w: &mut [T], gather: &mut [T], allow_par: bool) {
+        let f = &self.factors;
         if f.scaled {
-            w.extend(
-                f.row_perm
-                    .iter()
-                    .map(|&orig| b[orig] * T::from_real(f.rs_inv[orig])),
-            );
+            for (dst, &orig) in w.iter_mut().zip(&f.row_perm) {
+                *dst = b[orig] * T::from_real(f.rs_inv[orig]);
+            }
         } else {
-            w.extend(f.row_perm.iter().map(|&orig| b[orig]));
+            for (dst, &orig) in w.iter_mut().zip(&f.row_perm) {
+                *dst = b[orig];
+            }
         }
-        debug_assert!(work.gather.iter().all(|v| *v == T::zero()));
-        if work.gather.len() < f.l_widest {
-            work.gather.resize(f.l_widest, T::zero());
+        debug_assert!(gather.iter().all(|v| *v == T::zero()));
+        if allow_par {
+            solve_tile_par::<T, 1>(f, 1, 0, w, gather);
+        } else {
+            pulp::Arch::new().dispatch(SolveTileSerial::<T, 1> {
+                f,
+                nrhs: 1,
+                c0: 0,
+                w,
+                gather,
+            });
         }
-        self.solve_permuted(w, &mut work.gather);
         for (k, &c) in f.col_perm.iter().enumerate() {
             x[c] = w[k];
         }
     }
 
-    fn solve_transpose_one(&self, b: &[T], x: &mut [T], w: &mut Vec<T>) {
+    fn solve_one(&self, b: &[T], x: &mut [T], work: &mut crate::SolveWork<T>) {
         let f = &self.factors;
-        w.clear();
-        w.extend(f.col_perm.iter().map(|&c| b[c]));
+        crate::memory::grow(&mut work.y, f.n);
+        let allow_par = rspool::threads() > 1;
+        let widest = f.l_widest.max(f.u_widest);
+        let (max_anc, max_ext) = f.max_tree_scratch();
+        let workers = if allow_par { rspool::threads() } else { 1 };
+        let need = max_ext + workers * (max_anc + widest);
+        if work.gather.len() < need {
+            work.gather.resize(need, T::zero());
+        }
+        self.solve_one_buf(
+            b,
+            x,
+            &mut work.y[..f.n],
+            &mut work.gather[..need],
+            allow_par,
+        );
+    }
+
+    fn solve_transpose_one(&self, b: &[T], x: &mut [T], w: &mut [T]) {
+        let f = &self.factors;
+        for (dst, &c) in w.iter_mut().zip(&f.col_perm) {
+            *dst = b[c];
+        }
         self.solve_permuted_transpose(w);
         if f.scaled {
             for (k, &orig) in f.row_perm.iter().enumerate() {
@@ -248,6 +279,41 @@ impl<T: Scalar> KluSolver<T> {
                 x[orig] = w[k];
             }
         }
+    }
+
+    fn solve_transpose_block(&self, b: &[T], nrhs: usize, x: &mut [T], w_buf: &mut Vec<T>) {
+        let n = self.factors.n;
+        let width = if rspool::threads() > 1 {
+            let ops = (nrhs * self.solve_work_entries()) as f64;
+            rspool::Work::of(ops, SOLVE_RATE.of::<T>()).width(nrhs)
+        } else {
+            1
+        };
+        if width <= 1 {
+            crate::memory::grow(w_buf, n);
+            let w = &mut w_buf[..n];
+            for c in 0..nrhs {
+                let cols = c * n..(c + 1) * n;
+                self.solve_transpose_one(&b[cols.clone()], &mut x[cols], w);
+            }
+            return;
+        }
+        crate::memory::grow(w_buf, n * width);
+        let xp = PanelPtr(x.as_mut_ptr());
+        let wp = PanelPtr(w_buf.as_mut_ptr());
+        let base = nrhs / width;
+        let extra = nrhs % width;
+        rspool::run_width(width, width, &|q| {
+            let c0 = q * base + q.min(extra);
+            let c1 = c0 + base + usize::from(q < extra);
+            // SAFETY: worker `q` owns `w_buf[q*n..(q+1)*n]` and columns `c0..c1` of `x`.
+            let wq = unsafe { std::slice::from_raw_parts_mut(wp.get().add(q * n), n) };
+            for c in c0..c1 {
+                // SAFETY: column `c` lies inside worker `q`'s disjoint range `c0..c1`.
+                let xc = unsafe { std::slice::from_raw_parts_mut(xp.get().add(c * n), n) };
+                self.solve_transpose_one(&b[c * n..(c + 1) * n], xc, wq);
+            }
+        });
     }
 
     // https://github.com/milanofthe/rslab/issues/290
@@ -273,9 +339,122 @@ impl<T: Scalar> KluSolver<T> {
     fn solve_block(&self, b: &[T], nrhs: usize, x: &mut [T], work: &mut crate::SolveWork<T>) {
         let f = &self.factors;
         let n = f.n;
+        let threads = rspool::threads();
+        let widest = f.l_widest.max(f.u_widest);
+        let (max_anc, max_ext) = f.max_tree_scratch();
+        let per_lane = widest + max_anc;
         crate::memory::grow(&mut work.y, n * nrhs);
-        let w = &mut work.y[..n * nrhs];
-        if f.scaled {
+
+        if threads > 1 && !f.solve_trees.is_empty() && nrhs <= 2 * SOLVE_RHS_TILE {
+            let max_tile = nrhs.min(2 * SOLVE_RHS_TILE);
+            let need = (max_ext + threads * per_lane) * max_tile;
+            if work.gather.len() < need {
+                work.gather.resize(need, T::zero());
+            }
+            self.solve_block_buf(
+                b,
+                nrhs,
+                x,
+                &mut work.y[..n * nrhs],
+                &mut work.gather[..need],
+                true,
+            );
+            return;
+        }
+
+        let width = if threads > 1 {
+            let ops = (nrhs * self.solve_work_entries()) as f64;
+            rspool::Work::of(ops, SOLVE_RATE.of::<T>()).width(nrhs)
+        } else {
+            1
+        };
+        if width <= 1 {
+            let need = per_lane * nrhs.min(2 * SOLVE_RHS_TILE);
+            if work.gather.len() < need {
+                work.gather.resize(need, T::zero());
+            }
+            self.solve_block_buf(
+                b,
+                nrhs,
+                x,
+                &mut work.y[..n * nrhs],
+                &mut work.gather[..need],
+                false,
+            );
+            return;
+        }
+        let base = nrhs / width;
+        let extra = nrhs % width;
+        let max_g = base + usize::from(extra > 0);
+        let per_gather = per_lane * max_g.min(2 * SOLVE_RHS_TILE);
+        let need_gather = per_gather * width;
+        if work.gather.len() < need_gather {
+            work.gather.resize(need_gather, T::zero());
+        }
+        let xp = PanelPtr(x.as_mut_ptr());
+        let wp = PanelPtr(work.y.as_mut_ptr());
+        let gp = PanelPtr(work.gather.as_mut_ptr());
+        rspool::run_width(width, width, &|q| {
+            let c0 = q * base + q.min(extra);
+            let g = base + usize::from(q < extra);
+            let bc = &b[c0 * n..(c0 + g) * n];
+            // SAFETY: each worker `q` owns disjoint columns `c0..c0 + g` of
+            // `x` and `work.y`, and its own `per_gather` slice of `work.gather`.
+            let (xc, wc, gc) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(xp.get().add(c0 * n), g * n),
+                    std::slice::from_raw_parts_mut(wp.get().add(c0 * n), g * n),
+                    std::slice::from_raw_parts_mut(gp.get().add(q * per_gather), per_gather),
+                )
+            };
+            if g == 1 {
+                self.solve_one_buf(bc, xc, wc, gc, false);
+            } else {
+                self.solve_block_buf(bc, g, xc, wc, gc, false);
+            }
+        });
+    }
+
+    fn solve_block_buf(
+        &self,
+        b: &[T],
+        nrhs: usize,
+        x: &mut [T],
+        w: &mut [T],
+        gather: &mut [T],
+        allow_par: bool,
+    ) {
+        let f = &self.factors;
+        let n = f.n;
+        let perm_work = rspool::Work::of((n * nrhs) as f64, &PERM_RATE);
+        let par_perm = allow_par && perm_work.width(n) > 1;
+        if par_perm {
+            let wp = PanelPtr(w.as_mut_ptr());
+            let scaled = f.scaled;
+            rspool::ranges(n, perm_work, |r| {
+                for k in r {
+                    let orig = f.row_perm[k];
+                    let sv = if scaled {
+                        T::from_real(f.rs_inv[orig])
+                    } else {
+                        T::one()
+                    };
+                    // SAFETY: each index `k` writes disjoint row `k` of `w`.
+                    unsafe {
+                        let dst = wp.get().add(k * nrhs);
+                        if scaled {
+                            for c in 0..nrhs {
+                                *dst.add(c) = b[c * n + orig] * sv;
+                            }
+                        } else {
+                            for c in 0..nrhs {
+                                *dst.add(c) = b[c * n + orig];
+                            }
+                        }
+                    }
+                }
+            });
+        } else if f.scaled {
             for (k, &orig) in f.row_perm.iter().enumerate() {
                 let sv = T::from_real(f.rs_inv[orig]);
                 for c in 0..nrhs {
@@ -289,130 +468,649 @@ impl<T: Scalar> KluSolver<T> {
                 }
             }
         }
-        pulp::Arch::new().dispatch(SolveBlock { f, nrhs, w });
-        for (k, &col) in f.col_perm.iter().enumerate() {
-            for c in 0..nrhs {
-                x[c * n + col] = w[k * nrhs + c];
-            }
-        }
-    }
-    fn solve_permuted(&self, w: &mut [T], tmp: &mut [T]) {
-        let f = &self.factors;
-        for b in (0..f.block_ptr.len() - 1).rev() {
-            let (bs, be) = (f.block_ptr[b], f.block_ptr[b + 1]);
-            let mut j = bs;
-            while j < be {
-                let q = f.sn_last[j] as usize;
-                if q > j {
-                    // SAFETY: the rows of `L(:, q)` are final positions in
-                    // `w`, `tmp` holds `l_widest` entries.
+        debug_assert!(gather.iter().all(|v| *v == T::zero()));
+        dispatch_tiles(f, nrhs, w, gather, allow_par);
+        if par_perm {
+            let xp = PanelPtr(x.as_mut_ptr());
+            rspool::ranges(n, perm_work, |r| {
+                for k in r {
+                    let col = f.col_perm[k];
+                    // SAFETY: `col_perm` is a permutation, so each `k` writes disjoint `col`.
                     unsafe {
-                        super::supernode::apply(
-                            w,
-                            0,
-                            tmp,
-                            &f.l_colptr,
-                            &f.l_rowidx,
-                            (f.l_val.as_ptr(), 0),
-                            (j, q),
-                        );
+                        for c in 0..nrhs {
+                            *xp.get().add(c * n + col) = w[k * nrhs + c];
+                        }
                     }
-                    j = q + 1;
-                    continue;
                 }
-                let (lo, hi) = (f.l_colptr[j], f.l_colptr[j + 1]);
-                sub_col(w, w[j], &f.l_rowidx[lo..hi], &f.l_val[lo..hi]);
-                j += 1;
-            }
-            for j in (bs..be).rev() {
-                let xj = w[j] / f.udiag[j];
-                w[j] = xj;
-                let (lo, hi) = (f.u_colptr[j], f.u_colptr[j + 1]);
-                sub_col(w, xj, &f.u_rowidx[lo..hi], &f.u_val[lo..hi]);
-            }
-            for j in bs..be {
-                let (lo, hi) = (f.f_colptr[j], f.f_colptr[j + 1]);
-                sub_col(w, w[j], &f.f_rowidx[lo..hi], &f.f_val[lo..hi]);
+            });
+        } else {
+            for (k, &col) in f.col_perm.iter().enumerate() {
+                for c in 0..nrhs {
+                    x[c * n + col] = w[k * nrhs + c];
+                }
             }
         }
     }
 }
 
-struct SolveBlock<'a, T> {
-    f: &'a KluFactors<T>,
-    nrhs: usize,
-    w: &'a mut [T],
+impl<T> KluFactors<T> {
+    fn solve_tree(&self, block: usize) -> Option<&solve_plan::SolveTree> {
+        self.solve_trees
+            .binary_search_by_key(&block, |t| t.block)
+            .ok()
+            .map(|i| &self.solve_trees[i])
+    }
+
+    fn max_tree_scratch(&self) -> (usize, usize) {
+        self.solve_trees.iter().fold((0, 0), |(ma, me), t| {
+            (ma.max(t.anc_len), me.max(t.ext_rows.len()))
+        })
+    }
 }
 
 #[inline(always)]
-fn solve_block_tile<T: Scalar, const W: usize>(
+fn block_sn_min_width<const W: usize>() -> usize {
+    if W >= SOLVE_RHS_TILE {
+        2 * KLU_SN_PASS
+    } else {
+        2
+    }
+}
+
+#[inline(always)]
+unsafe fn scatter_block_ptr<T: Scalar, const W: usize>(
+    wp: *mut T,
+    nrhs: usize,
+    c0: usize,
+    xj: [T; W],
+    rows: &[Ki],
+    vals: &[T],
+) {
+    if W == 1 && xj[0] == T::zero() {
+        return;
+    }
+    for (&r, &val) in rows.iter().zip(vals) {
+        let nv = T::zero() - val;
+        let row = wp.add(r as usize * nrhs + c0);
+        for (u, &x) in xj.iter().enumerate() {
+            let dst = &mut *row.add(u);
+            *dst = fmadd(nv, x, *dst);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_l_step<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    j: usize,
+    wp: *mut T,
+    split: Option<(usize, &[Ki], *mut T)>,
+    tmp: &mut [T],
+) -> usize {
+    let q = f.sn_last[j] as usize;
+    if q + 1 - j >= block_sn_min_width::<W>() {
+        super::supernode::apply_l_block::<T, W>(
+            (wp, nrhs, c0),
+            split,
+            tmp,
+            (&f.l_colptr, &f.l_rowidx, f.l_val.as_ptr()),
+            (j, q),
+        );
+        return q + 1 - j;
+    }
+    let mut xj = [T::zero(); W];
+    std::ptr::copy_nonoverlapping(wp.add(j * nrhs + c0), xj.as_mut_ptr(), W);
+    let (lo, hi) = (f.l_colptr[j], f.l_colptr[j + 1]);
+    if let Some((bs, anc_slot, ap)) = split {
+        if !(W == 1 && xj[0] == T::zero()) {
+            for (&r, &val) in f.l_rowidx[lo..hi].iter().zip(&f.l_val[lo..hi]) {
+                let nv = T::zero() - val;
+                let slot = *anc_slot.get_unchecked(r as usize - bs);
+                let dst = if slot == KI_UNSET {
+                    wp.add(r as usize * nrhs + c0)
+                } else {
+                    ap.add(slot as usize * W)
+                };
+                for (u, &x) in xj.iter().enumerate() {
+                    let d = &mut *dst.add(u);
+                    *d = fmadd(nv, x, *d);
+                }
+            }
+        }
+    } else {
+        scatter_block_ptr(wp, nrhs, c0, xj, &f.l_rowidx[lo..hi], &f.l_val[lo..hi]);
+    }
+    1
+}
+
+#[inline(always)]
+unsafe fn solve_u_step<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    j: usize,
+    wp: *mut T,
+    tmp: &mut [T],
+) -> usize {
+    let p = f.u_sn_first[j] as usize;
+    if j + 1 - p >= block_sn_min_width::<W>() {
+        super::supernode::apply_u_block::<T, W>(
+            (wp, nrhs, c0),
+            tmp,
+            &f.udiag,
+            (&f.u_colptr, &f.u_rowidx, f.u_val.as_ptr()),
+            (p, j),
+        );
+        return j + 1 - p;
+    }
+    let d = *f.udiag.get_unchecked(j);
+    let row = wp.add(j * nrhs + c0);
+    let mut xj = [T::zero(); W];
+    for (u, dst) in xj.iter_mut().enumerate() {
+        let v = *row.add(u) / d;
+        *row.add(u) = v;
+        *dst = v;
+    }
+    let (lo, hi) = (f.u_colptr[j], f.u_colptr[j + 1]);
+    scatter_block_ptr(wp, nrhs, c0, xj, &f.u_rowidx[lo..hi], &f.u_val[lo..hi]);
+    1
+}
+
+#[inline(always)]
+unsafe fn solve_l_cols<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    cols: &[Ki],
+    wp: *mut T,
+    split: Option<(usize, &[Ki], *mut T)>,
+    tmp: &mut [T],
+) {
+    let mut i = 0;
+    while i < cols.len() {
+        i += solve_l_step::<T, W>(f, nrhs, c0, cols[i] as usize, wp, split, tmp);
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_u_cols<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    cols: &[Ki],
+    wp: *mut T,
+    tmp: &mut [T],
+) {
+    let mut i = cols.len();
+    while i > 0 {
+        let step = solve_u_step::<T, W>(f, nrhs, c0, cols[i - 1] as usize, wp, tmp);
+        i -= step;
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_u_range<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    (bs, be): (usize, usize),
+    wp: *mut T,
+    tmp: &mut [T],
+) {
+    let mut j = be;
+    while j > bs {
+        j -= solve_u_step::<T, W>(f, nrhs, c0, j - 1, wp, tmp);
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_lu_plain<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    (bs, be): (usize, usize),
+    wp: *mut T,
+    tmp: &mut [T],
+) {
+    let mut j = bs;
+    while j < be {
+        j += solve_l_step::<T, W>(f, nrhs, c0, j, wp, None, tmp);
+    }
+    solve_u_range::<T, W>(f, nrhs, c0, (bs, be), wp, tmp);
+}
+
+#[inline(always)]
+unsafe fn solve_tree_serial<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    tree: &solve_plan::SolveTree,
+    nrhs: usize,
+    c0: usize,
+    wp: *mut T,
+    tmp: &mut [T],
+    acc_all: &mut [T],
+) {
+    let (bs, be) = (f.block_ptr[tree.block], f.block_ptr[tree.block + 1]);
+    let nsub = tree.sub_ptr.len() - 1;
+    let acc = &mut acc_all[..tree.anc_len * W];
+    for p in 0..nsub {
+        let scols = &tree.cols[tree.sub_ptr[p]..tree.sub_ptr[p + 1]];
+        solve_l_cols::<T, W>(
+            f,
+            nrhs,
+            c0,
+            scols,
+            wp,
+            Some((bs, &tree.anc_slot, acc.as_mut_ptr())),
+            tmp,
+        );
+        for &r in &tree.ext_rows[tree.ext_ptr[p]..tree.ext_ptr[p + 1]] {
+            let s = tree.anc_slot[r as usize - bs] as usize * W;
+            let row = wp.add(r as usize * nrhs + c0);
+            for u in 0..W {
+                let dst = &mut *row.add(u);
+                *dst = *dst + acc[s + u];
+                acc[s + u] = T::zero();
+            }
+        }
+    }
+    let anc = &tree.cols[tree.sub_ptr[nsub]..];
+    solve_l_cols::<T, W>(f, nrhs, c0, anc, wp, None, tmp);
+    solve_u_range::<T, W>(f, nrhs, c0, (bs, be), wp, tmp);
+}
+
+#[inline(always)]
+unsafe fn apply_f_tile<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    (bs, be): (usize, usize),
+    wp: *mut T,
+) {
+    for j in bs..be {
+        let mut xj = [T::zero(); W];
+        std::ptr::copy_nonoverlapping(wp.add(j * nrhs + c0), xj.as_mut_ptr(), W);
+        let (lo, hi) = (f.f_colptr[j], f.f_colptr[j + 1]);
+        scatter_block_ptr(wp, nrhs, c0, xj, &f.f_rowidx[lo..hi], &f.f_val[lo..hi]);
+    }
+}
+
+struct SolveSubtreeWorker<'a, T, const W: usize> {
+    f: &'a KluFactors<T>,
+    tree: &'a solve_plan::SolveTree,
+    bs: usize,
+    nrhs: usize,
+    c0: usize,
+    next: &'a std::sync::atomic::AtomicUsize,
+    wp: PanelPtr<T>,
+    ext_vals: Option<(PanelPtr<T>, &'a mut [T])>,
+    tmp: &'a mut [T],
+}
+
+impl<T: Scalar, const W: usize> pulp::WithSimd for SolveSubtreeWorker<'_, T, W> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        let Self {
+            f,
+            tree,
+            bs,
+            nrhs,
+            c0,
+            next,
+            wp,
+            mut ext_vals,
+            tmp,
+        } = self;
+        let nsub = tree.sub_ptr.len() - 1;
+        loop {
+            let p = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if p >= nsub {
+                break;
+            }
+            let scols = &tree.cols[tree.sub_ptr[p]..tree.sub_ptr[p + 1]];
+            if let Some((ep, acc)) = ext_vals.as_mut() {
+                // SAFETY: disjoint subtrees write disjoint `w` slots and `ext_vals`.
+                unsafe {
+                    solve_l_cols::<T, W>(
+                        f,
+                        nrhs,
+                        c0,
+                        scols,
+                        wp.get(),
+                        Some((bs, &tree.anc_slot, acc.as_mut_ptr())),
+                        tmp,
+                    );
+                    let (e0, e1) = (tree.ext_ptr[p], tree.ext_ptr[p + 1]);
+                    for (off, &r) in tree.ext_rows[e0..e1].iter().enumerate() {
+                        let s = *tree.anc_slot.get_unchecked(r as usize - bs) as usize * W;
+                        let dst = ep.get().add((e0 + off) * W);
+                        for u in 0..W {
+                            *dst.add(u) = *acc.get_unchecked(s + u);
+                            *acc.get_unchecked_mut(s + u) = T::zero();
+                        }
+                    }
+                }
+            } else {
+                // SAFETY: every U entry in subtree `p` stays strictly inside `p`.
+                unsafe { solve_u_cols::<T, W>(f, nrhs, c0, scols, wp.get(), tmp) };
+            }
+        }
+    }
+}
+
+struct SolveAncCols<'a, T, const W: usize> {
+    f: &'a KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    cols: &'a [Ki],
+    wp: PanelPtr<T>,
+    tmp: &'a mut [T],
+}
+
+impl<T: Scalar, const W: usize> pulp::WithSimd for SolveAncCols<'_, T, W> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        // SAFETY: caller grants exclusive access to indices touched by `cols`.
+        unsafe {
+            solve_l_cols::<T, W>(
+                self.f,
+                self.nrhs,
+                self.c0,
+                self.cols,
+                self.wp.get(),
+                None,
+                self.tmp,
+            );
+            solve_u_cols::<T, W>(
+                self.f,
+                self.nrhs,
+                self.c0,
+                self.cols,
+                self.wp.get(),
+                self.tmp,
+            );
+        }
+    }
+}
+
+struct SolveBlockOne<'a, T, const W: usize> {
+    f: &'a KluFactors<T>,
+    block: usize,
+    nrhs: usize,
+    c0: usize,
+    wp: PanelPtr<T>,
+    gather: &'a mut [T],
+}
+
+impl<T: Scalar, const W: usize> pulp::WithSimd for SolveBlockOne<'_, T, W> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        let Self {
+            f,
+            block,
+            nrhs,
+            c0,
+            wp,
+            gather,
+        } = self;
+        let widest = f.l_widest.max(f.u_widest);
+        let (tmp, acc_all) = gather.split_at_mut(widest * W);
+        // SAFETY: caller grants exclusive access to block `block`.
+        unsafe {
+            if let Some(tree) = f.solve_tree(block) {
+                solve_tree_serial::<T, W>(f, tree, nrhs, c0, wp.get(), tmp, acc_all);
+            } else {
+                let range = (f.block_ptr[block], f.block_ptr[block + 1]);
+                solve_lu_plain::<T, W>(f, nrhs, c0, range, wp.get(), tmp);
+            }
+        }
+    }
+}
+
+fn solve_block_par<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    blk: usize,
+    nrhs: usize,
+    c0: usize,
+    w: &mut [T],
+    gather: &mut [T],
+) {
+    let arch = pulp::Arch::new();
+    let widest = f.l_widest.max(f.u_widest);
+    let wp = PanelPtr(w.as_mut_ptr());
+    let range = (f.block_ptr[blk], f.block_ptr[blk + 1]);
+    let Some(tree) = f.solve_tree(blk) else {
+        arch.dispatch(SolveBlockOne::<T, W> {
+            f,
+            block: blk,
+            nrhs,
+            c0,
+            wp,
+            gather,
+        });
+        return;
+    };
+    let nsub = tree.sub_ptr.len() - 1;
+    let half = ((tree.par_work / 2) * W as u64) as f64;
+    let par_width = rspool::Work::of(half, SOLVE_RATE.of::<T>()).width(nsub);
+    if par_width < 2 {
+        arch.dispatch(SolveBlockOne::<T, W> {
+            f,
+            block: blk,
+            nrhs,
+            c0,
+            wp,
+            gather,
+        });
+        return;
+    }
+    let bs = range.0;
+    let ext_len = tree.ext_rows.len() * W;
+    let stride = (tree.anc_len + widest) * W;
+    let (ext_vals, rest) = gather.split_at_mut(ext_len);
+    let ep = PanelPtr(ext_vals.as_mut_ptr());
+    let rp = PanelPtr(rest.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    rspool::run_width(par_width, par_width, &|q| {
+        // SAFETY: worker `q` owns `rest[q * stride..(q + 1) * stride]`.
+        let (acc_q, tmp_q) = unsafe {
+            let base = rp.get().add(q * stride);
+            (
+                std::slice::from_raw_parts_mut(base, tree.anc_len * W),
+                std::slice::from_raw_parts_mut(base.add(tree.anc_len * W), widest * W),
+            )
+        };
+        arch.dispatch(SolveSubtreeWorker::<T, W> {
+            f,
+            tree,
+            bs,
+            nrhs,
+            c0,
+            next: &next,
+            wp,
+            ext_vals: Some((ep, acc_q)),
+            tmp: tmp_q,
+        });
+    });
+    for (idx, &r) in tree.ext_rows.iter().enumerate() {
+        let base = r as usize * nrhs + c0;
+        let ebase = idx * W;
+        for u in 0..W {
+            w[base + u] = w[base + u] + ext_vals[ebase + u];
+            ext_vals[ebase + u] = T::zero();
+        }
+    }
+    let anc_cols = &tree.cols[tree.sub_ptr[nsub]..];
+    arch.dispatch(SolveAncCols::<T, W> {
+        f,
+        nrhs,
+        c0,
+        cols: anc_cols,
+        wp,
+        tmp: &mut rest[..widest * W],
+    });
+    let next_u = std::sync::atomic::AtomicUsize::new(0);
+    rspool::run_width(par_width, par_width, &|q| {
+        // SAFETY: worker `q` owns `rest[q * stride..q * stride + widest * W]`.
+        let tmp_q = unsafe { std::slice::from_raw_parts_mut(rp.get().add(q * stride), widest * W) };
+        arch.dispatch(SolveSubtreeWorker::<T, W> {
+            f,
+            tree,
+            bs,
+            nrhs,
+            c0,
+            next: &next_u,
+            wp,
+            ext_vals: None,
+            tmp: tmp_q,
+        });
+    });
+}
+
+fn solve_tile_par<T: Scalar, const W: usize>(
     f: &KluFactors<T>,
     nrhs: usize,
     c0: usize,
     w: &mut [T],
+    gather: &mut [T],
 ) {
-    let scatter = |w: &mut [T], xj: [T; W], rows: &[Ki], vals: &[T]| {
-        for (&r, &val) in rows.iter().zip(vals) {
-            let nv = T::zero() - val;
-            let base = r as usize * nrhs + c0;
-            debug_assert!(base + W <= w.len());
-            // SAFETY: `r < f.n` and `c0 + W <= nrhs`.
-            let row = unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().add(base), W) };
-            for (dst, &x) in row.iter_mut().zip(&xj) {
-                *dst = fmadd(nv, x, *dst);
+    let arch = pulp::Arch::new();
+    let wp = PanelPtr(w.as_mut_ptr());
+    if f.btf_solve.is_active() {
+        let btf = &f.btf_solve;
+        let widest = f.l_widest.max(f.u_widest);
+        let (max_anc, _) = f.max_tree_scratch();
+        let stride = (max_anc + widest) * W;
+        for l in 0..btf.level_work.len() {
+            let blocks = &btf.level_blocks[btf.level_ptr[l]..btf.level_ptr[l + 1]];
+            let k = if blocks.len() >= 2 {
+                let ops = (btf.level_work[l] * W as u64) as f64;
+                rspool::Work::of(ops, SOLVE_RATE.of::<T>()).width(blocks.len())
+            } else {
+                1
+            };
+            if k >= 2 {
+                let gp = PanelPtr(gather.as_mut_ptr());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                rspool::run_width(k, k, &|q| {
+                    // SAFETY: worker `q` owns `gather[q * stride..(q + 1) * stride]`.
+                    let gq =
+                        unsafe { std::slice::from_raw_parts_mut(gp.get().add(q * stride), stride) };
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= blocks.len() {
+                            break;
+                        }
+                        arch.dispatch(SolveBlockOne::<T, W> {
+                            f,
+                            block: blocks[i],
+                            nrhs,
+                            c0,
+                            wp,
+                            gather: gq,
+                        });
+                    }
+                });
+                for &b in blocks {
+                    let range = (f.block_ptr[b], f.block_ptr[b + 1]);
+                    // SAFETY: `F` scatter stays in bounds of `w`.
+                    unsafe { apply_f_tile::<T, W>(f, nrhs, c0, range, wp.get()) };
+                }
+            } else {
+                for &b in blocks {
+                    solve_block_par::<T, W>(f, b, nrhs, c0, w, gather);
+                    let range = (f.block_ptr[b], f.block_ptr[b + 1]);
+                    // SAFETY: `F` scatter stays in bounds of `w`.
+                    unsafe { apply_f_tile::<T, W>(f, nrhs, c0, range, wp.get()) };
+                }
             }
         }
-    };
+        return;
+    }
     for blk in (0..f.block_ptr.len() - 1).rev() {
-        let (bs, be) = (f.block_ptr[blk], f.block_ptr[blk + 1]);
-        for j in bs..be {
-            let mut xj = [T::zero(); W];
-            xj.copy_from_slice(&w[j * nrhs + c0..j * nrhs + c0 + W]);
-            let (lo, hi) = (f.l_colptr[j], f.l_colptr[j + 1]);
-            scatter(w, xj, &f.l_rowidx[lo..hi], &f.l_val[lo..hi]);
-        }
-        for j in (bs..be).rev() {
-            let d = f.udiag[j];
-            let mut xj = [T::zero(); W];
-            let row = &mut w[j * nrhs + c0..j * nrhs + c0 + W];
-            for (dst, src) in xj.iter_mut().zip(row.iter_mut()) {
-                let v = *src / d;
-                *src = v;
-                *dst = v;
+        solve_block_par::<T, W>(f, blk, nrhs, c0, w, gather);
+        let range = (f.block_ptr[blk], f.block_ptr[blk + 1]);
+        // SAFETY: `F` scatter stays in bounds of `w`.
+        unsafe { apply_f_tile::<T, W>(f, nrhs, c0, range, wp.get()) };
+    }
+}
+
+struct SolveTileSerial<'a, T, const W: usize> {
+    f: &'a KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    w: &'a mut [T],
+    gather: &'a mut [T],
+}
+
+impl<T: Scalar, const W: usize> pulp::WithSimd for SolveTileSerial<'_, T, W> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        let Self {
+            f,
+            nrhs,
+            c0,
+            w,
+            gather,
+        } = self;
+        let widest = f.l_widest.max(f.u_widest);
+        let (tmp, acc_all) = gather.split_at_mut(widest * W);
+        let wp = w.as_mut_ptr();
+        for blk in (0..f.block_ptr.len() - 1).rev() {
+            let range = (f.block_ptr[blk], f.block_ptr[blk + 1]);
+            // SAFETY: `wp` covers `n * nrhs`; `tmp`/`acc_all` are sized for `W`.
+            unsafe {
+                if let Some(tree) = f.solve_tree(blk) {
+                    solve_tree_serial::<T, W>(f, tree, nrhs, c0, wp, tmp, acc_all);
+                } else {
+                    solve_lu_plain::<T, W>(f, nrhs, c0, range, wp, tmp);
+                }
+                apply_f_tile::<T, W>(f, nrhs, c0, range, wp);
             }
-            let (lo, hi) = (f.u_colptr[j], f.u_colptr[j + 1]);
-            scatter(w, xj, &f.u_rowidx[lo..hi], &f.u_val[lo..hi]);
-        }
-        for j in bs..be {
-            let mut xj = [T::zero(); W];
-            xj.copy_from_slice(&w[j * nrhs + c0..j * nrhs + c0 + W]);
-            let (lo, hi) = (f.f_colptr[j], f.f_colptr[j + 1]);
-            scatter(w, xj, &f.f_rowidx[lo..hi], &f.f_val[lo..hi]);
         }
     }
 }
 
-impl<T: Scalar> pulp::WithSimd for SolveBlock<'_, T> {
-    type Output = ();
-    #[inline(always)]
-    fn with_simd<S: pulp::Simd>(self, _: S) {
-        let Self { f, nrhs, w } = self;
-        let mut c0 = 0;
-        while c0 < nrhs {
-            let rem = nrhs - c0;
-            if rem >= 2 * crate::constants::SOLVE_RHS_TILE {
-                solve_block_tile::<T, { 2 * crate::constants::SOLVE_RHS_TILE }>(f, nrhs, c0, w);
-                c0 += 2 * crate::constants::SOLVE_RHS_TILE;
-            } else if rem >= crate::constants::SOLVE_RHS_TILE {
-                solve_block_tile::<T, { crate::constants::SOLVE_RHS_TILE }>(f, nrhs, c0, w);
-                c0 += crate::constants::SOLVE_RHS_TILE;
-            } else if rem >= 2 {
-                solve_block_tile::<T, 2>(f, nrhs, c0, w);
-                c0 += 2;
-            } else {
-                solve_block_tile::<T, 1>(f, nrhs, c0, w);
-                c0 += 1;
-            }
+fn dispatch_tiles<T: Scalar>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    w: &mut [T],
+    gather: &mut [T],
+    allow_par: bool,
+) {
+    let arch = pulp::Arch::new();
+    let mut c0 = 0;
+    while c0 < nrhs {
+        let rem = nrhs - c0;
+        macro_rules! run {
+            ($W:expr) => {{
+                if allow_par {
+                    solve_tile_par::<T, { $W }>(f, nrhs, c0, w, gather);
+                } else {
+                    arch.dispatch(SolveTileSerial::<T, { $W }> {
+                        f,
+                        nrhs,
+                        c0,
+                        w,
+                        gather,
+                    });
+                }
+                c0 += $W;
+            }};
+        }
+        if rem >= 2 * SOLVE_RHS_TILE {
+            run!(2 * SOLVE_RHS_TILE);
+        } else if rem >= SOLVE_RHS_TILE {
+            run!(SOLVE_RHS_TILE);
+        } else if rem >= 2 {
+            run!(2);
+        } else {
+            run!(1);
         }
     }
 }
