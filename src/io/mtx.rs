@@ -28,21 +28,30 @@ impl<T: Scalar> MtxMatrix<T> {
         mat
     }
 
+    fn build_csc<M>(
+        &self,
+        build: impl FnOnce(usize, &[usize], &[usize], &[T]) -> Result<M, RslabError>,
+    ) -> Result<M, RslabError> {
+        let mut rows = Vec::with_capacity(self.entries.len());
+        let mut cols = Vec::with_capacity(self.entries.len());
+        let mut vals = Vec::with_capacity(self.entries.len());
+        for &(r, c, v) in &self.entries {
+            rows.push(r);
+            cols.push(c);
+            vals.push(v);
+        }
+        build(self.n, &rows, &cols, &vals)
+    }
+
     /// Convert to a CSC sparse matrix (lower triangle).
     pub fn to_csc(&self) -> Result<CscMatrix<T>, RslabError> {
-        let rows: Vec<usize> = self.entries.iter().map(|&(r, _, _)| r).collect();
-        let cols: Vec<usize> = self.entries.iter().map(|&(_, c, _)| c).collect();
-        let vals: Vec<T> = self.entries.iter().map(|&(_, _, v)| v).collect();
-        CscMatrix::from_triplets(self.n, &rows, &cols, &vals)
+        self.build_csc(CscMatrix::from_triplets)
     }
 
     /// Convert to a general (full, unsymmetric) CSC matrix, keeping every entry
     /// as given - the form the unsymmetric LU path / a `LinearOperator` uses.
     pub fn to_general_csc(&self) -> Result<GeneralCsc<T>, RslabError> {
-        let rows: Vec<usize> = self.entries.iter().map(|&(r, _, _)| r).collect();
-        let cols: Vec<usize> = self.entries.iter().map(|&(_, c, _)| c).collect();
-        let vals: Vec<T> = self.entries.iter().map(|&(_, _, v)| v).collect();
-        GeneralCsc::from_triplets(self.n, &rows, &cols, &vals)
+        self.build_csc(GeneralCsc::from_triplets)
     }
 }
 

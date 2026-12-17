@@ -8,6 +8,7 @@
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use crate::sparse::layout::CscLayout;
+use crate::sparse::{demote_parts, validate_csc};
 
 /// A general sparse matrix in compressed-sparse-column form. Every stored entry
 /// is kept as given (no symmetry assumption). Column `j` occupies
@@ -25,12 +26,7 @@ impl<T: Scalar> GeneralCsc<T> {
     /// This matrix in the lower-precision field (same pattern), the input of
     /// a [`MixedPrecision`](crate::MixedPrecision) factor.
     pub fn demoted(&self) -> GeneralCsc<T::Low> {
-        GeneralCsc {
-            n: self.n,
-            col_ptr: self.col_ptr.clone(),
-            row_idx: self.row_idx.clone(),
-            values: self.values.iter().map(|&v| v.demote()).collect(),
-        }
+        demote_parts(self.n, &self.col_ptr, &self.row_idx, &self.values)
     }
 
     /// Build from `(row, col, value)` triplets. Indices are 0-based; duplicates
@@ -156,58 +152,14 @@ impl<T: Scalar> GeneralCsc<T> {
     /// produces the canonical form; this guards hand-constructed matrices
     /// (the fields are `pub`).
     pub fn validate(&self) -> Result<(), RslabError> {
-        if self.col_ptr.len() != self.n + 1 {
-            return Err(RslabError::InvalidInput(
-                "GeneralCsc: bad col_ptr length".to_string(),
-            ));
-        }
-        if self.row_idx.len() != self.values.len() {
-            return Err(RslabError::InvalidInput(
-                "GeneralCsc: row_idx/values length mismatch".to_string(),
-            ));
-        }
-        if *self.col_ptr.first().unwrap_or(&0) != 0 {
-            return Err(RslabError::InvalidInput(format!(
-                "GeneralCsc: col_ptr[0] must be 0, got {}",
-                self.col_ptr[0]
-            )));
-        }
-        if *self.col_ptr.last().unwrap_or(&0) != self.row_idx.len() {
-            return Err(RslabError::InvalidInput(
-                "GeneralCsc: col_ptr[n] != nnz".to_string(),
-            ));
-        }
-        for j in 0..self.n {
-            if self.col_ptr[j + 1] < self.col_ptr[j] {
-                return Err(RslabError::InvalidInput(format!(
-                    "GeneralCsc: col_ptr not monotonically non-decreasing at column {} ({} > {})",
-                    j,
-                    self.col_ptr[j],
-                    self.col_ptr[j + 1]
-                )));
-            }
-        }
-        for j in 0..self.n {
-            let (start, end) = (self.col_ptr[j], self.col_ptr[j + 1]);
-            for k in start..end {
-                if self.row_idx[k] >= self.n {
-                    return Err(RslabError::InvalidInput(format!(
-                        "GeneralCsc: row index {} out of bounds in column {}",
-                        self.row_idx[k], j
-                    )));
-                }
-                if k > start && self.row_idx[k] <= self.row_idx[k - 1] {
-                    return Err(RslabError::InvalidInput(format!(
-                        "GeneralCsc: row indices not strictly increasing in column {} \
-                         ({} then {}); sort and sum duplicates (see from_triplets)",
-                        j,
-                        self.row_idx[k - 1],
-                        self.row_idx[k]
-                    )));
-                }
-            }
-        }
-        Ok(())
+        validate_csc(
+            self.n,
+            &self.col_ptr,
+            &self.row_idx,
+            self.values.len(),
+            false,
+            "GeneralCsc",
+        )
     }
 }
 
