@@ -288,8 +288,7 @@ fn side_pass(
     graph: &Graph,
     labels: &mut [u8],
     class_w: &mut [i64; 3],
-    into: usize,
-    side_cap: i64,
+    (into, side_cap): (usize, i64),
     opts: &MetisOptions,
     rng: &mut SplitMix,
     ws: &mut Workspace,
@@ -351,13 +350,20 @@ pub(crate) fn refine_node_separator(
         } else {
             PART_B as usize
         };
-        let after_first = side_pass(graph, labels, &mut class_w, first, side_cap, opts, rng, ws);
+        let after_first = side_pass(
+            graph,
+            labels,
+            &mut class_w,
+            (first, side_cap),
+            opts,
+            rng,
+            ws,
+        );
         let after_second = side_pass(
             graph,
             labels,
             &mut class_w,
-            1 - first,
-            side_cap,
+            (1 - first, side_cap),
             opts,
             rng,
             ws,

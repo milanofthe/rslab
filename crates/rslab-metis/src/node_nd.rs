@@ -438,16 +438,17 @@ fn induced_parts(
         let map = verts.iter().map(|&v| vtx_map[v as usize]).collect();
         (induced(graph, verts, &at, w[0] as i32), map)
     };
-    if parallel && start.len() == 3 {
-        let (a, b) = rspool::join(
-            rspool::Work::ns(f64::INFINITY),
-            || build(&start[0..2]),
-            || build(&start[1..3]),
-        );
-        vec![a, b]
-    } else {
-        start.windows(2).map(build).collect()
+    if parallel {
+        if let &[s0, s1, s2] = start {
+            let (a, b) = rspool::join(
+                rspool::Work::ns(f64::INFINITY),
+                || build(&[s0, s1]),
+                || build(&[s1, s2]),
+            );
+            return vec![a, b];
+        }
     }
+    start.windows(2).map(build).collect()
 }
 
 fn induced(graph: &Graph, verts: &[i32], at: &[i32], first: i32) -> Graph {
