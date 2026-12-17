@@ -17,7 +17,6 @@ orderings inside their analyze, so the one-shot number is like for like.
 
 Usage: ``python benches/accel_story.py [bench_out/accel_history.jsonl]``
 """
-import json
 import sys
 from pathlib import Path
 
@@ -69,16 +68,19 @@ YLABEL = "wall time / Accelerate (lower is faster)"
 TICKS = [0.125, 0.25, 0.5, 1, 2, 4, 8]
 
 
+def ver_key(v):
+    return tuple(int(p) for p in v.lstrip("v").split("."))
+
+
 def load(path):
-    rows = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    rows = st.load_jsonl(path)
     if not rows:
         sys.exit(f"no records in {path}")
     return rows
 
 
 def versions(rows):
-    return sorted({r["version"] for r in rows},
-                  key=lambda v: tuple(int(p) for p in v.lstrip("v").split(".")))
+    return sorted({r["version"] for r in rows}, key=ver_key)
 
 
 def accel_ref(rows, metric, version=None):
@@ -92,13 +94,12 @@ def accel_ref(rows, metric, version=None):
     that is a factor of two, enough to invent regressions in paths that did not
     change."""
     cost = METRICS[metric][1]
-    key = lambda v: tuple(int(p) for p in v.lstrip("v").split("."))
-    carriers = sorted({r["version"] for r in rows if r["solver"] == "accel"}, key=key)
+    carriers = sorted({r["version"] for r in rows if r["solver"] == "accel"}, key=ver_key)
     if not carriers:
         return {}
     if version is None:
         version = carriers[-1]
-    ref_v = next((c for c in carriers if key(c) >= key(version)), carriers[-1])
+    ref_v = next((c for c in carriers if ver_key(c) >= ver_key(version)), carriers[-1])
     return {(r["family"], r["name"]): cost(r) for r in rows
             if r["version"] == ref_v and r["solver"] == "accel" and r["res"] < 0.1}
 
@@ -110,11 +111,6 @@ def normalized(rows, ref, metric, version, family, solver):
             if r["version"] == version and r["family"] == family
             and r["solver"] == solver and r["res"] < 0.1
             and (family, r["name"]) in ref and cost(r) > 0}
-
-
-def geomean(xs):
-    xs = [x for x in xs if x > 0 and not np.isnan(x)]
-    return float(np.exp(np.mean(np.log(xs)))) if xs else float("nan")
 
 
 def log_axis(ax, axis="y"):
@@ -134,7 +130,7 @@ def per_class(rows, metric, version):
         vals = [v for n, v in normalized(rows, ref, metric, version, fam, solv).items()
                 if n.split("_")[0] == prefix]
         if vals:
-            out.append((label, geomean(vals), len(vals), color[fam]))
+            out.append((label, st.geomean(vals), len(vals), color[fam]))
     return out
 
 
@@ -173,17 +169,16 @@ def class_bars(rows, ax):
 
 def timeline(rows, ax, metric, annotate=True):
     """Geomean normalized wall time per release, one line per shipped path."""
-    ref = accel_ref(rows, metric)
     vers = versions(rows)
     xs = np.arange(len(vers))
     series = {}
     for fam, solv, label, color in PATHS:
-        ys = [geomean(list(normalized(rows, accel_ref(rows, metric, v), metric, v,
-                                      fam, solv).values()))
+        ys = [st.geomean(normalized(rows, accel_ref(rows, metric, v), metric, v,
+                                    fam, solv).values())
               for v in vers]
         series[label] = ys
         ax.plot(xs, ys, marker="o", ms=3.5, color=color, lw=1.4, label=label)
-    mean = [geomean([series[l][i] for _, _, l, _ in PATHS]) for i in range(len(vers))]
+    mean = [st.geomean(series[l][i] for _, _, l, _ in PATHS) for i in range(len(vers))]
     ax.plot(xs, mean, color=st.DARKGRAY, lw=2.2, ls=":", label="mean over all paths")
     ax.axhline(1.0, color=st.GRAY, lw=1.0, ls="--", label="Accelerate")
 

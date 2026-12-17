@@ -13,7 +13,6 @@ geomean per matrix class, for factor, refactor, solve and one-shot.
 
 Usage: ``python benches/pardiso_corpus_plot.py [pardiso_corpus.jsonl [memory_peak.jsonl]]``
 """
-import json
 import statistics
 import sys
 from pathlib import Path
@@ -43,8 +42,7 @@ def load(path):
     `pardiso` is the reference: the faster, by one-shot time, of PARDISO's
     defaults and its two-level factorization (`pardiso-2l`) where measured."""
     out = {}
-    for line in open(path):
-        row = json.loads(line)
+    for row in st.load_jsonl(path):
         if "error" not in row:
             out.setdefault(row["system"], {})[row["solver"]] = row
     data = {s: v for s, v in out.items() if {"rslab", "pardiso"} <= v.keys()}
@@ -84,14 +82,10 @@ def ordered(data):
     return sorted(data, key=lambda s: (cls(s), data[s]["rslab"]["n"]))
 
 
-def geomean(xs):
-    return float(np.exp(np.mean(np.log(xs))))
-
-
 def class_table(data):
     """{(class, metric): geomean over the class of RSLAB / PARDISO wall time}."""
-    return {(c, key): geomean([med(data[s]["rslab"], key) / med(data[s]["pardiso"], key)
-                               for s in data if cls(s) == c])
+    return {(c, key): st.geomean(med(data[s]["rslab"], key) / med(data[s]["pardiso"], key)
+                                 for s in data if cls(s) == c)
             for c in sorted({cls(s) for s in data}) for key, _ in METRICS}
 
 
@@ -187,7 +181,7 @@ def main():
         else:
             st.save(fig, OUT / "wct_breakdown.png")
 
-    fig, ratios = estimates([json.loads(line) for line in open(mem_path)])
+    fig, ratios = estimates(st.load_jsonl(mem_path))
     st.save(fig, OUT / "estimate_accuracy.png")
 
     table = class_table(data)

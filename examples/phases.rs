@@ -15,7 +15,10 @@
 //! the grid edge, or the dimension for `mom`.
 use num_complex::Complex;
 use rslab::matgen::{bem, fem, stencil};
-use rslab::{GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic, RefinePolicy, Scalar, Settings};
+use rslab::{
+    Factorization, GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic, RefineOperator, RefinePolicy,
+    Scalar, Settings,
+};
 use std::time::Instant;
 
 type C = Complex<f64>;
@@ -48,7 +51,9 @@ impl Times {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
-        let parts: Vec<String> = (self.0.iter())
+        let parts: Vec<String> = self
+            .0
+            .iter()
             .map(|(n, v)| format!("\"{n}_ms\": {:.4}", med(v)))
             .collect();
         parts.join(", ")
@@ -70,27 +75,66 @@ fn rhs<T: Scalar>(n: usize, nrhs: usize) -> Vec<T> {
         .collect()
 }
 
-macro_rules! supernodal {
-    ($sym:ty, $a:expr, $opts:expr, $reps:expr, $ctx:expr) => {{
-        let (a, opts) = (&$a, &$opts);
-        let (mut times, mut hash) = (Times::default(), 0);
-        for run in 0..=$reps {
-            let keep = run > 0;
-            let _on = keep.then(|| $ctx.enter());
-            let sym = times.time(keep, "analyze", || <$sym>::analyze(a, opts).unwrap());
-            let mut f = times.time(keep, "factor", || sym.factor(a, opts).unwrap());
-            times.time(keep, "refactor", || sym.refactor(a, opts, &mut f).unwrap());
-            let b = rhs(a.n, BLOCK_RHS);
-            let x = times.time(keep, "solve", || f.solve(&b[..a.n]).unwrap());
-            times.time(keep, "solve8", || f.solve_many(&b, BLOCK_RHS).unwrap());
-            let policy = RefinePolicy::steps(REFINE_STEPS);
-            times.time(keep, "refine", || {
-                f.solve_refined(a, &b[..a.n], &policy).unwrap()
-            });
-            hash = fnv1a_bits(&x);
-        }
-        (times, hash)
-    }};
+fn run_phases<T: Scalar, A: RefineOperator<T>, S, F: Factorization<T>>(
+    a: &A,
+    n: usize,
+    reps: usize,
+    ctx: &rsprobe::Context,
+    analyze: impl Fn(&A) -> S,
+    factor: impl Fn(&S, &A) -> F,
+    refactor: impl Fn(&S, &A, &mut F),
+) -> (Times, u64) {
+    let (mut times, mut hash) = (Times::default(), 0);
+    let policy = RefinePolicy::steps(REFINE_STEPS);
+    for run in 0..=reps {
+        let keep = run > 0;
+        let _on = keep.then(|| ctx.enter());
+        let sym = times.time(keep, "analyze", || analyze(a));
+        let mut f = times.time(keep, "factor", || factor(&sym, a));
+        times.time(keep, "refactor", || refactor(&sym, a, &mut f));
+        let b = rhs(n, BLOCK_RHS);
+        let x = times.time(keep, "solve", || f.solve(&b[..n]).unwrap());
+        times.time(keep, "solve8", || f.solve_many(&b, BLOCK_RHS).unwrap());
+        times.time(keep, "refine", || {
+            f.solve_refined(a, &b[..n], &policy).unwrap()
+        });
+        hash = fnv1a_bits(&x);
+    }
+    (times, hash)
+}
+
+fn run_ldlt<T: Scalar>(
+    a: &rslab::CscMatrix<T>,
+    opts: &Settings,
+    reps: usize,
+    ctx: &rsprobe::Context,
+) -> (Times, u64) {
+    run_phases(
+        a,
+        a.n,
+        reps,
+        ctx,
+        |a| LdltSymbolic::analyze(a, opts).unwrap(),
+        |s, a| s.factor(a, opts).unwrap(),
+        |s, a, f| s.refactor(a, opts, f).unwrap(),
+    )
+}
+
+fn run_lu<T: Scalar>(
+    a: &GeneralCsc<T>,
+    opts: &Settings,
+    reps: usize,
+    ctx: &rsprobe::Context,
+) -> (Times, u64) {
+    run_phases(
+        a,
+        a.n,
+        reps,
+        ctx,
+        |a| LuSymbolic::analyze(a, opts).unwrap(),
+        |s, a| s.factor(a, opts).unwrap(),
+        |s, a, f| s.refactor(a, opts, f).unwrap(),
+    )
 }
 
 #[path = "lent.rs"]
@@ -114,30 +158,27 @@ fn main() {
         let ((times, hash), n, nnz) = match case.as_str() {
             "laplace3d" => {
                 let a = stencil::laplacian::<f64>(&grid, &Default::default());
-                let (n, nnz) = (a.n, a.row_idx.len());
-                (supernodal!(LdltSymbolic, a, opts, reps, ctx), n, nnz)
+                (run_ldlt(&a, &opts, reps, &ctx), a.n, a.row_idx.len())
             }
             "helmholtz3d" => {
-                let k2 = C::new(0.05, 0.02);
-                let a = stencil::helmholtz(&grid, k2, &Default::default());
-                let (n, nnz) = (a.n, a.row_idx.len());
-                (supernodal!(LdltSymbolic, a, opts, reps, ctx), n, nnz)
+                let a = stencil::helmholtz(&grid, C::new(0.05, 0.02), &Default::default());
+                (run_ldlt(&a, &opts, reps, &ctx), a.n, a.row_idx.len())
             }
             "convdiff3d" => {
                 let a = fem::convection_diffusion::<f64>(&grid, 0.01, fem::Flow::Rotating, false);
-                let (n, nnz) = (a.n, a.row_idx.len());
-                (supernodal!(LuSymbolic, a, opts, reps, ctx), n, nnz)
+                (run_lu(&a, &opts, reps, &ctx), a.n, a.row_idx.len())
             }
             "mom" => {
                 let cutoff =
                     (2.0 * (NEAR_ENTRIES_PER_COL / size as f64).sqrt()).min(NEAR_MAX_CUTOFF);
-                let bem = bem::BemOpts {
-                    cutoff,
-                    ..Default::default()
-                };
-                let a: GeneralCsc<C> = bem::kernel(size, &bem);
-                let (n, nnz) = (a.n, a.row_idx.len());
-                (supernodal!(LuSymbolic, a, opts, reps, ctx), n, nnz)
+                let a: GeneralCsc<C> = bem::kernel(
+                    size,
+                    &bem::BemOpts {
+                        cutoff,
+                        ..Default::default()
+                    },
+                );
+                (run_lu(&a, &opts, reps, &ctx), a.n, a.row_idx.len())
             }
             "convdiff2d-klu" => {
                 let a = fem::convection_diffusion::<f64>(
@@ -146,32 +187,23 @@ fn main() {
                     fem::Flow::Rotating,
                     true,
                 );
-                let (n, nnz) = (a.n, a.row_idx.len());
-                let s = Settings::default();
-                let (mut times, mut hash) = (Times::default(), 0);
-                for run in 0..=reps {
-                    let keep = run > 0;
-                    let _on = keep.then(|| ctx.enter());
-                    let sym = times.time(keep, "analyze", || KluSymbolic::analyze(&a, &s).unwrap());
-                    let mut k = times.time(keep, "factor", || sym.factor(&a, &s).unwrap());
-                    times.time(keep, "refactor", || k.refactor(&a).unwrap());
-                    let b = rhs(n, BLOCK_RHS);
-                    let x = times.time(keep, "solve", || k.solve(&b[..n]).unwrap());
-                    times.time(keep, "solve8", || k.solve_many(&b, BLOCK_RHS).unwrap());
-                    let policy = RefinePolicy::steps(REFINE_STEPS);
-                    times.time(keep, "refine", || {
-                        k.solve_refined(&a, &b[..n], &policy).unwrap()
-                    });
-                    hash = fnv1a_bits(&x);
-                }
-                ((times, hash), n, nnz)
+                let out = run_phases(
+                    &a,
+                    a.n,
+                    reps,
+                    &ctx,
+                    |a| KluSymbolic::analyze(a, &opts).unwrap(),
+                    |s, a| s.factor(a, &opts).unwrap(),
+                    |_, a, f| f.refactor(a).unwrap(),
+                );
+                (out, a.n, a.row_idx.len())
             }
             other => panic!("unknown case {other}"),
         };
         println!(
-        "{{\"case\": \"{case}\", \"n\": {n}, \"nnz\": {nnz}, \"threads\": {threads}, \"reps\": {reps}, {}, \"bits\": \"{hash:016x}\"}}",
-        times.medians()
-    );
+            "{{\"case\": \"{case}\", \"n\": {n}, \"nnz\": {nnz}, \"threads\": {threads}, \"reps\": {reps}, {}, \"bits\": \"{hash:016x}\"}}",
+            times.medians()
+        );
         ctx.param("case", case.as_str());
         ctx.param("n", n);
         ctx.param("nnz", nnz);

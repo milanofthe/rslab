@@ -233,12 +233,13 @@ def measure(name, first, second, repeats, warmup, threads):
     a2, b2, _ = load(second)
     path = meta['path']
     runs, report = [], {}
+    kind = name.split('@')[0]
+    solver_settings = meta.get('settings', {}).get(kind.split('-')[0], {})
     # https://github.com/milanofthe/rslab/issues/294
-    SOLVERS[name.split('@')[0]](path, {}, threads)
+    SOLVERS[kind](path, {}, threads)
     base_mb = working_set_mb()[0]
     for round_ in range(warmup + repeats):
-        kind = name.split('@')[0]
-        solver = SOLVERS[kind](path, meta.get('settings', {}).get(kind.split('-')[0], {}), threads)
+        solver = SOLVERS[kind](path, solver_settings, threads)
         solver.dtype = a.dtype
         prep = getattr(solver, 'prepare', lambda m: m)
         native, native2 = prep(a), prep(a2)
@@ -397,11 +398,10 @@ def compare(rows, base):
             rows_s = by.get((sysname, side))
             if not rows_s:
                 continue
-            res = [run['residual'] for r in rows_s for run in r['runs']]
-            ref = [run['refined_residual'] for r in rows_s for run in r['runs']]
             line = f'  {side:<32}' + ''.join(f'{statistics.median(samples(rows_s, m)):17.4g}' for m in METRICS)
             line += (f'{fmt_set(exact(rows_s, "factor_nnz")):>14}{fmt_set(exact(rows_s, "perturbed")):>11}'
-                     f'{fmt_set(exact(rows_s, "delayed")):>9}{max(res):9.1e}{max(ref):9.1e}')
+                     f'{fmt_set(exact(rows_s, "delayed")):>9}{max(samples(rows_s, "residual")):9.1e}'
+                     f'{max(samples(rows_s, "refined_residual")):9.1e}')
             print(line)
             if side == base:
                 continue
@@ -441,6 +441,12 @@ def compare(rows, base):
             text += ('; improvement: ' + ', '.join(better)) if better else ''
         print(f'{fam:<10}{side} / {base}, {len(set(s for v in per.values() for *_, s in v))} systems: '
               f'{"; ".join(parts)}  ->  {text}', flush=True)
+
+
+def collect_files(inputs):
+    """Sorted corpus `.npz` files from paths/directories, excluding refactor partners."""
+    files = sorted(f for i in inputs for f in (i.rglob('*.npz') if i.is_dir() else [i]))
+    return [f for f in files if not any(partner(g) == f and g != f for g in files)]
 
 
 def selected(files, families):
@@ -506,9 +512,7 @@ def main():
         solvers = list(pythons) + (args.solvers if args.solvers is not None else ['pardiso'])
     else:
         solvers = args.solvers if args.solvers is not None else list(SOLVERS)
-    files = sorted(f for i in args.inputs for f in (i.rglob('*.npz') if i.is_dir() else [i]))
-    files = [f for f in files if not any(partner(g) == f and g != f for g in files)]
-    files = selected(files, args.family)
+    files = selected(collect_files(args.inputs), args.family)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     run_id = time.strftime('%Y-%m-%dT%H:%M:%S')
     print(f'== {len(files)} systems, {", ".join(solvers)}, {threads} threads, {args.rounds} rounds of '

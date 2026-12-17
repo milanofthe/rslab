@@ -8,6 +8,8 @@ Figures have a transparent background and neutral-gray axes and text, readable
 on light *and* dark GitHub themes, and save as ``.png``. Route every save
 through :func:`save`.
 """
+import json
+import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -98,3 +100,15 @@ def legend_below(fig, handles=None, labels=None, ax=None, ncol=None, fontsize=9)
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.01),
                ncol=ncol, frameon=False, fontsize=fontsize, columnspacing=1.6,
                handletextpad=0.5)
+
+
+def load_jsonl(path):
+    """Load non-empty JSON lines from `path` as a list of dicts."""
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def geomean(xs):
+    """Geometric mean of the positive finite values in `xs`, or NaN if none."""
+    vals = [x for x in xs if x > 0 and math.isfinite(x)]
+    return math.exp(sum(math.log(x) for x in vals) / len(vals)) if vals else float("nan")

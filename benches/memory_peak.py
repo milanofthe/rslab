@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pardiso_corpus import load, partner  # noqa: E402
+from pardiso_corpus import collect_files, load  # noqa: E402
 
 OUT = Path(__file__).resolve().parent / 'bench_out' / 'memory_peak.jsonl'
 
@@ -74,8 +74,7 @@ def main():
     from rslab import _rslab
     if not hasattr(_rslab, '_alloc_stats'):
         sys.exit('rslab was built without the alloc-stats feature')
-    files = sorted(f for i in args.inputs for f in (i.rglob('*.npz') if i.is_dir() else [i]))
-    files = [f for f in files if not any(partner(g) == f and g != f for g in files)]
+    files = collect_files(args.inputs)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     mb = 2**20
     print(f"{'system':26s} {'path':4s} {'peak':>8s} {'plan':>6s} {'factor':>8s} {'plan':>6s} "

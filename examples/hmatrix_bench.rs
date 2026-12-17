@@ -25,7 +25,7 @@
 //! approximation of the library.
 use num_complex::Complex;
 use rslab::hmatrix::{
-    cross, BlockSource, Bound, Bounds, ClusterTree, Entries, HMatrix, Halving, LowRank,
+    cross, BlockSource, Bound, Bounds, ClusterTree, Entries, HLu, HMatrix, Halving, LowRank,
 };
 use rslab::{gmres, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner};
 use rspool::{install, Pool, Workers};
@@ -91,15 +91,61 @@ impl BlockSource<C> for Halves<'_> {
     }
 }
 
-fn iterations_of(
-    h: &HMatrix<C>,
-    b: &[C],
-    lu: &impl Preconditioner<C>,
-    settings: &KrylovSettings,
-) -> usize {
-    gmres(h, b, lu, settings, None)
-        .expect("vectors of the order of the matrix")
-        .iters
+enum Factors {
+    Double(HLu<C>),
+    Single(MixedPrecision<HLu<Complex<f32>>>),
+}
+
+impl Factors {
+    fn apply_block(&self, x: &[C], out: &mut [C], nrhs: usize, n: usize) {
+        let r = match self {
+            Factors::Double(lu) => lu.apply_block(x, out, nrhs, n),
+            Factors::Single(lu) => lu.apply_block(x, out, nrhs, n),
+        };
+        r.expect("right-hand sides of the order of the matrix");
+    }
+
+    fn gmres_iters(&self, h: &HMatrix<C>, b: &[C], settings: &KrylovSettings) -> usize {
+        let out = match self {
+            Factors::Double(lu) => gmres(h, b, lu, settings, None),
+            Factors::Single(lu) => gmres(h, b, lu, settings, None),
+        };
+        out.expect("vectors of the order of the matrix").iters
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        match self {
+            Factors::Double(lu) => (lu.stored(), lu.max_rank()),
+            Factors::Single(lu) => (lu.inner().stored(), lu.inner().max_rank()),
+        }
+    }
+}
+
+fn run_timed<R>(
+    ctx: &rslab::rsprobe::Context,
+    workers: Option<&Arc<dyn Pool>>,
+    f: impl FnOnce() -> R,
+) -> (f64, R) {
+    let t = Instant::now();
+    let probed = || {
+        let _on = ctx.enter();
+        f()
+    };
+    let out = match workers {
+        Some(w) => install(w.clone(), probed),
+        None => probed(),
+    };
+    (t.elapsed().as_secs_f64(), out)
+}
+
+fn fastest(
+    ctx: &rslab::rsprobe::Context,
+    workers: Option<&Arc<dyn Pool>>,
+    mut f: impl FnMut(),
+) -> f64 {
+    (0..SOLVES_TIMED)
+        .map(|_| run_timed(ctx, workers, &mut f).0)
+        .fold(f64::INFINITY, f64::min)
 }
 
 fn main() {
@@ -144,46 +190,34 @@ fn main() {
     let ctx = rslab::rsprobe::Context::builder().threshold(level).build();
     let workers = (threads > 1)
         .then(|| -> Arc<dyn Pool> { Arc::new(Workers::new(threads).expect("the workers start")) });
-    let timed = |f: &mut dyn FnMut()| {
-        let t = Instant::now();
-        let mut probed = || {
-            let _on = ctx.enter();
-            f()
-        };
-        match &workers {
-            Some(workers) => install(workers.clone(), probed),
-            None => probed(),
-        }
-        t.elapsed().as_secs_f64()
-    };
-    let (mut h, mut double, mut low) = (None, None, None);
-    let build_s = timed(&mut || {
-        h = Some(HMatrix::build(&clusters, &source).expect("blocks of the sizes of their clusters"))
+    let w = workers.as_ref();
+
+    let (build_s, h) = run_timed(&ctx, w, || {
+        HMatrix::build(&clusters, &source).expect("blocks of the sizes of their clusters")
     });
-    let h = h.expect("the matrix is built");
-    let lu_s = timed(&mut || {
+    let (lu_s, factors) = run_timed(&ctx, w, || {
         if single {
-            let factors = h.demoted().lu(tol, 0.0).expect("a pivot in every leaf");
-            low = Some(MixedPrecision::new(factors));
+            Factors::Single(MixedPrecision::new(
+                h.demoted().lu(tol, 0.0).expect("a pivot in every leaf"),
+            ))
         } else {
-            double = Some(h.lu(tol, 0.0).expect("a pivot in every leaf"));
+            Factors::Double(h.lu(tol, 0.0).expect("a pivot in every leaf"))
         }
     });
+
     let x: Vec<C> = (0..n * right_hand_sides)
         .map(|k| C::new((k as f64 * 0.37).sin(), (k as f64 * 0.11).cos()))
         .collect();
     let mut y = vec![C::new(0.0, 0.0); n * right_hand_sides];
-    let fastest = |product: &mut dyn FnMut()| {
-        let times = (0..SOLVES_TIMED).map(|_| timed(product));
-        times.fold(f64::INFINITY, f64::min)
-    };
-    let apply_s = fastest(&mut || h.apply_block(&x, &mut y, right_hand_sides));
+    let apply_s = fastest(&ctx, w, || h.apply_block(&x, &mut y, right_hand_sides));
     let half = HMatrix::build_symmetric(&clusters, &source)
         .expect("blocks of the sizes of their clusters");
-    let symmetric_apply_s = fastest(&mut || half.apply_block(&x, &mut y, right_hand_sides));
+    let symmetric_apply_s = fastest(&ctx, w, || half.apply_block(&x, &mut y, right_hand_sides));
     let symmetric_scalars = half.stored();
     let rounded = half.rounded(tol);
-    let rounded_apply_s = fastest(&mut || rounded.apply_block(&x, &mut y, right_hand_sides));
+    let rounded_apply_s = fastest(&ctx, w, || {
+        rounded.apply_block(&x, &mut y, right_hand_sides)
+    });
     let entry_ns = {
         std::hint::black_box(rounded.entry(0, 0));
         let started = Instant::now();
@@ -209,39 +243,18 @@ fn main() {
         upper.len() * right_hand_sides,
         lower.len() * right_hand_sides,
     );
-    let between_apply_s = fastest(&mut || {
+    let between_apply_s = fastest(&ctx, w, || {
         between
             .product(&x[..from], &mut y[..onto], right_hand_sides)
             .expect("vectors of the two halves")
     });
     let mut solved = vec![C::new(0.0, 0.0); n * right_hand_sides];
-    let mut solve = |f: &dyn Preconditioner<C>| {
-        f.apply_block(&x, &mut solved, right_hand_sides, n)
-            .expect("right-hand sides of the order of the matrix")
-    };
-    let solve_s = (0..SOLVES_TIMED)
-        .map(|_| {
-            timed(&mut || match (&double, &low) {
-                (Some(lu), _) => solve(lu),
-                (_, Some(lu)) => solve(lu),
-                _ => {}
-            })
-        })
-        .fold(f64::INFINITY, f64::min);
-    let mut iterations = 0;
-    let settings = KrylovSettings::default().with_tol(1e-8);
-    let gmres_s = timed(&mut || {
-        iterations = match (&double, &low) {
-            (Some(lu), _) => iterations_of(&h, &x[..n], lu, &settings),
-            (_, Some(lu)) => iterations_of(&h, &x[..n], lu, &settings),
-            _ => 0,
-        };
+    let solve_s = fastest(&ctx, w, || {
+        factors.apply_block(&x, &mut solved, right_hand_sides, n)
     });
-    let (factor_scalars, factor_rank) = match (&double, &low) {
-        (Some(lu), _) => (lu.stored(), lu.max_rank()),
-        (_, Some(lu)) => (lu.inner().stored(), lu.inner().max_rank()),
-        _ => (0, 0),
-    };
+    let settings = KrylovSettings::default().with_tol(1e-8);
+    let (gmres_s, iterations) = run_timed(&ctx, w, || factors.gmres_iters(&h, &x[..n], &settings));
+    let (factor_scalars, factor_rank) = factors.stats();
     let peak_mb = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {

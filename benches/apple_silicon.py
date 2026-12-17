@@ -18,23 +18,16 @@ from the run log (`apple_run.log`) when present.
 Run: python benches/apple_silicon.py [bench_out_dir]
 """
 import json
-import math
 import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 
-from matplotlib.lines import Line2D
-
 import bench_style
-from bench_style import SOLVERS
-from fit_scaling import plot_metric, plot_residual
+from bench_style import geomean, load_jsonl
+from fit_scaling import plot_residual, plot_two_panel
 
 ORDER = ["auto", "accel"]
-
-
-def load(path):
-    return [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
 
 
 def variants(log_path):
@@ -49,24 +42,13 @@ def variants(log_path):
 
 
 def family_figure(recs, title, slug, out_dir, order=ORDER):
-    print(f"== {title} ==")
-    fig, (ax_wct, ax_mem) = bench_style.two_panel()
-    print("  factor time ~ nnz^alpha:")
-    present = plot_metric(recs, "time", "fac_ms", "factor time [ms]", None,
-                          order=order, ax=ax_wct)
-    print("  peak memory ~ nnz^alpha:")
-    plot_metric(recs, "mem", "mem_mb", "peak memory [MB]", None, order=order, ax=ax_mem)
-    fig.suptitle(f"{title}: factor time & peak memory (Apple M3)",
-                 color=bench_style.GRAY)
-    handles = [Line2D([], [], color=c, marker=mk, ls="", label=lbl)
-               for _, lbl, c, mk in present]
-    bench_style.legend_below(fig, handles=handles, labels=[h.get_label() for h in handles])
-    bench_style.save(fig, out_dir / f"h2h_apple_{slug}.png")
-
-
-def geomean(xs):
-    xs = [x for x in xs if x > 0]
-    return math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else float("nan")
+    plot_two_panel(
+        recs,
+        title,
+        f"{title}: factor time & peak memory (Apple M3)",
+        out_dir / f"h2h_apple_{slug}.png",
+        order=order,
+    )
 
 
 def head_to_head(recs, key_metric, baseline="auto"):
@@ -77,11 +59,10 @@ def head_to_head(recs, key_metric, baseline="auto"):
         if r.get("metric") == key_metric and r.get("res", 1.0) < 0.1:
             by[r["name"]][r["solver"]] = r
     val = "fac_ms" if key_metric == "time" else "mem_mb"
-    ratios = {name: d["accel"][val] / d[baseline][val]
-              for name, d in by.items()
-              if "accel" in d and baseline in d
-              and d[baseline][val] > 0 and d["accel"][val] > 0}
-    return ratios
+    return {name: d["accel"][val] / d[baseline][val]
+            for name, d in by.items()
+            if "accel" in d and baseline in d
+            and d[baseline][val] > 0 and d["accel"][val] > 0}
 
 
 def solve_counts(recs):
@@ -101,10 +82,10 @@ def solve_counts(recs):
 def main():
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("benches/bench_out")
     bench_style.setup()
-    sym = load(out_dir / "apple_sym.jsonl")
-    unsym = load(out_dir / "apple_unsym.jsonl")
-    circuit = load(out_dir / "apple_circuit.jsonl")
-    corpus = load(out_dir / "apple_corpus.jsonl")
+    sym = load_jsonl(out_dir / "apple_sym.jsonl")
+    unsym = load_jsonl(out_dir / "apple_unsym.jsonl")
+    circuit = load_jsonl(out_dir / "apple_circuit.jsonl")
+    corpus = load_jsonl(out_dir / "apple_corpus.jsonl")
     var = variants(out_dir / "apple_run.log")
 
     family_figure(sym, "LDLt path (sym)", "ldlt", out_dir)
@@ -134,7 +115,7 @@ def main():
     summary["corpus_total"] = len(names)
     summary["accel_variants"] = {v: sorted(k for k, vv in var.items() if vv == v)
                                  for v in ("chol", "ldlt", "lu-full", "lu")}
-    print(f"\ncorpus accuracy (< 1e-8): " + ", ".join(
+    print("\ncorpus accuracy (< 1e-8): " + ", ".join(
         f"{s}: {len(ok[s])}/{len(seen[s])}" for s in ORDER))
     for v, ks in summary["accel_variants"].items():
         print(f"accel variant {v}: {len(ks)} matrices")

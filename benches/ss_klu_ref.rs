@@ -18,18 +18,17 @@
 //! Consumed by `klu_circuit.rs` and `klu_realworld.rs` via `#[path]` module
 //! include (benches cannot share a crate-internal module).
 
-use rslab::{GeneralCsc, RefineOperator};
+use rslab::{GeneralCsc, RefineOperator, Scalar};
+
+#[allow(dead_code)]
+#[path = "common/mod.rs"]
+pub mod common;
+
+#[path = "../tests/common/residual.rs"]
+mod residual;
 
 pub fn resid(a: &GeneralCsc<f64>, x: &[f64], b: &[f64]) -> f64 {
-    let mut ax = vec![0.0; a.n];
-    a.matvec(x, &mut ax);
-    let inf = |v: &mut dyn Iterator<Item = f64>| v.fold(0.0, f64::max);
-    let num = inf(&mut b.iter().zip(&ax).map(|(bi, axi)| (bi - axi).abs()));
-    let mut rows = vec![0.0; a.n];
-    a.apply_abs(&vec![1.0; a.n], &mut rows);
-    let x_norm = inf(&mut x.iter().map(|v| v.abs()));
-    let b_norm = inf(&mut b.iter().map(|v| v.abs()));
-    num / (inf(&mut rows.into_iter()) * x_norm + b_norm)
+    residual::backward_error(a, x, b)
 }
 
 #[repr(C)]
@@ -67,18 +66,14 @@ fn build_shim() -> Option<std::path::PathBuf> {
     let src = root.join("benches/klu_shim.c");
     let prefix = match std::env::var("RLA_KLU_SS_PREFIX") {
         Ok(p) => p,
+        Err(_) if cfg!(target_os = "macos") => "/opt/homebrew".into(),
+        Err(_) if cfg!(target_os = "linux") => "/usr".into(),
         Err(_) => {
-            if cfg!(target_os = "macos") {
-                "/opt/homebrew".into()
-            } else if cfg!(target_os = "linux") {
-                "/usr".into()
-            } else {
-                eprintln!(
-                    "[ss-klu] set RLA_KLU_SS_PREFIX to a SuiteSparse install \
-                     (bin/klu.dll + include/suitesparse/klu.h) to enable the reference"
-                );
-                return None;
-            }
+            eprintln!(
+                "[ss-klu] set RLA_KLU_SS_PREFIX to a SuiteSparse install \
+                 (bin/klu.dll + include/suitesparse/klu.h) to enable the reference"
+            );
+            return None;
         }
     };
     let (ext, cc, shared_flag) = if cfg!(target_os = "windows") {
@@ -89,12 +84,7 @@ fn build_shim() -> Option<std::path::PathBuf> {
         ("so", "cc", "-shared")
     };
     let dylib = root.join(format!("target/klu_shim.{ext}"));
-    let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let stale = match (mtime(&src), mtime(&dylib)) {
-        (Some(s), Some(d)) => s > d,
-        _ => true,
-    };
-    if stale {
+    let ok = common::compile_if_stale(&src, &dylib, || {
         let mut cmd = std::process::Command::new(cc);
         cmd.args(["-O2", "-std=c11", shared_flag])
             .arg(format!("-I{prefix}/include/suitesparse"));
@@ -106,11 +96,11 @@ fn build_shim() -> Option<std::path::PathBuf> {
         if cfg!(target_os = "linux") {
             cmd.arg("-fPIC");
         }
-        let st = cmd.arg("-o").arg(&dylib).status();
-        if !st.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("[ss-klu] shim compile failed (SuiteSparse installed at {prefix}?)");
-            return None;
-        }
+        cmd.arg("-o").arg(&dylib).status()
+    });
+    if !ok {
+        eprintln!("[ss-klu] shim compile failed (SuiteSparse installed at {prefix}?)");
+        return None;
     }
     if cfg!(target_os = "windows") {
         let path = std::env::var("PATH").unwrap_or_default();
