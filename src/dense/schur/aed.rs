@@ -9,7 +9,7 @@ use crate::constants::SCHUR_BLOCKED_MIN;
 use crate::dense::hessenberg::{larfg, left_adjoint, reduce, right_product};
 use crate::dense::mat::Mat;
 use crate::dense::schur::lahqr::{abs1, block_eigenvalues, lahqr, C};
-use crate::dense::schur::reorder::{block_size, move_up, swap};
+use crate::dense::schur::reorder::{move_up, sort_blocks};
 use crate::dense::schur::{multishift, transform, Side};
 use crate::scalar::Scalar;
 
@@ -178,31 +178,9 @@ fn order<T: Scalar>(
         }
     }
     if ns < jw {
-        let mut end = ns;
-        let mut sorted = false;
-        while !sorted && end > infqr {
-            sorted = true;
-            let mut i = infqr;
-            let mut last_swap = infqr;
-            while i < end {
-                let si = block_size(t, i, ns);
-                let k = i + si;
-                if k >= end {
-                    break;
-                }
-                let sk = block_size(t, k, ns);
-                if magnitude(t, i, si) >= magnitude(t, k, sk) {
-                    i = k;
-                } else if swap(t, v, i, si, sk) {
-                    sorted = false;
-                    i += sk;
-                    last_swap = i;
-                } else {
-                    i = k;
-                }
-            }
-            end = last_swap;
-        }
+        sort_blocks(t, v, infqr, ns, |m, i, si, k, sk| {
+            magnitude(m, i, si) >= magnitude(m, k, sk)
+        });
     }
     ns
 }

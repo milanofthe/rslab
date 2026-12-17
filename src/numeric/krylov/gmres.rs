@@ -1,11 +1,16 @@
-//! Restarted GMRES with modified Gram-Schmidt and a conditional second pass.
+//! Restarted FGMRES with modified Gram-Schmidt, conditional DGKS second pass,
+//! and optional GCRO-DR subspace recycling.
 
+use super::recycle::{rebuild, CycleSubspace};
 use super::util::*;
 use super::*;
+use crate::constants::RECYCLE_BASES;
 use crate::memory::grow;
 
 use crate::error::RslabError;
 use crate::scalar::Scalar;
+
+pub(super) type UpdateRecycleFn<T> = fn(&CycleSubspace<'_, T>) -> Option<(Vec<T>, Vec<T>, Vec<T>)>;
 
 /// **Flexible** right-preconditioned restarted **GMRES(`restart`)** (FGMRES,
 /// Saad 1993) for a general (unsymmetric) operator - the natural Krylov method
@@ -39,140 +44,234 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
+    fgmres(op, b, precond, settings, x0, None)
+}
+
+pub(super) fn fgmres<T, A, M>(
+    op: &A,
+    b: &[T],
+    precond: &M,
+    settings: &KrylovSettings,
+    x0: Option<&[T]>,
+    mut recycle: Option<(&mut Recycle<T>, UpdateRecycleFn<T>)>,
+) -> Result<KrylovResult<T>, RslabError>
+where
+    T: Scalar,
+    A: LinearOperator<T> + ?Sized,
+    M: Preconditioner<T> + ?Sized,
+{
     let n = op.n();
     let mut x = start(n, b, x0)?;
     let (tol, max_iter, reorth_eta) = (settings.tol, settings.max_iter, settings.tuning.reorth_eta);
+    let k = recycle.as_ref().map_or(0, |(rec, _)| rec.k);
     let flexible_bases = 2;
-    let m = settings.restart_for(n, 1, std::mem::size_of::<T>(), flexible_bases);
+    let scalar_bytes = std::mem::size_of::<T>();
+    let budget = settings
+        .basis_budget_bytes
+        .saturating_sub(RECYCLE_BASES * k * n * scalar_bytes);
+    let m = settings.restart_with_budget(n, 1, scalar_bytes, flexible_bases, budget);
     let bnorm = norm2(b);
     if bnorm == 0.0 {
+        if let Some((rec, _)) = recycle {
+            rec.clear();
+        }
         return Ok(KrylovResult::zero_rhs(n));
     }
 
+    let recycling = recycle.is_some();
+    let (mut u, mut ncur) = match recycle.as_mut() {
+        Some((rec, _)) => {
+            if rec.n != n {
+                rec.clear();
+            }
+            let ncur = rec.kc.min(k);
+            let mut u = rec.u.clone();
+            u.truncate(ncur * n);
+            (u, ncur)
+        }
+        None => (Vec::new(), 0),
+    };
+    let mut products: Option<(Vec<T>, Vec<T>)> = None;
+    let mut rp = Vec::<T>::new();
+    let mut has_predicted = false;
+    let mut hbar = if recycling {
+        vec![T::zero(); (m + 1) * m]
+    } else {
+        Vec::new()
+    };
+    let mut bmat = if recycling {
+        vec![T::zero(); k.max(1) * m]
+    } else {
+        Vec::new()
+    };
+
     let mut total = 0usize;
+    let mut r = vec![T::zero(); n];
     let mut w = vec![T::zero(); n];
-    let mut ax = vec![T::zero(); n];
-    // https://github.com/milanofthe/rslab/issues/287
-    let mut v = basis(n * (m + 1));
-    let mut zb = basis(n * m);
-    let mut h = vec![T::zero(); (m + 1) * m];
-    let mut cs = vec![T::zero(); m];
-    let mut sn = vec![T::zero(); m];
-    let mut g = vec![T::zero(); m + 1];
+    let mut v = Vec::with_capacity(n * (m + 1));
+    let mut zb = Vec::with_capacity(n * m);
+    let mut raw_col = vec![T::zero(); m + 1];
+    let mut qr = HessenbergQr::new(m);
     let mut y = vec![T::zero(); m];
 
-    let mut final_res;
-    // https://github.com/milanofthe/rslab/issues/287
-    loop {
-        op.apply(&x, &mut ax);
-        let r: Vec<T> = (0..n).map(|i| b[i] - ax[i]).collect();
-        let beta = norm2(&r);
-        final_res = beta / bnorm;
-        if final_res <= tol || total >= max_iter {
-            break;
+    let final_res = loop {
+        op.apply(&x, &mut r);
+        for (ri, &bi) in r.iter_mut().zip(b) {
+            *ri = bi - *ri;
         }
-        let inv_beta = T::from_real(1.0 / beta);
+        let beta0 = norm2(&r);
+        let res = beta0 / bnorm;
+        if res <= tol || total >= max_iter {
+            break res;
+        }
+
+        if has_predicted {
+            has_predicted = false;
+            let gap = r
+                .iter()
+                .zip(&rp)
+                .map(|(&ri, &rpi)| (ri - rpi).magnitude_sq())
+                .sum::<f64>()
+                .sqrt();
+            if gap > tol * bnorm {
+                products = None;
+            }
+        }
+
+        let from_update = products.is_some();
+        let (pmat, cmat) = if recycling {
+            match products.take() {
+                Some(built) => built,
+                None => {
+                    let want = ncur.min(max_iter - total);
+                    let (pmat, cmat, kept) = rebuild(op, precond, &mut u, n, want)?;
+                    total += want;
+                    ncur = kept;
+                    (pmat, cmat)
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        for i in 0..ncur {
+            let ci = &cmat[i * n..(i + 1) * n];
+            let di = dotc(ci, &r);
+            axpy(&pmat[i * n..(i + 1) * n], di, &mut x);
+            axpy(ci, -di, &mut r);
+        }
+        let beta = if ncur > 0 { norm2(&r) } else { beta0 };
+        if beta == 0.0 {
+            products = Some((pmat, cmat));
+            continue;
+        }
+
         grow(&mut v, n);
-        for k in 0..n {
-            v[k] = r[k] * inv_beta;
+        scale_into(&r, beta, &mut v[..n]);
+        qr.reset(beta);
+        if recycling {
+            hbar.fill(T::zero());
+            bmat.fill(T::zero());
         }
-        for e in h.iter_mut() {
-            *e = T::zero();
-        }
-        for e in cs.iter_mut() {
-            *e = T::zero();
-        }
-        for e in sn.iter_mut() {
-            *e = T::zero();
-        }
-        for e in g.iter_mut() {
-            *e = T::zero();
-        }
-        g[0] = T::from_real(beta);
+
         let mut jdim = 0usize;
         for j in 0..m {
             if total >= max_iter {
                 break;
             }
             grow(&mut zb, (j + 1) * n);
-            precond.apply(&v[j * n..j * n + n], &mut zb[j * n..j * n + n])?;
-            op.apply(&zb[j * n..j * n + n], &mut w);
+            let (vj, zj) = (&v[j * n..(j + 1) * n], &mut zb[j * n..(j + 1) * n]);
+            precond.apply(vj, zj)?;
+            op.apply(zj, &mut w);
             let wnorm0 = norm2(&w);
-            for i in 0..=j {
-                let hij = dotc(&v[i * n..i * n + n], &w);
-                h[i * m + j] = hij;
-                for k in 0..n {
-                    w[k] = w[k] - hij * v[i * n + k];
-                }
+            if ncur > 0 {
+                mgs_sweep(&cmat, ncur, n, &mut w, |i, s| bmat[i * m + j] = s);
             }
+            mgs_sweep(&v, j + 1, n, &mut w, |i, s| raw_col[i] = s);
             let mut hn = norm2(&w);
-            // https://github.com/milanofthe/rslab/issues/287
             if hn < reorth_eta * wnorm0 {
-                for i in 0..=j {
-                    let s = dotc(&v[i * n..i * n + n], &w);
-                    h[i * m + j] = h[i * m + j] + s;
-                    for k in 0..n {
-                        w[k] = w[k] - s * v[i * n + k];
-                    }
+                if ncur > 0 {
+                    mgs_sweep(&cmat, ncur, n, &mut w, |i, s| {
+                        bmat[i * m + j] = bmat[i * m + j] + s;
+                    });
                 }
+                mgs_sweep(&v, j + 1, n, &mut w, |i, s| raw_col[i] = raw_col[i] + s);
                 hn = norm2(&w);
             }
-            h[(j + 1) * m + j] = T::from_real(hn);
+            raw_col[j + 1] = T::from_real(hn);
+            if recycling {
+                for (i, &val) in raw_col.iter().enumerate().take(j + 2) {
+                    hbar[i * m + j] = val;
+                }
+            }
             grow(&mut v, (j + 2) * n);
-            if hn > 0.0 {
-                let inv = T::from_real(1.0 / hn);
-                for k in 0..n {
-                    v[(j + 1) * n + k] = w[k] * inv;
-                }
-            } else {
-                for k in 0..n {
-                    v[(j + 1) * n + k] = T::zero();
-                }
-            }
-            for i in 0..j {
-                let temp = cs[i].conj() * h[i * m + j] + sn[i].conj() * h[(i + 1) * m + j];
-                h[(i + 1) * m + j] = -sn[i] * h[i * m + j] + cs[i] * h[(i + 1) * m + j];
-                h[i * m + j] = temp;
-            }
-            let (c, s) = givens(h[j * m + j], h[(j + 1) * m + j]);
-            cs[j] = c;
-            sn[j] = s;
-            h[j * m + j] = c.conj() * h[j * m + j] + s.conj() * h[(j + 1) * m + j];
-            h[(j + 1) * m + j] = T::zero();
-            let g_next = -s * g[j];
-            g[j] = c.conj() * g[j];
-            g[j + 1] = g_next;
+            scale_into(&w, hn, &mut v[(j + 1) * n..(j + 2) * n]);
+            qr.push(j, &raw_col);
             total += 1;
             jdim = j + 1;
-            if g[j + 1].magnitude() / bnorm <= tol {
+            if qr.estimate(j + 1, bnorm) <= tol {
                 break;
             }
         }
-        let jd = well_conditioned_dim(jdim, |i| h[i * m + i]);
-        for i in (0..jd).rev() {
-            let mut s = g[i];
-            for k in (i + 1)..jd {
-                s = s - h[i * m + k] * y[k];
-            }
-            y[i] = s * h[i * m + i].recip();
+
+        let jd = qr.solve(jdim, &mut y);
+        for (i, &yi) in y.iter().enumerate().take(jd) {
+            axpy(&zb[i * n..(i + 1) * n], yi, &mut x);
         }
-        for i in 0..jd {
-            let yi = y[i];
-            for k in 0..n {
-                x[k] = x[k] + zb[i * n + k] * yi;
+        if from_update {
+            rp.resize(n, T::zero());
+            rp.copy_from_slice(&r);
+            for i in 0..=jd {
+                let hy = (0..jd).fold(T::zero(), |s, j| s + hbar[i * m + j] * y[j]);
+                axpy(&v[i * n..(i + 1) * n], -hy, &mut rp);
             }
+            has_predicted = true;
         }
+        for i in 0..ncur {
+            let z1i = (0..jd).fold(T::zero(), |s, j| s - bmat[i * m + j] * y[j]);
+            axpy(&pmat[i * n..(i + 1) * n], z1i, &mut x);
+        }
+
+        if let Some((_, update)) = recycle.as_ref() {
+            let updated = (k > 0 && jdim > 0)
+                .then(|| {
+                    update(&CycleSubspace {
+                        u: &u,
+                        pmat: &pmat,
+                        cmat: &cmat,
+                        vb: &v,
+                        zb: &zb,
+                        hbar: &hbar,
+                        bmat: &bmat,
+                        n,
+                        ncur,
+                        jdim,
+                        p_arn: m,
+                        k,
+                    })
+                })
+                .flatten();
+            products = Some(match updated {
+                Some((newu, newp, newc)) => {
+                    ncur = newu.len() / n;
+                    u = newu;
+                    (newp, newc)
+                }
+                None => (pmat, cmat),
+            });
+        }
+    };
+
+    if let Some((rec, _)) = recycle {
+        debug_assert_eq!(
+            u.len(),
+            ncur * n,
+            "the recycle space holds its valid columns only"
+        );
+        rec.u = u;
+        rec.kc = ncur;
+        rec.n = n;
     }
 
-    Ok(KrylovResult {
-        x,
-        iters: total,
-        converged: final_res <= tol,
-        final_res,
-        stop: if final_res <= tol {
-            StopReason::Converged
-        } else {
-            StopReason::MaxIter
-        },
-    })
+    Ok(KrylovResult::finish(x, total, final_res, tol, false))
 }

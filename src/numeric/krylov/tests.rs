@@ -1321,7 +1321,7 @@ impl Preconditioner<C> for DiagonalPerApply {
 
 #[test]
 fn recycle_update_keeps_c_equal_to_a_p_and_orthonormal() {
-    use super::recycle::{rebuild, update_recycle};
+    use super::recycle::{rebuild, update_recycle, CycleSubspace};
     use crate::numeric::lu::LuSolver;
     let a = unsym_grid(12);
     let n = a.n;
@@ -1343,8 +1343,21 @@ fn recycle_update_keeps_c_equal_to_a_p_and_orthonormal() {
                 super::util::axpy(&c[i * n..(i + 1) * n], -s, &mut r);
             }
             let (vb, zb, hbar, bmat) = arnoldi_cycle_orthogonal_to_c(&a, m, &c, kc, &r, steps);
-            (u, p, c) = update_recycle(&u, &p, &c, &vb, &zb, &hbar, &bmat, n, kc, steps, steps, k)
-                .expect("the cycle gives a recycle space");
+            (u, p, c) = update_recycle(&CycleSubspace {
+                u: &u,
+                pmat: &p,
+                cmat: &c,
+                vb: &vb,
+                zb: &zb,
+                hbar: &hbar,
+                bmat: &bmat,
+                n,
+                ncur: kc,
+                jdim: steps,
+                p_arn: steps,
+                k,
+            })
+            .expect("the cycle gives a recycle space");
             kc = u.len() / n;
             let gram_schmidt_per_cycle = (cycle + 1) as f64 * gram_schmidt(kc + steps + 1, n, U64);
             let mut ap = vec![C::default(); n * kc];

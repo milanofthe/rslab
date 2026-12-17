@@ -87,20 +87,13 @@ pub struct StepProgress<'p> {
     pub basis: BlockBasis,
 }
 
-fn packed_offset(j: usize) -> usize {
-    j * (j + 1) / 2
-}
-
 struct Column<T: Scalar> {
     v: Stored<T>,
     zb: Stored<T>,
-    h: Vec<T>,
+    qr: HessenbergQr<T>,
     raw_column: Vec<T>,
     su: Vec<T>,
     gp: T,
-    cs: Vec<T>,
-    sn: Vec<T>,
-    g: Vec<T>,
     steps: Option<usize>,
     stepped: usize,
     waits: bool,
@@ -112,13 +105,10 @@ impl<T: Scalar> Column<T> {
         Column {
             v: Stored::default(),
             zb: Stored::default(),
-            h: vec![T::zero(); packed_offset(m)],
+            qr: HessenbergQr::new(m),
             raw_column: vec![T::zero(); m + 1],
             su: vec![T::zero(); packed_offset(m)],
             gp: T::zero(),
-            cs: vec![T::zero(); m],
-            sn: vec![T::zero(); m],
-            g: vec![T::zero(); m + 1],
             steps: None,
             stepped: 0,
             waits: false,
@@ -147,58 +137,31 @@ impl<T: Scalar> Column<T> {
 
     fn estimate(&self, bnorm: f64) -> f64 {
         self.steps
-            .map_or(f64::INFINITY, |j| self.g[j].magnitude() / bnorm)
+            .map_or(f64::INFINITY, |j| self.qr.estimate(j, bnorm))
     }
 
     fn open(&mut self, r: &[T], beta: f64, basis: BlockBasis) {
         let n = r.len();
         if !self.holds() {
-            let m = self.cs.len();
+            let m = self.qr.restart();
             self.v = Stored::with_capacity(n * (m + 1), basis.single);
             if basis.flexible {
                 self.zb = Stored::with_capacity(n * m, basis.single);
             }
         }
-        self.g.iter_mut().for_each(|e| *e = T::zero());
-        self.g[0] = T::from_real(beta);
+        self.qr.reset(beta);
         self.v.write(0, r);
         self.steps = Some(0);
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn coefficients(&self, y: &mut [T]) -> usize {
-        let jd = well_conditioned_dim(self.steps.unwrap_or(0), |i| self.h[packed_offset(i) + i]);
-        for i in (0..jd).rev() {
-            let mut acc = self.g[i];
-            for k in (i + 1)..jd {
-                acc = acc - self.h[packed_offset(k) + i] * y[k];
-            }
-            y[i] = acc * self.h[packed_offset(i) + i].recip();
-        }
-        jd
+        self.qr.solve(self.steps.unwrap_or(0), y)
     }
 
     fn lift(&self, jd: usize, y: &mut [T]) {
         for i in 0..jd {
             y[i] = (i..jd).fold(T::zero(), |a, k| a + self.su[packed_offset(k) + i] * y[k]);
         }
-    }
-
-    fn rotate(&mut self, j: usize) {
-        let h = &mut self.h[packed_offset(j)..packed_offset(j + 1)];
-        h.copy_from_slice(&self.raw_column[..=j]);
-        for i in 0..j {
-            let (hi, hi1) = (h[i], h[i + 1]);
-            h[i] = self.cs[i].conj() * hi + self.sn[i].conj() * hi1;
-            h[i + 1] = -self.sn[i] * hi + self.cs[i] * hi1;
-        }
-        let sub = self.raw_column[j + 1];
-        let (cj, sj) = givens(h[j], sub);
-        self.cs[j] = cj;
-        self.sn[j] = sj;
-        h[j] = cj.conj() * h[j] + sj.conj() * sub;
-        self.g[j + 1] = -sj * self.gp;
-        self.g[j] = cj.conj() * self.gp;
     }
 }
 
@@ -394,13 +357,7 @@ where
         let cols: u64 = self
             .cols
             .iter()
-            .map(|c| {
-                c.basis_bytes()
-                    + [&c.h, &c.raw_column, &c.su, &c.cs, &c.sn, &c.g]
-                        .into_iter()
-                        .map(vec_bytes)
-                        .sum::<u64>()
-            })
+            .map(|c| c.basis_bytes() + c.qr.bytes() + vec_bytes(&c.raw_column) + vec_bytes(&c.su))
             .sum();
         cols + [
             &self.x,
@@ -494,16 +451,9 @@ where
             let checked = self.check(!stepping)?;
             if checked {
                 if let Some(mo) = mon.as_mut() {
-                    let worst = (0..self.s)
-                        .filter(|&c| !self.cols[c].waits)
-                        .map(|c| match self.res[c] {
-                            Some(r) => r,
-                            None => self.cols[c].estimate(self.bnorm[c]),
-                        })
-                        .fold(
-                            0.0_f64,
-                            |a, r| if r.is_nan() { f64::INFINITY } else { a.max(r) },
-                        );
+                    let worst = self.worst_residual(|c| {
+                        self.res[c].unwrap_or_else(|| self.cols[c].estimate(self.bnorm[c]))
+                    });
                     self.closing.clear();
                     let cols = &self.cols;
                     self.closing
@@ -547,13 +497,7 @@ where
                         (_, r) => r,
                     });
                 }
-                let worst = (0..self.s)
-                    .filter(|&c| !self.cols[c].waits)
-                    .map(|c| self.est[c].unwrap_or(f64::INFINITY))
-                    .fold(
-                        0.0_f64,
-                        |a, r| if r.is_nan() { f64::INFINITY } else { a.max(r) },
-                    );
+                let worst = self.worst_residual(|c| self.est[c].unwrap_or(f64::INFINITY));
                 let progress = StepProgress {
                     iterations: self.iters - start,
                     worst,
@@ -609,6 +553,16 @@ where
                 self.res[c] = None;
             }
         }
+    }
+
+    fn worst_residual(&self, value: impl Fn(usize) -> f64) -> f64 {
+        (0..self.s)
+            .filter(|&c| !self.cols[c].waits)
+            .map(value)
+            .fold(
+                0.0_f64,
+                |a, r| if r.is_nan() { f64::INFINITY } else { a.max(r) },
+            )
     }
 
     fn select_active(&mut self, tol: f64) {
@@ -956,13 +910,13 @@ where
             }
             su[k] = T::from_real(nrm);
             if k == 0 {
-                col.g[0] = T::from_real(unorm);
+                col.qr.set_rhs(0, T::from_real(unorm));
             } else {
                 for i in 0..k {
                     col.raw_column[i] = col.raw_column[i] + o[i];
                 }
                 col.raw_column[k] = T::from_real(unorm * nrm);
-                col.rotate(k - 1);
+                col.qr.rotate(k - 1, &col.raw_column, col.gp);
             }
             for i in 0..k {
                 col.raw_column[i] = o[k + i] * iu;
@@ -1005,8 +959,8 @@ where
                 }
             }
             col.raw_column[k + 1] = T::from_real(self.norms[a]);
-            col.gp = col.g[k];
-            col.rotate(k);
+            col.gp = col.qr.rhs(k);
+            col.qr.rotate(k, &col.raw_column, col.gp);
             col.steps = Some(k + 1);
             col.stepped += 1;
             self.res[c] = None;

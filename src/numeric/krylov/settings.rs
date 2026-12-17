@@ -277,6 +277,17 @@ impl KrylovSettings {
         scalar_bytes: usize,
         bases: usize,
     ) -> usize {
+        self.restart_with_budget(n, columns, scalar_bytes, bases, self.basis_budget_bytes)
+    }
+
+    pub(crate) fn restart_with_budget(
+        &self,
+        n: usize,
+        columns: usize,
+        scalar_bytes: usize,
+        bases: usize,
+        budget: usize,
+    ) -> usize {
         if let Some(r) = self.restart {
             return r.max(1);
         }
@@ -288,7 +299,7 @@ impl KrylovSettings {
         if per_vector == 0 {
             return max;
         }
-        (self.basis_budget_bytes / per_vector)
+        (budget / per_vector)
             .saturating_sub(1)
             .clamp(self.tuning.restart_min.clamp(1, max), max)
     }

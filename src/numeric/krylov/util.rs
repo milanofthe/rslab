@@ -17,9 +17,114 @@ pub(super) fn start<T: Scalar>(n: usize, b: &[T], x0: Option<&[T]>) -> Result<Ve
     Ok(x0.map_or_else(|| vec![T::zero(); n], <[T]>::to_vec))
 }
 
-// https://github.com/milanofthe/rslab/issues/287
-pub(super) fn basis<T: Scalar>(cap: usize) -> Vec<T> {
-    Vec::with_capacity(cap)
+pub(super) fn packed_offset(j: usize) -> usize {
+    j * (j + 1) / 2
+}
+
+pub(super) fn scale_into<T: Scalar>(src: &[T], scale: f64, dst: &mut [T]) {
+    if scale > 0.0 {
+        let inv = T::from_real(1.0 / scale);
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = s * inv;
+        }
+    } else {
+        dst.fill(T::zero());
+    }
+}
+
+pub(super) fn mgs_sweep<T: Scalar>(
+    basis: &[T],
+    cols: usize,
+    n: usize,
+    w: &mut [T],
+    mut accum: impl FnMut(usize, T),
+) {
+    for i in 0..cols {
+        let vi = &basis[i * n..(i + 1) * n];
+        let s = dotc(vi, w);
+        accum(i, s);
+        axpy(vi, -s, w);
+    }
+}
+
+pub(super) struct HessenbergQr<T: Scalar> {
+    r: Vec<T>,
+    cs: Vec<T>,
+    sn: Vec<T>,
+    g: Vec<T>,
+}
+
+impl<T: Scalar> HessenbergQr<T> {
+    pub(super) fn new(m: usize) -> Self {
+        Self {
+            r: vec![T::zero(); packed_offset(m)],
+            cs: vec![T::zero(); m],
+            sn: vec![T::zero(); m],
+            g: vec![T::zero(); m + 1],
+        }
+    }
+
+    pub(super) fn restart(&self) -> usize {
+        self.cs.len()
+    }
+
+    pub(super) fn reset(&mut self, beta: f64) {
+        self.g.fill(T::zero());
+        self.g[0] = T::from_real(beta);
+    }
+
+    pub(super) fn rhs(&self, j: usize) -> T {
+        self.g[j]
+    }
+
+    pub(super) fn set_rhs(&mut self, j: usize, v: T) {
+        self.g[j] = v;
+    }
+
+    pub(super) fn rotate(&mut self, j: usize, col: &[T], gp: T) {
+        let h = &mut self.r[packed_offset(j)..packed_offset(j + 1)];
+        h.copy_from_slice(&col[..=j]);
+        for i in 0..j {
+            let (hi, hi1) = (h[i], h[i + 1]);
+            h[i] = self.cs[i].conj() * hi + self.sn[i].conj() * hi1;
+            h[i + 1] = -self.sn[i] * hi + self.cs[i] * hi1;
+        }
+        let sub = col[j + 1];
+        let (cj, sj) = givens(h[j], sub);
+        self.cs[j] = cj;
+        self.sn[j] = sj;
+        h[j] = cj.conj() * h[j] + sj.conj() * sub;
+        self.g[j + 1] = -sj * gp;
+        self.g[j] = cj.conj() * gp;
+    }
+
+    pub(super) fn push(&mut self, j: usize, col: &[T]) {
+        let gp = self.g[j];
+        self.rotate(j, col, gp);
+    }
+
+    pub(super) fn solve(&self, steps: usize, y: &mut [T]) -> usize {
+        let jd = well_conditioned_dim(steps, |i| self.r[packed_offset(i) + i]);
+        for i in (0..jd).rev() {
+            let mut acc = self.g[i];
+            for (k, &yk) in y.iter().enumerate().take(jd).skip(i + 1) {
+                acc = acc - self.r[packed_offset(k) + i] * yk;
+            }
+            y[i] = acc * self.r[packed_offset(i) + i].recip();
+        }
+        jd
+    }
+
+    pub(super) fn estimate(&self, steps: usize, bnorm: f64) -> f64 {
+        self.g[steps].magnitude() / bnorm
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        [&self.r, &self.cs, &self.sn, &self.g]
+            .into_iter()
+            .map(crate::memory::vec_bytes)
+            .sum()
+    }
 }
 
 #[inline]

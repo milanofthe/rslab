@@ -71,4 +71,27 @@ impl<T: crate::scalar::Scalar> KrylovResult<T> {
             stop: StopReason::Converged,
         }
     }
+
+    pub(super) fn finish(
+        x: Vec<T>,
+        iters: usize,
+        final_res: f64,
+        tol: f64,
+        breakdown: bool,
+    ) -> Self {
+        let converged = final_res <= tol;
+        KrylovResult {
+            x,
+            iters,
+            converged,
+            final_res,
+            stop: if converged {
+                StopReason::Converged
+            } else if breakdown {
+                StopReason::Breakdown
+            } else {
+                StopReason::MaxIter
+            },
+        }
+    }
 }
