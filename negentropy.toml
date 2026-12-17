@@ -8,8 +8,6 @@ environment = [
 print = ['^python/src/logging\.rs: .*eprintln!\("rslab \{\}", event\.line\(&path\)\)']
 duplicate = [
     '^examples/pool_bench\.rs: .*fn lu<T: Scalar>\(a: &GeneralCsc<T>, s: &SolverSettings, reps: usize\) -> f64',
-    '^src/io/mtx\.rs: .*pub fn to_general_csc\(&self\) -> Result<GeneralCsc<T>, RslabError>',
-    '^src/sparse/general\.rs: .*pub fn demoted\(&self\) -> GeneralCsc<T::Low>',
     '^src/numeric/lu/node\.rs: .*pub\(super\) fn new\(\) -> Self',
     '^src/numeric/settings\.rs: .*pub fn with_threads\(mut self, threads: impl Into<Threads>\) -> Self',
     '^src/scalar\.rs: .*fn le_bytes\(self, out: &mut Vec<u8>\)',

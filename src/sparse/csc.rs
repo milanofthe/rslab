@@ -2,6 +2,10 @@ use crate::error::RslabError;
 use crate::scalar::Scalar;
 use crate::sparse::general::GeneralCsc;
 use crate::sparse::layout::CscLayout;
+use crate::sparse::pattern::symmetric_pattern_usize;
+use crate::sparse::{demote_parts, validate_csc};
+
+pub use crate::sparse::pattern::{symmetric_pattern, CscPattern, PatternIndex};
 
 /// Compressed Sparse Column (CSC) matrix storage for symmetric matrices.
 ///
@@ -21,67 +25,25 @@ pub struct CscMatrix<T = f64> {
     pub values: Vec<T>,
 }
 
-/// Symmetric sparsity pattern (full, not just lower triangle).
-/// Used for AMD ordering and elimination tree construction. The indices are
-/// `usize`, or on the pattern an analysis orders the `i32` of the ordering
-/// crates: half the bytes, and handed to them as it is.
-#[derive(Debug, Clone)]
-pub struct CscPattern<I = usize> {
-    pub n: usize,
-    pub col_ptr: Vec<I>,
-    pub row_idx: Vec<I>,
-}
-
-/// An index type of a [`CscPattern`].
-pub trait PatternIndex: Copy + Ord + Send + Sync {
-    /// The largest index the type holds.
-    const MAX: usize;
-    /// `i`, checked against [`MAX`](Self::MAX) by the caller.
-    fn of(i: usize) -> Self;
-    fn get(self) -> usize;
-}
-
-impl PatternIndex for usize {
-    const MAX: usize = usize::MAX;
-    #[inline]
-    fn of(i: usize) -> Self {
-        i
-    }
-    #[inline]
-    fn get(self) -> usize {
-        self
-    }
-}
-
-impl PatternIndex for i32 {
-    const MAX: usize = i32::MAX as usize;
-    #[inline]
-    fn of(i: usize) -> Self {
-        i as i32
-    }
-    #[inline]
-    fn get(self) -> usize {
-        self as usize
-    }
-}
-
-impl<I: PatternIndex> CscPattern<I> {
-    #[inline]
-    pub(crate) fn col(&self, j: usize) -> &[I] {
-        &self.row_idx[self.col_ptr[j].get()..self.col_ptr[j + 1].get()]
-    }
-}
-
 impl<T: Scalar> CscMatrix<T> {
+    fn from_raw<U>(g: GeneralCsc<U>) -> CscMatrix<U> {
+        CscMatrix {
+            n: g.n,
+            col_ptr: g.col_ptr,
+            row_idx: g.row_idx,
+            values: g.values,
+        }
+    }
+
     /// This matrix in the lower-precision field (same pattern), the input of
     /// a [`MixedPrecision`](crate::MixedPrecision) factor.
     pub fn demoted(&self) -> CscMatrix<T::Low> {
-        CscMatrix {
-            n: self.n,
-            col_ptr: self.col_ptr.clone(),
-            row_idx: self.row_idx.clone(),
-            values: self.values.iter().map(|&v| v.demote()).collect(),
-        }
+        Self::from_raw(demote_parts(
+            self.n,
+            &self.col_ptr,
+            &self.row_idx,
+            &self.values,
+        ))
     }
 
     /// Number of stored nonzeros (lower triangle only).
@@ -93,18 +55,12 @@ impl<T: Scalar> CscMatrix<T> {
     /// row-major order (`a[i * n + j]` is entry `(i, j)`, the upper triangle
     /// is not read), its exact zeros left out of the pattern.
     pub fn from_dense_row_major(n: usize, a: &[T]) -> Result<Self, RslabError> {
-        let GeneralCsc {
-            col_ptr,
-            row_idx,
-            values,
-            ..
-        } = GeneralCsc::from_dense_row_major_with(n, a, |j| j, "CscMatrix")?;
-        Ok(CscMatrix {
+        Ok(Self::from_raw(GeneralCsc::from_dense_row_major_with(
             n,
-            col_ptr,
-            row_idx,
-            values,
-        })
+            a,
+            |j| j,
+            "CscMatrix",
+        )?))
     }
 
     /// Build a CSC matrix from coordinate (triplet) format.
@@ -131,100 +87,32 @@ impl<T: Scalar> CscMatrix<T> {
             }
             if r < c {
                 return Err(RslabError::InvalidInput(format!(
-                    "triplet {} ({}, {}) is upper-triangle; \
-                     CscMatrix stores only the lower triangle (row >= col)",
-                    k, r, c
+                    "triplet {k} ({r}, {c}) is upper-triangle; \
+                     CscMatrix stores only the lower triangle (row >= col)"
                 )));
             }
         }
-        let GeneralCsc {
-            col_ptr,
-            row_idx,
-            values,
-            ..
-        } = CscLayout::new(n, rows, cols)?.assemble(vals);
-        Ok(CscMatrix {
-            n,
-            col_ptr,
-            row_idx,
-            values,
-        })
+        Ok(Self::from_raw(
+            CscLayout::new(n, rows, cols)?.assemble(vals),
+        ))
     }
 
     /// Validate the CSC structure.
     pub fn validate(&self) -> Result<(), RslabError> {
-        if self.col_ptr.len() != self.n + 1 {
-            return Err(RslabError::InvalidInput(format!(
-                "col_ptr length {} != n+1={}",
-                self.col_ptr.len(),
-                self.n + 1
-            )));
-        }
-        if self.row_idx.len() != self.values.len() {
-            return Err(RslabError::InvalidInput(
-                "row_idx and values length mismatch".to_string(),
-            ));
-        }
-        if self.col_ptr[0] != 0 {
-            return Err(RslabError::InvalidInput(format!(
-                "col_ptr[0] must be 0, got {}",
-                self.col_ptr[0]
-            )));
-        }
-        if self.col_ptr[self.n] != self.row_idx.len() {
-            return Err(RslabError::InvalidInput("col_ptr[n] != nnz".to_string()));
-        }
-        for j in 0..self.n {
-            if self.col_ptr[j + 1] < self.col_ptr[j] {
-                return Err(RslabError::InvalidInput(format!(
-                    "col_ptr not monotonically non-decreasing at column {} ({} > {})",
-                    j,
-                    self.col_ptr[j],
-                    self.col_ptr[j + 1]
-                )));
-            }
-        }
-        for j in 0..self.n {
-            let start = self.col_ptr[j];
-            let end = self.col_ptr[j + 1];
-            for k in start..end {
-                if self.row_idx[k] >= self.n {
-                    return Err(RslabError::InvalidInput(format!(
-                        "row index {} out of bounds in column {}",
-                        self.row_idx[k], j
-                    )));
-                }
-                if self.row_idx[k] < j {
-                    return Err(RslabError::InvalidInput(format!(
-                        "row index {} in column {} is upper-triangle; \
-                         CscMatrix stores only the lower triangle (row >= col)",
-                        self.row_idx[k], j
-                    )));
-                }
-            }
-            for k in (start + 1)..end {
-                if self.row_idx[k] <= self.row_idx[k - 1] {
-                    return Err(RslabError::InvalidInput(format!(
-                        "row indices not sorted in column {} ({}>={})",
-                        j,
-                        self.row_idx[k - 1],
-                        self.row_idx[k]
-                    )));
-                }
-            }
-        }
-        Ok(())
+        validate_csc(
+            self.n,
+            &self.col_ptr,
+            &self.row_idx,
+            self.values.len(),
+            true,
+            "CscMatrix",
+        )
     }
 
     /// Expand the lower-triangle CSC to a full symmetric sparsity pattern
     /// (see the free function `symmetric_pattern`).
     pub fn symmetric_pattern(&self) -> CscPattern {
-        symmetric_fill(
-            self.n,
-            &self.col_ptr,
-            &self.row_idx,
-            symmetric_counts(self.n, &self.col_ptr, &self.row_idx),
-        )
+        symmetric_pattern_usize(self.n, &self.col_ptr, &self.row_idx)
     }
 
     /// Symmetric matrix-vector product: y = A * x.
@@ -263,149 +151,6 @@ impl<T: Scalar> CscMatrix<T> {
         crate::dense::matrix::SymmetricMatrix {
             n: self.n,
             data: buf,
-        }
-    }
-}
-
-/// The full symmetric pattern of a lower triangle (`col_ptr`, `row_idx`):
-/// both `(i, j)` and `(j, i)` for every off-diagonal entry, rows sorted
-/// within each column, with indices of type `I`; `None` where they do not
-/// fit it.
-///
-/// Column `c` is the transposed entries above the diagonal followed by `c`'s
-/// own lower column. Walking the columns in order delivers the transposed
-/// entries of every column in ascending order and the lower columns are
-/// sorted already, so no column is sorted.
-pub fn symmetric_pattern<I: PatternIndex>(
-    n: usize,
-    col_ptr: &[usize],
-    row_idx: &[usize],
-) -> Option<CscPattern<I>> {
-    let counts = symmetric_counts(n, col_ptr, row_idx);
-    if n > I::MAX || counts.total > I::MAX {
-        return None;
-    }
-    Some(symmetric_fill(n, col_ptr, row_idx, counts))
-}
-
-enum ColumnCounts {
-    Lower { above: Vec<usize> },
-    Unsorted { col_counts: Vec<usize> },
-}
-
-struct SymmetricCounts {
-    columns: ColumnCounts,
-    total: usize,
-}
-
-fn symmetric_counts(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> SymmetricCounts {
-    let mut above = vec![0usize; n];
-    for j in 0..n {
-        for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
-            if i < j {
-                return unsorted_counts(n, col_ptr, row_idx, above);
-            }
-            if i != j {
-                above[i] += 1;
-            }
-        }
-    }
-    SymmetricCounts {
-        total: row_idx.len() + above.iter().sum::<usize>(),
-        columns: ColumnCounts::Lower { above },
-    }
-}
-
-fn unsorted_counts(
-    n: usize,
-    col_ptr: &[usize],
-    row_idx: &[usize],
-    mut col_counts: Vec<usize>,
-) -> SymmetricCounts {
-    col_counts.fill(0);
-    for j in 0..n {
-        for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
-            col_counts[j] += 1;
-            if i != j {
-                col_counts[i] += 1;
-            }
-        }
-    }
-    SymmetricCounts {
-        total: col_counts.iter().sum::<usize>(),
-        columns: ColumnCounts::Unsorted { col_counts },
-    }
-}
-
-fn symmetric_fill<I: PatternIndex>(
-    n: usize,
-    col_ptr: &[usize],
-    row_idx: &[usize],
-    counts: SymmetricCounts,
-) -> CscPattern<I> {
-    match counts.columns {
-        ColumnCounts::Lower { above } => {
-            let mut out_ptr = Vec::with_capacity(n + 1);
-            let mut next = Vec::with_capacity(n);
-            out_ptr.push(I::of(0));
-            for c in 0..n {
-                let at = out_ptr[c].get();
-                next.push(at);
-                out_ptr.push(I::of(at + above[c] + (col_ptr[c + 1] - col_ptr[c])));
-            }
-            let mut out_idx = vec![I::of(0); counts.total];
-            for j in 0..n {
-                let own = &row_idx[col_ptr[j]..col_ptr[j + 1]];
-                let at = out_ptr[j].get() + above[j];
-                for (d, &i) in out_idx[at..at + own.len()].iter_mut().zip(own) {
-                    *d = I::of(i);
-                }
-                for &i in own {
-                    if i != j {
-                        out_idx[next[i]] = I::of(j);
-                        next[i] += 1;
-                    }
-                }
-            }
-            CscPattern {
-                n,
-                col_ptr: out_ptr,
-                row_idx: out_idx,
-            }
-        }
-        ColumnCounts::Unsorted { col_counts } => {
-            let mut pat_col_ptr = Vec::with_capacity(n + 1);
-            let mut offsets = Vec::with_capacity(n);
-            pat_col_ptr.push(I::of(0));
-            for j in 0..n {
-                let at = pat_col_ptr[j].get();
-                offsets.push(at);
-                pat_col_ptr.push(I::of(at + col_counts[j]));
-            }
-            let mut pat_row_idx = vec![I::of(0); counts.total];
-
-            for j in 0..n {
-                for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
-                    pat_row_idx[offsets[j]] = I::of(i);
-                    offsets[j] += 1;
-                    if i != j {
-                        pat_row_idx[offsets[i]] = I::of(j);
-                        offsets[i] += 1;
-                    }
-                }
-            }
-
-            for j in 0..n {
-                let start = pat_col_ptr[j].get();
-                let end = pat_col_ptr[j + 1].get();
-                pat_row_idx[start..end].sort_unstable();
-            }
-
-            CscPattern {
-                n,
-                col_ptr: pat_col_ptr,
-                row_idx: pat_row_idx,
-            }
         }
     }
 }
