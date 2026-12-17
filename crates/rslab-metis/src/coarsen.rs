@@ -149,8 +149,7 @@ fn coarsen_level_with(
         let hi = fine.xadj[vu + 1] as usize;
         let mut best: i32 = -1;
         if unit {
-            for k in lo..hi {
-                let u = fine.adjncy[k];
+            for &u in &fine.adjncy[lo..hi] {
                 if sc.match_[u as usize] == UNMATCHED {
                     best = u;
                     break;
@@ -337,8 +336,8 @@ fn contract(
     sc.head.resize(cn, -1);
     sc.next.clear();
     sc.next.resize(n, -1);
-    for v in 0..n {
-        let c = cmap[v] as usize;
+    for (v, &c) in cmap.iter().enumerate().take(n) {
+        let c = c as usize;
         sc.next[v] = sc.head[c];
         sc.head[c] = v as i32;
     }
