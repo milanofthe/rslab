@@ -1061,7 +1061,7 @@ impl<T: Scalar, const W: usize> pulp::WithSimd for SolveTileSerial<'_, T, W> {
         let widest = f.l_widest.max(f.u_widest);
         let (tmp, acc_all) = gather.split_at_mut(widest * W);
         let wp = w.as_mut_ptr();
-        for blk in (0..f.block_ptr.len() - 1).rev() {
+        let mut run_blk = |blk: usize| {
             let range = (f.block_ptr[blk], f.block_ptr[blk + 1]);
             // SAFETY: `wp` covers `n * nrhs`; `tmp`/`acc_all` are sized for `W`.
             unsafe {
@@ -1071,6 +1071,15 @@ impl<T: Scalar, const W: usize> pulp::WithSimd for SolveTileSerial<'_, T, W> {
                     solve_lu_plain::<T, W>(f, nrhs, c0, range, wp, tmp);
                 }
                 apply_f_tile::<T, W>(f, nrhs, c0, range, wp);
+            }
+        };
+        if f.btf_solve.is_active() {
+            for &blk in &f.btf_solve.level_blocks {
+                run_blk(blk);
+            }
+        } else {
+            for blk in (0..f.block_ptr.len() - 1).rev() {
+                run_blk(blk);
             }
         }
     }

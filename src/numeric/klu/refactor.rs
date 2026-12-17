@@ -586,9 +586,9 @@ impl<T: Scalar> Replay<'_, T> {
             std::ptr::copy_nonoverlapping(col_ptr.add(c + 1), ptrs.l_v.get().add(lo), len);
             let ks = self.u_colptr[j]..self.u_colptr[j + 1];
             let split = ks.start + self.u_rowidx[ks.clone()].partition_point(|&r| (r as usize) < p);
-            for k in split..ks.end {
-                let r = self.u_rowidx[k] as usize;
-                *ptrs.u_v.get().add(k - u_base) = *col_ptr.add(r - p);
+            for (off, &r) in self.u_rowidx[split..ks.end].iter().enumerate() {
+                let k = split + off;
+                *ptrs.u_v.get().add(k - u_base) = *col_ptr.add(r as usize - p);
             }
         }
         Ok(())
