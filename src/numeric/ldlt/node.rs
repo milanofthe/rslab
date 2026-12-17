@@ -9,8 +9,7 @@ use super::gemm::lower_tile_gemm;
 use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
 use crate::numeric::supernodal::panel::Layout;
 use crate::numeric::supernodal::{
-    accumulate_row_weights, gemm_outer, unit_row_range, CmodPlan, FactorCtx, Gloc, Li, LlSchedule,
-    Span,
+    accumulate_row_weights, gemm_outer, CmodPlan, FactorCtx, Gloc, Li, LlSchedule, Span,
 };
 
 use crate::dense::gemm_backend::gemm_work;
@@ -18,9 +17,42 @@ use crate::error::RslabError;
 use crate::scalar::Scalar;
 use crate::symbolic::SymbolicFactorization;
 
-#[inline]
-fn local_of(gloc: &Gloc<'_>, g: Li) -> usize {
-    gloc[g as usize] as usize
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+type TileBounds = (usize, usize, usize, usize);
+type LdltUnitOp = (u32, u32, u32, u32, u32);
+type LdltTiledPlan = (Vec<TileBounds>, Vec<Vec<LdltUnitOp>>, f64);
+
+pub(super) struct EarlyLdltFront<T> {
+    first: usize,
+    lay: Layout,
+    gloc: Vec<Li>,
+    plan: CmodPlan,
+    units: Vec<TileBounds>,
+    ops: Vec<Vec<LdltUnitOp>>,
+    cursors: Vec<AtomicUsize>,
+    busy: Vec<AtomicBool>,
+    base: crate::numeric::supernodal::PanelPtr<T>,
+}
+
+pub(super) fn early_targets_ldlt<T: Scalar>(
+    sym: &SymbolicFactorization,
+    sched: &LlSchedule,
+    k: &crate::Kernels,
+) -> Vec<usize> {
+    if rspool::threads() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (s, sn) in sym.supernodes.iter().enumerate() {
+        if sn.children.len() >= 2
+            && sn.ncol >= PANEL_BLOCK
+            && CmodPlan::symmetric::<T>(sym, s, sched, k).forks
+        {
+            out.push(s);
+        }
+    }
+    out
 }
 
 type DiagSlices<'a, T> = (&'a [T], &'a [T], &'a [bool]);
@@ -58,17 +90,13 @@ pub(super) fn times_d<T: Scalar>(
 unsafe fn scatter_lower<T: Scalar>(
     (base, lay): (*mut T, Layout),
     (u_buf, mrows): (&[T], usize),
-    (ok, gloc, first): (
-        &[crate::numeric::supernodal::Li],
-        &crate::numeric::supernodal::Gloc<'_>,
-        usize,
-    ),
+    (ok, gloc, gloc_base, first): (&[Li], &[Li], usize, usize),
     (q0, q1): (usize, usize),
     (a, b): (usize, usize),
     row_map: &mut Vec<u32>,
 ) {
     row_map.clear();
-    row_map.extend(ok[a..b].iter().map(|&g| gloc[g as usize]));
+    row_map.extend(ok[a..b].iter().map(|&g| gloc[g as usize - gloc_base]));
     let split = row_map.partition_point(|&loc| (loc as usize) < lay.w);
     let npk = q1 - q0;
     for c in 0..npk {
@@ -93,7 +121,7 @@ unsafe fn scatter_lower<T: Scalar>(
 unsafe fn cmod_gemm_scatter<T: Scalar>(
     (base, lay): (*mut T, Layout),
     (pk, rk, nok, nck, d): (&[T], usize, usize, usize, DiagSlices<'_, T>),
-    (ok, gloc, first): (&[Li], &Gloc<'_>, usize),
+    (ok, gloc, gloc_base, first): (&[Li], &[Li], usize, usize),
     (q0, q1): (usize, usize),
     (a, b): (usize, usize),
     diag: bool,
@@ -130,14 +158,225 @@ unsafe fn cmod_gemm_scatter<T: Scalar>(
     scatter_lower(
         (base, lay),
         (u_buf, mrows),
-        (ok, gloc, first),
+        (ok, gloc, gloc_base, first),
         (q0, q1),
         (a, b),
         row_map,
     );
 }
 
+fn build_ldlt_tiled<T: Scalar>(
+    sym: &SymbolicFactorization,
+    sched: &LlSchedule,
+    s: usize,
+    spans: &[Span],
+    (gloc, gloc_base): (&[Li], usize),
+    workers: usize,
+) -> LdltTiledPlan {
+    let ncol = sym.supernodes[s].ncol;
+    let rows_s = sched.rows(s);
+    let nrow = rows_s.len();
+    let nb = PANEL_BLOCK;
+    let ncb = ncol.div_ceil(nb);
+    let nrb = ncb + (nrow - ncol).div_ceil(nb);
+    let mut weight = vec![0.0f64; ncb * nrb];
+    let mut landing: Vec<(usize, u32, u32, u32)> = Vec::new();
+    let loc = |g: Li| gloc[g as usize - gloc_base] as usize;
+    for (
+        si,
+        &Span {
+            k: kk, l: (p0, p1), ..
+        },
+    ) in spans.iter().enumerate()
+    {
+        let nck = sym.supernodes[kk].ncol;
+        let ok = &sched.rows(kk)[nck..];
+        let mut c = p0;
+        while c < p1 {
+            let cb = loc(ok[c]) / nb;
+            let ce = c + ok[c..p1].partition_point(|&g| loc(g) / nb == cb);
+            landing.push((cb, si as u32, c as u32, ce as u32));
+            accumulate_row_weights(
+                ok,
+                c,
+                (gloc, gloc_base),
+                ncol,
+                ncb,
+                nrb,
+                cb,
+                (ce - c) * nck,
+                &mut weight,
+            );
+            c = ce;
+        }
+    }
+    let by_cb = crate::numeric::supernodal::index_landing(&mut landing, ncb);
+    debug_assert!(landing
+        .windows(2)
+        .all(|w| w[0].0 < w[1].0 || w[0].1 <= w[1].1));
+    let flops: f64 = weight.iter().sum();
+    let work = gemm_work::<T>(flops);
+    let width = work.width((ncb * nrb).max(1)).min(workers.max(1));
+    let share = crate::numeric::supernodal::unit_share(flops, width);
+    let widest = (SCHUR_TILE / nb).max(1);
+    let units = crate::numeric::supernodal::cut_2d(&weight, ncb, nrb, share, widest, true);
+    let ops = CmodPlan::build_unit_ops(
+        spans,
+        rows_s,
+        |kk| &sched.rows(kk)[sym.supernodes[kk].ncol..],
+        (&landing, &by_cb, &units),
+        (ncol, ncb, nrow),
+        true,
+    );
+    (units, ops, flops)
+}
+
 impl<T: Scalar> LlEmitLdlt<T> {
+    fn assemble_input(
+        &self,
+        panel: &mut [T],
+        lay: Layout,
+        inp: crate::numeric::supernodal::Input<'_, T>,
+        (first, ncol): (usize, usize),
+        (gloc, gloc_base): (&[Li], usize),
+    ) {
+        let mut input_sq = 0.0f64;
+        for p in 0..ncol {
+            for (g, v) in inp.col(first + p) {
+                let at = lay.at(gloc[g - gloc_base] as usize, p);
+                panel[at] = panel[at] + v;
+                input_sq = input_sq.max(v.magnitude_sq());
+            }
+        }
+        self.input_max
+            .fetch_max(input_sq.sqrt().to_bits(), Ordering::Relaxed);
+    }
+
+    fn init_early_front(&self, s: usize, ctx: FactorCtx<'_, T>) -> EarlyLdltFront<T> {
+        let (sym, sched, kt) = (ctx.sym, ctx.sched, ctx.kt);
+        let snode = &sym.supernodes[s];
+        let (first, ncol) = (snode.first_col, snode.ncol);
+        let rows_s = sched.rows(s);
+        let nrow = rows_s.len();
+        let lay = Layout::new(ncol, nrow - ncol);
+        // SAFETY: `OnceLock` runs this once per early node, before any tile or `factor_node(s)`.
+        let panel: &mut [T] = unsafe { self.arena.claim_fixed(s) };
+        let gloc_compact = CmodPlan::compact_gloc(sym.n, first, rows_s);
+        self.assemble_input(panel, lay, ctx.inp, (first, ncol), (&gloc_compact, first));
+        let plan = CmodPlan::symmetric::<T>(sym, s, sched, &kt.k);
+        let (units, ops, _) = build_ldlt_tiled::<T>(
+            sym,
+            sched,
+            s,
+            &plan.spans,
+            (&gloc_compact, first),
+            kt.workers,
+        );
+        let n_units = units.len();
+        EarlyLdltFront {
+            first,
+            lay,
+            gloc: gloc_compact,
+            plan,
+            units,
+            ops,
+            cursors: (0..n_units).map(|_| AtomicUsize::new(0)).collect(),
+            busy: (0..n_units).map(|_| AtomicBool::new(false)).collect(),
+            base: crate::numeric::supernodal::PanelPtr(panel.as_mut_ptr()),
+        }
+    }
+
+    #[inline]
+    unsafe fn apply_unit_op(
+        &self,
+        (base, lay): (*mut T, Layout),
+        (gloc, gloc_base, first): (&[Li], usize, usize),
+        spans: &[Span],
+        (sym, sched): (&SymbolicFactorization, &LlSchedule),
+        (diag, (si, q0, q1, a, b)): (bool, LdltUnitOp),
+        bufs: &mut crate::numeric::ldlt::bunch_kaufman::CmodBufs<T>,
+    ) {
+        let kk = spans[si as usize].k;
+        let nck = sym.supernodes[kk].ncol;
+        let ok = &sched.rows(kk)[nck..];
+        let nok = ok.len();
+        let rk = Layout::new(nck, nok).rect();
+        let pk: &[T] = self.arena.slot(kk);
+        let d = self.d_of(kk, nck);
+        cmod_gemm_scatter(
+            (base, lay),
+            (pk, rk, nok, nck, d),
+            (ok, gloc, gloc_base, first),
+            (q0 as usize, q1 as usize),
+            (a as usize, b as usize),
+            diag,
+            (&mut bufs.vd, &mut bufs.u, &mut bufs.row_map),
+        );
+    }
+
+    fn run_early(
+        &self,
+        front: &EarlyLdltFront<T>,
+        (sym, sched): (&SymbolicFactorization, &LlSchedule),
+        pools: &BkPools<T>,
+        live: Option<(&[AtomicBool], &AtomicUsize)>,
+    ) {
+        let track = live.is_some();
+        CmodPlan::run_early_units::<T>(
+            front.units.len(),
+            &front.cursors,
+            live.map(|(done, gate)| (front.busy.as_slice(), done, gate)),
+            |u| front.ops[u].len(),
+            |u, q| {
+                let (si, q0, q1, a, b) = front.ops[u][q];
+                let kk = front.plan.spans[si as usize].k;
+                let fl = ((b - a) as f64) * ((q1 - q0) as f64) * (sym.supernodes[kk].ncol as f64);
+                (kk, fl)
+            },
+            |u, mut p, can_run| {
+                let (ca, _, rb0, _) = front.units[u];
+                let diag = rb0 == ca;
+                let ops = &front.ops[u];
+                let mut bufs = pools.cmod.take();
+                while p < ops.len() && can_run(p) {
+                    // SAFETY: updater is published (`can_run` acquired `done`, or all descendants
+                    // finished), and tile `u` writes disjoint entries exclusively held by this task.
+                    unsafe {
+                        self.apply_unit_op(
+                            (front.base.get(), front.lay),
+                            (&front.gloc, front.first, front.first),
+                            &front.plan.spans,
+                            (sym, sched),
+                            (diag, ops[p]),
+                            &mut bufs,
+                        );
+                    }
+                    p += 1;
+                    if track {
+                        front.cursors[u].store(p, Ordering::Release);
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn advance_early(
+        &self,
+        s: usize,
+        ctx: FactorCtx<'_, T>,
+        pools: &BkPools<T>,
+        done: &[AtomicBool],
+        gate: &AtomicUsize,
+    ) {
+        let ei = self.early_map[s] as usize;
+        let Some(front) = CmodPlan::get_or_try_init_early(&self.early_slots[ei], || {
+            self.init_early_front(s, ctx)
+        }) else {
+            return;
+        };
+        self.run_early(front, (ctx.sym, ctx.sched), pools, Some((done, gate)));
+    }
+
     pub(super) fn factor_node(
         &self,
         s: usize,
@@ -146,6 +385,20 @@ impl<T: Scalar> LlEmitLdlt<T> {
     ) -> Result<(), RslabError> {
         let (_, first, ncol) = ctx.start_node(s)?;
         let (sym, sched, kt) = (ctx.sym, ctx.sched, ctx.kt);
+        if let Some(&ei) = self.early_map.get(s) {
+            if ei != u32::MAX {
+                if let Some(front) = self.early_slots[ei as usize].1.get() {
+                    {
+                        let _cmod = rsprobe::scope!(TRACE, "cmod");
+                        self.run_early(front, (sym, sched), pools, None);
+                    }
+                    // SAFETY: `s` is exclusively owned by this task and its slot was claimed.
+                    let panel: &mut [T] = unsafe { self.arena.slot_mut(s) };
+                    let _pivot = rsprobe::scope!(TRACE, "pivot");
+                    return ll_cdiv_emit(s, sym, sched, pools, self, ctx.perturb_floor, kt, panel);
+                }
+            }
+        }
         let nrow = sched.rows(s).len();
         let lay = Layout::new(ncol, nrow - ncol);
         // SAFETY: this task owns supernode `s`; nobody reads its slot before the
@@ -155,110 +408,33 @@ impl<T: Scalar> LlEmitLdlt<T> {
 
         // https://github.com/milanofthe/rslab/issues/288
         let gloc = Gloc::new(sym.n, sched.rows(s));
-        let mut input_sq = 0.0f64;
-        for p in 0..ncol {
-            for (g, v) in ctx.inp.col(first + p) {
-                let at = lay.at(gloc[g] as usize, p);
-                panel[at] = panel[at] + v;
-                input_sq = input_sq.max(v.magnitude_sq());
-            }
-        }
-        self.input_max.fetch_max(
-            input_sq.sqrt().to_bits(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.assemble_input(panel, lay, ctx.inp, (first, ncol), (&gloc, 0));
         let plan = CmodPlan::symmetric::<T>(sym, s, sched, &kt.k);
         {
             let _cmod = rsprobe::scope!(TRACE, "cmod");
             let (spans, tiled) = (&plan.spans, plan.forks);
             if tiled {
-                let nb = PANEL_BLOCK;
-                let ncb = ncol.div_ceil(nb);
-                let nrb = ncb + (nrow - ncol).div_ceil(nb);
-                let rows_s = sched.rows(s);
-                let mut weight = vec![0.0f64; ncb * nrb];
-                let mut landing: Vec<(usize, u32, u32, u32)> = Vec::new();
-                for (
-                    si,
-                    &Span {
-                        k: kk, l: (p0, p1), ..
-                    },
-                ) in spans.iter().enumerate()
-                {
-                    let nck = sym.supernodes[kk].ncol;
-                    let ok = &sched.rows(kk)[nck..];
-                    let mut c = p0;
-                    while c < p1 {
-                        let cb = local_of(&gloc, ok[c]) / nb;
-                        let ce = c + ok[c..p1].partition_point(|&g| local_of(&gloc, g) / nb == cb);
-                        landing.push((cb, si as u32, c as u32, ce as u32));
-                        accumulate_row_weights(
-                            ok,
-                            c,
-                            &gloc,
-                            ncol,
-                            ncb,
-                            nrb,
-                            cb,
-                            (ce - c) * nck,
-                            &mut weight,
-                        );
-                        c = ce;
-                    }
-                }
-                let by_cb = crate::numeric::supernodal::index_landing(&mut landing, ncb);
-                debug_assert!(landing
-                    .windows(2)
-                    .all(|w| w[0].0 < w[1].0 || w[0].1 <= w[1].1));
-                let flops: f64 = weight.iter().sum();
+                let (units, ops, flops) =
+                    build_ldlt_tiled::<T>(sym, sched, s, spans, (&gloc, 0), kt.workers);
                 let work = gemm_work::<T>(flops);
-                let width = work.width((ncb * nrb).max(1)).min(kt.workers.max(1));
-                let share = crate::numeric::supernodal::unit_share(flops, width);
-                let widest = (SCHUR_TILE / nb).max(1);
-                let units =
-                    crate::numeric::supernodal::cut_2d(&weight, ncb, nrb, share, widest, true);
-                let gloc_ref = &gloc;
+                let gloc_ref: &[Li] = &gloc;
                 let base = crate::numeric::supernodal::PanelPtr(panel.as_mut_ptr());
                 let unit = |u: usize| {
-                    let (ca, ce, rb0, rb1) = units[u];
-                    let mut bufs = pools.cmod.take();
-                    let crate::numeric::ldlt::bunch_kaufman::CmodBufs {
-                        vd: vd_buf,
-                        u: u_buf,
-                        row_map,
-                        ..
-                    } = &mut *bufs;
-                    let ups =
-                        crate::numeric::supernodal::merge_updaters(&landing[by_cb[ca]..by_cb[ce]]);
-                    let (r0, r1) = unit_row_range(rb0, rb1, ncol, ncb, nrow);
+                    let (ca, _, rb0, _) = units[u];
                     let diag = rb0 == ca;
-                    for &(si, q0, q1) in &ups {
-                        let kk = spans[si as usize].k;
-                        let (q0, q1) = (q0 as usize, q1 as usize);
-                        let nck = sym.supernodes[kk].ncol;
-                        let ok = &sched.rows(kk)[nck..];
-                        let nok = ok.len();
-                        let rk = Layout::new(nck, nok).rect();
-                        let below = |r: usize| q0 + ok[q0..].partition_point(|&g| g < rows_s[r]);
-                        let a = if diag { q0 } else { below(r0) };
-                        let b = if r1 == nrow { nok } else { below(r1) };
-                        if b <= a {
-                            continue;
-                        }
+                    let mut bufs = pools.cmod.take();
+                    for &op in &ops[u] {
                         // SAFETY: `kk` is a factored descendant of `s`, its cells
                         // are written and never mutated again; target entries belong
                         // to this unit's columns and rows on or below the diagonal.
                         unsafe {
-                            let pk: &[T] = self.arena.slot(kk);
-                            let d = self.d_of(kk, nck);
-                            cmod_gemm_scatter(
+                            self.apply_unit_op(
                                 (base.get(), lay),
-                                (pk, rk, nok, nck, d),
-                                (ok, gloc_ref, first),
-                                (q0, q1),
-                                (a, b),
-                                diag,
-                                (vd_buf, u_buf, row_map),
+                                (gloc_ref, 0, first),
+                                spans,
+                                (sym, sched),
+                                (diag, op),
+                                &mut bufs,
                             );
                         }
                     }
@@ -320,7 +496,7 @@ impl<T: Scalar> LlEmitLdlt<T> {
                         cmod_gemm_scatter(
                             (panel.as_mut_ptr(), lay),
                             (pk, rk, nok, nck, (dk, dsub_k, two_k)),
-                            (ok, &gloc, first),
+                            (ok, &gloc, 0, first),
                             (p0, p1),
                             (p0, nok),
                             true,

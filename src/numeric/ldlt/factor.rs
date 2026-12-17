@@ -97,12 +97,18 @@ pub(super) struct LlEmitLdlt<T> {
     pub(super) inertia_zero: AtomicUsize,
     pub(super) input_max: AtomicU64,
     pub(super) floors: std::sync::Mutex<Vec<(usize, T)>>,
+    pub(super) early_map: Vec<u32>,
+    pub(super) early_slots: Vec<(
+        std::sync::atomic::AtomicBool,
+        std::sync::OnceLock<super::node::EarlyLdltFront<T>>,
+    )>,
 }
 
 impl<T: Scalar> LlEmitLdlt<T> {
     pub(super) fn planned_bytes(n: usize, ns: usize) -> usize {
         let per_node = std::mem::size_of::<AtomicUsize>()
             + std::mem::size_of::<usize>()
+            + std::mem::size_of::<u32>()
             + std::mem::size_of::<PanelOut>()
             + PanelArena::<T>::node_overhead()
             + crate::numeric::supernodal::forest_node_overhead();
@@ -116,6 +122,7 @@ impl<T: Scalar> LlEmitLdlt<T> {
         sym: &SymbolicFactorization,
         sched: &LlSchedule,
         storage: Option<PanelStorage<T>>,
+        early_targets: &[usize],
     ) -> Self {
         let nsuper = sym.supernodes.len();
         let n = sym.n;
@@ -128,6 +135,8 @@ impl<T: Scalar> LlEmitLdlt<T> {
             Some(v) => PanelArena::reuse(v, shapes),
             None => PanelArena::new(shapes),
         };
+        let (early_map, early_slots) =
+            crate::numeric::supernodal::CmodPlan::early_slots(nsuper, early_targets);
         LlEmitLdlt {
             refcount,
             e_offset,
@@ -143,6 +152,8 @@ impl<T: Scalar> LlEmitLdlt<T> {
             inertia_zero: AtomicUsize::new(0),
             input_max: AtomicU64::new(0),
             floors: Default::default(),
+            early_map,
+            early_slots,
         }
     }
     #[inline]
@@ -201,18 +212,33 @@ fn factor_left_looking<T: Scalar>(
     let n = sym.n;
     let perturb_floor = static_pivot_floor(inp.values(), opts);
 
-    let emit = LlEmitLdlt::<T>::new(sym, sched, storage);
+    let kt = opts.kernel();
+    let early_targets = super::node::early_targets_ldlt::<T>(sym, sched, &kt.k);
+    let emit = LlEmitLdlt::<T>::new(sym, sched, storage, &early_targets);
     let ctx = FactorCtx {
         sym,
         inp,
         sched,
         perturb_floor,
-        kt: opts.kernel(),
+        kt,
+    };
+    let advance_early = |s: usize,
+                         done: &[std::sync::atomic::AtomicBool],
+                         gate: &std::sync::atomic::AtomicUsize| {
+        emit.advance_early(s, ctx, pools, done, gate)
     };
     let factor_node = |s: usize| emit.factor_node(s, ctx, pools);
     let emit_free = |k: usize| ldlt_emit_and_free(k, &emit, sym, sched, pools);
     // https://github.com/milanofthe/rslab/issues/288
-    crate::numeric::supernodal::ll_forest(sym, sched, &emit.refcount, &factor_node, &emit_free)?;
+    crate::numeric::supernodal::ll_forest(
+        sym,
+        sched,
+        &emit.refcount,
+        &early_targets,
+        &advance_early,
+        &factor_node,
+        &emit_free,
+    )?;
     let kept: Vec<bool> = sym.supernodes.iter().map(|sn| sn.ncol > 0).collect();
     let supernode_parent = crate::symbolic::supernode_parents(&sym.supernodes, &kept);
     let LlEmitLdlt {
