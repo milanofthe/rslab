@@ -443,7 +443,7 @@ impl LdltSymbolic {
         let factor_with = |panels: usize| {
             vb * panels
                 + layout.held as usize
-                + n * (4 * vb + 1 + WORD_BYTES + WORD_BYTES) // lit: d_diag, d_subdiag, d_inv_diag, d_inv_subdiag
+                + n * (2 * vb + 2 * vb + 1 + WORD_BYTES + WORD_BYTES)
                 + WORD_BYTES * ns
         };
         let factor = factor_with(panels);
