@@ -51,6 +51,9 @@ pub(crate) fn factor_numeric<T: Scalar>(
                     n: 0,
                     d_diag: Vec::new(),
                     d_subdiag: Vec::new(),
+                    d_inv_diag: Vec::new(),
+                    d_inv_subdiag: Vec::new(),
+                    singular: false,
                     two_by_two: Vec::new(),
                     perm: Vec::new(),
                     supernode_parent: Vec::new(),
@@ -249,12 +252,18 @@ fn factor_left_looking<T: Scalar>(
         inertia_zero.load(Ordering::Relaxed),
     );
 
+    let (d_inv_diag, d_inv_subdiag, singular) =
+        LdltPivots::inv_of(&d_diag, &d_subdiag, &two_by_two);
+
     Ok(LdltNumeric {
         factor,
         pivots: LdltPivots {
             n,
             d_diag,
             d_subdiag,
+            d_inv_diag,
+            d_inv_subdiag,
+            singular,
             two_by_two,
             perm,
             supernode_parent,

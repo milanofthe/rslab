@@ -293,15 +293,26 @@ impl<T: Scalar> SolvePlan<T> {
         let blocks = Self::map_blocks(groups.len(), |sc, i| {
             self.sparse_forward(&maps, scale, b, groups[i], sc)
         });
-        let pairs: Vec<(usize, usize)> = (0..blocks.len())
-            .flat_map(|i| (i..blocks.len()).map(move |j| (i, j)))
-            .collect();
-        let products = Self::map_blocks(pairs.len(), |sc, k| {
-            let (i, j) = pairs[k];
-            self.block_product(f, &blocks[i], &blocks[j], &mut sc.t)
+        let scaled: Vec<Vec<T>> = Self::map_blocks(blocks.len(), |_, i| {
+            let bi = &blocks[i];
+            let li = bi.cols.len();
+            let mut v = bi.y.clone();
+            for (&s, &off) in bi.nodes.iter().zip(&bi.offsets) {
+                let c0 = self.sn_col[s as usize] as usize;
+                let w = self.sn_col[s as usize + 1] as usize - c0;
+                solve_diagonal(f, &mut v[off * li..(off + w) * li], li, c0..c0 + w)?;
+            }
+            Ok::<_, RslabError>(v)
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
+        let pairs: Vec<(usize, usize)> = (0..blocks.len())
+            .flat_map(|i| (i..blocks.len()).map(move |j| (i, j)))
+            .collect();
+        let products = Self::map_blocks(pairs.len(), |_, k| {
+            let (i, j) = pairs[k];
+            self.block_product(&blocks[i], &blocks[j], &scaled[j])
+        });
         let mut z = vec![T::zero(); p * p];
         for (&(i, j), prod) in pairs.iter().zip(&products) {
             let (bi, bj) = (&blocks[i], &blocks[j]);
@@ -320,13 +331,7 @@ impl<T: Scalar> SolvePlan<T> {
         Ok(z)
     }
 
-    fn block_product(
-        &self,
-        f: &LdltPivots<T>,
-        bi: &ForwardBlock<T>,
-        bj: &ForwardBlock<T>,
-        v: &mut Vec<T>,
-    ) -> Result<Vec<T>, RslabError> {
+    fn block_product(&self, bi: &ForwardBlock<T>, bj: &ForwardBlock<T>, bj_scaled: &[T]) -> Vec<T> {
         debug_assert!(bi.nodes.windows(2).all(|n| n[0] < n[1]));
         debug_assert!(bj.nodes.windows(2).all(|n| n[0] < n[1]));
         let (li, lj) = (bi.cols.len(), bj.cols.len());
@@ -346,12 +351,9 @@ impl<T: Scalar> SolvePlan<T> {
             let c0 = self.sn_col[s as usize] as usize;
             let w = self.sn_col[s as usize + 1] as usize - c0;
             let (oi, oj) = (bi.offsets[p], bj.offsets[q]);
-            v.clear();
-            v.extend_from_slice(&bj.y[oj * lj..(oj + w) * lj]);
-            solve_diagonal(f, v, lj, c0..c0 + w)?;
             // SAFETY: `out` is `li x lj` (column stride 1, row stride `lj`);
-            // `Y_I^T`'s `li x w` entries are `bi.y[(oi + k) * li + a]` and `V`'s
-            // `w x lj` entries `v[k * lj + c]`, all inside their buffers.
+            // `Y_I^T`'s `li x w` entries are `bi.y[(oi + k) * li + a]` and
+            // `(D^-1 Y_J)`'s `w x lj` entries are `bj_scaled[(oj + k) * lj + c]`.
             unsafe {
                 crate::dense::gemm_backend::gemm(
                     li,
@@ -364,7 +366,7 @@ impl<T: Scalar> SolvePlan<T> {
                     bi.y.as_ptr().add(oi * li),
                     li as isize,
                     1,
-                    v.as_ptr(),
+                    bj_scaled.as_ptr().add(oj * lj),
                     1,
                     lj as isize,
                     T::one(),
@@ -378,7 +380,7 @@ impl<T: Scalar> SolvePlan<T> {
             p += 1;
             q += 1;
         }
-        Ok(out)
+        out
     }
 }
 
