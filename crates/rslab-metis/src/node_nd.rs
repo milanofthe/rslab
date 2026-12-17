@@ -16,11 +16,13 @@
 //! invert at the end.
 
 use crate::coarsen::{coarsen, CoarsenCounters};
-use crate::fm_refine::refine_bisection;
+use crate::fm_refine::{refine_bisection_with, FmWorkspace};
 use crate::graph::Graph;
-use crate::initial_partition::{initial_bisect_bfs, initial_bisect_ggp, PART_A, PART_B};
+use crate::initial_partition::{
+    initial_bisect_bfs_into, initial_bisect_ggp_into, InitScratch, PART_A, PART_B,
+};
 use crate::rng::SplitMix;
-use crate::sep_refine::{balance_node_separator, refine_node_separator};
+use crate::sep_refine::{balance_node_separator, refine_node_separator, Workspace};
 use crate::separator::construct_separator;
 use crate::{MetisOptions, MetisStats};
 use rslab_ordering_core::{Counter, CscPattern, OrderingError, Progress};
@@ -104,7 +106,7 @@ pub(crate) fn nd_order(
     } else {
         let mut offset: usize = 0;
         let (members, start) = group(&cc_label, &cc_size);
-        let parts = induced_parts(&graph, &vtx_map, &members, &start);
+        let parts = induced_parts(&graph, &vtx_map, &members, &start, false);
         drop(graph);
         (parts.into_iter().enumerate())
             .map(|(c, (sub, map))| {
@@ -156,7 +158,7 @@ fn nd_subproblem(
     let (cc_label, cc_size) = connected_components(&subgraph);
     if cc_size.len() > 1 {
         let (members, start) = group(&cc_label, &cc_size);
-        let parts = induced_parts(&subgraph, &vtx_map, &members, &start);
+        let parts = induced_parts(&subgraph, &vtx_map, &members, &start, false);
         drop(subgraph);
         drop(vtx_map);
         let mut off = offset;
@@ -193,7 +195,12 @@ fn nd_subproblem(
     local.n_separator_vertices += separator.len() as u32;
     writer.placed.add(separator.len());
 
-    let mut halves = induced_parts(&subgraph, &vtx_map, &members, &[0, na, na + nb]).into_iter();
+    let min_vertices = opts
+        .parallel_min_vertices
+        .unwrap_or(crate::constants::PAR_MIN_VERTICES);
+    let par = n >= min_vertices && rspool::threads() > 1;
+    let mut halves =
+        induced_parts(&subgraph, &vtx_map, &members, &[0, na, na + nb], par).into_iter();
     let (sub_a, map_a) = halves.next().expect("two halves");
     let (sub_b, map_b) = halves.next().expect("two halves");
     drop(subgraph);
@@ -201,10 +208,7 @@ fn nd_subproblem(
     acc.add(&local);
 
     let (seed_a, seed_b) = (child_seed(seed, 1), child_seed(seed, 2));
-    let min_vertices = opts
-        .parallel_min_vertices
-        .unwrap_or(crate::constants::PAR_MIN_VERTICES);
-    if n >= min_vertices && rspool::threads() > 1 {
+    if par {
         let (ra, rb) = rspool::join(
             rspool::Work::ns(f64::INFINITY),
             || nd_subproblem(sub_a, map_a, offset, seed_a, opts, writer, acc),
@@ -238,43 +242,46 @@ fn multilevel_node_bisection(
     let target = total / 2;
 
     let mut best_labels: Vec<u8> = vec![PART_A; coarsest.nvtxs as usize];
+    let mut trial_labels: Vec<u8> = Vec::with_capacity(coarsest.nvtxs as usize);
+    let mut init_sc = InitScratch::new(coarsest);
+    let mut fm_ws = FmWorkspace::new(coarsest.nvtxs as usize);
     let mut best_cut: i32 = i32::MAX;
     for trial in 0..opts.niparts {
-        let mut trial_labels = if trial % 2 == 0 {
-            initial_bisect_ggp(coarsest, rng, target)
+        if trial % 2 == 0 {
+            initial_bisect_ggp_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
         } else {
-            initial_bisect_bfs(coarsest, rng, target)
-        };
-        let cut = refine_bisection(
+            initial_bisect_bfs_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
+        }
+        let cut = refine_bisection_with(
             coarsest,
             &mut trial_labels,
             opts.max_imbalance,
             opts.fm_passes,
+            &mut fm_ws,
         );
         stats.n_fm_passes += opts.fm_passes;
         if cut < best_cut {
             best_cut = cut;
-            best_labels = trial_labels;
+            std::mem::swap(&mut best_labels, &mut trial_labels);
         }
     }
     let mut labels = best_labels;
 
+    let mut ws = Workspace::new(graph.nvtxs as usize);
     construct_separator(coarsest, &mut labels);
-    refine_node_separator(coarsest, &mut labels, opts, rng);
+    refine_node_separator(coarsest, &mut labels, opts, rng, &mut ws);
     stats.n_fm_passes += opts.fm_passes;
 
+    let mut proj: Vec<u8> = Vec::with_capacity(graph.nvtxs as usize);
     while let Some(cg) = levels.pop() {
         stopped(opts)?;
         let prev_graph: &Graph = levels.last().map_or(graph, |l| &l.graph);
         let prev_n = prev_graph.nvtxs as usize;
-        let mut proj: Vec<u8> = vec![PART_A; prev_n];
-        for (v, p) in proj.iter_mut().enumerate().take(prev_n) {
-            let c = cg.cmap[v] as usize;
-            *p = labels[c];
-        }
-        labels = proj;
-        balance_node_separator(prev_graph, &mut labels, opts.max_imbalance, rng);
-        refine_node_separator(prev_graph, &mut labels, opts, rng);
+        proj.clear();
+        proj.extend((0..prev_n).map(|v| labels[cg.cmap[v] as usize]));
+        std::mem::swap(&mut labels, &mut proj);
+        balance_node_separator(prev_graph, &mut labels, opts.max_imbalance, rng, &mut ws);
+        refine_node_separator(prev_graph, &mut labels, opts, rng, &mut ws);
         stats.n_fm_passes += opts.fm_passes;
     }
 
@@ -420,18 +427,27 @@ fn induced_parts(
     vtx_map: &[i32],
     members: &[i32],
     start: &[usize],
+    parallel: bool,
 ) -> Vec<(Graph, Vec<i32>)> {
     let mut at = vec![-1i32; graph.nvtxs as usize];
     for (i, &v) in members.iter().enumerate() {
         at[v as usize] = i as i32;
     }
-    (start.windows(2))
-        .map(|w| {
-            let verts = &members[w[0]..w[1]];
-            let map = verts.iter().map(|&v| vtx_map[v as usize]).collect();
-            (induced(graph, verts, &at, w[0] as i32), map)
-        })
-        .collect()
+    let build = |w: &[usize]| {
+        let verts = &members[w[0]..w[1]];
+        let map = verts.iter().map(|&v| vtx_map[v as usize]).collect();
+        (induced(graph, verts, &at, w[0] as i32), map)
+    };
+    if parallel && start.len() == 3 {
+        let (a, b) = rspool::join(
+            rspool::Work::ns(f64::INFINITY),
+            || build(&start[0..2]),
+            || build(&start[1..3]),
+        );
+        vec![a, b]
+    } else {
+        start.windows(2).map(build).collect()
+    }
 }
 
 fn induced(graph: &Graph, verts: &[i32], at: &[i32], first: i32) -> Graph {

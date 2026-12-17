@@ -24,6 +24,24 @@ use crate::initial_partition::{cut_size, part_weight, PART_A, PART_B};
 
 pub const PART_SEP: u8 = 2;
 
+pub(crate) struct FmWorkspace {
+    gain: Vec<i32>,
+    locked: Vec<bool>,
+    heap: BinaryHeap<(i32, Reverse<i32>, i32)>,
+    moves: Vec<i32>,
+}
+
+impl FmWorkspace {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            gain: vec![0; n],
+            locked: vec![false; n],
+            heap: BinaryHeap::with_capacity(n),
+            moves: Vec::new(),
+        }
+    }
+}
+
 /// Refine an edge bisection with FM, tracking the best balanced cut.
 ///
 /// `labels[v] in {PART_A, PART_B}`. Modifies `labels` in place.
@@ -34,6 +52,17 @@ pub fn refine_bisection(
     max_imbalance: f64,
     max_passes: u32,
 ) -> i32 {
+    let mut ws = FmWorkspace::new(graph.nvtxs as usize);
+    refine_bisection_with(graph, labels, max_imbalance, max_passes, &mut ws)
+}
+
+pub(crate) fn refine_bisection_with(
+    graph: &Graph,
+    labels: &mut [u8],
+    max_imbalance: f64,
+    max_passes: u32,
+    ws: &mut FmWorkspace,
+) -> i32 {
     let n = graph.nvtxs as usize;
     if n < 2 {
         return cut_size(graph, labels);
@@ -42,16 +71,20 @@ pub fn refine_bisection(
     let max_side = ((1.0 + max_imbalance) * total as f64 / 2.0).ceil() as i64;
 
     let mut pass_cut = cut_size(graph, labels);
-    let mut gain: Vec<i32> = vec![0; n];
-    let mut locked: Vec<bool> = vec![false; n];
-    let mut heap: BinaryHeap<(i32, Reverse<i32>, i32)> = BinaryHeap::with_capacity(n);
-    let mut moves: Vec<i32> = Vec::new();
+    ws.gain.resize(n, 0);
+    ws.locked.resize(n, false);
+    let FmWorkspace {
+        gain,
+        locked,
+        heap,
+        moves,
+    } = ws;
 
     for _pass in 0..max_passes {
         let before_pass = pass_cut;
-        compute_gains(graph, labels, &mut gain);
+        compute_gains(graph, labels, &mut gain[..n]);
 
-        locked.fill(false);
+        locked[..n].fill(false);
         heap.clear();
         // https://github.com/milanofthe/rslab/issues/291
         for (v, &g) in gain.iter().enumerate().take(n) {

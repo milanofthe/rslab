@@ -48,34 +48,69 @@ pub fn part_weight(graph: &Graph, labels: &[u8], p: u8) -> i64 {
     s
 }
 
+pub(crate) struct InitScratch {
+    incident_weight: Vec<i32>,
+    weight_to_a: Vec<i32>,
+    in_boundary: Vec<bool>,
+    boundary: Vec<i32>,
+    visited: Vec<bool>,
+    queue: std::collections::VecDeque<usize>,
+}
+
+impl InitScratch {
+    pub(crate) fn new(graph: &Graph) -> Self {
+        let n = graph.nvtxs as usize;
+        let mut incident_weight: Vec<i32> = vec![0; n];
+        for (v, wt) in incident_weight.iter_mut().enumerate() {
+            let lo = graph.xadj[v] as usize;
+            let hi = graph.xadj[v + 1] as usize;
+            for k in lo..hi {
+                *wt = wt.saturating_add(graph.wgt(k));
+            }
+        }
+        Self {
+            incident_weight,
+            weight_to_a: vec![0; n],
+            in_boundary: vec![false; n],
+            boundary: Vec::new(),
+            visited: vec![false; n],
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+}
+
 // https://github.com/milanofthe/rslab/issues/291
 /// GGP trial. Grows part 0 from a random seed until its weight
 /// reaches `target_a`. All unvisited vertices go to part 1.
 pub fn initial_bisect_ggp(graph: &Graph, rng: &mut SplitMix, target_a: i64) -> Vec<u8> {
+    let mut sc = InitScratch::new(graph);
+    let mut labels = Vec::new();
+    initial_bisect_ggp_into(graph, rng, target_a, &mut sc, &mut labels);
+    labels
+}
+
+pub(crate) fn initial_bisect_ggp_into(
+    graph: &Graph,
+    rng: &mut SplitMix,
+    target_a: i64,
+    sc: &mut InitScratch,
+    labels: &mut Vec<u8>,
+) {
     let n = graph.nvtxs as usize;
-    let mut labels: Vec<u8> = vec![PART_B; n];
+    labels.clear();
+    labels.resize(n, PART_B);
     if n == 0 {
-        return labels;
+        return;
     }
     let seed = rng.gen_range(n as u64) as usize;
     labels[seed] = PART_A;
     let mut a_weight: i64 = graph.vwgt[seed] as i64;
 
-    let mut weight_to_a: Vec<i32> = vec![0; n];
-    let mut in_boundary: Vec<bool> = vec![false; n];
-    let mut boundary: Vec<i32> = Vec::new();
-
-    let mut incident_weight: Vec<i32> = vec![0; n];
-    for (v, wt) in incident_weight.iter_mut().enumerate() {
-        let lo = graph.xadj[v] as usize;
-        let hi = graph.xadj[v + 1] as usize;
-        for k in lo..hi {
-            *wt = wt.saturating_add(graph.wgt(k));
-        }
-    }
+    sc.weight_to_a.fill(0);
+    sc.in_boundary.fill(false);
+    sc.boundary.clear();
 
     let push_neighbors = |v: usize,
-                          graph: &Graph,
                           labels: &[u8],
                           weight_to_a: &mut [i32],
                           in_boundary: &mut [bool],
@@ -97,61 +132,73 @@ pub fn initial_bisect_ggp(graph: &Graph, rng: &mut SplitMix, target_a: i64) -> V
 
     push_neighbors(
         seed,
-        graph,
-        &labels,
-        &mut weight_to_a,
-        &mut in_boundary,
-        &mut boundary,
+        labels,
+        &mut sc.weight_to_a,
+        &mut sc.in_boundary,
+        &mut sc.boundary,
     );
 
-    while a_weight < target_a && !boundary.is_empty() {
+    while a_weight < target_a && !sc.boundary.is_empty() {
         let mut best_i: usize = 0;
         let mut best_g: i64 = i64::MIN;
-        for (i, &v) in boundary.iter().enumerate() {
-            if labels[v as usize] != PART_B {
+        for (i, &v) in sc.boundary.iter().enumerate() {
+            let vu = v as usize;
+            if labels[vu] != PART_B {
                 continue;
             }
-            let g = 2 * weight_to_a[v as usize] as i64 - incident_weight[v as usize] as i64;
+            let g = 2 * sc.weight_to_a[vu] as i64 - sc.incident_weight[vu] as i64;
             if g > best_g {
                 best_g = g;
                 best_i = i;
             }
         }
-        let v = boundary.swap_remove(best_i);
+        let v = sc.boundary.swap_remove(best_i);
         let vu = v as usize;
         if labels[vu] != PART_B {
             continue;
         }
         labels[vu] = PART_A;
-        in_boundary[vu] = false;
+        sc.in_boundary[vu] = false;
         a_weight += graph.vwgt[vu] as i64;
         push_neighbors(
             vu,
-            graph,
-            &labels,
-            &mut weight_to_a,
-            &mut in_boundary,
-            &mut boundary,
+            labels,
+            &mut sc.weight_to_a,
+            &mut sc.in_boundary,
+            &mut sc.boundary,
         );
     }
-    labels
 }
 
 /// Random BFS trial. Grows part 0 in BFS order from a random seed
 /// until its weight reaches `target_a`.
 pub fn initial_bisect_bfs(graph: &Graph, rng: &mut SplitMix, target_a: i64) -> Vec<u8> {
+    let mut sc = InitScratch::new(graph);
+    let mut labels = Vec::new();
+    initial_bisect_bfs_into(graph, rng, target_a, &mut sc, &mut labels);
+    labels
+}
+
+pub(crate) fn initial_bisect_bfs_into(
+    graph: &Graph,
+    rng: &mut SplitMix,
+    target_a: i64,
+    sc: &mut InitScratch,
+    labels: &mut Vec<u8>,
+) {
     let n = graph.nvtxs as usize;
-    let mut labels: Vec<u8> = vec![PART_B; n];
+    labels.clear();
+    labels.resize(n, PART_B);
     if n == 0 {
-        return labels;
+        return;
     }
     let seed = rng.gen_range(n as u64) as usize;
-    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    queue.push_back(seed);
-    let mut visited: Vec<bool> = vec![false; n];
-    visited[seed] = true;
+    sc.queue.clear();
+    sc.visited.fill(false);
+    sc.queue.push_back(seed);
+    sc.visited[seed] = true;
     let mut a_weight: i64 = 0;
-    while let Some(v) = queue.pop_front() {
+    while let Some(v) = sc.queue.pop_front() {
         if a_weight >= target_a {
             break;
         }
@@ -161,13 +208,12 @@ pub fn initial_bisect_bfs(graph: &Graph, rng: &mut SplitMix, target_a: i64) -> V
         let hi = graph.xadj[v + 1] as usize;
         for &u in &graph.adjncy[lo..hi] {
             let u = u as usize;
-            if !visited[u] {
-                visited[u] = true;
-                queue.push_back(u);
+            if !sc.visited[u] {
+                sc.visited[u] = true;
+                sc.queue.push_back(u);
             }
         }
     }
-    labels
 }
 
 #[cfg(test)]
