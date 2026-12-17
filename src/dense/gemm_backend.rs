@@ -50,6 +50,12 @@ pub unsafe fn gemm<T: Scalar>(
         let per = GEMM_PIECE_MIN_COLS;
         let work = gemm_work::<T>((m as f64) * (n as f64) * (k as f64));
         let (dst, lhs, rhs) = (Ptr(dst), Ptr(lhs as *mut T), Ptr(rhs as *mut T));
+        let run = |rm: usize, rn: usize, d: *mut T, l: *const T, r: *const T| unsafe {
+            T::gemm(
+                rm, rn, k, d, dst_cs, dst_rs, read_dst, l, lhs_cs, lhs_rs, r, rhs_cs, rhs_rs,
+                alpha, beta, conj_dst, conj_lhs, conj_rhs, one,
+            )
+        };
         if n >= m && n >= 2 {
             let blocks = n.div_ceil(per);
             if work.width(blocks) > 1 {
@@ -58,26 +64,12 @@ pub unsafe fn gemm<T: Scalar>(
                     // SAFETY: the blocks write disjoint columns of `dst`, within
                     // the caller's bounds.
                     unsafe {
-                        T::gemm(
+                        run(
                             m,
                             j1 - j0,
-                            k,
                             dst.get().offset(j0 as isize * dst_cs),
-                            dst_cs,
-                            dst_rs,
-                            read_dst,
                             lhs.get(),
-                            lhs_cs,
-                            lhs_rs,
                             rhs.get().offset(j0 as isize * rhs_cs),
-                            rhs_cs,
-                            rhs_rs,
-                            alpha,
-                            beta,
-                            conj_dst,
-                            conj_lhs,
-                            conj_rhs,
-                            one,
                         )
                     }
                 });
@@ -91,53 +83,19 @@ pub unsafe fn gemm<T: Scalar>(
                     // SAFETY: the blocks write disjoint rows of `dst`, within
                     // the caller's bounds.
                     unsafe {
-                        T::gemm(
+                        run(
                             i1 - i0,
                             n,
-                            k,
                             dst.get().offset(i0 as isize * dst_rs),
-                            dst_cs,
-                            dst_rs,
-                            read_dst,
                             lhs.get().offset(i0 as isize * lhs_rs),
-                            lhs_cs,
-                            lhs_rs,
                             rhs.get(),
-                            rhs_cs,
-                            rhs_rs,
-                            alpha,
-                            beta,
-                            conj_dst,
-                            conj_lhs,
-                            conj_rhs,
-                            one,
                         )
                     }
                 });
                 return;
             }
         }
-        return T::gemm(
-            m,
-            n,
-            k,
-            dst.get(),
-            dst_cs,
-            dst_rs,
-            read_dst,
-            lhs.get(),
-            lhs_cs,
-            lhs_rs,
-            rhs.get(),
-            rhs_cs,
-            rhs_rs,
-            alpha,
-            beta,
-            conj_dst,
-            conj_lhs,
-            conj_rhs,
-            one,
-        );
+        return run(m, n, dst.get(), lhs.get(), rhs.get());
     }
     T::gemm(
         m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs, alpha,

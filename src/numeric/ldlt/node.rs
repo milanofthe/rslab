@@ -184,20 +184,8 @@ pub(super) fn ll_factor_node<T: Scalar>(
             let work = gemm_work::<T>(flops);
             let width = work.width((ncb * nrb).max(1)).min(kt.workers.max(1));
             let share = crate::numeric::supernodal::unit_share(flops, width);
-            let col_w: Vec<f64> = (0..ncb)
-                .map(|cb| weight[cb * nrb..(cb + 1) * nrb].iter().sum())
-                .collect();
             let widest = (SCHUR_TILE / nb).max(1);
-            let mut units: Vec<(usize, usize, usize, usize)> = Vec::new();
-            for (ca, ce) in crate::numeric::supernodal::cut(&col_w, share, widest, 0) {
-                let row_w: Vec<f64> = (ca..nrb)
-                    .map(|rb| (ca..ce).map(|cb| weight[cb * nrb + rb]).sum())
-                    .collect();
-                for (r0, r1) in crate::numeric::supernodal::cut(&row_w, share, usize::MAX, ce - ca)
-                {
-                    units.push((ca, ce, ca + r0, ca + r1));
-                }
-            }
+            let units = crate::numeric::supernodal::cut_2d(&weight, ncb, nrb, share, widest, true);
             let gloc_ref = &gloc;
             let base = crate::numeric::supernodal::PanelPtr(panel.as_mut_ptr());
             let unit = |u: usize| {

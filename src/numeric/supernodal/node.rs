@@ -50,6 +50,31 @@ pub(crate) fn index_landing(landing: &mut [(usize, u32, u32, u32)], nblocks: usi
     by
 }
 
+pub(crate) fn cut_2d(
+    weight: &[f64],
+    ncb: usize,
+    nrb: usize,
+    share: f64,
+    widest: usize,
+    lower_tri: bool,
+) -> Vec<(usize, usize, usize, usize)> {
+    let col_w: Vec<f64> = (0..ncb)
+        .map(|cb| weight[cb * nrb..(cb + 1) * nrb].iter().sum())
+        .collect();
+    let mut units = Vec::new();
+    for (ca, ce) in cut(&col_w, share, widest, 0) {
+        let base = if lower_tri { ca } else { 0 };
+        let first_end = if lower_tri { ce - ca } else { 0 };
+        let row_w: Vec<f64> = (base..nrb)
+            .map(|rb| (ca..ce).map(|cb| weight[cb * nrb + rb]).sum())
+            .collect();
+        for (r0, r1) in cut(&row_w, share, usize::MAX, first_end) {
+            units.push((ca, ce, base + r0, base + r1));
+        }
+    }
+    units
+}
+
 pub(crate) fn merge_updaters(slice: &[(usize, u32, u32, u32)]) -> Vec<(u32, u32, u32)> {
     let mut ups: Vec<(u32, u32, u32)> = slice.iter().map(|e| (e.1, e.2, e.3)).collect();
     ups.sort_by_key(|e| e.0);

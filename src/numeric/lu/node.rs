@@ -382,24 +382,14 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                 .width((ncb * nrb + nub).max(1))
                 .min(kt.workers.max(1));
             let lshare = crate::numeric::supernodal::unit_share(lflops, width);
-            let mut lunits: Vec<(usize, usize, usize, usize)> = Vec::new();
-            if sorted_rows {
-                let col_w: Vec<f64> = (0..ncb)
-                    .map(|cb| wl_2d[cb * nrb..(cb + 1) * nrb].iter().sum())
-                    .collect();
-                for (ca, ce) in crate::numeric::supernodal::cut(&col_w, lshare, widest, 0) {
-                    let row_w: Vec<f64> = (0..nrb)
-                        .map(|rb| (ca..ce).map(|cb| wl_2d[cb * nrb + rb]).sum())
-                        .collect();
-                    for (r0, r1) in crate::numeric::supernodal::cut(&row_w, lshare, usize::MAX, 0) {
-                        lunits.push((ca, ce, r0, r1));
-                    }
-                }
+            let lunits = if sorted_rows {
+                crate::numeric::supernodal::cut_2d(&wl_2d, ncb, nrb, lshare, widest, false)
             } else {
-                for (ca, ce) in crate::numeric::supernodal::cut(&wl_2d, lshare, widest, 0) {
-                    lunits.push((ca, ce, 0, nrb));
-                }
-            }
+                crate::numeric::supernodal::cut(&wl_2d, lshare, widest, 0)
+                    .into_iter()
+                    .map(|(ca, ce)| (ca, ce, 0, nrb))
+                    .collect()
+            };
             let uunits = if cn_u > 0 {
                 let ushare = crate::numeric::supernodal::unit_share(uflops, width);
                 crate::numeric::supernodal::cut(&wu, ushare, widest, 0)
