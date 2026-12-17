@@ -89,6 +89,23 @@ fn rslab_contract_constants() {
     assert_eq!(c::PANEL_BLOCK, 64);
     assert_eq!(c::SOLVE_GEMM_TASK, 1 << 17);
     assert_eq!(c::SOLVE_GEMV_ROWS, 16);
+    assert_eq!(c::SOLVE_LEAF_SUBTREES, 128);
+    assert_eq!(c::HESSENBERG_PANEL, 16);
+    assert_eq!(c::SCHUR_BLOCKED_MIN, 120);
+    assert_eq!(c::SCHUR_EXCEPTIONAL_PERIOD, 6);
+    assert_eq!(c::SCHUR_GROWING_WINDOW, 5);
+    assert_eq!(c::SCHUR_NIBBLE.to_bits(), 0.14f64.to_bits());
+    assert_eq!(c::SCHUR_SHIFTS_PER_ROOT.to_bits(), 1.5f64.to_bits());
+    assert_eq!(c::SWEEP_ACCUMULATE_SHIFTS, 14);
+    assert_eq!(c::LARFG_RESCALES, 20);
+    assert_eq!(c::BULGE_ROWS, 3);
+    assert_eq!(c::SWAP_ROWS, 4);
+    assert_eq!(c::QR_BUDGET_MIN_ROWS, 10);
+    assert_eq!(c::LANV2_SPLIT_ULPS.to_bits(), 4.0f64.to_bits());
+    assert_eq!(c::SWAP_TEST_ULPS.to_bits(), 10.0f64.to_bits());
+    assert_eq!(c::SCHUR_WINDOW_SHARE, 3);
+    assert_eq!(c::SCHUR_SHIFT_SHARE, 6);
+    assert_eq!(c::QR_EXCEPTIONAL_SKEW.to_bits(), (-0.4375f64).to_bits());
 }
 
 #[test]

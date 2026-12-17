@@ -38,7 +38,7 @@ jobs:
             python -> target
 
       - name: rustfmt
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       # https://github.com/milanofthe/rslab/issues/292
       - name: python lock matches the manifests
@@ -47,8 +47,8 @@ jobs:
       - name: python extension compiles (a crate outside the workspace)
         run: cargo check --locked --manifest-path python/Cargo.toml
 
-      - name: clippy (all targets, matgen)
-        run: cargo clippy --all-targets --features matgen -- -D warnings
+      - name: clippy (workspace, all targets, matgen)
+        run: cargo clippy --workspace --all-targets --features matgen -- -D warnings
 
       - name: rustdoc (broken links are errors)
         run: cargo doc --no-deps --features matgen
@@ -56,8 +56,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
       # https://github.com/milanofthe/rslab/issues/292
-      - name: test (matgen superset)
-        run: cargo test --features matgen,rsprobe/alloc
+      - name: test (workspace, matgen superset)
+        run: cargo test --workspace --features matgen,rsprobe/alloc
   aarch64:
     runs-on: [self-hosted, falllow, cpu-24, mem-32]
     timeout-minutes: 60
