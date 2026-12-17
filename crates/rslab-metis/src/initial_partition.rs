@@ -89,6 +89,13 @@ pub fn initial_bisect_ggp(graph: &Graph, rng: &mut SplitMix, target_a: i64) -> V
     labels
 }
 
+fn reset_and_seed(graph: &Graph, rng: &mut SplitMix, labels: &mut Vec<u8>) -> Option<usize> {
+    let n = graph.nvtxs as usize;
+    labels.clear();
+    labels.resize(n, PART_B);
+    (n > 0).then(|| rng.gen_range(n as u64) as usize)
+}
+
 pub(crate) fn initial_bisect_ggp_into(
     graph: &Graph,
     rng: &mut SplitMix,
@@ -96,13 +103,9 @@ pub(crate) fn initial_bisect_ggp_into(
     sc: &mut InitScratch,
     labels: &mut Vec<u8>,
 ) {
-    let n = graph.nvtxs as usize;
-    labels.clear();
-    labels.resize(n, PART_B);
-    if n == 0 {
+    let Some(seed) = reset_and_seed(graph, rng, labels) else {
         return;
-    }
-    let seed = rng.gen_range(n as u64) as usize;
+    };
     labels[seed] = PART_A;
     let mut a_weight: i64 = graph.vwgt[seed] as i64;
 
@@ -186,13 +189,9 @@ pub(crate) fn initial_bisect_bfs_into(
     sc: &mut InitScratch,
     labels: &mut Vec<u8>,
 ) {
-    let n = graph.nvtxs as usize;
-    labels.clear();
-    labels.resize(n, PART_B);
-    if n == 0 {
+    let Some(seed) = reset_and_seed(graph, rng, labels) else {
         return;
-    }
-    let seed = rng.gen_range(n as u64) as usize;
+    };
     sc.queue.clear();
     sc.visited.fill(false);
     sc.queue.push_back(seed);
