@@ -39,20 +39,8 @@ pub(crate) struct Run {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ColAt {
-    w: usize,
-    diag: usize,
-    rect: usize,
-}
-
-impl ColAt {
-    #[inline]
-    pub(crate) fn at(&self, i: usize) -> usize {
-        if i < self.w {
-            self.diag + i
-        } else {
-            self.rect + i
-        }
-    }
+    pub(crate) diag: usize,
+    pub(crate) rect: usize,
 }
 
 impl Layout {
@@ -107,7 +95,6 @@ impl Layout {
         let k = j / PANEL_BLOCK;
         let jb = k * PANEL_BLOCK;
         ColAt {
-            w: self.w,
             diag: self.before(k) + (j - jb) * (self.w - jb) - jb,
             rect: self.rect() + j * self.m - self.w,
         }
@@ -315,18 +302,6 @@ impl<T: Scalar> PanelArena<T> {
         let total = slot_ptr.last().copied().unwrap_or(0);
         vals.clear();
         vals.reserve(total);
-        rspool::chunks_mut(
-            &mut vals.spare_capacity_mut()[..total],
-            crate::constants::ZERO_FILL_CHUNK,
-            rspool::Work::ns(f64::INFINITY),
-            |_, chunk| {
-                chunk.iter_mut().for_each(|v| {
-                    v.write(T::zero());
-                })
-            },
-        );
-        // SAFETY: every element of the first `total` was written above.
-        unsafe { vals.set_len(total) };
         rows.clear();
         rows.resize(row_slot_ptr.last().copied().unwrap_or(0), 0);
         let ns = slot_ptr.len() - 1;
@@ -335,7 +310,7 @@ impl<T: Scalar> PanelArena<T> {
             // SAFETY: not shared yet.
             unsafe { slots.set(s, (slot_ptr[s], slot_ptr[s + 1] - slot_ptr[s])) };
         }
-        Self::with(slots, vals, row_slot_ptr, rows, false, reused)
+        Self::with(slots, vals, row_slot_ptr, rows, total, false, reused)
     }
 
     // https://github.com/milanofthe/rslab/issues/289
@@ -350,6 +325,7 @@ impl<T: Scalar> PanelArena<T> {
             vals,
             row_slot_ptr,
             Vec::new(),
+            0,
             true,
             false,
         )
@@ -360,6 +336,7 @@ impl<T: Scalar> PanelArena<T> {
         mut vals: Vec<T>,
         row_slot_ptr: Vec<usize>,
         mut rows: Vec<u32>,
+        cursor: usize,
         lazy: bool,
         reused: bool,
     ) -> Self {
@@ -373,10 +350,26 @@ impl<T: Scalar> PanelArena<T> {
             row_slot_ptr,
             rows,
             row_base,
-            cursor: std::sync::atomic::AtomicUsize::new(0),
+            cursor: std::sync::atomic::AtomicUsize::new(cursor),
             lazy_rows: Cells::new_default(if lazy { ns } else { 0 }),
             lazy,
             reused,
+        }
+    }
+
+    unsafe fn zero_slot(&self, start: usize, len: usize) {
+        let at = PanelPtr(self.base.get().add(start));
+        let chunk = crate::constants::ZERO_FILL_CHUNK;
+        if len <= chunk {
+            std::ptr::write_bytes(at.get(), 0, len);
+        } else {
+            rspool::ranges(len.div_ceil(chunk), rspool::Work::ns(f64::INFINITY), |r| {
+                r.for_each(|c| {
+                    let c0 = c * chunk;
+                    // SAFETY: the claimed range, in the buffer's capacity.
+                    unsafe { std::ptr::write_bytes(at.get().add(c0), 0, chunk.min(len - c0)) };
+                })
+            });
         }
     }
 
@@ -397,8 +390,10 @@ impl<T: Scalar> PanelArena<T> {
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn claim(&self, s: usize, vals: usize, rows: usize) -> Option<&mut [T]> {
         if !self.lazy {
-            debug_assert!(vals <= self.slot_len(s), "a front within its fixed slot");
+            let (start, cap) = *self.slots.get(s);
+            debug_assert!(vals <= cap, "a front within its fixed slot");
             debug_assert!(rows <= self.row_slot_ptr[s + 1] - self.row_slot_ptr[s]);
+            self.zero_slot(start, cap);
             return Some(&mut self.slot_mut(s)[..vals]);
         }
         use std::sync::atomic::Ordering;
@@ -408,20 +403,20 @@ impl<T: Scalar> PanelArena<T> {
         }
         self.slots.set(s, (start, vals));
         self.lazy_rows.set(s, vec![0u32; rows]);
-        let at = PanelPtr(self.base.get().add(start));
-        let chunk = crate::constants::ZERO_FILL_CHUNK;
-        if vals <= chunk {
-            std::ptr::write_bytes(at.get(), 0, vals);
-        } else {
-            rspool::ranges(vals.div_ceil(chunk), rspool::Work::ns(f64::INFINITY), |r| {
-                r.for_each(|c| {
-                    let c0 = c * chunk;
-                    // SAFETY: the claimed range, in the buffer's capacity.
-                    unsafe { std::ptr::write_bytes(at.get().add(c0), 0, chunk.min(vals - c0)) };
-                })
-            });
-        }
+        self.zero_slot(start, vals);
         Some(self.slot_mut(s))
+    }
+
+    /// Claim a fixed supernode slot and zero it before assembly.
+    ///
+    /// # Safety
+    /// Only the owner of `s`, once, before anybody reads the slot, on a fixed arena.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn claim_fixed(&self, s: usize) -> &mut [T] {
+        debug_assert!(!self.lazy, "fixed arena expected");
+        let (start, cap) = *self.slots.get(s);
+        self.zero_slot(start, cap);
+        self.slot_mut(s)
     }
 
     /// The slot of supernode `s` for writing.
@@ -526,11 +521,7 @@ impl<T: Scalar> PanelArena<T> {
                 unsafe { self.slots.get(s) }.0
             })
             .collect();
-        let total = if self.lazy {
-            self.cursor.load(std::sync::atomic::Ordering::Acquire)
-        } else {
-            self.vals.len()
-        };
+        let total = self.cursor.load(std::sync::atomic::Ordering::Acquire);
         let total_rows = row_ptr.last().copied().unwrap_or(0);
         let (mut vals, mut rows) = (self.vals, self.rows);
         // SAFETY: the first `total` values are the slots, every one zeroed
@@ -763,7 +754,8 @@ mod tests {
             for j in 0..w {
                 let col = lay.col(j);
                 for i in j / PANEL_BLOCK * PANEL_BLOCK..w + m {
-                    assert_eq!(col.at(i), lay.at(i, j));
+                    let off = if i < w { col.diag + i } else { col.rect + i };
+                    assert_eq!(off, lay.at(i, j));
                 }
             }
             let (r0, c0) = (w / 3, w / 4);
@@ -794,9 +786,12 @@ mod tests {
         let arena = PanelArena::<f64>::new(shapes.into_iter().map(|(w, m)| slot_sizes(w, m)));
         let sc = ScratchPool::new();
         unsafe {
-            arena.slot_mut(0).copy_from_slice(&[1.0, 0.0, 5.0]);
-            arena.slot_mut(1).copy_from_slice(&[1.0, 6.0]);
-            arena.slot_mut(2).copy_from_slice(&[1.0]);
+            arena
+                .claim(0, 3, 2)
+                .unwrap()
+                .copy_from_slice(&[1.0, 0.0, 5.0]);
+            arena.claim(1, 2, 1).unwrap().copy_from_slice(&[1.0, 6.0]);
+            arena.claim(2, 1, 0).unwrap().copy_from_slice(&[1.0]);
             arena.rows_mut(0).copy_from_slice(&[2, 1]);
             arena.rows_mut(1).copy_from_slice(&[2]);
         }

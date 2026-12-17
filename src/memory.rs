@@ -92,9 +92,9 @@ pub struct MemoryPlan {
     /// solution included.
     pub solve_bytes: u64,
     /// Heap kept after the factorization for the next one: the workers'
-    /// global-to-local maps and split planes, which live on in the threads
-    /// of the pool the calling thread keeps, and the kernels' scratch pools
-    /// a refactorized solver holds.
+    /// global-to-local maps, which live on in the threads of the pool the
+    /// calling thread keeps, and the kernels' scratch pools a refactorized
+    /// solver holds.
     pub kept_bytes: u64,
 }
 
@@ -137,27 +137,9 @@ impl fmt::Display for MemoryPlan {
     }
 }
 
-pub(crate) fn worker_bytes<T: crate::Scalar>(
-    n: usize,
-    maps: usize,
-    workers: usize,
-    planes: &mut [(usize, usize)],
-) -> (u64, u64) {
-    let real = std::mem::size_of::<T>() / if T::COMPLEX { 2 } else { 1 };
-    planes.sort_unstable_by_key(|&(p, _)| std::cmp::Reverse(p));
-    let (mut left, mut entries) = (NODES_PER_WORKER * workers, 0);
-    for &(p, copies) in planes.iter() {
-        let take = copies.min(left);
-        entries += take * p;
-        left -= take;
-        if left == 0 || p == 0 {
-            break;
-        }
-    }
-    let largest = planes.first().map_or(0, |&(p, _)| 2 * p * real) as u64;
-    let during =
-        workers * (NODES_PER_WORKER * maps * IDX32_BYTES * n + GEMM_SLAB) + 2 * entries * real;
-    let kept = workers as u64 * ((maps * IDX32_BYTES * n) as u64 + largest.min(SCRATCH_KEEP));
+pub(crate) fn worker_bytes(n: usize, maps: usize, workers: usize) -> (u64, u64) {
+    let during = workers * (NODES_PER_WORKER * maps * IDX32_BYTES * n + GEMM_SLAB);
+    let kept = (workers * maps * IDX32_BYTES * n) as u64;
     (during as u64, kept)
 }
 

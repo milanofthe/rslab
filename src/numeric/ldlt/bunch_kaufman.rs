@@ -77,10 +77,35 @@ impl<T> Default for BkScratch<T> {
     }
 }
 
+pub(super) struct CmodBufs<T> {
+    pub(super) vc: Vec<T>,
+    pub(super) vd: Vec<T>,
+    pub(super) u: Vec<T>,
+    pub(super) row_map: Vec<u32>,
+}
+
+impl<T> Default for CmodBufs<T> {
+    fn default() -> Self {
+        Self {
+            vc: Vec::new(),
+            vd: Vec::new(),
+            u: Vec::new(),
+            row_map: Vec::new(),
+        }
+    }
+}
+
+impl<T> crate::memory::HeapBytes for CmodBufs<T> {
+    fn heap_bytes(&self) -> u64 {
+        use crate::memory::vec_bytes as b;
+        b(&self.vc) + b(&self.vd) + b(&self.u) + b(&self.row_map)
+    }
+}
+
 pub(super) struct BkPools<T> {
     pub(super) node: ScratchPool<BkScratch<T>>,
     pub(super) w: ScratchPool<Vec<T>>,
-    pub(super) cmod: ScratchPool<(Vec<T>, Vec<T>, Vec<T>)>,
+    pub(super) cmod: ScratchPool<CmodBufs<T>>,
     pub(super) finish: ScratchPool<crate::numeric::supernodal::panel::PanelScratch<T>>,
 }
 
@@ -264,7 +289,7 @@ unsafe fn flush_trailing<T: Scalar>(
             .as_ptr()
             .add((p0 - kb) * nb + (run.cols.start - kb));
         // https://github.com/milanofthe/rslab/issues/288
-        gemm::gemm(
+        crate::dense::gemm_backend::gemm(
             deep,
             run.cols.len(),
             npend,
@@ -548,13 +573,11 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
     nrow: usize,
     k: &crate::Kernels,
     workers: usize,
-) -> (u64, usize, usize) {
-    use super::gemm::schur_tile_planes;
+) -> u64 {
     use crate::memory::grown;
     let par_cdiv = k.cdiv_par(nrow, ncol);
-    let nb = panel_width(k.panel_nb, ncol);
-    let nb = nb.min(ncol.max(1));
-    let (mut l21, mut diag, mut planes, mut copies) = (0, 0, 0, 1);
+    let nb = panel_width(k.panel_nb, ncol).min(ncol.max(1));
+    let (mut l21, mut diag) = (0, 0);
     let mut kb = 0;
     while kb < ncol {
         let ke = (kb + nb).min(ncol);
@@ -562,21 +585,23 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
         if pw > 0 && cw > 0 && mt > 0 {
             l21 = grown(l21, mt * pw);
             let par = mt * cw * pw >= par_cdiv;
-            let tiles = if par {
+            let (tw, rb) = if par {
                 (PANEL_BLOCK, PANEL_BLOCK)
             } else {
                 (SCHUR_TILE, mt)
             };
             let cw_n = (ke + nb).min(ncol) - ke;
-            for range in [(0, cw_n), (cw_n, cw)] {
-                if range.1 > range.0 {
-                    let (p, pieces) = schur_tile_planes(mt, range, pw, tiles);
-                    let at_once = if par { pieces.min(workers.max(1)) } else { 1 };
-                    diag = diag.max(tiles.0.min(cw).pow(2) * at_once);
-                    if T::COMPLEX && p > 0 {
-                        planes = planes.max(p);
-                        copies = copies.max(at_once);
+            for (c0, c1) in [(0, cw_n), (cw_n, cw)] {
+                if c1 > c0 {
+                    let mut pieces = 0;
+                    let mut a = c0;
+                    while a < c1 {
+                        let b = (a + tw.max(1)).min(c1);
+                        pieces += 1 + (mt - b).div_ceil(rb.max(1));
+                        a = b;
                     }
+                    let at_once = if par { pieces.min(workers.max(1)) } else { 1 };
+                    diag = diag.max(tw.min(cw).pow(2) * at_once);
                 }
             }
         }
@@ -588,7 +613,7 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
         + nrow * (TRAILING_BLOCK + 1)
         + diag;
     let bytes = entries * std::mem::size_of::<T>() + 2 * nb * std::mem::size_of::<usize>();
-    (bytes as u64, planes, copies)
+    bytes as u64
 }
 
 #[allow(clippy::too_many_arguments)]

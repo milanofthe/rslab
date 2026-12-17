@@ -4,26 +4,8 @@
 //! semantics of the `gemm` crate (`dst := alpha * dst + beta * lhs * rhs`,
 //! arbitrary strides): the pure-Rust SIMD kernels, the same on every
 //! platform, so a factorization is bit-identical wherever it runs.
-//!
-//! Sequential complex products do not run on the crate's complex kernel:
-//! its interleaved complex microkernel reaches about 80% of the real
-//! kernel's flop rate, so a complex product is split into real products of
-//! the real and imaginary planes in the Gauss form ([`complex_gemm_3m`]:
-//! three real products of the same size, 6/8 of the direct flop count).
-//! The split trades flops for memory traffic (the planes are copied), which
-//! pays on a compute-bound core and not on a bandwidth-bound machine, so
-//! products that run in parallel take the direct kernel; on a 102k-DOF
-//! complex FEM factorization the split is worth about 10% single-core and
-//! nothing at 8 workers. The split is deterministic (fixed kernels, fixed
-//! association), so results stay bit-identical across thread counts. Thin
-//! products (see [`COMPLEX_SPLIT_MIN_RATIO`]) and conjugated operands take the direct
-//! kernel, and the split runs per tile, so its scratch stays bounded.
 
-use std::cell::RefCell;
-
-use num_complex::Complex;
-
-use crate::constants::{COMPLEX_SPLIT_MIN_RATIO, COMPLEX_SPLIT_TILE, GEMM_PIECE_MIN_COLS};
+use crate::constants::GEMM_PIECE_MIN_COLS;
 use crate::scalar::Scalar;
 
 /// See the module docs; the arguments are those of `gemm::gemm`.
@@ -56,44 +38,92 @@ pub unsafe fn gemm<T: Scalar>(
 ) {
     let parallel = !matches!(mode, gemm::Parallelism::None);
     let one = gemm::Parallelism::Rayon(1);
-    if parallel && n < 2 {
-        return T::gemm(
-            m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
-            alpha, beta, conj_dst, conj_lhs, conj_rhs, one,
-        );
-    }
     if parallel {
         let per = GEMM_PIECE_MIN_COLS;
         let (dst, lhs, rhs) = (Ptr(dst), Ptr(lhs as *mut T), Ptr(rhs as *mut T));
-        rspool::ranges(n.div_ceil(per), rspool::Work::ns(f64::INFINITY), |r| {
-            let (j0, j1) = (r.start * per, (r.end * per).min(n));
-            // SAFETY: the blocks write disjoint columns of `dst`, within
-            // the caller's bounds.
-            unsafe {
-                T::gemm(
-                    m,
-                    j1 - j0,
-                    k,
-                    dst.get().offset(j0 as isize * dst_cs),
-                    dst_cs,
-                    dst_rs,
-                    read_dst,
-                    lhs.get(),
-                    lhs_cs,
-                    lhs_rs,
-                    rhs.get().offset(j0 as isize * rhs_cs),
-                    rhs_cs,
-                    rhs_rs,
-                    alpha,
-                    beta,
-                    conj_dst,
-                    conj_lhs,
-                    conj_rhs,
-                    one,
-                )
-            }
-        });
-        return;
+        if n >= m && n >= 2 {
+            rspool::ranges(n.div_ceil(per), rspool::Work::ns(f64::INFINITY), |r| {
+                let (j0, j1) = (r.start * per, (r.end * per).min(n));
+                // SAFETY: the blocks write disjoint columns of `dst`, within
+                // the caller's bounds.
+                unsafe {
+                    T::gemm(
+                        m,
+                        j1 - j0,
+                        k,
+                        dst.get().offset(j0 as isize * dst_cs),
+                        dst_cs,
+                        dst_rs,
+                        read_dst,
+                        lhs.get(),
+                        lhs_cs,
+                        lhs_rs,
+                        rhs.get().offset(j0 as isize * rhs_cs),
+                        rhs_cs,
+                        rhs_rs,
+                        alpha,
+                        beta,
+                        conj_dst,
+                        conj_lhs,
+                        conj_rhs,
+                        one,
+                    )
+                }
+            });
+            return;
+        }
+        if m >= 2 {
+            rspool::ranges(m.div_ceil(per), rspool::Work::ns(f64::INFINITY), |r| {
+                let (i0, i1) = (r.start * per, (r.end * per).min(m));
+                // SAFETY: the blocks write disjoint rows of `dst`, within
+                // the caller's bounds.
+                unsafe {
+                    T::gemm(
+                        i1 - i0,
+                        n,
+                        k,
+                        dst.get().offset(i0 as isize * dst_rs),
+                        dst_cs,
+                        dst_rs,
+                        read_dst,
+                        lhs.get().offset(i0 as isize * lhs_rs),
+                        lhs_cs,
+                        lhs_rs,
+                        rhs.get(),
+                        rhs_cs,
+                        rhs_rs,
+                        alpha,
+                        beta,
+                        conj_dst,
+                        conj_lhs,
+                        conj_rhs,
+                        one,
+                    )
+                }
+            });
+            return;
+        }
+        return T::gemm(
+            m,
+            n,
+            k,
+            dst.get(),
+            dst_cs,
+            dst_rs,
+            read_dst,
+            lhs.get(),
+            lhs_cs,
+            lhs_rs,
+            rhs.get(),
+            rhs_cs,
+            rhs_rs,
+            alpha,
+            beta,
+            conj_dst,
+            conj_lhs,
+            conj_rhs,
+            one,
+        );
     }
     T::gemm(
         m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs, alpha,
@@ -101,539 +131,15 @@ pub unsafe fn gemm<T: Scalar>(
     )
 }
 
-/// Whether a complex product of this shape goes through the real kernels.
-#[inline]
-pub fn split_worthwhile(m: usize, n: usize, k: usize, conj: bool, min_ratio: usize) -> bool {
-    !conj && m * n * k >= min_ratio * (m * k + k * n + m * n)
-}
-
-pub(crate) fn split_plane_entries(m: usize, n: usize, k: usize, par: bool) -> usize {
-    if par || !split_worthwhile(m, n, k, false, COMPLEX_SPLIT_MIN_RATIO) {
-        return 0;
-    }
-    let t = COMPLEX_SPLIT_TILE;
-    let (mt, nt) = (m.min(t), n.min(t));
-    crate::constants::SPLIT_PLANES * (mt * k + k * nt + mt * nt)
-}
-
-struct Planes<R> {
-    buf: Vec<R>,
-}
-
-thread_local! {
-    static PLANES_F64: RefCell<Planes<f64>> = const { RefCell::new(Planes { buf: Vec::new() }) };
-    static PLANES_F32: RefCell<Planes<f32>> = const { RefCell::new(Planes { buf: Vec::new() }) };
-}
-
-/// The real field of a complex scalar for which the split is provided.
-pub trait SplitReal:
-    Copy
-    + 'static
-    + Send
-    + Sync
-    + std::ops::Add<Output = Self>
-    + std::ops::Sub<Output = Self>
-    + std::ops::Mul<Output = Self>
-    + std::ops::Neg<Output = Self>
-{
-    fn zero() -> Self;
-    fn one() -> Self;
-    fn with_planes<F: FnOnce(&mut Vec<Self>) -> Ret, Ret>(f: F) -> Ret;
-}
-// https://github.com/milanofthe/rslab/issues/289
-fn with_taken<R: SplitReal, Ret>(
-    cell: &'static std::thread::LocalKey<RefCell<Planes<R>>>,
-    f: impl FnOnce(&mut Vec<R>) -> Ret,
-) -> Ret {
-    let mut buf = cell.with(|p| std::mem::take(&mut p.borrow_mut().buf));
-    let out = f(&mut buf);
-    cell.with(|p| {
-        let mut planes = p.borrow_mut();
-        let bytes = (buf.capacity() * std::mem::size_of::<R>()) as u64;
-        if planes.buf.capacity() < buf.capacity() && bytes <= crate::constants::SCRATCH_KEEP {
-            planes.buf = buf;
-        }
-    });
-    out
-}
-macro_rules! split_real {
-    ($real:ty, $planes:ident) => {
-        impl SplitReal for $real {
-            fn zero() -> Self {
-                0.0
-            }
-            fn one() -> Self {
-                1.0
-            }
-            fn with_planes<F: FnOnce(&mut Vec<Self>) -> Ret, Ret>(f: F) -> Ret {
-                with_taken(&$planes, f)
-            }
-        }
-    };
-}
-split_real!(f64, PLANES_F64);
-split_real!(f32, PLANES_F32);
-
-#[inline]
-fn cmul<R: SplitReal>(a: Complex<R>, b: Complex<R>) -> Complex<R> {
-    Complex::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
-}
-
-unsafe fn split_planes<R: SplitReal>(
-    src: *const Complex<R>,
-    cs: isize,
-    rs: isize,
-    rows: usize,
-    cols: usize,
-    re: &mut [R],
-    im: &mut [R],
-) {
-    for j in 0..cols {
-        let col = src.offset(j as isize * cs);
-        let (re_col, im_col) = (
-            &mut re[j * rows..(j + 1) * rows],
-            &mut im[j * rows..(j + 1) * rows],
-        );
-        for i in 0..rows {
-            let v = *col.offset(i as isize * rs);
-            re_col[i] = v.re;
-            im_col[i] = v.im;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn real_gemm<R: SplitReal>(
-    m: usize,
-    n: usize,
-    k: usize,
-    dst: *mut R,
-    read_dst: bool,
-    lhs: *const R,
-    rhs: *const R,
-    alpha: R,
-    beta: R,
-    parallelism: gemm::Parallelism,
-) {
-    gemm::gemm(
-        m,
-        n,
-        k,
-        dst,
-        m as isize,
-        1,
-        read_dst,
-        lhs,
-        m as isize,
-        1,
-        rhs,
-        k as isize,
-        1,
-        alpha,
-        beta,
-        false,
-        false,
-        false,
-        parallelism,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn combine<R: SplitReal>(
-    m: usize,
-    n: usize,
-    dst: *mut Complex<R>,
-    dst_cs: isize,
-    dst_rs: isize,
-    read_dst: bool,
-    alpha: Complex<R>,
-    beta: Complex<R>,
-    prod: impl Fn(usize) -> Complex<R>,
-) {
-    for j in 0..n {
-        let col = dst.offset(j as isize * dst_cs);
-        for i in 0..m {
-            let p = col.offset(i as isize * dst_rs);
-            let v = cmul(beta, prod(i + j * m));
-            *p = if read_dst {
-                let d = cmul(alpha, *p);
-                Complex::new(d.re + v.re, d.im + v.im)
-            } else {
-                v
-            };
-        }
-    }
-}
-
-/// The three-product (Gauss) form: `T1 = Ar Br`, `T2 = Ai Bi`,
-/// `T3 = (Ar + Ai)(Br + Bi)`, `Cr = T1 - T2`, `Ci = T3 - T1 - T2`, per
-/// `split_tile` block of the product (the inner dimension whole, so every
-/// entry sums as in one product).
-///
-/// # Safety
-/// As `gemm::gemm`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn complex_gemm_3m<R: SplitReal>(
-    m: usize,
-    n: usize,
-    k: usize,
-    dst: *mut Complex<R>,
-    dst_cs: isize,
-    dst_rs: isize,
-    read_dst: bool,
-    lhs: *const Complex<R>,
-    lhs_cs: isize,
-    lhs_rs: isize,
-    rhs: *const Complex<R>,
-    rhs_cs: isize,
-    rhs_rs: isize,
-    alpha: Complex<R>,
-    beta: Complex<R>,
-    parallelism: gemm::Parallelism,
-    tile: usize,
-) {
-    R::with_planes(|buf| {
-        let (mt, nt) = (m.min(tile), n.min(tile));
-        let planes = crate::constants::SPLIT_PLANES;
-        let need = planes * (mt * k + k * nt + mt * nt);
-        if buf.len() < need {
-            buf.resize(need, R::zero());
-        }
-        let (a_planes, rest) = buf.split_at_mut(planes * mt * k);
-        let (b_planes, c_planes) = rest.split_at_mut(planes * k * nt);
-        for j0 in (0..n).step_by(tile) {
-            let nb = (n - j0).min(tile);
-            let (br, rest) = b_planes.split_at_mut(k * nb);
-            let (bi, rest) = rest.split_at_mut(k * nb);
-            let bsum = &mut rest[..k * nb];
-            split_planes(
-                rhs.offset(j0 as isize * rhs_cs),
-                rhs_cs,
-                rhs_rs,
-                k,
-                nb,
-                br,
-                bi,
-            );
-            for e in 0..k * nb {
-                bsum[e] = br[e] + bi[e];
-            }
-            for i0 in (0..m).step_by(tile) {
-                let mb = (m - i0).min(tile);
-                let (ar, rest) = a_planes.split_at_mut(mb * k);
-                let (ai, rest) = rest.split_at_mut(mb * k);
-                let asum = &mut rest[..mb * k];
-                split_planes(
-                    lhs.offset(i0 as isize * lhs_rs),
-                    lhs_cs,
-                    lhs_rs,
-                    mb,
-                    k,
-                    ar,
-                    ai,
-                );
-                for e in 0..mb * k {
-                    asum[e] = ar[e] + ai[e];
-                }
-                let (t1, rest) = c_planes.split_at_mut(mb * nb);
-                let (t2, rest) = rest.split_at_mut(mb * nb);
-                let t3 = &mut rest[..mb * nb];
-                let one = R::one();
-                for (t, a, b) in [
-                    (&mut *t1, &*ar, &*br),
-                    (&mut *t2, &*ai, &*bi),
-                    (&mut *t3, &*asum, &*bsum),
-                ] {
-                    real_gemm(
-                        mb,
-                        nb,
-                        k,
-                        t.as_mut_ptr(),
-                        false,
-                        a.as_ptr(),
-                        b.as_ptr(),
-                        one,
-                        one,
-                        parallelism,
-                    );
-                }
-                let tile = dst.offset(i0 as isize * dst_rs + j0 as isize * dst_cs);
-                combine(mb, nb, tile, dst_cs, dst_rs, read_dst, alpha, beta, |e| {
-                    Complex::new(t1[e] - t2[e], t3[e] - t1[e] - t2[e])
-                });
-            }
-        }
-    })
-}
-
-/// The complex product of the numeric kernels: the split form unless the
-/// product is tiny or conjugated.
-///
-/// # Safety
-/// As `gemm::gemm`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub unsafe fn complex_gemm<R: SplitReal>(
-    m: usize,
-    n: usize,
-    k: usize,
-    dst: *mut Complex<R>,
-    dst_cs: isize,
-    dst_rs: isize,
-    read_dst: bool,
-    lhs: *const Complex<R>,
-    lhs_cs: isize,
-    lhs_rs: isize,
-    rhs: *const Complex<R>,
-    rhs_cs: isize,
-    rhs_rs: isize,
-    alpha: Complex<R>,
-    beta: Complex<R>,
-    conj_dst: bool,
-    conj_lhs: bool,
-    conj_rhs: bool,
-    parallelism: gemm::Parallelism,
-) where
-    Complex<R>: 'static,
-{
-    let sequential = matches!(parallelism, gemm::Parallelism::None);
-    let conj = conj_dst || conj_lhs || conj_rhs;
-    if sequential && split_worthwhile(m, n, k, conj, COMPLEX_SPLIT_MIN_RATIO) {
-        return complex_gemm_3m(
-            m,
-            n,
-            k,
-            dst,
-            dst_cs,
-            dst_rs,
-            read_dst,
-            lhs,
-            lhs_cs,
-            lhs_rs,
-            rhs,
-            rhs_cs,
-            rhs_rs,
-            alpha,
-            beta,
-            parallelism,
-            COMPLEX_SPLIT_TILE,
-        );
-    }
-    gemm::gemm(
-        m,
-        n,
-        k,
-        dst,
-        dst_cs,
-        dst_rs,
-        read_dst,
-        lhs,
-        lhs_cs,
-        lhs_rs,
-        rhs,
-        rhs_cs,
-        rhs_rs,
-        alpha,
-        beta,
-        conj_dst,
-        conj_lhs,
-        conj_rhs,
-        parallelism,
-    )
-}
-
+#[derive(Clone, Copy)]
 struct Ptr<T>(*mut T);
-impl<T> Clone for Ptr<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for Ptr<T> {}
-// SAFETY: the blocks of a product write disjoint columns.
-unsafe impl<T> Send for Ptr<T> {}
-unsafe impl<T> Sync for Ptr<T> {}
+// SAFETY: each worker writes disjoint columns or rows of `dst` and only reads
+// `lhs` and `rhs`.
+unsafe impl<T: Send> Send for Ptr<T> {}
+unsafe impl<T: Sync> Sync for Ptr<T> {}
 impl<T> Ptr<T> {
+    #[inline]
     fn get(self) -> *mut T {
         self.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_constants::complex_gemm;
-    use num_complex::Complex64;
-
-    fn run(
-        m: usize,
-        n: usize,
-        k: usize,
-        read_dst: bool,
-        alpha: Complex64,
-        beta: Complex64,
-        transposed_lhs: bool,
-    ) {
-        let mut rng = crate::rng::Rng::new((m * 131 + n * 17 + k) as u64);
-        let mut c = || Complex64::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
-        let lhs: Vec<Complex64> = (0..m * k).map(|_| c()).collect();
-        let rhs: Vec<Complex64> = (0..k * n).map(|_| c()).collect();
-        let dst0: Vec<Complex64> = (0..m * n).map(|_| c()).collect();
-        let (lcs, lrs) = if transposed_lhs {
-            (1, k as isize)
-        } else {
-            (m as isize, 1)
-        };
-        let mut direct = dst0.clone();
-        let mut d3 = dst0.clone();
-        unsafe {
-            gemm::gemm(
-                m,
-                n,
-                k,
-                direct.as_mut_ptr(),
-                m as isize,
-                1,
-                read_dst,
-                lhs.as_ptr(),
-                lcs,
-                lrs,
-                rhs.as_ptr(),
-                k as isize,
-                1,
-                alpha,
-                beta,
-                false,
-                false,
-                false,
-                gemm::Parallelism::None,
-            );
-            complex_gemm_3m(
-                m,
-                n,
-                k,
-                d3.as_mut_ptr(),
-                m as isize,
-                1,
-                read_dst,
-                lhs.as_ptr(),
-                lcs,
-                lrs,
-                rhs.as_ptr(),
-                k as isize,
-                1,
-                alpha,
-                beta,
-                gemm::Parallelism::None,
-                256,
-            );
-        }
-        let split = |z: &Complex64| z.re.abs() + z.im.abs();
-        let allowed = (0..m * n)
-            .map(|q| {
-                let (i, j) = (q % m, q / m);
-                let product: f64 = (0..k)
-                    .map(|l| {
-                        let a = lhs[if transposed_lhs { i * k + l } else { l * m + i }];
-                        split(&a) * split(&rhs[j * k + l])
-                    })
-                    .sum();
-                let scale = if read_dst {
-                    alpha.norm() * dst0[q].norm()
-                } else {
-                    0.0
-                };
-                let entry = complex_gemm(k) * (scale + beta.norm() * product);
-                (entry + entry).powi(2)
-            })
-            .sum::<f64>()
-            .sqrt();
-        let err = d3
-            .iter()
-            .zip(&direct)
-            .map(|(a, b)| (a - b).norm_sqr())
-            .sum::<f64>()
-            .sqrt();
-        assert!(
-            err <= allowed,
-            "3m m={m} n={n} k={k} read={read_dst} err {err:.3e} bound {allowed:.3e}"
-        );
-    }
-
-    #[test]
-    fn split_products_match_the_direct_kernel() {
-        let one = Complex64::new(1.0, 0.0);
-        let neg = Complex64::new(-1.0, 0.0);
-        let zero = Complex64::new(0.0, 0.0);
-        let odd = Complex64::new(0.3, -0.7);
-        for &(m, n, k) in &[
-            (1, 1, 4),
-            (7, 5, 3),
-            (64, 64, 8),
-            (200, 64, 16),
-            (129, 33, 65),
-            (33, 129, 17),
-            (300, 300, 300),
-            (513, 257, 7),
-        ] {
-            run(m, n, k, false, zero, one, false);
-            run(m, n, k, true, one, neg, false);
-            run(m, n, k, true, odd, odd, false);
-            run(m, n, k, true, one, neg, true);
-        }
-    }
-
-    #[test]
-    fn split_is_deterministic() {
-        let mut rng = crate::rng::Rng::new(7);
-        let mut c = || Complex64::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
-        let (m, n, k) = (100, 40, 20);
-        let lhs: Vec<Complex64> = (0..m * k).map(|_| c()).collect();
-        let rhs: Vec<Complex64> = (0..k * n).map(|_| c()).collect();
-        let mut a = vec![Complex64::new(0.0, 0.0); m * n];
-        let mut b = a.clone();
-        unsafe {
-            complex_gemm_3m(
-                m,
-                n,
-                k,
-                a.as_mut_ptr(),
-                m as isize,
-                1,
-                false,
-                lhs.as_ptr(),
-                m as isize,
-                1,
-                rhs.as_ptr(),
-                k as isize,
-                1,
-                Complex64::new(0.0, 0.0),
-                Complex64::new(1.0, 0.0),
-                gemm::Parallelism::None,
-                256,
-            );
-            complex_gemm_3m(
-                m,
-                n,
-                k,
-                b.as_mut_ptr(),
-                m as isize,
-                1,
-                false,
-                lhs.as_ptr(),
-                m as isize,
-                1,
-                rhs.as_ptr(),
-                k as isize,
-                1,
-                Complex64::new(0.0, 0.0),
-                Complex64::new(1.0, 0.0),
-                gemm::Parallelism::None,
-                256,
-            );
-        }
-        assert!(a
-            .iter()
-            .zip(&b)
-            .all(|(x, y)| x.re.to_bits() == y.re.to_bits() && x.im.to_bits() == y.im.to_bits()));
     }
 }
