@@ -19,7 +19,6 @@ use crate::scalar::Scalar;
 /// that solves concurrently keeps its own.
 pub struct SolveWork<T> {
     pub(crate) y: Vec<T>,
-    pub(crate) row: Vec<T>,
     pub(crate) plan: crate::numeric::supernodal::solve::PlanWork<T>,
     pub(crate) gather: Vec<T>,
 }
@@ -28,7 +27,6 @@ impl<T> Default for SolveWork<T> {
     fn default() -> Self {
         Self {
             y: Vec::new(),
-            row: Vec::new(),
             plan: Default::default(),
             gather: Vec::new(),
         }

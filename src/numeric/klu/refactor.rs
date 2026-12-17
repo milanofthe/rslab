@@ -118,7 +118,7 @@ impl<T> Copy for BlockPtrs<T> {}
 type Wait<'w> = (&'w [AtomicU32], u32);
 
 fn await_cols((done, epoch): Wait<'_>, lo: usize, hi: usize) {
-    for d in &done[lo..=hi] {
+    let wait_one = |d: &AtomicU32| {
         let mut spins = 0u32;
         while d.load(Ordering::Acquire) != epoch {
             spins += 1;
@@ -128,6 +128,10 @@ fn await_cols((done, epoch): Wait<'_>, lo: usize, hi: usize) {
                 std::hint::spin_loop();
             }
         }
+    };
+    wait_one(&done[hi]);
+    for d in &done[lo..hi] {
+        wait_one(d);
     }
 }
 
@@ -135,6 +139,7 @@ struct Replay<'a, T> {
     arch: pulp::Arch,
     a: &'a GeneralCsc<T>,
     rs_inv: &'a [f64],
+    scaled: bool,
     col_perm: &'a [usize],
     scatter_target: &'a [Ki],
     l_colptr: &'a [usize],
@@ -196,14 +201,26 @@ impl<T: Scalar> Replay<'_, T> {
         let (a, l_colptr, l_rowidx) = (self.a, self.l_colptr, self.l_rowidx);
         let (x, tmp) = x.split_at_mut(x.len() - self.l_widest);
         let c = self.col_perm[j];
-        for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-            let r = a.row_idx[k];
-            let sv = a.values[k] * T::from_real(self.rs_inv[r]);
-            let tv = self.scatter_target[k];
-            if tv & KI_FBIT != 0 {
-                *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
-            } else {
-                x[tv as usize - bs] = sv;
+        if self.scaled {
+            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+                let r = a.row_idx[k];
+                let sv = a.values[k] * T::from_real(self.rs_inv[r]);
+                let tv = self.scatter_target[k];
+                if tv & KI_FBIT != 0 {
+                    *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
+                } else {
+                    x[tv as usize - bs] = sv;
+                }
+            }
+        } else {
+            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
+                let sv = a.values[k];
+                let tv = self.scatter_target[k];
+                if tv & KI_FBIT != 0 {
+                    *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
+                } else {
+                    x[tv as usize - bs] = sv;
+                }
             }
         }
         super::supernode::eliminate(
@@ -305,7 +322,6 @@ impl<T: Scalar> KluSolver<T> {
     /// rate and the pool's measured section cost is not below the sequential
     /// time. A refactor on one worker enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
-        a.validate()?;
         let _s = rsprobe::scope!("refactor");
         self.replay(a)
     }
@@ -316,20 +332,24 @@ impl<T: Scalar> KluSolver<T> {
         let int_flag = self.factors.interrupt.clone();
         let int_flag = int_flag.as_deref();
         let f = &mut self.factors;
-        if a.n != f.n {
-            return Err(RslabError::DimensionMismatch {
-                expected: f.n,
-                got: a.n,
-            });
-        }
         {
             let _s = rsprobe::scope!(DEBUG, "pattern check");
-            if a.col_ptr != f.input_col_ptr
-                || a.row_idx
+            let same_pattern = a.n == f.n
+                && a.values.len() == a.row_idx.len()
+                && a.col_ptr == f.input_col_ptr
+                && a.row_idx.len() == f.input_rows.len()
+                && a.row_idx
                     .iter()
                     .zip(&f.input_rows)
-                    .any(|(&r, &expected)| r != expected as usize)
-            {
+                    .all(|(&r, &expected)| r == expected as usize);
+            if !same_pattern {
+                a.validate()?;
+                if a.n != f.n {
+                    return Err(RslabError::DimensionMismatch {
+                        expected: f.n,
+                        got: a.n,
+                    });
+                }
                 return Err(pattern_mismatch());
             }
         }
@@ -418,6 +438,7 @@ impl<T: Scalar> KluSolver<T> {
             arch: pulp::Arch::new(),
             a,
             rs_inv: &rs_inv,
+            scaled: f.scaled,
             col_perm: &f.col_perm,
             scatter_target: &f.scatter_target,
             l_colptr,
@@ -503,7 +524,7 @@ impl<T: Scalar> KluSolver<T> {
          -> Result<(), RslabError> {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrd};
             let (bn, epoch, done) = (be - bs + l_widest, scratch.epoch, &scratch.done);
-            let next = AtomicUsize::new(bs);
+            let next = AtomicUsize::new(bs & !(PIPE_RUN - 1));
             let stop = AtomicBool::new(false);
             let failed: std::sync::Mutex<Option<RslabError>> = std::sync::Mutex::new(None);
             let pieces = k.min((be - bs).div_ceil(PIPE_RUN)).max(1);
@@ -523,7 +544,7 @@ impl<T: Scalar> KluSolver<T> {
                         if j0 >= be {
                             return;
                         }
-                        let run = j0..(j0 + PIPE_RUN).min(be);
+                        let run = j0.max(bs)..(j0 + PIPE_RUN).min(be);
                         // SAFETY: a pipelined column writes only its own
                         // slots and reads the `L` columns that `done` marks.
                         if let Err(e) =

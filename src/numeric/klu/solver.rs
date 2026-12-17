@@ -199,11 +199,15 @@ impl<T: Scalar> KluSolver<T> {
         let f = &self.factors;
         let w = &mut work.y;
         w.clear();
-        w.extend(
-            f.row_perm
-                .iter()
-                .map(|&orig| b[orig] * T::from_real(f.rs_inv[orig])),
-        );
+        if f.scaled {
+            w.extend(
+                f.row_perm
+                    .iter()
+                    .map(|&orig| b[orig] * T::from_real(f.rs_inv[orig])),
+            );
+        } else {
+            w.extend(f.row_perm.iter().map(|&orig| b[orig]));
+        }
         debug_assert!(work.gather.iter().all(|v| *v == T::zero()));
         if work.gather.len() < f.l_widest {
             work.gather.resize(f.l_widest, T::zero());
@@ -219,8 +223,14 @@ impl<T: Scalar> KluSolver<T> {
         w.clear();
         w.extend(f.col_perm.iter().map(|&c| b[c]));
         self.solve_permuted_transpose(w);
-        for (k, &orig) in f.row_perm.iter().enumerate() {
-            x[orig] = w[k] * T::from_real(f.rs_inv[orig]);
+        if f.scaled {
+            for (k, &orig) in f.row_perm.iter().enumerate() {
+                x[orig] = w[k] * T::from_real(f.rs_inv[orig]);
+            }
+        } else {
+            for (k, &orig) in f.row_perm.iter().enumerate() {
+                x[orig] = w[k];
+            }
         }
     }
 
@@ -256,65 +266,29 @@ impl<T: Scalar> KluSolver<T> {
     fn solve_block(&self, b: &[T], nrhs: usize, x: &mut [T], work: &mut crate::SolveWork<T>) {
         let f = &self.factors;
         let n = f.n;
-        work.y.clear();
-        work.y.resize(n * nrhs, T::zero());
-        let w = work.y.as_mut_slice();
-        for (k, &orig) in f.row_perm.iter().enumerate() {
-            let sv = T::from_real(f.rs_inv[orig]);
-            for c in 0..nrhs {
-                w[k * nrhs + c] = b[c * n + orig] * sv;
-            }
-        }
-        work.row.clear();
-        work.row.resize(nrhs, T::zero());
-        let xj = work.row.as_mut_slice();
-        for blk in (0..f.block_ptr.len() - 1).rev() {
-            let (bs, be) = (f.block_ptr[blk], f.block_ptr[blk + 1]);
-            for j in bs..be {
-                xj.copy_from_slice(&w[j * nrhs..j * nrhs + nrhs]);
-                for k in f.l_colptr[j]..f.l_colptr[j + 1] {
-                    let (lr, nlv) = (f.l_rowidx[k] as usize, T::zero() - f.l_val[k]);
-                    let row = &mut w[lr * nrhs..lr * nrhs + nrhs];
-                    for (r, &x) in row.iter_mut().zip(&*xj) {
-                        *r = fmadd(nlv, x, *r);
-                    }
+        crate::memory::grow(&mut work.y, n * nrhs);
+        let w = &mut work.y[..n * nrhs];
+        if f.scaled {
+            for (k, &orig) in f.row_perm.iter().enumerate() {
+                let sv = T::from_real(f.rs_inv[orig]);
+                for c in 0..nrhs {
+                    w[k * nrhs + c] = b[c * n + orig] * sv;
                 }
             }
-            for j in (bs..be).rev() {
-                let d = f.udiag[j];
-                {
-                    let row = &mut w[j * nrhs..j * nrhs + nrhs];
-                    for r in row.iter_mut() {
-                        *r = *r / d;
-                    }
-                }
-                xj.copy_from_slice(&w[j * nrhs..j * nrhs + nrhs]);
-                for k in f.u_colptr[j]..f.u_colptr[j + 1] {
-                    let (ur, nuv) = (f.u_rowidx[k] as usize, T::zero() - f.u_val[k]);
-                    let row = &mut w[ur * nrhs..ur * nrhs + nrhs];
-                    for (r, &x) in row.iter_mut().zip(&*xj) {
-                        *r = fmadd(nuv, x, *r);
-                    }
-                }
-            }
-            for j in bs..be {
-                xj.copy_from_slice(&w[j * nrhs..j * nrhs + nrhs]);
-                for k in f.f_colptr[j]..f.f_colptr[j + 1] {
-                    let (fr, nfv) = (f.f_rowidx[k] as usize, T::zero() - f.f_val[k]);
-                    let row = &mut w[fr * nrhs..fr * nrhs + nrhs];
-                    for (r, &x) in row.iter_mut().zip(&*xj) {
-                        *r = fmadd(nfv, x, *r);
-                    }
+        } else {
+            for (k, &orig) in f.row_perm.iter().enumerate() {
+                for c in 0..nrhs {
+                    w[k * nrhs + c] = b[c * n + orig];
                 }
             }
         }
+        pulp::Arch::new().dispatch(SolveBlock { f, nrhs, w });
         for (k, &col) in f.col_perm.iter().enumerate() {
             for c in 0..nrhs {
                 x[c * n + col] = w[k * nrhs + c];
             }
         }
     }
-
     fn solve_permuted(&self, w: &mut [T], tmp: &mut [T]) {
         let f = &self.factors;
         for b in (0..f.block_ptr.len() - 1).rev() {
@@ -345,6 +319,7 @@ impl<T: Scalar> KluSolver<T> {
                     for k in f.l_colptr[j]..f.l_colptr[j + 1] {
                         let lr = f.l_rowidx[k] as usize;
                         debug_assert!(lr < w.len());
+                        // SAFETY: `lr < n == w.len()`.
                         unsafe {
                             *w.get_unchecked_mut(lr) = fmadd(f.l_val[k], nxj, *w.get_unchecked(lr));
                         }
@@ -360,6 +335,7 @@ impl<T: Scalar> KluSolver<T> {
                     for k in f.u_colptr[j]..f.u_colptr[j + 1] {
                         let ur = f.u_rowidx[k] as usize;
                         debug_assert!(ur < w.len());
+                        // SAFETY: `ur < n == w.len()`.
                         unsafe {
                             *w.get_unchecked_mut(ur) = fmadd(f.u_val[k], nxj, *w.get_unchecked(ur));
                         }
@@ -373,11 +349,91 @@ impl<T: Scalar> KluSolver<T> {
                     for k in f.f_colptr[j]..f.f_colptr[j + 1] {
                         let fr = f.f_rowidx[k] as usize;
                         debug_assert!(fr < w.len());
+                        // SAFETY: `fr < n == w.len()`.
                         unsafe {
                             *w.get_unchecked_mut(fr) = fmadd(f.f_val[k], nxj, *w.get_unchecked(fr));
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+struct SolveBlock<'a, T> {
+    f: &'a KluFactors<T>,
+    nrhs: usize,
+    w: &'a mut [T],
+}
+
+#[inline(always)]
+fn solve_block_tile<T: Scalar, const W: usize>(
+    f: &KluFactors<T>,
+    nrhs: usize,
+    c0: usize,
+    w: &mut [T],
+) {
+    let scatter = |w: &mut [T], xj: [T; W], rows: &[Ki], vals: &[T]| {
+        for (&r, &val) in rows.iter().zip(vals) {
+            let nv = T::zero() - val;
+            let base = r as usize * nrhs + c0;
+            debug_assert!(base + W <= w.len());
+            // SAFETY: `r < f.n` and `c0 + W <= nrhs`.
+            let row = unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr().add(base), W) };
+            for (dst, &x) in row.iter_mut().zip(&xj) {
+                *dst = fmadd(nv, x, *dst);
+            }
+        }
+    };
+    for blk in (0..f.block_ptr.len() - 1).rev() {
+        let (bs, be) = (f.block_ptr[blk], f.block_ptr[blk + 1]);
+        for j in bs..be {
+            let mut xj = [T::zero(); W];
+            xj.copy_from_slice(&w[j * nrhs + c0..j * nrhs + c0 + W]);
+            let (lo, hi) = (f.l_colptr[j], f.l_colptr[j + 1]);
+            scatter(w, xj, &f.l_rowidx[lo..hi], &f.l_val[lo..hi]);
+        }
+        for j in (bs..be).rev() {
+            let d = f.udiag[j];
+            let mut xj = [T::zero(); W];
+            let row = &mut w[j * nrhs + c0..j * nrhs + c0 + W];
+            for (dst, src) in xj.iter_mut().zip(row.iter_mut()) {
+                let v = *src / d;
+                *src = v;
+                *dst = v;
+            }
+            let (lo, hi) = (f.u_colptr[j], f.u_colptr[j + 1]);
+            scatter(w, xj, &f.u_rowidx[lo..hi], &f.u_val[lo..hi]);
+        }
+        for j in bs..be {
+            let mut xj = [T::zero(); W];
+            xj.copy_from_slice(&w[j * nrhs + c0..j * nrhs + c0 + W]);
+            let (lo, hi) = (f.f_colptr[j], f.f_colptr[j + 1]);
+            scatter(w, xj, &f.f_rowidx[lo..hi], &f.f_val[lo..hi]);
+        }
+    }
+}
+
+impl<T: Scalar> pulp::WithSimd for SolveBlock<'_, T> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        let Self { f, nrhs, w } = self;
+        let mut c0 = 0;
+        while c0 < nrhs {
+            let rem = nrhs - c0;
+            if rem >= 2 * crate::constants::SOLVE_RHS_TILE {
+                solve_block_tile::<T, { 2 * crate::constants::SOLVE_RHS_TILE }>(f, nrhs, c0, w);
+                c0 += 2 * crate::constants::SOLVE_RHS_TILE;
+            } else if rem >= crate::constants::SOLVE_RHS_TILE {
+                solve_block_tile::<T, { crate::constants::SOLVE_RHS_TILE }>(f, nrhs, c0, w);
+                c0 += crate::constants::SOLVE_RHS_TILE;
+            } else if rem >= 2 {
+                solve_block_tile::<T, 2>(f, nrhs, c0, w);
+                c0 += 2;
+            } else {
+                solve_block_tile::<T, 1>(f, nrhs, c0, w);
+                c0 += 1;
             }
         }
     }
