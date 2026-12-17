@@ -331,8 +331,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                 let mut c = p0u;
                 while c < p1u {
                     let cb = (ou[c] as usize - first) / nb;
-                    let ce =
-                        c + ou[c..p1u].partition_point(|&g| (g as usize - first) / nb == cb);
+                    let ce = c + ou[c..p1u].partition_point(|&g| (g as usize - first) / nb == cb);
                     landing_l.push((cb, si as u32, c as u32, ce as u32));
                     if sorted_rows {
                         let mut r = p0l;
@@ -342,14 +341,13 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                                 ncol,
                                 ncb,
                             );
-                            let re = r
-                                + ol[r..].partition_point(|&g| {
-                                    crate::numeric::supernodal::row_block(
-                                        gloc[g as usize] as usize,
-                                        ncol,
-                                        ncb,
-                                    ) == rb
-                                });
+                            let re = r + ol[r..].partition_point(|&g| {
+                                crate::numeric::supernodal::row_block(
+                                    gloc[g as usize] as usize,
+                                    ncol,
+                                    ncb,
+                                ) == rb
+                            });
                             wl_2d[cb * nrb + rb] += ((ce - c) * (re - r) * nck) as f64;
                             r = re;
                         }
@@ -362,10 +360,8 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     let mut u = p1u;
                     while u < ou.len() {
                         let ub_i = (gloc_u[ou[u] as usize] as usize - nfs) / nb;
-                        let ue = u
-                            + ou[u..].partition_point(|&g| {
-                                (gloc_u[g as usize] as usize - nfs) / nb == ub_i
-                            });
+                        let ue = u + ou[u..]
+                            .partition_point(|&g| (gloc_u[g as usize] as usize - nfs) / nb == ub_i);
                         landing_u.push((ub_i, si as u32, u as u32, ue as u32));
                         wu[ub_i] += ((p1l - p0l) * (ue - u) * nck) as f64;
                         u = ue;
@@ -400,8 +396,9 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             let block = |idx: usize| {
                 if idx < nl {
                     let (ca, ce, rb0, rb1) = lunits[idx];
-                    let ups =
-                        crate::numeric::supernodal::merge_updaters(&landing_l[by_cb[ca]..by_cb[ce]]);
+                    let ups = crate::numeric::supernodal::merge_updaters(
+                        &landing_l[by_cb[ca]..by_cb[ce]],
+                    );
                     let (r0, r1) = if sorted_rows {
                         (
                             crate::numeric::supernodal::block_rows(rb0, ncol, ncb, nrow_l).0,
@@ -478,8 +475,9 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                 } else {
                     let u = idx - nl;
                     let (ua, ue) = uunits[u];
-                    let ups =
-                        crate::numeric::supernodal::merge_updaters(&landing_u[by_ub[ua]..by_ub[ue]]);
+                    let ups = crate::numeric::supernodal::merge_updaters(
+                        &landing_u[by_ub[ua]..by_ub[ue]],
+                    );
                     let mut uupd = pools.slab.take();
                     for &(si, t0, t1) in &ups {
                         let sp = spans[si as usize];

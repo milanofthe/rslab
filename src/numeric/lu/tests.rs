@@ -1095,7 +1095,10 @@ fn delayed_pivots_are_deterministic_and_refactor_bitwise() {
     let bound = solve_backward_error(a.n, U64);
     assert!(backward_error(&a, &x1, &b) <= bound);
     assert!(backward_error(&a, &x4, &b) <= bound);
-    assert!(x4.iter().zip(&x4_again).all(|(p, q)| p.to_bits() == q.to_bits()));
+    assert!(x4
+        .iter()
+        .zip(&x4_again)
+        .all(|(p, q)| p.to_bits() == q.to_bits()));
     let s = delays_settings(true);
     let sym = LuSymbolic::analyze(&a, &s).unwrap();
     let mut f = sym.factor(&a, &s).unwrap();

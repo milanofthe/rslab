@@ -165,11 +165,10 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     let mut r = c;
                     while r < ok.len() {
                         let rb = crate::numeric::supernodal::row_block(local(r), ncol, ncb);
-                        let re = r
-                            + ok[r..].partition_point(|&g| {
-                                crate::numeric::supernodal::row_block(local_of(&gloc, g), ncol, ncb)
-                                    == rb
-                            });
+                        let re = r + ok[r..].partition_point(|&g| {
+                            crate::numeric::supernodal::row_block(local_of(&gloc, g), ncol, ncb)
+                                == rb
+                        });
                         weight[cb * nrb + rb] += ((ce - c) * (re - r) * nck) as f64;
                         r = re;
                     }
@@ -197,7 +196,8 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     row_map,
                     ..
                 } = &mut *bufs;
-                let ups = crate::numeric::supernodal::merge_updaters(&landing[by_cb[ca]..by_cb[ce]]);
+                let ups =
+                    crate::numeric::supernodal::merge_updaters(&landing[by_cb[ca]..by_cb[ce]]);
                 let (r0, r1) = (
                     crate::numeric::supernodal::block_rows(rb0, ncol, ncb, nrow).0,
                     crate::numeric::supernodal::block_rows(rb1 - 1, ncol, ncb, nrow).1,
