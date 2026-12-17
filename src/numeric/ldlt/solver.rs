@@ -436,7 +436,9 @@ impl LdltSymbolic {
                     solve_per_rhs: layout.solve_per_rhs,
                 }
             },
-            |sym, sched, k, threads, s| super::node::ll_node_scratch::<T>(s, sym, sched, k, threads),
+            |sym, sched, k, threads, s| {
+                super::node::ll_node_scratch::<T>(s, sym, sched, k, threads)
+            },
         )
     }
 

@@ -33,6 +33,37 @@ pub trait LinearOperator<T: Scalar> {
     }
 }
 
+#[inline]
+fn csc_apply_block<T: Scalar, const SYM: bool>(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[T],
+    x: &[T],
+    y: &mut [T],
+    s: usize,
+) {
+    y.fill(T::zero());
+    for j in 0..n {
+        for k in col_ptr[j]..col_ptr[j + 1] {
+            let i = row_idx[k];
+            let v = values[k];
+            if SYM && i != j {
+                for c in 0..s {
+                    let cb = c * n;
+                    y[cb + i] = y[cb + i] + v * x[cb + j];
+                    y[cb + j] = y[cb + j] + v * x[cb + i];
+                }
+            } else {
+                for c in 0..s {
+                    let cb = c * n;
+                    y[cb + i] = y[cb + i] + v * x[cb + j];
+                }
+            }
+        }
+    }
+}
+
 impl<T: Scalar> LinearOperator<T> for CscMatrix<T> {
     fn n(&self) -> usize {
         self.n
@@ -41,28 +72,7 @@ impl<T: Scalar> LinearOperator<T> for CscMatrix<T> {
         self.symv(x, y);
     }
     fn apply_block(&self, x: &[T], y: &mut [T], s: usize) {
-        let n = self.n;
-        for v in y.iter_mut() {
-            *v = T::zero();
-        }
-        for j in 0..n {
-            for k in self.col_ptr[j]..self.col_ptr[j + 1] {
-                let i = self.row_idx[k];
-                let v = self.values[k];
-                if i != j {
-                    for c in 0..s {
-                        let cb = c * n;
-                        y[cb + i] = y[cb + i] + v * x[cb + j];
-                        y[cb + j] = y[cb + j] + v * x[cb + i];
-                    }
-                } else {
-                    for c in 0..s {
-                        let cb = c * n;
-                        y[cb + i] = y[cb + i] + v * x[cb + j];
-                    }
-                }
-            }
-        }
+        csc_apply_block::<T, true>(self.n, &self.col_ptr, &self.row_idx, &self.values, x, y, s);
     }
 }
 
@@ -74,20 +84,7 @@ impl<T: Scalar> LinearOperator<T> for GeneralCsc<T> {
         self.matvec(x, y);
     }
     fn apply_block(&self, x: &[T], y: &mut [T], s: usize) {
-        let n = self.n;
-        for v in y.iter_mut() {
-            *v = T::zero();
-        }
-        for j in 0..n {
-            for k in self.col_ptr[j]..self.col_ptr[j + 1] {
-                let i = self.row_idx[k];
-                let v = self.values[k];
-                for c in 0..s {
-                    let cb = c * n;
-                    y[cb + i] = y[cb + i] + v * x[cb + j];
-                }
-            }
-        }
+        csc_apply_block::<T, false>(self.n, &self.col_ptr, &self.row_idx, &self.values, x, y, s);
     }
 }
 

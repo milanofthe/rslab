@@ -54,14 +54,6 @@ impl Rng {
     pub fn range(&mut self, lo: f64, hi: f64) -> f64 {
         lo + (hi - lo) * self.unit()
     }
-
-    /// Standard normal via Box-Muller (one of the pair).
-    #[inline]
-    pub fn normal(&mut self) -> f64 {
-        let u1 = (self.unit()).max(crate::constants::TINY);
-        let u2 = self.unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
 }
 
 #[cfg(test)]

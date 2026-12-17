@@ -516,7 +516,16 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
         unsafe {
             if is_diagonal_block {
                 let mut diag = pool.take();
-                gemm_outer::<T, false>(w, w, pw, &mut diag, g.as_ptr().add(a), mt, r.as_ptr().add(a), r_ld);
+                gemm_outer::<T, false>(
+                    w,
+                    w,
+                    pw,
+                    &mut diag,
+                    g.as_ptr().add(a),
+                    mt,
+                    r.as_ptr().add(a),
+                    r_ld,
+                );
                 for j in 0..w {
                     let col = base.get().add(lay.at(k0 + a + j, k0 + a + j));
                     for i in j..w {

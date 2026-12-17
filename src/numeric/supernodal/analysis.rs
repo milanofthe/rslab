@@ -179,9 +179,7 @@ impl SupernodalAnalysis {
     }
 
     pub(crate) fn input_built(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|i| i.input.get().is_some())
+        self.inner.as_ref().is_some_and(|i| i.input.get().is_some())
     }
 
     #[allow(clippy::too_many_arguments)]

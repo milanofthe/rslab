@@ -1011,14 +1011,8 @@ pub(super) fn lu_node_scratch<T: Scalar>(
         let nck = sym.supernodes[kk].ncol;
         (nck, &st.rows_l(kk)[nck..], &st.cols_u(kk)[nck..])
     };
-    let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
-        sym,
-        s,
-        sched.updaters(s),
-        updater,
-        true,
-        k,
-    );
+    let plan =
+        crate::numeric::supernodal::CmodPlan::new::<T>(sym, s, sched.updaters(s), updater, true, k);
     let workers = workers.max(1);
     if plan.forks {
         let tw = (SCHUR_TILE / PANEL_BLOCK).max(1) * PANEL_BLOCK;

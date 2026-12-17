@@ -1286,7 +1286,9 @@ impl<'a, T: Scalar> NodeView<'a, T> {
             self.m,
             x.add(rows.start * nr),
             true,
-            self.panel.as_ptr().add(self.lay.rect() + rows.start * self.m),
+            self.panel
+                .as_ptr()
+                .add(self.lay.rect() + rows.start * self.m),
             self.m,
             g,
         );
