@@ -27,6 +27,46 @@ impl<'a, T> FactorCtx<'a, T> {
         let snode = &self.sym.supernodes[s];
         Ok((snode, snode.first_col, snode.ncol))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) unsafe fn gemm_sub_runs(
+        base: *mut T,
+        lay: Layout,
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+        k: usize,
+        (lhs, lhs_cs): (*const T, usize),
+        rhs_for: impl Fn(usize) -> *const T,
+        rhs_rs: usize,
+    ) where
+        T: Scalar,
+    {
+        let m = rows.len();
+        for run in lay.runs(rows, cols) {
+            crate::dense::gemm_backend::gemm(
+                m,
+                run.cols.len(),
+                k,
+                base.add(run.off),
+                run.ld as isize,
+                1,
+                true,
+                lhs,
+                lhs_cs as isize,
+                1,
+                rhs_for(run.cols.start),
+                1,
+                rhs_rs as isize,
+                T::one(),
+                T::zero() - T::one(),
+                false,
+                false,
+                false,
+                gemm::Parallelism::None,
+            );
+        }
+    }
 }
 
 pub(crate) fn static_pivot_floor<T: Scalar>(
@@ -124,7 +164,7 @@ pub(crate) fn gather_panel_cols<T: Scalar>(
 pub(crate) fn accumulate_row_weights(
     rows: &[Li],
     mut r: usize,
-    gloc: &Gloc<'_>,
+    (gloc, gloc_base): (&[Li], usize),
     ncol: usize,
     ncb: usize,
     nrb: usize,
@@ -133,9 +173,10 @@ pub(crate) fn accumulate_row_weights(
     weight: &mut [f64],
 ) {
     while r < rows.len() {
-        let rb = row_block(gloc[rows[r] as usize] as usize, ncol, ncb);
-        let re = r + rows[r..]
-            .partition_point(|&g| row_block(gloc[g as usize] as usize, ncol, ncb) == rb);
+        let rb = row_block(gloc[rows[r] as usize - gloc_base] as usize, ncol, ncb);
+        let re = r + rows[r..].partition_point(|&g| {
+            row_block(gloc[g as usize - gloc_base] as usize, ncol, ncb) == rb
+        });
         weight[cb * nrb + rb] += ((re - r) * col_flops) as f64;
         r = re;
     }
@@ -296,6 +337,10 @@ pub(crate) struct Span {
     pub u: (usize, usize),
 }
 
+type LandingEntry = (usize, u32, u32, u32);
+type UnitBounds = (usize, usize, usize, usize);
+type UnitOp = (u32, u32, u32, u32, u32);
+
 impl CmodPlan {
     pub(crate) fn symmetric<T: Scalar>(
         sym: &crate::symbolic::SymbolicFactorization,
@@ -367,6 +412,176 @@ impl CmodPlan {
             crate::dense::gemm_backend::gemm_work::<T>(flops as f64).width(units) > 1
         };
         CmodPlan { spans, forks }
+    }
+
+    pub(crate) fn compact_gloc(n: usize, first: usize, rows: &[Li]) -> Vec<Li> {
+        let mut gloc = vec![Li::MAX; n - first];
+        for (li, &g) in rows.iter().enumerate() {
+            gloc[g as usize - first] = li as Li;
+        }
+        gloc
+    }
+
+    pub(crate) fn early_slots<D>(
+        ns: usize,
+        early_targets: &[usize],
+    ) -> (
+        Vec<u32>,
+        Vec<(std::sync::atomic::AtomicBool, std::sync::OnceLock<D>)>,
+    ) {
+        let mut map = if early_targets.is_empty() {
+            Vec::new()
+        } else {
+            vec![u32::MAX; ns]
+        };
+        for (ei, &s) in early_targets.iter().enumerate() {
+            map[s] = ei as u32;
+        }
+        let slots = (0..early_targets.len())
+            .map(|_| {
+                (
+                    std::sync::atomic::AtomicBool::new(false),
+                    std::sync::OnceLock::new(),
+                )
+            })
+            .collect();
+        (map, slots)
+    }
+
+    pub(crate) fn get_or_try_init_early<D>(
+        slot: &(std::sync::atomic::AtomicBool, std::sync::OnceLock<D>),
+        init: impl FnOnce() -> D,
+    ) -> Option<&D> {
+        if let Some(front) = slot.1.get() {
+            return Some(front);
+        }
+        if slot.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        let _ = slot.1.set(init());
+        slot.1.get()
+    }
+
+    pub(crate) fn build_unit_ops<'a>(
+        spans: &[Span],
+        rows_s: &[Li],
+        row_list: impl Fn(usize) -> &'a [Li],
+        (landing, by_cb, units): (&[LandingEntry], &[usize], &[UnitBounds]),
+        (ncol, ncb, nrow): (usize, usize, usize),
+        lower_tri: bool,
+    ) -> Vec<Vec<UnitOp>> {
+        let mut prev_strip = (usize::MAX, usize::MAX);
+        let mut strip_ups: Vec<(u32, u32, u32)> = Vec::new();
+        let mut out = Vec::with_capacity(units.len());
+        for &(ca, ce, rb0, rb1) in units {
+            if (ca, ce) != prev_strip {
+                strip_ups = merge_updaters(&landing[by_cb[ca]..by_cb[ce]]);
+                prev_strip = (ca, ce);
+            }
+            let (r0, r1) = super::unit_row_range(rb0, rb1, ncol, ncb, nrow);
+            let diag = lower_tri && rb0 == ca;
+            let mut ops = Vec::with_capacity(strip_ups.len());
+            for &(si, q0, q1) in &strip_ups {
+                let sp = spans[si as usize];
+                let ok = row_list(sp.k);
+                let start = if lower_tri { q0 as usize } else { sp.l.0 };
+                let below = |r: usize| start + ok[start..].partition_point(|&g| g < rows_s[r]);
+                let a = if diag || (!lower_tri && r0 == 0) {
+                    start
+                } else {
+                    below(r0)
+                };
+                let b = if r1 == nrow { ok.len() } else { below(r1) };
+                if b > a {
+                    ops.push((si, q0, q1, a as u32, b as u32));
+                }
+            }
+            out.push(ops);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_early_units<T: Scalar>(
+        n_units: usize,
+        cursors: &[std::sync::atomic::AtomicUsize],
+        live: Option<(
+            &[std::sync::atomic::AtomicBool],
+            &[std::sync::atomic::AtomicBool],
+            &std::sync::atomic::AtomicUsize,
+        )>,
+        unit_len: impl Fn(usize) -> usize + Sync,
+        op_info: impl Fn(usize, usize) -> (usize, f64) + Sync,
+        run_range: impl Fn(usize, usize, &dyn Fn(usize) -> bool) + Sync,
+    ) {
+        use std::sync::atomic::Ordering;
+        if let Some((_, _, gate)) = live {
+            if gate.load(Ordering::Relaxed) & 1 != 0 {
+                return;
+            }
+        }
+        let mut ready: Vec<(usize, usize)> = Vec::new();
+        let mut ready_flops = 0.0f64;
+        for (u, cur) in cursors.iter().enumerate().take(n_units) {
+            if let Some((busy, _, _)) = live {
+                if busy[u].load(Ordering::Relaxed) {
+                    continue;
+                }
+            }
+            let p = cur.load(if live.is_some() {
+                Ordering::Acquire
+            } else {
+                Ordering::Relaxed
+            });
+            let len = unit_len(u);
+            let mut q = p;
+            while q < len {
+                let (kk, fl) = op_info(u, q);
+                if let Some((_, done, _)) = live {
+                    if !done[kk].load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                ready_flops += fl;
+                q += 1;
+            }
+            if q > p {
+                ready.push((u, p));
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let work = crate::dense::gemm_backend::gemm_work::<T>(ready_flops);
+        work.run(ready.len(), &|idx: usize| {
+            let (u, p0) = ready[idx];
+            if let Some((busy, done, gate)) = live {
+                if gate.load(Ordering::Relaxed) & 1 != 0 {
+                    return;
+                }
+                if busy[u]
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                struct BusyGuard<'a>(&'a std::sync::atomic::AtomicBool);
+                impl Drop for BusyGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _bg = BusyGuard(&busy[u]);
+                let p = cursors[u].load(Ordering::Acquire);
+                let can_run = |q: usize| {
+                    gate.load(Ordering::Relaxed) & 1 == 0
+                        && done[op_info(u, q).0].load(Ordering::Acquire)
+                };
+                run_range(u, p, &can_run);
+            } else {
+                run_range(u, p0, &|_| true);
+            }
+        });
     }
 }
 
@@ -453,15 +668,19 @@ pub(crate) fn schur_tile_dims<T: Scalar>(
     c1: usize,
     allow_par: bool,
 ) -> (bool, usize, usize) {
-    use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
-    let est_flops =
-        (c1.saturating_sub(c0) as f64) * (mt.saturating_sub((c0 + c1) / 2) as f64) * (pw as f64);
+    use crate::constants::{PANEL_BLOCK, SCHUR_TILE, UPDATE_UNITS_PER_WORKER};
+    let cw = c1.saturating_sub(c0);
+    let est_flops = (cw as f64) * (mt.saturating_sub((c0 + c1) / 2) as f64) * (pw as f64);
     let work = crate::dense::gemm_backend::gemm_work::<T>(est_flops);
-    let est_pieces =
-        (c1.saturating_sub(c0).div_ceil(PANEL_BLOCK) * mt.div_ceil(PANEL_BLOCK)).max(1);
-    let par = allow_par && work.width(est_pieces) > 1;
+    let col_blocks = cw.div_ceil(PANEL_BLOCK).max(1);
+    let est_pieces = (col_blocks * mt.div_ceil(PANEL_BLOCK)).max(1);
+    let width = work.width(est_pieces);
+    let par = allow_par && width > 1;
     let (tw, rb) = if par {
-        (PANEL_BLOCK, PANEL_BLOCK)
+        let target_pieces = width * UPDATE_UNITS_PER_WORKER;
+        let row_cuts = target_pieces.div_ceil(col_blocks).max(1);
+        let rb = (mt.div_ceil(row_cuts).div_ceil(PANEL_BLOCK).max(1) * PANEL_BLOCK).min(SCHUR_TILE);
+        (PANEL_BLOCK, rb)
     } else {
         (SCHUR_TILE, mt)
     };

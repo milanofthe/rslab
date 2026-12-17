@@ -49,12 +49,18 @@ pub(super) struct LlEmit<T> {
     pub(super) e_of_g: Cells<usize>,
     pub(super) row_pos_of_g: Cells<usize>,
     pub(super) floors: std::sync::Mutex<Vec<(usize, usize, T)>>,
+    pub(super) early_map: Vec<u32>,
+    pub(super) early_slots: Vec<(
+        std::sync::atomic::AtomicBool,
+        std::sync::OnceLock<super::node::EarlyLuFront<T>>,
+    )>,
 }
 
 impl<T: Scalar> LlEmit<T> {
     pub(super) fn planned_bytes(n: usize, ns: usize, passing: usize) -> usize {
         let per_node = std::mem::size_of::<AtomicUsize>()
             + std::mem::size_of::<usize>()
+            + std::mem::size_of::<u32>()
             + std::mem::size_of::<(PanelOut, PanelOut)>()
             + std::mem::size_of::<NodePivots<T>>()
             + 2 * PanelArena::<T>::node_overhead()
@@ -73,6 +79,7 @@ impl<T: Scalar> LlEmit<T> {
         delay_growth: f64,
         storage: Option<(PanelStorage<T>, PanelStorage<T>)>,
         pivots: Cells<NodePivots<T>>,
+        early_targets: &[usize],
     ) -> Self {
         let n = sym.n;
         let (refcount, e_offset) = emit_refcount_offsets(sym, sched);
@@ -99,6 +106,8 @@ impl<T: Scalar> LlEmit<T> {
                 PanelArena::new(u_slots.into_iter()),
             ),
         };
+        let (early_map, early_slots) =
+            crate::numeric::supernodal::CmodPlan::early_slots(ns, early_targets);
         LlEmit {
             refcount,
             e_offset,
@@ -115,6 +124,8 @@ impl<T: Scalar> LlEmit<T> {
             e_of_g: Cells::new(n, usize::MAX),
             row_pos_of_g: Cells::new(n, usize::MAX),
             floors: Default::default(),
+            early_map,
+            early_slots,
         }
     }
     #[inline]
@@ -223,6 +234,8 @@ fn factor_lu_left_looking<T: Scalar>(
     let n = sym.n;
     let ns = sym.supernodes.len();
     let mut records = pools.pivots.lock().unwrap_or_else(|e| e.into_inner());
+    let early_targets =
+        super::node::early_targets_lu::<T>(sym, sched, st, &kt.k, delay_growth > 0.0);
     let emit = LlEmit::<T>::new(
         sym,
         sched,
@@ -230,6 +243,7 @@ fn factor_lu_left_looking<T: Scalar>(
         delay_growth,
         storage,
         std::mem::take(&mut *records),
+        &early_targets,
     );
     let ctx = FactorCtx {
         sym,
@@ -238,14 +252,26 @@ fn factor_lu_left_looking<T: Scalar>(
         perturb_floor,
         kt,
     };
+    let advance_early = |s: usize,
+                         done: &[std::sync::atomic::AtomicBool],
+                         gate: &std::sync::atomic::AtomicUsize| {
+        super::node::lu_advance_early(ctx, s, st, pools, &emit, done, gate)
+    };
     let factor_node = |s: usize| lu_ll_factor_node(ctx, s, st, pools, &emit);
     let emit_free = |k: usize| {
         if !emit.delays {
             emit_and_free(k, &emit, sym, st, &pools.finish)
         }
     };
-    let forest =
-        crate::numeric::supernodal::ll_forest(sym, sched, &emit.refcount, &factor_node, &emit_free);
+    let forest = crate::numeric::supernodal::ll_forest(
+        sym,
+        sched,
+        &emit.refcount,
+        &early_targets,
+        &advance_early,
+        &factor_node,
+        &emit_free,
+    );
     if emit.overflowed.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(None);
     }

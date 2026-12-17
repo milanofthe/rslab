@@ -14,12 +14,65 @@ use crate::numeric::gemm_tuning::panel_width;
 use crate::numeric::supernodal::panel::{Layout, PanelScratch};
 use crate::numeric::supernodal::{
     accept_pivot, accumulate_row_weights, gather_panel_cols, gemm_outer, run_part_chunks,
-    schur_tiles, unit_row_range, Cells, FactorCtx, Gloc, Li, LlSchedule, PanelPtr, ScratchPool,
-    Span,
+    schur_tiles, Cells, CmodPlan, FactorCtx, Gloc, Li, LlSchedule, PanelPtr, ScratchPool, Span,
 };
 use crate::scalar::Scalar;
 use crate::symbolic::SymbolicFactorization;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+type LuLOp = (u32, u32, u32, u32, u32);
+type LuUOp = (u32, u32, u32);
+
+pub(super) struct EarlyLuFront<T> {
+    first: usize,
+    ncol: usize,
+    cn_u: usize,
+    l_lay: Layout,
+    u_lay: Layout,
+    lb: Vec<usize>,
+    ub: Vec<usize>,
+    lp: PanelPtr<T>,
+    up: PanelPtr<T>,
+    gloc_l: Vec<Li>,
+    gloc_u: Vec<Li>,
+    plan: crate::numeric::supernodal::CmodPlan,
+    l_ops: Vec<Vec<LuLOp>>,
+    u_ops: Vec<Vec<LuUOp>>,
+    cursors: Vec<AtomicUsize>,
+    busy: Vec<AtomicBool>,
+}
+
+pub(super) fn early_targets_lu<T: Scalar>(
+    sym: &SymbolicFactorization,
+    sched: &LlSchedule,
+    st: &LuStructure,
+    k: &crate::Kernels,
+    delays: bool,
+) -> Vec<usize> {
+    if delays || rspool::threads() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (s, sn) in sym.supernodes.iter().enumerate() {
+        if sn.children.len() >= 2 && sn.ncol >= PANEL_BLOCK {
+            let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
+                sym,
+                s,
+                sched.updaters(s),
+                |kk| {
+                    let nck = sym.supernodes[kk].ncol;
+                    (nck, &st.rows_l(kk)[nck..], &st.cols_u(kk)[nck..])
+                },
+                true,
+                k,
+            );
+            if plan.forks {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
 
 pub(super) struct LuScratch<T> {
     rows: Vec<Li>,
@@ -129,29 +182,35 @@ pub(super) fn deep_update<T: Scalar>(
         }
         top
     };
-    if par {
-        let top = AtomicU64::new(0);
-        let work = row_pass::<T>(x.len() * u.len().max(1));
-        rspool::chunks_mut(x, run, work, |i, xs| {
-            let top_of_run = apply(i * run, xs);
-            debug_assert!(top_of_run.is_sign_positive());
-            top.fetch_max(top_of_run.to_bits(), Ordering::Relaxed);
-        });
-        f64::from_bits(top.into_inner())
-    } else {
-        apply(0, x)
+    if par && !u.is_empty() {
+        let chunks = x.len().div_ceil(run);
+        let work = row_pass::<T>(x.len() * u.len());
+        if chunks > 1 && work.width(chunks) > 1 {
+            let top = AtomicU64::new(0);
+            rspool::chunks_mut(x, run, work, |i, xs| {
+                let top_of_run = apply(i * run, xs);
+                debug_assert!(top_of_run.is_sign_positive());
+                top.fetch_max(top_of_run.to_bits(), Ordering::Relaxed);
+            });
+            return f64::from_bits(top.into_inner());
+        }
     }
+    apply(0, x)
 }
 
 pub(super) fn deep_scale<T: Scalar>(x: &mut [T], pinv: T, par: bool) {
-    if par {
+    let run = crate::constants::LU_DEEP_ROWS;
+    if par && x.len() > run {
+        let chunks = x.len().div_ceil(run);
         let work = row_pass::<T>(x.len());
-        rspool::chunks_mut(x, 1, work, |_, xs| {
-            xs.iter_mut().for_each(|v| *v = *v * pinv)
-        });
-    } else {
-        x.iter_mut().for_each(|v| *v = *v * pinv);
+        if work.width(chunks) > 1 {
+            rspool::chunks_mut(x, run, work, |_, xs| {
+                xs.iter_mut().for_each(|v| *v = *v * pinv)
+            });
+            return;
+        }
     }
+    x.iter_mut().for_each(|v| *v = *v * pinv);
 }
 
 struct UpdaterBlock<'a, T> {
@@ -194,8 +253,9 @@ struct LuFront<'a, T> {
     cn_u: usize,
     nfs: usize,
     first: usize,
-    gloc: &'a Gloc<'a>,
-    gloc_u: &'a Gloc<'a>,
+    gloc: &'a [Li],
+    gloc_u: &'a [Li],
+    gloc_base: usize,
 }
 
 impl<T: Scalar> LuFront<'_, T> {
@@ -214,7 +274,7 @@ impl<T: Scalar> LuFront<'_, T> {
                 (self.lp.get(), self.up.get()),
                 &lupd[..mrows * npk],
                 (mrows, npk),
-                |i| self.gloc[u.ol[rows.0 + i] as usize] as usize,
+                |i| self.gloc[u.ol[rows.0 + i] as usize - self.gloc_base] as usize,
                 |jj| u.ou[cols.0 + jj] as usize - self.first,
                 row_map,
             );
@@ -234,13 +294,398 @@ impl<T: Scalar> LuFront<'_, T> {
                 let row_off = self.urect + (u.ol[rows.0 + i] as usize - self.first) * self.cn_u;
                 let urow = &uupd[i * ntr..(i + 1) * ntr];
                 for (jj, &val) in urow.iter().enumerate() {
-                    let lt = self.gloc_u[u.ou[cols.0 + jj] as usize] as usize;
+                    let lt = self.gloc_u[u.ou[cols.0 + jj] as usize - self.gloc_base] as usize;
                     let d = self.up.get().add(row_off + lt - self.nfs);
                     *d = *d - val;
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lu_tiled<'a, T: Scalar>(
+    spans: &[Span],
+    rows_s: &[Li],
+    lists: impl Fn(usize) -> (usize, &'a [Li], &'a [Li]),
+    (first, ncol, nfs, nrow_l, cn_u): (usize, usize, usize, usize, usize),
+    (gloc_l, gloc_u, gloc_base): (&[Li], &[Li], usize),
+    sorted_rows: bool,
+    workers: usize,
+) -> (Vec<Vec<LuLOp>>, Vec<Vec<LuUOp>>, f64) {
+    let nb = PANEL_BLOCK;
+    let (ncb, nub) = (ncol.div_ceil(nb), cn_u.div_ceil(nb));
+    let nrb = ncb + (nrow_l - ncol).div_ceil(nb);
+    let mut wl_2d = vec![0.0f64; if sorted_rows { ncb * nrb } else { ncb }];
+    let mut wu = vec![0.0f64; nub];
+    let mut landing_l: Vec<(usize, u32, u32, u32)> = Vec::new();
+    let mut landing_u: Vec<(usize, u32, u32, u32)> = Vec::new();
+    for (si, sp) in spans.iter().enumerate() {
+        let (nck, ol, ou) = lists(sp.k);
+        let ((p0l, p1l), (p0u, p1u)) = (sp.l, sp.u);
+        let mut c = p0u;
+        while c < p1u {
+            let cb = (ou[c] as usize - first) / nb;
+            let ce = c + ou[c..p1u].partition_point(|&g| (g as usize - first) / nb == cb);
+            landing_l.push((cb, si as u32, c as u32, ce as u32));
+            if sorted_rows {
+                accumulate_row_weights(
+                    ol,
+                    p0l,
+                    (gloc_l, gloc_base),
+                    ncol,
+                    ncb,
+                    nrb,
+                    cb,
+                    (ce - c) * nck,
+                    &mut wl_2d,
+                );
+            } else {
+                wl_2d[cb] += ((ce - c) * (ol.len() - p0l) * nck) as f64;
+            }
+            c = ce;
+        }
+        if p1l > p0l && cn_u > 0 {
+            let mut u = p1u;
+            while u < ou.len() {
+                let ub_i = (gloc_u[ou[u] as usize - gloc_base] as usize - nfs) / nb;
+                let ue = u + ou[u..].partition_point(|&g| {
+                    (gloc_u[g as usize - gloc_base] as usize - nfs) / nb == ub_i
+                });
+                landing_u.push((ub_i, si as u32, u as u32, ue as u32));
+                wu[ub_i] += ((p1l - p0l) * (ue - u) * nck) as f64;
+                u = ue;
+            }
+        }
+    }
+    let by_cb = crate::numeric::supernodal::index_landing(&mut landing_l, ncb);
+    let by_ub = crate::numeric::supernodal::index_landing(&mut landing_u, nub);
+    let widest = (SCHUR_TILE / nb).max(1);
+    let lflops: f64 = wl_2d.iter().sum();
+    let uflops: f64 = wu.iter().sum();
+    let total_work = gemm_work::<T>(lflops + uflops);
+    let width = total_work
+        .width((ncb * nrb + nub).max(1))
+        .min(workers.max(1));
+    let lshare = crate::numeric::supernodal::unit_share(lflops, width);
+    let lunits = if sorted_rows {
+        crate::numeric::supernodal::cut_2d(&wl_2d, ncb, nrb, lshare, widest, false)
+    } else {
+        crate::numeric::supernodal::cut(&wl_2d, lshare, widest, 0)
+            .into_iter()
+            .map(|(ca, ce)| (ca, ce, 0, nrb))
+            .collect()
+    };
+    let uunits = if cn_u > 0 {
+        let ushare = crate::numeric::supernodal::unit_share(uflops, width);
+        crate::numeric::supernodal::cut(&wu, ushare, widest, 0)
+    } else {
+        Vec::new()
+    };
+    let l_ops = if sorted_rows {
+        CmodPlan::build_unit_ops(
+            spans,
+            rows_s,
+            |k| lists(k).1,
+            (&landing_l, &by_cb, &lunits),
+            (ncol, ncb, nrow_l),
+            false,
+        )
+    } else {
+        lunits
+            .iter()
+            .map(|&(ca, ce, _, _)| {
+                crate::numeric::supernodal::merge_updaters(&landing_l[by_cb[ca]..by_cb[ce]])
+                    .into_iter()
+                    .map(|(si, q0, q1)| {
+                        let sp = spans[si as usize];
+                        (si, q0, q1, sp.l.0 as u32, lists(sp.k).1.len() as u32)
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let u_ops = uunits
+        .iter()
+        .map(|&(ua, ue)| {
+            crate::numeric::supernodal::merge_updaters(&landing_u[by_ub[ua]..by_ub[ue]])
+        })
+        .collect();
+    (l_ops, u_ops, lflops + uflops)
+}
+
+fn assemble_lu_input<T: Scalar>(
+    front: &Front<'_>,
+    (lp, up): (PanelPtr<T>, PanelPtr<T>),
+    inp: crate::numeric::supernodal::Input<'_, T>,
+    (first, ncol): (usize, usize),
+    (gloc_l, gloc_u, gloc_base): (&[Li], &[Li], usize),
+) {
+    for p in 0..ncol {
+        let c = first + p;
+        for (g, v) in inp.col(c) {
+            debug_assert!(
+                gloc_l[g - gloc_base] != Li::MAX,
+                "entry outside the L structure"
+            );
+            // SAFETY: an entry of the front.
+            unsafe {
+                let e = front.ptr(lp.get(), up.get(), gloc_l[g - gloc_base] as usize, p);
+                *e = *e + v;
+            }
+        }
+        for (g, v) in inp.row(c) {
+            debug_assert!(
+                gloc_u[g - gloc_base] != Li::MAX,
+                "entry outside the U structure"
+            );
+            // SAFETY: an entry of the front.
+            unsafe {
+                let e = front.ptr(lp.get(), up.get(), p, gloc_u[g - gloc_base] as usize);
+                *e = *e + v;
+            }
+        }
+    }
+}
+
+fn init_early_lu<T: Scalar>(
+    ctx: FactorCtx<'_, T>,
+    s: usize,
+    st: &LuStructure,
+    emit: &LlEmit<T>,
+) -> EarlyLuFront<T> {
+    let (sym, sched, kt) = (ctx.sym, ctx.sched, ctx.kt);
+    let snode = &sym.supernodes[s];
+    let (first, ncol) = (snode.first_col, snode.ncol);
+    let rows_s = st.rows_l(s);
+    let cols_s = st.cols_u(s);
+    let (nrow_l, nrow_u) = (rows_s.len(), cols_s.len());
+    let (cn_l, cn_u) = (nrow_l - ncol, nrow_u - ncol);
+    let (l_lay, u_lay) = (Layout::new(ncol, cn_l), Layout::new(ncol, cn_u));
+    let mut lb = Vec::with_capacity(ncol);
+    let mut ub = Vec::with_capacity(ncol);
+    let front = Front::new(l_lay, u_lay, &mut lb, &mut ub);
+    // SAFETY: `OnceLock` initializes each fixed early slot once before any tile or `factor_node`.
+    let (lbuf, ut): (&mut [T], &mut [T]) =
+        unsafe { (emit.l_arena.claim_fixed(s), emit.u_arena.claim_fixed(s)) };
+    let (lp, up) = (PanelPtr(lbuf.as_mut_ptr()), PanelPtr(ut.as_mut_ptr()));
+    let gloc_l = CmodPlan::compact_gloc(sym.n, first, rows_s);
+    let gloc_u = CmodPlan::compact_gloc(sym.n, first, cols_s);
+    assemble_lu_input(
+        &front,
+        (lp, up),
+        ctx.inp,
+        (first, ncol),
+        (&gloc_l, &gloc_u, first),
+    );
+    let lists = |kk: usize| {
+        let nck = sym.supernodes[kk].ncol;
+        (nck, &st.rows_l(kk)[nck..], &st.cols_u(kk)[nck..])
+    };
+    let plan = CmodPlan::new::<T>(sym, s, sched.updaters(s), lists, true, &kt.k);
+    let (l_ops, u_ops, _) = build_lu_tiled::<T>(
+        &plan.spans,
+        rows_s,
+        lists,
+        (first, ncol, ncol, nrow_l, cn_u),
+        (&gloc_l, &gloc_u, first),
+        true,
+        kt.workers,
+    );
+    let n_units = l_ops.len() + u_ops.len();
+    EarlyLuFront {
+        first,
+        ncol,
+        cn_u,
+        l_lay,
+        u_lay,
+        lb,
+        ub,
+        lp,
+        up,
+        gloc_l,
+        gloc_u,
+        plan,
+        l_ops,
+        u_ops,
+        cursors: (0..n_units).map(|_| AtomicUsize::new(0)).collect(),
+        busy: (0..n_units).map(|_| AtomicBool::new(false)).collect(),
+    }
+}
+
+impl<T: Scalar> EarlyLuFront<T> {
+    fn lu_front(&self) -> LuFront<'_, T> {
+        LuFront {
+            front: Front {
+                l: self.l_lay,
+                u: self.u_lay,
+                lb: &self.lb,
+                ub: &self.ub,
+            },
+            lp: self.lp,
+            up: self.up,
+            urect: self.u_lay.rect(),
+            cn_u: self.cn_u,
+            nfs: self.ncol,
+            first: self.first,
+            gloc: &self.gloc_l,
+            gloc_u: &self.gloc_u,
+            gloc_base: self.first,
+        }
+    }
+
+    fn unit_len(&self, u: usize) -> usize {
+        let nl = self.l_ops.len();
+        if u < nl {
+            self.l_ops[u].len()
+        } else {
+            self.u_ops[u - nl].len()
+        }
+    }
+
+    fn op_info(&self, sym: &SymbolicFactorization, u: usize, q: usize) -> (usize, f64) {
+        let nl = self.l_ops.len();
+        if u < nl {
+            let (si, q0, q1, a, b) = self.l_ops[u][q];
+            let kk = self.plan.spans[si as usize].k;
+            let fl = ((b - a) as f64) * ((q1 - q0) as f64) * (sym.supernodes[kk].ncol as f64);
+            (kk, fl)
+        } else {
+            let (si, t0, t1) = self.u_ops[u - nl][q];
+            let sp = self.plan.spans[si as usize];
+            let fl = ((sp.l.1 - sp.l.0) as f64)
+                * ((t1 - t0) as f64)
+                * (sym.supernodes[sp.k].ncol as f64);
+            (sp.k, fl)
+        }
+    }
+
+    fn run_early(
+        &self,
+        sym: &SymbolicFactorization,
+        st: &LuStructure,
+        pools: &LuPools<T>,
+        emit: &LlEmit<T>,
+        live: Option<(&[AtomicBool], &AtomicUsize)>,
+    ) {
+        let lf = self.lu_front();
+        let track = live.is_some();
+        CmodPlan::run_early_units::<T>(
+            self.l_ops.len() + self.u_ops.len(),
+            &self.cursors,
+            live.map(|(done, gate)| (self.busy.as_slice(), done, gate)),
+            |u| self.unit_len(u),
+            |u, q| self.op_info(sym, u, q),
+            |u, p, can_run| {
+                // SAFETY: updaters are published (`can_run` acquired `done`, or all descendants
+                // finished), and each tile writes disjoint entries exclusively held by this task.
+                unsafe {
+                    lu_run_unit(
+                        &lf,
+                        &self.plan.spans,
+                        &self.l_ops,
+                        &self.u_ops,
+                        u,
+                        p,
+                        can_run,
+                        |next| {
+                            if track {
+                                self.cursors[u].store(next, Ordering::Release);
+                            }
+                        },
+                        |k| lu_early_updater(sym, st, emit, k),
+                        pools,
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[inline]
+unsafe fn lu_early_updater<'a, T: Scalar>(
+    sym: &SymbolicFactorization,
+    st: &'a LuStructure,
+    emit: &'a LlEmit<T>,
+    k: usize,
+) -> UpdaterBlock<'a, T> {
+    let nck = sym.supernodes[k].ncol;
+    let ol = &st.rows_l(k)[nck..];
+    let ou = &st.cols_u(k)[nck..];
+    let (lk, uk): (&[T], &[T]) = (emit.l_arena.slot(k), emit.u_arena.slot(k));
+    let (rl, ru) = (
+        Layout::new(nck, ol.len()).rect(),
+        Layout::new(nck, ou.len()).rect(),
+    );
+    UpdaterBlock {
+        nck,
+        ol,
+        ou,
+        lk: &lk[rl..],
+        uk: &uk[ru..],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn lu_run_unit<'a, T: Scalar>(
+    lf: &LuFront<'_, T>,
+    spans: &[Span],
+    l_ops: &[Vec<LuLOp>],
+    u_ops: &[Vec<LuUOp>],
+    u: usize,
+    mut p: usize,
+    can_run: impl Fn(usize) -> bool,
+    on_done: impl Fn(usize),
+    updater: impl Fn(usize) -> UpdaterBlock<'a, T>,
+    pools: &LuPools<T>,
+) {
+    let nl = l_ops.len();
+    let mut slab = pools.slab.take();
+    if u < nl {
+        let ops = &l_ops[u];
+        let mut rmap = Vec::new();
+        while p < ops.len() && can_run(p) {
+            let (si, q0, q1, a, b) = ops[p];
+            let ub = updater(spans[si as usize].k);
+            lf.update_l(
+                &ub,
+                (a as usize, b as usize),
+                (q0 as usize, q1 as usize),
+                &mut slab,
+                &mut rmap,
+            );
+            p += 1;
+            on_done(p);
+        }
+    } else {
+        let ops = &u_ops[u - nl];
+        while p < ops.len() && can_run(p) {
+            let (si, t0, t1) = ops[p];
+            let sp = spans[si as usize];
+            let ub = updater(sp.k);
+            lf.update_u(&ub, sp.l, (t0 as usize, t1 as usize), &mut slab);
+            p += 1;
+            on_done(p);
+        }
+    }
+}
+
+pub(super) fn lu_advance_early<T: Scalar>(
+    ctx: FactorCtx<'_, T>,
+    s: usize,
+    st: &LuStructure,
+    pools: &LuPools<T>,
+    emit: &LlEmit<T>,
+    done: &[AtomicBool],
+    gate: &AtomicUsize,
+) {
+    let ei = emit.early_map[s] as usize;
+    let Some(ef) =
+        CmodPlan::get_or_try_init_early(&emit.early_slots[ei], || init_early_lu(ctx, s, st, emit))
+    else {
+        return;
+    };
+    ef.run_early(ctx.sym, st, pools, emit, Some((done, gate)));
 }
 
 #[inline]
@@ -272,6 +717,50 @@ unsafe fn scalar_cmod_block<T: Scalar>(
             }
             let d = at(row_of(u.ol[r0 + i] as usize), tc);
             *d = *d - acc;
+        }
+    }
+}
+
+struct TrsmChunk<'a, T> {
+    lbuf: &'a [T],
+    l_lay: Layout,
+    u_base: PanelPtr<T>,
+    u_lay: Layout,
+    kb: usize,
+    ke: usize,
+    t0: usize,
+    t1: usize,
+}
+
+impl<T: Scalar> pulp::WithSimd for TrsmChunk<'_, T> {
+    type Output = ();
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _: S) {
+        let Self {
+            lbuf,
+            l_lay,
+            u_base,
+            u_lay,
+            kb,
+            ke,
+            t0,
+            t1,
+        } = self;
+        let len = t1 - t0;
+        for r in (kb + 1)..ke {
+            // SAFETY: distinct rows `r != i` of `U` in `[t0, t1)` inside one part of `ut`.
+            let xr =
+                unsafe { std::slice::from_raw_parts_mut(u_base.get().add(u_lay.at(t0, r)), len) };
+            for i in kb..r {
+                let l = lbuf[l_lay.at(r, i)];
+                // SAFETY: rows `r != i` of `U`, the caller's columns
+                // `[t0, t1)`, all in one part of `ut`.
+                let xi =
+                    unsafe { std::slice::from_raw_parts(u_base.get().add(u_lay.at(t0, i)), len) };
+                for (d, &s) in xr.iter_mut().zip(xi) {
+                    *d = *d - l * s;
+                }
+            }
         }
     }
 }
@@ -356,22 +845,33 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
     rows.extend_from_slice(off_l);
     cols.extend_from_slice(off_u);
     let front = Front::new(Layout::new(nfs, cn_l), Layout::new(nfs, cn_u), lb, ub);
-    // SAFETY: this task owns supernode `s`; nobody reads its slots before the
-    // node is done (its ancestors start after it).
-    let (lbuf, ut): (&mut [T], &mut [T]) = unsafe {
-        let rows_past_pivots = |nrow: usize| if emit.delays { nrow } else { nrow - nfs };
-        match (
-            emit.l_arena
-                .claim(s, front.l.len(), rows_past_pivots(nrow_l)),
-            emit.u_arena
-                .claim(s, front.u.len(), rows_past_pivots(nrow_u)),
-        ) {
-            (Some(l), Some(u)) => (l, u),
-            _ => {
-                emit.overflowed.store(true, Ordering::Release);
-                return Err(RslabError::InvalidInput(
-                    "delayed pivots exceed their allowance".to_string(),
-                ));
+    let early_front = emit
+        .early_map
+        .get(s)
+        .copied()
+        .filter(|&ei| ei != u32::MAX)
+        .and_then(|ei| emit.early_slots[ei as usize].1.get());
+    let (lbuf, ut): (&mut [T], &mut [T]) = if early_front.is_some() {
+        // SAFETY: slot was claimed and zeroed during early initialization, and gate is closed.
+        unsafe { (emit.l_arena.slot_mut(s), emit.u_arena.slot_mut(s)) }
+    } else {
+        // SAFETY: this task owns supernode `s`; nobody reads its slots before the
+        // node is done (its ancestors start after it).
+        unsafe {
+            let rows_past_pivots = |nrow: usize| if emit.delays { nrow } else { nrow - nfs };
+            match (
+                emit.l_arena
+                    .claim(s, front.l.len(), rows_past_pivots(nrow_l)),
+                emit.u_arena
+                    .claim(s, front.u.len(), rows_past_pivots(nrow_u)),
+            ) {
+                (Some(l), Some(u)) => (l, u),
+                _ => {
+                    emit.overflowed.store(true, Ordering::Release);
+                    return Err(RslabError::InvalidInput(
+                        "delayed pivots exceed their allowance".to_string(),
+                    ));
+                }
             }
         }
     };
@@ -399,7 +899,10 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             uk: &uk[ru..],
         }
     };
-    {
+    if let Some(ef) = early_front {
+        let _cmod = rsprobe::scope!(TRACE, "cmod");
+        ef.run_early(sym, st, pools, emit, None);
+    } else {
         let gloc = Gloc::new(n, rows);
         let gloc_u = Gloc::second(n, cols);
         let lf = LuFront {
@@ -412,28 +915,17 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             first,
             gloc: &gloc,
             gloc_u: &gloc_u,
+            gloc_base: 0,
         };
-        for p in 0..ncol {
-            let c = first + p;
-            for (g, v) in ctx.inp.col(c) {
-                debug_assert!(gloc[g] != Li::MAX, "entry outside the L structure");
-                // SAFETY: an entry of the front.
-                unsafe {
-                    let e = at(gloc[g] as usize, p);
-                    *e = *e + v;
-                }
-            }
-            for (g, v) in ctx.inp.row(c) {
-                debug_assert!(gloc_u[g] != Li::MAX, "entry outside the U structure");
-                // SAFETY: an entry of the front.
-                unsafe {
-                    let e = at(p, gloc_u[g] as usize);
-                    *e = *e + v;
-                }
-            }
-        }
+        assemble_lu_input(
+            &front,
+            (lp, up),
+            ctx.inp,
+            (first, ncol),
+            (&gloc, &gloc_u, 0),
+        );
         // https://github.com/milanofthe/rslab/issues/288
-        let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
+        let plan = CmodPlan::new::<T>(
             sym,
             s,
             sched.updaters(s),
@@ -445,130 +937,35 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
         let (spans, tiled) = (&plan.spans, plan.forks);
 
         if tiled {
-            let rows_ref = &rows[..];
-            let nb = PANEL_BLOCK;
-            let (ncb, nub) = (ncol.div_ceil(nb), cn_u.div_ceil(nb));
-            let nrb = ncb + (nrow_l - ncol).div_ceil(nb);
             let sorted_rows = d_in == 0 && spans.iter().all(|sp| done(sp.k).passed() == 0);
-            let mut wl_2d = vec![0.0f64; if sorted_rows { ncb * nrb } else { ncb }];
-            let mut wu = vec![0.0f64; nub];
-            let mut landing_l: Vec<(usize, u32, u32, u32)> = Vec::new();
-            let mut landing_u: Vec<(usize, u32, u32, u32)> = Vec::new();
-            for (si, sp) in spans.iter().enumerate() {
-                let ub = updater(sp.k);
-                let (nck, ol, ou) = (ub.nck, ub.ol, ub.ou);
-                let ((p0l, p1l), (p0u, p1u)) = (sp.l, sp.u);
-                let mut c = p0u;
-                while c < p1u {
-                    let cb = (ou[c] as usize - first) / nb;
-                    let ce = c + ou[c..p1u].partition_point(|&g| (g as usize - first) / nb == cb);
-                    landing_l.push((cb, si as u32, c as u32, ce as u32));
-                    if sorted_rows {
-                        accumulate_row_weights(
-                            ol,
-                            p0l,
-                            &gloc,
-                            ncol,
-                            ncb,
-                            nrb,
-                            cb,
-                            (ce - c) * nck,
-                            &mut wl_2d,
-                        );
-                    } else {
-                        wl_2d[cb] += ((ce - c) * (ol.len() - p0l) * nck) as f64;
-                    }
-                    c = ce;
-                }
-                if p1l > p0l && cn_u > 0 {
-                    let mut u = p1u;
-                    while u < ou.len() {
-                        let ub_i = (gloc_u[ou[u] as usize] as usize - nfs) / nb;
-                        let ue = u + ou[u..]
-                            .partition_point(|&g| (gloc_u[g as usize] as usize - nfs) / nb == ub_i);
-                        landing_u.push((ub_i, si as u32, u as u32, ue as u32));
-                        wu[ub_i] += ((p1l - p0l) * (ue - u) * nck) as f64;
-                        u = ue;
-                    }
-                }
-            }
-            let by_cb = crate::numeric::supernodal::index_landing(&mut landing_l, ncb);
-            let by_ub = crate::numeric::supernodal::index_landing(&mut landing_u, nub);
-            let widest = (SCHUR_TILE / nb).max(1);
-            let lflops: f64 = wl_2d.iter().sum();
-            let uflops: f64 = wu.iter().sum();
-            let total_work = gemm_work::<T>(lflops + uflops);
-            let width = total_work
-                .width((ncb * nrb + nub).max(1))
-                .min(kt.workers.max(1));
-            let lshare = crate::numeric::supernodal::unit_share(lflops, width);
-            let lunits = if sorted_rows {
-                crate::numeric::supernodal::cut_2d(&wl_2d, ncb, nrb, lshare, widest, false)
-            } else {
-                crate::numeric::supernodal::cut(&wl_2d, lshare, widest, 0)
-                    .into_iter()
-                    .map(|(ca, ce)| (ca, ce, 0, nrb))
-                    .collect()
-            };
-            let uunits = if cn_u > 0 {
-                let ushare = crate::numeric::supernodal::unit_share(uflops, width);
-                crate::numeric::supernodal::cut(&wu, ushare, widest, 0)
-            } else {
-                Vec::new()
-            };
-            let nl = lunits.len();
-            let block = |idx: usize| {
-                if idx < nl {
-                    let (ca, ce, rb0, rb1) = lunits[idx];
-                    let ups = crate::numeric::supernodal::merge_updaters(
-                        &landing_l[by_cb[ca]..by_cb[ce]],
+            let (l_ops, u_ops, total_flops) = build_lu_tiled::<T>(
+                spans,
+                &rows[..],
+                |k| done(k).off(st, k, sym.supernodes[k].ncol),
+                (first, ncol, nfs, nrow_l, cn_u),
+                (&gloc, &gloc_u, 0),
+                sorted_rows,
+                kt.workers,
+            );
+            let total_work = gemm_work::<T>(total_flops);
+            let total_units = l_ops.len() + u_ops.len();
+            total_work.run(total_units, &|idx: usize| {
+                // SAFETY: lhs/rhs/dst pairwise disjoint; each unit writes disjoint entries.
+                unsafe {
+                    lu_run_unit(
+                        &lf,
+                        spans,
+                        &l_ops,
+                        &u_ops,
+                        idx,
+                        0,
+                        |_| true,
+                        |_| {},
+                        updater,
+                        pools,
                     );
-                    let (r0, r1) = if sorted_rows {
-                        unit_row_range(rb0, rb1, ncol, ncb, nrow_l)
-                    } else {
-                        (0, nrow_l)
-                    };
-                    let mut lupd = pools.slab.take();
-                    let mut rmap = Vec::new();
-                    for &(si, q0, q1) in &ups {
-                        let sp = spans[si as usize];
-                        let (q0, q1) = (q0 as usize, q1 as usize);
-                        let u = updater(sp.k);
-                        let p0l = sp.l.0;
-                        let (a, b) = if sorted_rows {
-                            let a = if r0 == 0 {
-                                p0l
-                            } else {
-                                p0l + u.ol[p0l..].partition_point(|&g| g < rows_ref[r0])
-                            };
-                            let b = if r1 == nrow_l {
-                                u.ol.len()
-                            } else {
-                                p0l + u.ol[p0l..].partition_point(|&g| g < rows_ref[r1])
-                            };
-                            (a, b)
-                        } else {
-                            (p0l, u.ol.len())
-                        };
-                        // SAFETY: lhs/rhs/dst pairwise disjoint; target entries belong to this block.
-                        unsafe { lf.update_l(&u, (a, b), (q0, q1), &mut lupd, &mut rmap) };
-                    }
-                } else {
-                    let u = idx - nl;
-                    let (ua, ue) = uunits[u];
-                    let ups = crate::numeric::supernodal::merge_updaters(
-                        &landing_u[by_ub[ua]..by_ub[ue]],
-                    );
-                    let mut uupd = pools.slab.take();
-                    for &(si, t0, t1) in &ups {
-                        let sp = spans[si as usize];
-                        let ub = updater(sp.k);
-                        // SAFETY: lhs/rhs/dst pairwise disjoint; target columns lie in this run.
-                        unsafe { lf.update_u(&ub, sp.l, (t0 as usize, t1 as usize), &mut uupd) };
-                    }
                 }
-            };
-            total_work.run(nl + uunits.len(), &block);
+            });
         }
 
         for sp in spans.iter().filter(|_| !tiled) {
@@ -657,103 +1054,219 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
     let may_delay = emit.delays && sched.parent[s] != usize::MAX;
     let (mut forced, mut floors) = (0usize, Vec::<(usize, T)>::new());
     let lrect = front.l.rect();
+    let arch = pulp::Arch::new();
     let (mut npiv, mut live) = (0usize, nfs);
     while npiv < live {
         debug_assert!(live <= nfs);
         kt.interrupted()?;
         let kb = npiv;
+        let ke_panel = (kb + nb_cdiv).min(live);
+        let sb = crate::constants::TRAILING_BLOCK;
         {
             let _panel = rsprobe::scope!(TRACE, "panel");
             // https://github.com/milanofthe/rslab/issues/288
+            let mut sb0 = kb;
             while npiv < live && npiv - kb < nb_cdiv {
-                let k = npiv;
-                col.clear();
-                // SAFETY: entries of the front.
-                col.extend((kb..k).map(|i| unsafe { *at(i, k) }));
-                let dk = front.l.at(k, k);
-                col.extend_from_slice(&lbuf[dk..dk + nfs - k]);
-                if may_delay {
-                    col.extend_from_slice(&lbuf[lrect + k * cn_l..lrect + (k + 1) * cn_l]);
-                }
-                let (stable, p, best, deep) = {
-                    let (ldiag, lrect_s) = lbuf.split_at_mut(lrect);
-                    let (before, rest) = lrect_s.split_at_mut(k * cn_l);
-                    let (fs, offb) = col.split_at_mut(nfs - kb);
-                    let offb = if may_delay { offb } else { &mut rest[..cn_l] };
-                    for j in kb..k {
-                        let u = fs[j - kb];
-                        if u != T::zero() {
-                            let l0 = front.l.at(j + 1, j);
-                            let lj = &ldiag[l0..l0 + nfs - j - 1];
-                            for (v, &l) in fs[j + 1 - kb..].iter_mut().zip(lj) {
-                                *v = *v - l * u;
-                            }
-                        }
-                    }
-                    // https://github.com/milanofthe/rslab/issues/288
-                    let want = thresh_sq > 0.0;
-                    let deep = deep_update(before, cn_l, kb, &fs[..k - kb], offb, want, deep_par);
-                    let cand = &fs[k - kb..];
-                    let (mut p, mut best) = (0, cand[0].magnitude_sq());
-                    if want {
-                        for (i, v) in cand.iter().enumerate().skip(1) {
-                            let m = v.magnitude_sq();
-                            if m > best {
-                                best = m;
-                                p = i;
-                            }
-                        }
-                    }
-                    (best >= thresh_sq * deep, p, best, deep)
+                let sub_end = if may_delay {
+                    live
+                } else {
+                    let block_end = (sb0 / PANEL_BLOCK + 1) * PANEL_BLOCK;
+                    (sb0 + sb).min(ke_panel).min(block_end)
                 };
-                let mut piv_row = k;
-                if thresh_sq > 0.0 {
-                    if !stable {
-                        if may_delay {
-                            live -= 1;
-                            for i in 0..nrow_l {
-                                // SAFETY: entries of the front.
-                                unsafe { std::ptr::swap(at(i, k), at(i, live)) };
+                while npiv < live && npiv - kb < nb_cdiv && (may_delay || npiv < sub_end) {
+                    let k = npiv;
+                    col.clear();
+                    // SAFETY: entries of the front.
+                    col.extend((sb0..k).map(|i| unsafe { *at(i, k) }));
+                    let dk = front.l.at(k, k);
+                    col.extend_from_slice(&lbuf[dk..dk + nfs - k]);
+                    if may_delay {
+                        col.extend_from_slice(&lbuf[lrect + k * cn_l..lrect + (k + 1) * cn_l]);
+                    }
+                    let (stable, p, best, deep) = {
+                        let (ldiag, lrect_s) = lbuf.split_at_mut(lrect);
+                        let (before, rest) = lrect_s.split_at_mut(k * cn_l);
+                        let (fs, offb) = col.split_at_mut(nfs - sb0);
+                        let offb = if may_delay { offb } else { &mut rest[..cn_l] };
+                        for j in sb0..k {
+                            let u = fs[j - sb0];
+                            if u != T::zero() {
+                                let l0 = front.l.at(j + 1, j);
+                                let lj = &ldiag[l0..l0 + nfs - j - 1];
+                                for (v, &l) in fs[j + 1 - sb0..].iter_mut().zip(lj) {
+                                    *v = *v - l * u;
+                                }
                             }
-                            cols.swap(k, live);
-                            continue;
                         }
-                        forced += 1;
+                        // https://github.com/milanofthe/rslab/issues/288
+                        let want = thresh_sq > 0.0;
+                        let deep =
+                            deep_update(before, cn_l, sb0, &fs[..k - sb0], offb, want, deep_par);
+                        let cand = &fs[k - sb0..];
+                        let (mut p, mut best) = (0, cand[0].magnitude_sq());
+                        if want {
+                            for (i, v) in cand.iter().enumerate().skip(1) {
+                                let m = v.magnitude_sq();
+                                if m > best {
+                                    best = m;
+                                    p = i;
+                                }
+                            }
+                        }
+                        (best >= thresh_sq * deep, p, best, deep)
+                    };
+                    let mut piv_row = k;
+                    if thresh_sq > 0.0 {
+                        if !stable {
+                            if may_delay {
+                                live -= 1;
+                                for i in 0..nrow_l {
+                                    // SAFETY: entries of the front.
+                                    unsafe { std::ptr::swap(at(i, k), at(i, live)) };
+                                }
+                                cols.swap(k, live);
+                                continue;
+                            }
+                            forced += 1;
+                        }
+                        let reference = if stable { best.max(deep) } else { best };
+                        if p != 0 && col[k - sb0].magnitude_sq() < thresh_sq * reference {
+                            piv_row = k + p;
+                        }
                     }
-                    let reference = if stable { best.max(deep) } else { best };
-                    if p != 0 && col[k - kb].magnitude_sq() < thresh_sq * reference {
-                        piv_row = k + p;
+                    for (i, &v) in (sb0..k).zip(col.iter()) {
+                        // SAFETY: an entry of the front.
+                        unsafe { *at(i, k) = v };
                     }
-                }
-                for (i, &v) in (kb..k).zip(col.iter()) {
-                    // SAFETY: an entry of the front.
-                    unsafe { *at(i, k) = v };
-                }
-                let dk = front.l.at(k, k);
-                lbuf[dk..dk + nfs - k].copy_from_slice(&col[k - kb..nfs - kb]);
-                if may_delay {
-                    lbuf[lrect + k * cn_l..lrect + (k + 1) * cn_l]
-                        .copy_from_slice(&col[nfs - kb..]);
-                }
-                if piv_row != k {
-                    for c in 0..nrow_u {
-                        // SAFETY: entries of the front.
-                        unsafe { std::ptr::swap(at(k, c), at(piv_row, c)) };
+                    let dk = front.l.at(k, k);
+                    lbuf[dk..dk + nfs - k].copy_from_slice(&col[k - sb0..nfs - sb0]);
+                    if may_delay {
+                        lbuf[lrect + k * cn_l..lrect + (k + 1) * cn_l]
+                            .copy_from_slice(&col[nfs - sb0..]);
                     }
-                    rows.swap(k, piv_row);
+                    if piv_row != k {
+                        for c in 0..nfs {
+                            // SAFETY: entries of the front.
+                            unsafe { std::ptr::swap(at(k, c), at(piv_row, c)) };
+                        }
+                        if cn_u > 0 {
+                            // SAFETY: distinct rows `k != piv_row` of the `U12` rectangle.
+                            unsafe {
+                                std::ptr::swap_nonoverlapping(
+                                    up.get().add(urect + k * cn_u),
+                                    up.get().add(urect + piv_row * cn_u),
+                                    cn_u,
+                                );
+                            }
+                        }
+                        rows.swap(k, piv_row);
+                    }
+                    let piv = accept_pivot(lbuf[dk], k, ctx.perturb_floor, &mut floors)?;
+                    lbuf[dk] = piv;
+                    let pinv = piv.recip();
+                    lbuf[dk + 1..dk + nfs - k]
+                        .iter_mut()
+                        .for_each(|v| *v = *v * pinv);
+                    deep_scale(
+                        &mut lbuf[lrect + k * cn_l..lrect + (k + 1) * cn_l],
+                        pinv,
+                        deep_par,
+                    );
+                    npiv += 1;
                 }
-                let piv = accept_pivot(lbuf[dk], k, ctx.perturb_floor, &mut floors)?;
-                lbuf[dk] = piv;
-                let pinv = piv.recip();
-                lbuf[dk + 1..dk + nfs - k]
-                    .iter_mut()
-                    .for_each(|v| *v = *v * pinv);
-                deep_scale(
-                    &mut lbuf[lrect + k * cn_l..lrect + (k + 1) * cn_l],
-                    pinv,
-                    deep_par,
-                );
-                npiv += 1;
+                if !may_delay && npiv < ke_panel {
+                    let sb1 = npiv;
+                    let pw_s = sb1 - sb0;
+                    let cw_s = ke_panel - sb1;
+                    arch.dispatch(TrsmChunk {
+                        lbuf,
+                        l_lay: front.l,
+                        u_base: up,
+                        u_lay: front.u,
+                        kb: sb0,
+                        ke: sb1,
+                        t0: sb1,
+                        t1: ke_panel,
+                    });
+                    let ld_l = front.l.w - (sb0 / PANEL_BLOCK) * PANEL_BLOCK;
+                    let ld_u = front.u.w - (sb0 / PANEL_BLOCK) * PANEL_BLOCK;
+                    // SAFETY: `sb0..sb1` lies in one `PANEL_BLOCK`, and `sb1..ke_panel` is
+                    // disjoint from `sb0..sb1` in both `front.l` and `front.u`.
+                    unsafe {
+                        let rhs = up.get().add(front.u.at(sb1, sb0));
+                        gemm_outer::<T, false>(
+                            cw_s,
+                            cw_s,
+                            pw_s,
+                            lupd,
+                            lp.get().add(front.l.at(sb1, sb0)),
+                            ld_l,
+                            rhs,
+                            ld_u,
+                        );
+                        for j in 0..cw_s {
+                            let ucol = &lupd[j * cw_s..(j + 1) * cw_s];
+                            for (i, &v) in ucol[..j].iter().enumerate() {
+                                let d = up.get().add(front.u.at(sb1 + j, sb1 + i));
+                                *d = *d - v;
+                            }
+                            let lcol = lp.get().add(front.l.at(sb1 + j, sb1 + j));
+                            for (off, &v) in ucol[j..].iter().enumerate() {
+                                let d = lcol.add(off);
+                                *d = *d - v;
+                            }
+                        }
+                        if nfs > ke_panel {
+                            FactorCtx::gemm_sub_runs(
+                                lp.get(),
+                                front.l,
+                                ke_panel..nfs,
+                                sb1..ke_panel,
+                                pw_s,
+                                (lp.get().add(front.l.at(ke_panel, sb0)), ld_l),
+                                |c| rhs.add(c - sb1),
+                                ld_u,
+                            );
+                        }
+                        if cn_l > 0 {
+                            let work_d = gemm_work::<T>((cn_l * cw_s * pw_s) as f64);
+                            let chunks = cn_l.div_ceil(PANEL_BLOCK).max(1);
+                            let w_d = work_d.width(chunks);
+                            let step_r = cn_l.div_ceil(w_d.max(1)).max(PANEL_BLOCK);
+                            let rhs_p = PanelPtr(rhs);
+                            run_part_chunks(
+                                [(0, cn_l), (0, 0)],
+                                step_r,
+                                allow_par && w_d > 1 && cn_l > step_r,
+                                work_d,
+                                |r0, r1| {
+                                    crate::dense::gemm_backend::gemm(
+                                        r1 - r0,
+                                        cw_s,
+                                        pw_s,
+                                        lp.get().add(lrect + sb1 * cn_l + r0),
+                                        cn_l as isize,
+                                        1,
+                                        true,
+                                        lp.get().add(lrect + sb0 * cn_l + r0),
+                                        cn_l as isize,
+                                        1,
+                                        rhs_p.get(),
+                                        1,
+                                        ld_u as isize,
+                                        T::one(),
+                                        T::zero() - T::one(),
+                                        false,
+                                        false,
+                                        false,
+                                        gemm::Parallelism::None,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                    sb0 = sb1;
+                }
             }
         }
         let ke = npiv;
@@ -762,97 +1275,90 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             continue;
         }
         let _update = rsprobe::scope!(TRACE, "schur");
-        let arch = pulp::Arch::new();
         let trsm = |t0: usize, t1: usize| {
-            struct TrsmChunk<'a, T> {
-                lbuf: &'a [T],
-                l_lay: Layout,
-                u_base: PanelPtr<T>,
-                u_lay: Layout,
-                kb: usize,
-                ke: usize,
-                t0: usize,
-                t1: usize,
-            }
-            impl<T: Scalar> pulp::WithSimd for TrsmChunk<'_, T> {
-                type Output = ();
-                #[inline(always)]
-                fn with_simd<S: pulp::Simd>(self, _: S) {
-                    let Self {
-                        lbuf,
-                        l_lay,
-                        u_base,
-                        u_lay,
-                        kb,
-                        ke,
-                        t0,
-                        t1,
-                    } = self;
-                    let len = t1 - t0;
-                    for r in (kb + 1)..ke {
-                        let xr = unsafe {
-                            std::slice::from_raw_parts_mut(u_base.get().add(u_lay.at(t0, r)), len)
-                        };
-                        for i in kb..r {
-                            let l = lbuf[l_lay.at(r, i)];
-                            // SAFETY: rows `r != i` of `U`, the caller's columns
-                            // `[t0, t1)`, all in one part of `ut`.
-                            let xi = unsafe {
-                                std::slice::from_raw_parts(u_base.get().add(u_lay.at(t0, i)), len)
-                            };
-                            for (d, &s) in xr.iter_mut().zip(xi) {
-                                *d = *d - l * s;
-                            }
-                        }
+            let sb = crate::constants::TRAILING_BLOCK;
+            let mut kb2 = kb;
+            while kb2 < ke {
+                let block_end = (kb2 / PANEL_BLOCK + 1) * PANEL_BLOCK;
+                let ke2 = (kb2 + sb).min(ke).min(block_end);
+                arch.dispatch(TrsmChunk {
+                    lbuf,
+                    l_lay: front.l,
+                    u_base: up,
+                    u_lay: front.u,
+                    kb: kb2,
+                    ke: ke2,
+                    t0,
+                    t1,
+                });
+                if ke2 < ke {
+                    let ld_u_src = if t0 < front.u.w {
+                        front.u.w - (kb2 / PANEL_BLOCK) * PANEL_BLOCK
+                    } else {
+                        front.u.m
+                    };
+                    let ld_l = front.l.w - (kb2 / PANEL_BLOCK) * PANEL_BLOCK;
+                    // SAFETY: `t0..t1` lies in one part of `front.u`, `kb2..ke2` in one
+                    // `PANEL_BLOCK`, and each `run` is a disjoint column block in `ke2..ke`.
+                    unsafe {
+                        let lhs = up.get().add(front.u.at(t0, kb2));
+                        FactorCtx::gemm_sub_runs(
+                            up.get(),
+                            front.u,
+                            t0..t1,
+                            ke2..ke,
+                            ke2 - kb2,
+                            (lhs, ld_u_src),
+                            |c| lbuf.as_ptr().add(front.l.at(c, kb2)),
+                            ld_l,
+                        );
                     }
                 }
+                kb2 = ke2;
             }
-            arch.dispatch(TrsmChunk {
-                lbuf,
-                l_lay: front.l,
-                u_base: up,
-                u_lay: front.u,
-                kb,
-                ke,
-                t0,
-                t1,
-            });
         };
         let parts = [(ke, nfs), (nfs.max(ke), nrow_u)];
-        let trsm_work = row_pass::<T>((nrow_u - ke) * pw * pw / 2);
-        let trsm_runs = parts
+        let trsm_work =
+            crate::dense::gemm_backend::gemm_work::<T>(((nrow_u - ke) * pw * pw / 2) as f64);
+        let max_runs = parts
             .iter()
-            .map(|&(p0, p1)| p1.saturating_sub(p0).div_ceil(TRSM_ROWS))
+            .map(|&(p0, p1)| p1.saturating_sub(p0).div_ceil(PANEL_BLOCK))
             .sum::<usize>();
-        let trsm_par = allow_par && trsm_runs > 1 && trsm_work.width(trsm_runs) > 1;
-        run_part_chunks(parts, TRSM_ROWS, trsm_par, trsm_work, trsm);
+        let trsm_width = trsm_work.width(max_runs.max(1));
+        let trsm_par = allow_par && max_runs > 1 && trsm_width > 1;
+        let trsm_chunk = (nrow_u - ke)
+            .div_ceil(trsm_width.max(1))
+            .clamp(PANEL_BLOCK, TRSM_ROWS);
+        run_part_chunks(parts, trsm_chunk, trsm_par, trsm_work, trsm);
         let (mt_l, mt_u, cw) = (nrow_l - ke, nrow_u - ke, nfs - ke);
         if cw > 0 {
             gather_panel_cols(lupd, lbuf, front.l, kb, ke, mt_l);
             gather_panel_cols(uupd, ut, front.u, kb, ke, mt_u);
-            let schur_l = || unsafe {
+            let lupd_s = &lupd[..];
+            let uupd_s = &uupd[..];
+            let schur_l = move || unsafe {
                 schur_tiles(
                     lp.get(),
                     front.l,
                     ke,
                     mt_l,
                     pw,
-                    &lupd[..],
-                    (&uupd[..], mt_u),
+                    lupd_s,
+                    (uupd_s, mt_u),
                     (0, cw),
                     allow_par,
                     &pools.slab,
                 );
             };
-            let schur_u = || unsafe {
+            let schur_u = move || unsafe {
                 schur_tiles(
                     up.get(),
                     front.u,
                     ke,
                     mt_u,
                     pw,
-                    &uupd[..],
-                    (&lupd[..], mt_l),
+                    uupd_s,
+                    (lupd_s, mt_l),
                     (0, cw),
                     allow_par,
                     &pools.slab,
@@ -860,7 +1366,10 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             };
             let schur_work = gemm_work::<T>(((mt_l + mt_u) as f64) * (cw as f64) * (pw as f64));
             if allow_par && schur_work.width(2) > 1 {
-                rspool::join(schur_work, schur_l, schur_u);
+                rspool::scope(schur_work, |sc| {
+                    sc.spawn(Box::new(move |_sc: &dyn rspool::Spawn<'_>| schur_l()));
+                    schur_u();
+                });
             } else {
                 schur_l();
                 schur_u();

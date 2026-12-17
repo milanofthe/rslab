@@ -167,7 +167,7 @@ unsafe fn apply_bk_panel_trailing<T: Scalar>(
     debug_assert!(r0 >= ke, "deep rows only");
     let col = |j: usize| base.add(lay.at(r0, j));
     let sb = sb.max(1);
-    reset(w, deep * (sb + 1), T::zero());
+    crate::memory::grow(w, deep * (sb + 1));
     let mut kb2 = kb;
     while kb2 < ke {
         let mut ke2 = (kb2 + sb).min(ke);
@@ -292,33 +292,17 @@ unsafe fn flush_trailing<T: Scalar>(
         return;
     }
     let lhs = w.as_ptr().add((p0 - kb2) * deep);
-    for run in lay.runs(r0..r0 + deep, ke2..ke) {
-        let rhs = mult_snap
-            .as_ptr()
-            .add((p0 - kb) * nb + (run.cols.start - kb));
-        // https://github.com/milanofthe/rslab/issues/288
-        crate::dense::gemm_backend::gemm(
-            deep,
-            run.cols.len(),
-            npend,
-            base.add(run.off),
-            run.ld as isize,
-            1,
-            true,
-            lhs,
-            deep as isize,
-            1,
-            rhs,
-            1,
-            nb as isize,
-            T::one(),
-            T::zero() - T::one(),
-            false,
-            false,
-            false,
-            gemm::Parallelism::None,
-        );
-    }
+    // https://github.com/milanofthe/rslab/issues/288
+    crate::numeric::supernodal::FactorCtx::gemm_sub_runs(
+        base,
+        lay,
+        r0..r0 + deep,
+        ke2..ke,
+        npend,
+        (lhs, deep),
+        |c| mult_snap.as_ptr().add((p0 - kb) * nb + (c - kb)),
+        nb,
+    );
 }
 
 // https://github.com/milanofthe/rslab/issues/288
@@ -520,9 +504,11 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
             }
         };
         let work = crate::dense::gemm_backend::gemm_work::<T>((deep * pw * pw) as f64);
-        let nthreads = rspool::threads();
-        let par = allow_par && work.width(nthreads) > 1;
-        run_part_chunks(parts, deep.div_ceil(nthreads), par, work, |r0, r1| {
+        let max_chunks = deep.div_ceil(PANEL_BLOCK).max(1);
+        let width = work.width(max_chunks);
+        let par = allow_par && width > 1;
+        let chunk = deep.div_ceil(width).max(PANEL_BLOCK);
+        run_part_chunks(parts, chunk, par, work, |r0, r1| {
             let mut w = wpool.take();
             replay(r0, r1, &mut w);
         });
@@ -682,14 +668,22 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
             let look = allow_par && wide > 0 && look_work.width(2) > 1;
             if look {
                 schur((0, cw_n));
+                let mut step_res: Result<(), RslabError> = Ok(());
+                let step_slot = &mut step_res;
                 let floors_ref = &mut floors;
-                let (step_res, ()) = rspool::join(
-                    look_work,
-                    || {
+                let panel_b_ref = &mut *panel_b;
+                let (d_s, d_sub_s, two_s, lperm_s) = (
+                    &mut d[..],
+                    &mut d_subdiag[..],
+                    &mut two_by_two[..],
+                    &mut lperm[..],
+                );
+                rspool::scope(look_work, |sc| {
+                    sc.spawn(Box::new(move |_sc: &dyn rspool::Spawn<'_>| {
                         let _p = rsprobe::scope!(TRACE, "panel");
                         // SAFETY: the columns `[ke, ke2)`, which the update
                         // beside it does not touch.
-                        unsafe {
+                        *step_slot = unsafe {
                             ll_bk_panel_step(
                                 base.get(),
                                 lay,
@@ -699,15 +693,15 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                                 perturb_floor,
                                 allow_par,
                                 TRAILING_BLOCK,
-                                (d, d_subdiag, two_by_two, lperm),
-                                panel_b,
+                                (d_s, d_sub_s, two_s, lperm_s),
+                                panel_b_ref,
                                 &pools.w,
                                 floors_ref,
                             )
-                        }
-                    },
-                    || schur((cw_n, cw)),
-                );
+                        };
+                    }));
+                    schur((cw_n, cw));
+                });
                 step_res?;
                 done_through = ke2;
             } else {
