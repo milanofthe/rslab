@@ -123,10 +123,30 @@ pub(super) fn row_scale_inv_into<T: Scalar>(a: &GeneralCsc<T>, enabled: bool, rs
     rs.clear();
     rs.resize(a.n, 0.0);
     if enabled {
-        for (k, &i) in a.row_idx.iter().enumerate() {
-            let m = a.values[k].magnitude();
-            if m > rs[i] {
-                rs[i] = m;
+        let mut fallback = !T::COMPLEX;
+        if T::COMPLEX {
+            for (k, &i) in a.row_idx.iter().enumerate() {
+                let m = a.values[k].magnitude_sq();
+                if !m.is_finite() {
+                    fallback = true;
+                    break;
+                }
+                if m > rs[i] {
+                    rs[i] = m;
+                }
+            }
+            if fallback {
+                rs.fill(0.0);
+            } else {
+                rs.iter_mut().for_each(|m| *m = m.sqrt());
+            }
+        }
+        if fallback {
+            for (k, &i) in a.row_idx.iter().enumerate() {
+                let m = a.values[k].magnitude();
+                if m > rs[i] {
+                    rs[i] = m;
+                }
             }
         }
     }
