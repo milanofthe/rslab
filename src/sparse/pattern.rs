@@ -4,7 +4,7 @@
 /// Used for AMD ordering and elimination tree construction. The indices are
 /// `usize`, or on the pattern an analysis orders the `i32` of the ordering
 /// crates: half the bytes, and handed to them as it is.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CscPattern<I = usize> {
     pub n: usize,
     pub col_ptr: Vec<I>,
@@ -129,23 +129,33 @@ fn unsorted_counts(
     }
 }
 
+fn alloc_pattern<I: PatternIndex>(
+    n: usize,
+    total: usize,
+    col_len: impl Fn(usize) -> usize,
+) -> (Vec<I>, Vec<usize>, Vec<I>) {
+    let mut out_ptr = Vec::with_capacity(n + 1);
+    let mut next = Vec::with_capacity(n);
+    out_ptr.push(I::of(0));
+    for c in 0..n {
+        let at = out_ptr[c].get();
+        next.push(at);
+        out_ptr.push(I::of(at + col_len(c)));
+    }
+    (out_ptr, next, vec![I::of(0); total])
+}
+
 fn symmetric_fill<I: PatternIndex>(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
     counts: SymmetricCounts,
 ) -> CscPattern<I> {
-    match counts.columns {
+    let (out_ptr, mut next, mut out_idx) = match counts.columns {
         ColumnCounts::Lower { above } => {
-            let mut out_ptr = Vec::with_capacity(n + 1);
-            let mut next = Vec::with_capacity(n);
-            out_ptr.push(I::of(0));
-            for c in 0..n {
-                let at = out_ptr[c].get();
-                next.push(at);
-                out_ptr.push(I::of(at + above[c] + (col_ptr[c + 1] - col_ptr[c])));
-            }
-            let mut out_idx = vec![I::of(0); counts.total];
+            let (out_ptr, mut next, mut out_idx) = alloc_pattern::<I>(n, counts.total, |c| {
+                above[c] + (col_ptr[c + 1] - col_ptr[c])
+            });
             for j in 0..n {
                 let own = &row_idx[col_ptr[j]..col_ptr[j + 1]];
                 let at = out_ptr[j].get() + above[j];
@@ -159,42 +169,32 @@ fn symmetric_fill<I: PatternIndex>(
                     }
                 }
             }
-            CscPattern {
+            return CscPattern {
                 n,
                 col_ptr: out_ptr,
                 row_idx: out_idx,
+            };
+        }
+        ColumnCounts::Unsorted { col_counts } => alloc_pattern(n, counts.total, |c| col_counts[c]),
+    };
+    for j in 0..n {
+        for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
+            out_idx[next[j]] = I::of(i);
+            next[j] += 1;
+            if i != j {
+                out_idx[next[i]] = I::of(j);
+                next[i] += 1;
             }
         }
-        ColumnCounts::Unsorted { col_counts } => {
-            let mut pat_col_ptr = Vec::with_capacity(n + 1);
-            let mut offsets = Vec::with_capacity(n);
-            pat_col_ptr.push(I::of(0));
-            for j in 0..n {
-                let at = pat_col_ptr[j].get();
-                offsets.push(at);
-                pat_col_ptr.push(I::of(at + col_counts[j]));
-            }
-            let mut pat_row_idx = vec![I::of(0); counts.total];
-            for j in 0..n {
-                for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
-                    pat_row_idx[offsets[j]] = I::of(i);
-                    offsets[j] += 1;
-                    if i != j {
-                        pat_row_idx[offsets[i]] = I::of(j);
-                        offsets[i] += 1;
-                    }
-                }
-            }
-            for j in 0..n {
-                let start = pat_col_ptr[j].get();
-                let end = pat_col_ptr[j + 1].get();
-                pat_row_idx[start..end].sort_unstable();
-            }
-            CscPattern {
-                n,
-                col_ptr: pat_col_ptr,
-                row_idx: pat_row_idx,
-            }
-        }
+    }
+    for j in 0..n {
+        let start = out_ptr[j].get();
+        let end = out_ptr[j + 1].get();
+        out_idx[start..end].sort_unstable();
+    }
+    CscPattern {
+        n,
+        col_ptr: out_ptr,
+        row_idx: out_idx,
     }
 }

@@ -264,29 +264,20 @@ where
         x0: Option<&[T]>,
     ) -> Result<Self, RslabError> {
         let n = op.n();
-        if s == 0 || b.len() != n * s {
+        if s == 0 {
             return Err(RslabError::DimensionMismatch {
-                expected: n * s,
+                expected: 0,
                 got: b.len(),
             });
         }
-        let mut x = match x0 {
-            Some(g) if g.len() != n * s => {
-                return Err(RslabError::DimensionMismatch {
-                    expected: n * s,
-                    got: g.len(),
-                })
-            }
-            Some(g) => g.to_vec(),
-            None => vec![T::zero(); n * s],
-        };
+        let mut x = start(n * s, b, x0)?;
         let m = settings.block_restart::<T>(n, s);
         let chunk = settings.tuning.ortho_chunk.max(1);
         let bnorm: Vec<f64> = (0..s).map(|c| norm2(&b[c * n..c * n + n])).collect();
         let mut res = vec![None; s];
         for c in 0..s {
             if bnorm[c] == 0.0 {
-                x[c * n..c * n + n].iter_mut().for_each(|v| *v = T::zero());
+                x[c * n..c * n + n].fill(T::zero());
                 res[c] = Some(0.0);
             }
         }
@@ -606,20 +597,19 @@ where
         self.cols.iter().map(Column::basis_bytes).sum()
     }
 
+    fn step_growth(&self) -> u64 {
+        self.act
+            .iter()
+            .map(|&(c, j)| self.cols[c].growth(self.n, j, j + 1, self.layer))
+            .sum()
+    }
+
     // https://github.com/milanofthe/rslab/issues/287
     fn evict(&mut self, tol: f64) {
         let Some(mut free) = self.free() else {
             return;
         };
-        let (n, m) = (self.n, self.m);
-        let grow = |g: &Self, i: usize, to: &dyn Fn(usize) -> usize| {
-            let (c, j) = g.act[i];
-            g.cols[c].growth(n, j, to(j), g.layer)
-        };
-        let next = |g: &Self, i: usize| grow(g, i, &|j| j + 1);
-        let ahead = |g: &Self, i: usize| grow(g, i, &|_| m);
-        let step = |g: &Self| (0..g.act.len()).map(|i| next(g, i)).sum::<u64>();
-        while free < step(self) {
+        while free < self.step_growth() {
             let Some(to) = self.basis.lower::<T>(tol).filter(|_| self.downgrade) else {
                 break;
             };
@@ -627,9 +617,10 @@ where
             self.lower(to);
             free += held - self.basis_bytes();
         }
-        if free >= step(self) {
+        if free >= self.step_growth() {
             return;
         }
+        let (n, m, layer) = (self.n, self.m, self.layer);
         let mut freed = 0;
         let stepping =
             |act: &[(usize, usize)], c: usize| act.binary_search_by_key(&c, |a| a.0).is_ok();
@@ -644,13 +635,17 @@ where
                 self.cols[c].evict = true;
             }
         }
-        let est = |g: &Self, i: usize| {
-            let c = g.act[i].0;
-            g.cols[c].estimate(g.bnorm[c])
+        let est = |i: usize| {
+            let c = self.act[i].0;
+            self.cols[c].estimate(self.bnorm[c])
         };
         let mut order: Vec<usize> = (0..self.act.len()).collect();
-        order.sort_by(|&a, &b| est(self, b).total_cmp(&est(self, a)).then(a.cmp(&b)));
-        let mut need: u64 = (0..self.act.len()).map(|i| ahead(self, i)).sum();
+        order.sort_by(|&a, &b| est(b).total_cmp(&est(a)).then(a.cmp(&b)));
+        let mut need: u64 = self
+            .act
+            .iter()
+            .map(|&(c, j)| self.cols[c].growth(n, j, m, layer))
+            .sum();
         let mut out = vec![false; self.act.len()];
         let mut kept = self.act.len();
         for i in order {
@@ -658,13 +653,13 @@ where
                 break;
             }
             let (c, j) = self.act[i];
-            if kept == 1 && (j == 0 || free + freed >= next(self, i)) {
+            if kept == 1 && (j == 0 || free + freed >= self.cols[c].growth(n, j, j + 1, layer)) {
                 break;
             }
             out[i] = true;
             kept -= 1;
             freed += self.cols[c].basis_bytes();
-            need -= ahead(self, i);
+            need -= self.cols[c].growth(n, j, m, layer);
             self.closed += 1;
             if self.res[c].is_some() {
                 self.close(c);

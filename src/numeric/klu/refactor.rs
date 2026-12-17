@@ -151,6 +151,27 @@ struct Replay<'a, T> {
     l_widest: usize,
 }
 
+#[inline(always)]
+unsafe fn scatter_col<T: Scalar>(
+    range: std::ops::Range<usize>,
+    scatter_target: &[Ki],
+    bs: usize,
+    f_base: usize,
+    f_v: *mut T,
+    x: &mut [T],
+    val: impl Fn(usize) -> T,
+) {
+    for k in range {
+        let sv = val(k);
+        let tv = scatter_target[k];
+        if tv & KI_FBIT != 0 {
+            *f_v.add((tv & !KI_FBIT) as usize - f_base) = sv;
+        } else {
+            x[tv as usize - bs] = sv;
+        }
+    }
+}
+
 impl<T: Scalar> Replay<'_, T> {
     // https://github.com/milanofthe/rslab/issues/372
     unsafe fn columns(
@@ -201,27 +222,27 @@ impl<T: Scalar> Replay<'_, T> {
         let (a, l_colptr, l_rowidx) = (self.a, self.l_colptr, self.l_rowidx);
         let (x, tmp) = x.split_at_mut(x.len() - self.l_widest);
         let c = self.col_perm[j];
+        let range = a.col_ptr[c]..a.col_ptr[c + 1];
         if self.scaled {
-            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-                let r = a.row_idx[k];
-                let sv = a.values[k] * T::from_real(self.rs_inv[r]);
-                let tv = self.scatter_target[k];
-                if tv & KI_FBIT != 0 {
-                    *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
-                } else {
-                    x[tv as usize - bs] = sv;
-                }
-            }
+            scatter_col(
+                range,
+                self.scatter_target,
+                bs,
+                f_base,
+                p.f_v.get(),
+                x,
+                |k| a.values[k] * T::from_real(self.rs_inv[a.row_idx[k]]),
+            );
         } else {
-            for k in a.col_ptr[c]..a.col_ptr[c + 1] {
-                let sv = a.values[k];
-                let tv = self.scatter_target[k];
-                if tv & KI_FBIT != 0 {
-                    *p.f_v.get().add((tv & !KI_FBIT) as usize - f_base) = sv;
-                } else {
-                    x[tv as usize - bs] = sv;
-                }
-            }
+            scatter_col(
+                range,
+                self.scatter_target,
+                bs,
+                f_base,
+                p.f_v.get(),
+                x,
+                |k| a.values[k],
+            );
         }
         super::supernode::eliminate(
             (&mut *x, &mut *tmp),
@@ -415,20 +436,12 @@ impl<T: Scalar> KluSolver<T> {
             let (u_colptr, f_colptr) = (&f.u_colptr, &f.f_colptr);
             move |b: usize| {
                 let (bs, be) = (block_ptr[b], block_ptr[b + 1]);
-                let (a1, r1) = std::mem::take(&mut lv).split_at_mut(l_colptr[be] - l_colptr[bs]);
-                lv = r1;
-                let (a2, r2) = std::mem::take(&mut uv).split_at_mut(u_colptr[be] - u_colptr[bs]);
-                uv = r2;
-                let (a3, r3) = std::mem::take(&mut ud).split_at_mut(be - bs);
-                ud = r3;
-                let (a4, r4) = std::mem::take(&mut fv).split_at_mut(f_colptr[be] - f_colptr[bs]);
-                fv = r4;
                 RJob {
                     b,
-                    l_v: a1,
-                    u_v: a2,
-                    ud: a3,
-                    f_v: a4,
+                    l_v: take_prefix(&mut lv, l_colptr[be] - l_colptr[bs]),
+                    u_v: take_prefix(&mut uv, u_colptr[be] - u_colptr[bs]),
+                    ud: take_prefix(&mut ud, be - bs),
+                    f_v: take_prefix(&mut fv, f_colptr[be] - f_colptr[bs]),
                 }
             }
         };

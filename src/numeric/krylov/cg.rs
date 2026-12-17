@@ -28,18 +28,13 @@ use crate::scalar::Scalar;
 /// indefinite complex-symmetric operator) stops the iteration and returns the
 /// current iterate with its true residual, with `stop = Breakdown` unless that
 /// residual meets `tol`.
-pub fn cocg<T, A, M>(
+pub fn cocg<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
     op: &A,
     b: &[T],
     precond: &M,
     settings: &KrylovSettings,
     x0: Option<&[T]>,
-) -> Result<KrylovResult<T>, RslabError>
-where
-    T: Scalar,
-    A: LinearOperator<T> + ?Sized,
-    M: Preconditioner<T> + ?Sized,
-{
+) -> Result<KrylovResult<T>, RslabError> {
     short_recurrence(Minimised::Error, op, b, precond, settings, x0)
 }
 
@@ -53,18 +48,13 @@ where
 /// and the true residual as the stop test. Costs one matrix-vector product and
 /// one preconditioner apply per iteration. Reduces to preconditioned CR for
 /// `T = f64`.
-pub fn cocr<T, A, M>(
+pub fn cocr<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
     op: &A,
     b: &[T],
     precond: &M,
     settings: &KrylovSettings,
     x0: Option<&[T]>,
-) -> Result<KrylovResult<T>, RslabError>
-where
-    T: Scalar,
-    A: LinearOperator<T> + ?Sized,
-    M: Preconditioner<T> + ?Sized,
-{
+) -> Result<KrylovResult<T>, RslabError> {
     short_recurrence(Minimised::Residual, op, b, precond, settings, x0)
 }
 
@@ -74,34 +64,15 @@ enum Minimised {
     Residual,
 }
 
-struct Cycle {
-    steps: usize,
-    breakdown: bool,
-}
-
-impl Cycle {
-    fn breakdown(steps: usize) -> Self {
-        Cycle {
-            steps,
-            breakdown: true,
-        }
-    }
-}
-
 // https://github.com/milanofthe/rslab/issues/287
-fn short_recurrence<T, A, M>(
+fn short_recurrence<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
     minimised: Minimised,
     op: &A,
     b: &[T],
     precond: &M,
     settings: &KrylovSettings,
     x0: Option<&[T]>,
-) -> Result<KrylovResult<T>, RslabError>
-where
-    T: Scalar,
-    A: LinearOperator<T> + ?Sized,
-    M: Preconditioner<T> + ?Sized,
-{
+) -> Result<KrylovResult<T>, RslabError> {
     let n = op.n();
     let mut x = start(n, b, x0)?;
     let bnorm = norm2(b);
@@ -121,9 +92,9 @@ where
         if res <= tol || iters >= max_iter || breakdown {
             break res;
         }
-        let done = work.cycle(op, precond, &mut x, &mut r, bnorm, max_iter - iters)?;
-        iters += done.steps;
-        breakdown = done.breakdown;
+        let (steps, broke) = work.cycle(op, precond, &mut x, &mut r, bnorm, max_iter - iters)?;
+        iters += steps;
+        breakdown = broke;
     };
     Ok(KrylovResult::finish(x, iters, final_res, tol, breakdown))
 }
@@ -158,7 +129,7 @@ impl<T: Scalar> Work<T> {
         }
     }
 
-    fn cycle<A, M>(
+    fn cycle<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
         &mut self,
         op: &A,
         precond: &M,
@@ -166,11 +137,7 @@ impl<T: Scalar> Work<T> {
         r: &mut [T],
         bnorm: f64,
         budget: usize,
-    ) -> Result<Cycle, RslabError>
-    where
-        A: LinearOperator<T> + ?Sized,
-        M: Preconditioner<T> + ?Sized,
-    {
+    ) -> Result<(usize, bool), RslabError> {
         let residual = self.minimised == Minimised::Residual;
         let tol = self.tol;
         let Work {
@@ -194,7 +161,7 @@ impl<T: Scalar> Work<T> {
         let mut steps = 0;
         while steps < budget {
             if rho == T::zero() {
-                return Ok(Cycle::breakdown(steps));
+                return Ok((steps, true));
             }
             let denom = if residual {
                 precond.apply(ap, w)?;
@@ -205,7 +172,7 @@ impl<T: Scalar> Work<T> {
                 dotu(p, ap)
             };
             if denom == T::zero() {
-                return Ok(Cycle::breakdown(steps));
+                return Ok((steps, true));
             }
             let alpha = rho * denom.recip();
             for i in 0..x.len() {
@@ -235,9 +202,6 @@ impl<T: Scalar> Work<T> {
             }
             rho = rho_new;
         }
-        Ok(Cycle {
-            steps,
-            breakdown: false,
-        })
+        Ok((steps, false))
     }
 }

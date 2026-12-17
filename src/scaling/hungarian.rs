@@ -86,11 +86,11 @@ impl IndexHeap {
         self.heap[1]
     }
 
-    fn contains(&self, i: usize) -> bool {
-        self.pos[i] != 0
-    }
-
-    fn update(&mut self, i: usize, d: &[f64]) {
+    fn push_or_update(&mut self, i: usize, d: &[f64]) {
+        if self.pos[i] == 0 {
+            self.len += 1;
+            self.pos[i] = self.len;
+        }
         let mut p = self.pos[i];
         if p <= 1 {
             self.heap[p] = i;
@@ -111,46 +111,17 @@ impl IndexHeap {
         self.pos[i] = p;
     }
 
-    fn insert(&mut self, i: usize, d: &[f64]) {
-        debug_assert!(!self.contains(i));
-        self.len += 1;
-        self.pos[i] = self.len;
-        self.update(i, d);
-    }
-
-    fn delete(&mut self, pos0: usize, d: &[f64]) {
-        let removed = self.heap[pos0];
-        self.pos[removed] = 0;
-        if self.len == pos0 {
-            self.len -= 1;
-            return;
-        }
-        let idx = self.heap[self.len];
-        let v = d[idx];
+    fn pop(&mut self, d: &[f64]) -> usize {
+        let top = self.heap[1];
+        self.pos[top] = 0;
+        let last = self.len;
         self.len -= 1;
-        let mut p = pos0;
-
-        if p > 1 {
-            loop {
-                let parent = p / 2;
-                let pk = self.heap[parent];
-                if v >= d[pk] {
-                    break;
-                }
-                self.heap[p] = pk;
-                self.pos[pk] = p;
-                p = parent;
-                if p <= 1 {
-                    break;
-                }
-            }
+        if last == 1 {
+            return top;
         }
-        self.heap[p] = idx;
-        self.pos[idx] = p;
-        if p != pos0 {
-            return;
-        }
-
+        let idx = self.heap[last];
+        let v = d[idx];
+        let mut p = 1;
         loop {
             let mut child = 2 * p;
             if child > self.len {
@@ -174,11 +145,6 @@ impl IndexHeap {
         }
         self.heap[p] = idx;
         self.pos[idx] = p;
-    }
-
-    fn pop(&mut self, d: &[f64]) -> usize {
-        let top = self.heap[1];
-        self.delete(1, d);
         top
     }
 }
@@ -362,53 +328,13 @@ pub(crate) fn hungarian_match(cost: &CostGraph<'_>) -> Matching {
         visited_rows.clear();
         touched.clear();
 
-        let j = jord;
-        pr[j] = NONE;
-
-        edge_scans += (cost.col_ptr[j + 1] - cost.col_ptr[j]) as u64;
-        for k in cost.col_ptr[j]..cost.col_ptr[j + 1] {
-            let i = cost.row_idx[k];
-            let dnew = cost.cost[k] - u[i];
-            if dnew >= shortest_cost {
-                continue;
-            }
-            if iperm[i] == NONE {
-                shortest_cost = dnew;
-                terminal_edge = k;
-                terminal_col = j;
-            } else if dnew < d[i] {
-                if d[i] == RINF {
-                    touched.push(i);
-                }
-                d[i] = dnew;
-                let jj = iperm[i];
-                out_idx[jj] = k;
-                pr[jj] = j;
-                if heap.contains(i) {
-                    heap.update(i, &d);
-                } else {
-                    heap.insert(i, &d);
-                }
-            }
-        }
+        let mut cur_col = jord;
+        let mut vj = 0.0;
+        pr[cur_col] = NONE;
 
         loop {
-            if heap.is_empty() {
-                break;
-            }
-            let top = heap.peek();
-            if d[top] >= shortest_cost {
-                break;
-            }
-            let q0 = heap.pop(&d);
-            visited[q0] = true;
-            visited_rows.push(q0);
-            let dq0 = d[q0];
-
-            let j2 = iperm[q0];
-            let vj = dq0 - cost.cost[jperm[j2]] + u[q0];
-            edge_scans += (cost.col_ptr[j2 + 1] - cost.col_ptr[j2]) as u64;
-            for k in cost.col_ptr[j2]..cost.col_ptr[j2 + 1] {
+            edge_scans += (cost.col_ptr[cur_col + 1] - cost.col_ptr[cur_col]) as u64;
+            for k in cost.col_ptr[cur_col]..cost.col_ptr[cur_col + 1] {
                 let i = cost.row_idx[k];
                 if visited[i] {
                     continue;
@@ -420,26 +346,26 @@ pub(crate) fn hungarian_match(cost: &CostGraph<'_>) -> Matching {
                 if iperm[i] == NONE {
                     shortest_cost = dnew;
                     terminal_edge = k;
-                    terminal_col = j2;
-                } else {
-                    let di = d[i];
-                    if di <= dnew {
-                        continue;
-                    }
+                    terminal_col = cur_col;
+                } else if dnew < d[i] {
                     if d[i] == RINF {
                         touched.push(i);
                     }
                     d[i] = dnew;
-                    if heap.contains(i) {
-                        heap.update(i, &d);
-                    } else {
-                        heap.insert(i, &d);
-                    }
                     let jj = iperm[i];
                     out_idx[jj] = k;
-                    pr[jj] = j2;
+                    pr[jj] = cur_col;
+                    heap.push_or_update(i, &d);
                 }
             }
+            if heap.is_empty() || d[heap.peek()] >= shortest_cost {
+                break;
+            }
+            let q0 = heap.pop(&d);
+            visited[q0] = true;
+            visited_rows.push(q0);
+            cur_col = iperm[q0];
+            vj = d[q0] - cost.cost[jperm[cur_col]] + u[q0];
         }
 
         if shortest_cost < RINF {
@@ -539,17 +465,14 @@ mod tests {
     use super::*;
     use crate::test_constants::linearithmic_growth;
 
-    fn build_cost_graph(n: usize, entries: &[(usize, usize, f64)]) -> CostGraph<'static> {
-        let mut by_col: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        for &(r, c, v) in entries {
-            by_col[c].push((r, v));
-        }
+    fn cost_graph_from_cols(mut by_col: Vec<Vec<(usize, f64)>>) -> CostGraph<'static> {
+        let n = by_col.len();
         let mut col_ptr = vec![0usize; n + 1];
         let mut row_idx = Vec::new();
         let mut cost = Vec::new();
-        for j in 0..n {
-            by_col[j].sort_by_key(|&(r, _)| r);
-            for &(r, v) in &by_col[j] {
+        for (j, col) in by_col.iter_mut().enumerate() {
+            col.sort_by_key(|&(r, _)| r);
+            for &(r, v) in col.iter() {
                 row_idx.push(r);
                 cost.push(v);
             }
@@ -561,6 +484,14 @@ mod tests {
             row_idx: row_idx.into(),
             cost,
         }
+    }
+
+    fn build_cost_graph(n: usize, entries: &[(usize, usize, f64)]) -> CostGraph<'static> {
+        let mut by_col: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for &(r, c, v) in entries {
+            by_col[c].push((r, v));
+        }
+        cost_graph_from_cols(by_col)
     }
 
     fn assert_matching_optimal(cost: &CostGraph, m: &Matching) {
@@ -733,23 +664,7 @@ mod tests {
                 col.push((r, c));
             }
         }
-        let mut col_ptr = vec![0usize; n + 1];
-        let mut row_idx = Vec::new();
-        let mut cost = Vec::new();
-        for j in 0..n {
-            by_col[j].sort_by_key(|&(r, _)| r);
-            for &(r, v) in &by_col[j] {
-                row_idx.push(r);
-                cost.push(v);
-            }
-            col_ptr[j + 1] = row_idx.len();
-        }
-        CostGraph {
-            n,
-            col_ptr: col_ptr.into(),
-            row_idx: row_idx.into(),
-            cost,
-        }
+        cost_graph_from_cols(by_col)
     }
 
     fn matching_work(cost: &CostGraph<'_>) -> Option<rsprobe::Record> {

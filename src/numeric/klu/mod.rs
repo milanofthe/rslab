@@ -266,6 +266,22 @@ fn pattern_mismatch() -> RslabError {
     )
 }
 
+fn check_index_range(n: usize, nnz: usize) -> Result<(), RslabError> {
+    if n as u64 >= KI_FBIT as u64 || nnz as u64 >= KI_FBIT as u64 {
+        return Err(RslabError::InvalidInput(
+            "klu: dimension/nnz exceeds the 31-bit index range of this path".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn take_prefix<'a, U>(slice: &mut &'a mut [U], len: usize) -> &'a mut [U] {
+    let (head, tail) = std::mem::take(slice).split_at_mut(len);
+    *slice = tail;
+    head
+}
+
 #[inline(always)]
 unsafe fn axpy<T: Scalar>(x: &mut [T], off: usize, rows: &[Ki], vals: *const T, a: T) {
     for (i, &r) in rows.iter().enumerate() {

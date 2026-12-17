@@ -6,8 +6,51 @@
 use crate::error::RslabError;
 use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::LlSchedule;
+use crate::scalar::Scalar;
 use crate::sparse::csc::CscPattern;
 use crate::symbolic::SymbolicFactorization;
+
+pub(crate) fn require_factored(factored: bool) -> Result<(), RslabError> {
+    if factored {
+        Ok(())
+    } else {
+        Err(RslabError::InvalidInput(
+            "the last refactorization failed; refactor before solving".to_string(),
+        ))
+    }
+}
+
+pub(crate) struct MemoryPlanParts {
+    pub panels: usize,
+    pub rows: usize,
+    pub factor: usize,
+    pub cells: usize,
+    pub slots: usize,
+    pub layout_build: u64,
+    pub solve_per_rhs: u64,
+}
+
+pub(crate) fn memory_estimate<T: Scalar>(
+    panels: u64,
+    plan: &crate::MemoryPlan,
+    factor_flops: u64,
+    critical_path_flops: u64,
+    max_tree_width: u64,
+) -> crate::diagnostics::MemoryEstimate {
+    let value_bytes = std::mem::size_of::<T>();
+    let panel_bytes = panels * value_bytes as u64;
+    crate::diagnostics::MemoryEstimate {
+        value_bytes,
+        factor_nnz: panels,
+        factor_bytes: plan.factor_bytes,
+        panels_all_bytes: panel_bytes,
+        panel_live_peak_bytes: panel_bytes,
+        transient_peak_bytes: plan.peak_bytes(),
+        factor_flops,
+        critical_path_flops,
+        max_tree_width,
+    }
+}
 
 pub(crate) struct SupernodalAnalysis {
     pub(crate) inner: Option<SymbolicInner>,
@@ -129,15 +172,82 @@ impl SupernodalAnalysis {
         self.inner.as_ref().map_or(0, |i| i.by_level.len())
     }
 
-    /// Supernode count per assembly-tree level, leaves first. `level_widths()[l]`
-    /// is the number of mutually independent fronts at level `l` - the available
-    /// tree-parallelism at that depth. Wide near the leaves, narrowing to (often)
-    /// a single chain at the root; the shape that decides whether tree-parallelism
-    /// alone saturates the cores or the top fronts need node-parallelism.
-    pub fn level_widths(&self) -> Vec<usize> {
+    pub(crate) fn level_widths(&self) -> Vec<usize> {
         self.inner
             .as_ref()
             .map_or_else(Vec::new, |i| i.by_level.iter().map(|lv| lv.len()).collect())
+    }
+
+    pub(crate) fn input_built(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|i| i.input.get().is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn memory_plan<T: Scalar>(
+        &self,
+        opts: &Settings,
+        nrhs: usize,
+        nnz: usize,
+        analysis_bytes: u64,
+        input_built: bool,
+        general: bool,
+        pools: usize,
+        parts: impl FnOnce(&SymbolicFactorization, &LlSchedule, usize) -> MemoryPlanParts,
+        node_scratch: impl Fn(&SymbolicFactorization, &LlSchedule, &crate::Kernels, usize, usize) -> u64,
+    ) -> crate::MemoryPlan {
+        let threads = rspool::threads();
+        let (Some((sym, _)), Some(sched)) = (self.sym_and_levels(), self.ll_schedule()) else {
+            return crate::MemoryPlan {
+                threads,
+                nrhs,
+                ..Default::default()
+            };
+        };
+        let vb = std::mem::size_of::<T>();
+        let k = opts.kernel().k;
+        let (n, ns) = (sym.n, sym.supernodes.len());
+        let p = parts(sym, sched, threads);
+        let sides = if general { 2 } else { 1 };
+        let scale_bytes = 2 * sides * std::mem::size_of::<f64>() * n;
+        let idx = std::mem::size_of::<crate::numeric::supernodal::Li>();
+        let after = p.factor as u64
+            + (idx * p.rows + sides * std::mem::size_of::<Vec<u32>>() * ns) as u64
+            + p.layout_build;
+        crate::memory::supernodal_plan(
+            sym,
+            threads,
+            crate::memory::SupernodalPlanInputs {
+                nrhs,
+                analysis_bytes,
+                nnz,
+                input_built,
+                general,
+                factor: p.factor,
+                during_fixed: scale_bytes + vb * p.panels + p.cells + p.slots,
+                after,
+                pools,
+                value_bytes: vb,
+                solve_per_rhs: p.solve_per_rhs,
+            },
+            |s| node_scratch(sym, sched, &k, threads, s),
+        )
+    }
+
+    pub(crate) fn finish_diagnostics(
+        &self,
+        requested: crate::symbolic::OrderingMethod,
+        scaling: impl Into<String>,
+        mut d: crate::diagnostics::Diagnostics,
+    ) -> crate::diagnostics::Diagnostics {
+        let mut decisions = self.decisions(requested);
+        decisions.scaling = scaling.into();
+        decisions.method = "LeftLooking".to_string();
+        d.threads = rspool::threads();
+        d.decisions = decisions;
+        d.probe();
+        d
     }
 }
 

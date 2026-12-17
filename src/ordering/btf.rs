@@ -39,14 +39,14 @@ pub(crate) fn max_transversal(
     hk_transversal(n, col_ptr, row_idx, true)
 }
 
-// https://github.com/milanofthe/rslab/issues/291
-pub(crate) fn hk_transversal(
+const UNMATCHED: usize = usize::MAX;
+
+fn greedy_transversal(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
     diag_seed: bool,
-) -> (Vec<usize>, usize) {
-    const UNMATCHED: usize = usize::MAX;
+) -> (Vec<usize>, Vec<usize>, usize) {
     let mut row_match = vec![UNMATCHED; n];
     let mut col_of_row = vec![UNMATCHED; n];
     let mut n_matched = 0usize;
@@ -77,6 +77,18 @@ pub(crate) fn hk_transversal(
             }
         }
     }
+    (row_match, col_of_row, n_matched)
+}
+
+// https://github.com/milanofthe/rslab/issues/291
+pub(crate) fn hk_transversal(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    diag_seed: bool,
+) -> (Vec<usize>, usize) {
+    let (mut row_match, mut col_of_row, mut n_matched) =
+        greedy_transversal(n, col_ptr, row_idx, diag_seed);
     if n_matched == n {
         return (row_match, n_matched);
     }
@@ -175,20 +187,8 @@ pub(crate) fn mc21_transversal(
     row_idx: &[usize],
     budget: usize,
 ) -> Option<(Vec<usize>, usize)> {
-    const UNMATCHED: usize = usize::MAX;
-    let mut row_match = vec![UNMATCHED; n];
-    let mut col_of_row = vec![UNMATCHED; n];
-    let mut n_matched = 0usize;
-    for j in 0..n {
-        for &r in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
-            if col_of_row[r] == UNMATCHED {
-                col_of_row[r] = j;
-                row_match[j] = r;
-                n_matched += 1;
-                break;
-            }
-        }
-    }
+    let (mut row_match, mut col_of_row, mut n_matched) =
+        greedy_transversal(n, col_ptr, row_idx, false);
     if n_matched < n {
         n_matched = mc21_augment(
             n,
@@ -213,7 +213,6 @@ fn mc21_augment(
     mut n_matched: usize,
     budget: usize,
 ) -> Option<usize> {
-    const UNMATCHED: usize = usize::MAX;
     let mut work = 0usize;
     let mut visited = vec![UNMATCHED; n];
     let mut cheap: Vec<usize> = col_ptr[..n].to_vec();

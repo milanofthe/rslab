@@ -18,14 +18,9 @@ use num_complex::Complex;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
+use crate::sparse::layout::Triplets;
 
-fn strides(dims: &[usize]) -> Vec<usize> {
-    let mut s = vec![1usize; dims.len()];
-    for d in 1..dims.len() {
-        s[d] = s[d - 1] * dims[d - 1];
-    }
-    s
-}
+use super::{assemble_sym, build_gen_triplets, grid_strides};
 
 fn divergence_row(k: usize, dims: &[usize], stride: &[usize], n: usize) -> Vec<(usize, f64)> {
     let ndim = dims.len();
@@ -86,7 +81,7 @@ pub fn curl_curl(dims: &[usize], omega: f64, sigma: f64) -> CscMatrix<Complex<f6
     let ndim = dims.len();
     let n: usize = dims.iter().product();
     let ndof = ndim * n;
-    let stride = strides(dims);
+    let stride = grid_strides(dims);
 
     let mut off: HashMap<(usize, usize), f64> = HashMap::new();
     let mut diag = vec![0.0f64; ndof];
@@ -112,22 +107,14 @@ pub fn curl_curl(dims: &[usize], omega: f64, sigma: f64) -> CscMatrix<Complex<f6
     }
 
     let shift = Complex::new(-omega * omega, omega * sigma);
-    let mut rows = Vec::with_capacity(ndof + off.len());
-    let mut cols = Vec::with_capacity(ndof + off.len());
-    let mut vals = Vec::with_capacity(ndof + off.len());
-    for i in 0..ndof {
-        rows.push(i);
-        cols.push(i);
-        vals.push(Complex::new(diag[i], 0.0) + shift);
-    }
-    for ((r, c), w) in off {
-        if w != 0.0 {
-            rows.push(r);
-            cols.push(c);
-            vals.push(Complex::new(w, 0.0));
-        }
-    }
-    super::build_sym(ndof, &rows, &cols, &vals)
+    assemble_sym(
+        ndof,
+        &diag,
+        shift,
+        off.into_iter()
+            .filter(|&(_, w)| w != 0.0)
+            .map(|((r, c), w)| (r, c, w)),
+    )
 }
 
 /// **Saddle-point** Stokes/KKT operator `[A B^T; B -betaC]` on a structured grid
@@ -142,7 +129,7 @@ pub fn curl_curl(dims: &[usize], omega: f64, sigma: f64) -> CscMatrix<Complex<f6
 pub fn saddle_point<T: Scalar>(dims: &[usize], beta: f64) -> CscMatrix<T> {
     let ndim = dims.len();
     let n: usize = dims.iter().product();
-    let stride = strides(dims);
+    let stride = grid_strides(dims);
     let velocity_dofs = ndim * n;
     let ndof = velocity_dofs + n;
     let pdof = |i: usize| velocity_dofs + i;
@@ -172,20 +159,7 @@ pub fn saddle_point<T: Scalar>(dims: &[usize], beta: f64) -> CscMatrix<T> {
         }
     }
 
-    let mut rows = Vec::with_capacity(ndof + tri.len());
-    let mut cols = Vec::with_capacity(ndof + tri.len());
-    let mut vals = Vec::with_capacity(ndof + tri.len());
-    for i in 0..ndof {
-        rows.push(i);
-        cols.push(i);
-        vals.push(T::from_real(diag[i]));
-    }
-    for (r, c, w) in tri {
-        rows.push(r);
-        cols.push(c);
-        vals.push(T::from_real(w));
-    }
-    super::build_sym(ndof, &rows, &cols, &vals)
+    assemble_sym(ndof, &diag, T::zero(), tri)
 }
 
 /// Advection field for [`convection_diffusion`].
@@ -222,10 +196,10 @@ pub fn convection_diffusion<T: Scalar>(
     upwind: bool,
 ) -> GeneralCsc<T> {
     let d = dims.len();
-    let s = strides(dims);
+    let s = grid_strides(dims);
     let n: usize = dims.iter().product();
     let h: Vec<f64> = dims.iter().map(|&m| 1.0 / (m as f64 + 1.0)).collect();
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    let mut t = Triplets::default();
     for p in 0..n {
         let ci: Vec<usize> = (0..d).map(|k| (p / s[k]) % dims[k]).collect();
         let x: Vec<f64> = (0..d).map(|k| (ci[k] as f64 + 1.0) * h[k]).collect();
@@ -248,51 +222,37 @@ pub fn convection_diffusion<T: Scalar>(
             let lo = p.wrapping_sub(s[k]);
             let hi = p + s[k];
             if has_lo {
-                rows.push(p);
-                cols.push(lo);
-                vals.push(T::from_real(-diff));
+                t.push(p, lo, T::from_real(-diff));
             }
             if has_hi {
-                rows.push(p);
-                cols.push(hi);
-                vals.push(T::from_real(-diff));
+                t.push(p, hi, T::from_real(-diff));
             }
             if upwind {
                 let a = b[k] / h[k];
                 if b[k] >= 0.0 {
                     diag += a;
                     if has_lo {
-                        rows.push(p);
-                        cols.push(lo);
-                        vals.push(T::from_real(-a));
+                        t.push(p, lo, T::from_real(-a));
                     }
                 } else {
                     diag -= a;
                     if has_hi {
-                        rows.push(p);
-                        cols.push(hi);
-                        vals.push(T::from_real(a));
+                        t.push(p, hi, T::from_real(a));
                     }
                 }
             } else {
                 let a = b[k] / (2.0 * h[k]);
                 if has_hi {
-                    rows.push(p);
-                    cols.push(hi);
-                    vals.push(T::from_real(a));
+                    t.push(p, hi, T::from_real(a));
                 }
                 if has_lo {
-                    rows.push(p);
-                    cols.push(lo);
-                    vals.push(T::from_real(-a));
+                    t.push(p, lo, T::from_real(-a));
                 }
             }
         }
-        rows.push(p);
-        cols.push(p);
-        vals.push(T::from_real(diag));
+        t.push(p, p, T::from_real(diag));
     }
-    super::build_gen(n, &rows, &cols, &vals)
+    build_gen_triplets(n, &t)
 }
 
 #[cfg(test)]

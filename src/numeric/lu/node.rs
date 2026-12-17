@@ -6,19 +6,17 @@
 use super::delay::NodePivots;
 use super::factor::LlEmit;
 use super::structure::LuStructure;
-use crate::numeric::supernodal::Input;
 
 use crate::constants::{LU_PANEL_NB, PANEL_BLOCK, SCHUR_TILE, TRSM_ROWS};
 use crate::dense::gemm_backend::gemm_work;
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::panel_width;
-use crate::numeric::gemm_tuning::KernelTuning;
-use crate::numeric::supernodal::panel::Layout;
-use crate::numeric::supernodal::panel::PanelScratch;
-use crate::numeric::supernodal::perturb_pivot;
-use crate::numeric::supernodal::schur_tiles;
-use crate::numeric::supernodal::{Cells, ScratchPool};
-use crate::numeric::supernodal::{Gloc, Li, LlSchedule, PanelPtr};
+use crate::numeric::supernodal::panel::{Layout, PanelScratch};
+use crate::numeric::supernodal::{
+    accept_pivot, accumulate_row_weights, gather_panel_cols, gemm_outer, run_part_chunks,
+    schur_tiles, unit_row_range, Cells, FactorCtx, Gloc, Li, LlSchedule, PanelPtr, ScratchPool,
+    Span,
+};
 use crate::scalar::Scalar;
 use crate::symbolic::SymbolicFactorization;
 use std::sync::atomic::Ordering;
@@ -156,22 +154,137 @@ pub(super) fn deep_scale<T: Scalar>(x: &mut [T], pinv: T, par: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct UpdaterBlock<'a, T> {
+    nck: usize,
+    ol: &'a [Li],
+    ou: &'a [Li],
+    lk: &'a [T],
+    uk: &'a [T],
+}
+
+#[inline(always)]
+unsafe fn run_cmod_gemm<T: Scalar, const ROW_MAJOR: bool>(
+    u: &UpdaterBlock<'_, T>,
+    (r0, r1): (usize, usize),
+    (c0, c1): (usize, usize),
+    buf: &mut Vec<T>,
+) -> Option<(usize, usize)> {
+    let (m, n) = (r1 - r0, c1 - c0);
+    if m == 0 || n == 0 {
+        return None;
+    }
+    gemm_outer::<T, ROW_MAJOR>(
+        m,
+        n,
+        u.nck,
+        buf,
+        u.lk.as_ptr().add(r0),
+        u.ol.len(),
+        u.uk.as_ptr().add(c0),
+        u.ou.len(),
+    );
+    Some((m, n))
+}
+
+struct LuFront<'a, T> {
+    front: Front<'a>,
+    lp: PanelPtr<T>,
+    up: PanelPtr<T>,
+    urect: usize,
+    cn_u: usize,
+    nfs: usize,
+    first: usize,
+    gloc: &'a Gloc<'a>,
+    gloc_u: &'a Gloc<'a>,
+}
+
+impl<T: Scalar> LuFront<'_, T> {
+    #[inline]
+    unsafe fn update_l(
+        &self,
+        u: &UpdaterBlock<'_, T>,
+        rows: (usize, usize),
+        cols: (usize, usize),
+        lupd: &mut Vec<T>,
+        row_map: &mut Vec<u32>,
+    ) {
+        if let Some((mrows, npk)) = run_cmod_gemm::<T, false>(u, rows, cols, lupd) {
+            scatter(
+                &self.front,
+                (self.lp.get(), self.up.get()),
+                &lupd[..mrows * npk],
+                (mrows, npk),
+                |i| self.gloc[u.ol[rows.0 + i] as usize] as usize,
+                |jj| u.ou[cols.0 + jj] as usize - self.first,
+                row_map,
+            );
+        }
+    }
+
+    #[inline]
+    unsafe fn update_u(
+        &self,
+        u: &UpdaterBlock<'_, T>,
+        rows: (usize, usize),
+        cols: (usize, usize),
+        uupd: &mut Vec<T>,
+    ) {
+        if let Some((npk, ntr)) = run_cmod_gemm::<T, true>(u, rows, cols, uupd) {
+            for i in 0..npk {
+                let row_off = self.urect + (u.ol[rows.0 + i] as usize - self.first) * self.cn_u;
+                let urow = &uupd[i * ntr..(i + 1) * ntr];
+                for (jj, &val) in urow.iter().enumerate() {
+                    let lt = self.gloc_u[u.ou[cols.0 + jj] as usize] as usize;
+                    let d = self.up.get().add(row_off + lt - self.nfs);
+                    *d = *d - val;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn span_dims(sp: Span, ml: usize, mu: usize) -> (usize, usize, usize, usize) {
+    (ml - sp.l.0, sp.u.1 - sp.u.0, sp.l.1 - sp.l.0, mu - sp.u.1)
+}
+
+#[inline]
+fn is_scalar_update(dims: (usize, usize, usize, usize), nck: usize, gate: usize) -> bool {
+    (dims.0 * dims.1 + dims.2 * dims.3) * nck < gate
+}
+
+#[inline(always)]
+unsafe fn scalar_cmod_block<T: Scalar>(
+    u: &UpdaterBlock<'_, T>,
+    (r0, r1): (usize, usize),
+    (c0, c1): (usize, usize),
+    row_of: impl Fn(usize) -> usize,
+    col_of: impl Fn(usize) -> usize,
+    at: impl Fn(usize, usize) -> *mut T,
+) {
+    let (ml, mu) = (u.ol.len(), u.ou.len());
+    for jj in 0..c1 - c0 {
+        let tc = col_of(u.ou[c0 + jj] as usize);
+        for i in 0..r1 - r0 {
+            let mut acc = T::zero();
+            for ck in 0..u.nck {
+                acc = acc + u.lk[r0 + i + ck * ml] * u.uk[ck * mu + c0 + jj];
+            }
+            let d = at(row_of(u.ol[r0 + i] as usize), tc);
+            *d = *d - acc;
+        }
+    }
+}
+
 pub(super) fn lu_ll_factor_node<T: Scalar>(
+    ctx: FactorCtx<'_, T>,
     s: usize,
-    sym: &SymbolicFactorization,
-    inp: Input<T>,
-    sched: &LlSchedule,
     st: &LuStructure,
     pools: &LuPools<T>,
     emit: &LlEmit<T>,
-    perturb_floor: Option<f64>,
-    kt: KernelTuning,
 ) -> Result<(), RslabError> {
-    kt.interrupted()?;
-    let ll_gemm_gate = kt.k.scalar_gate;
-    let snode = &sym.supernodes[s];
-    let (first, ncol) = (snode.first_col, snode.ncol);
+    let (snode, first, ncol) = ctx.start_node(s)?;
+    let (sym, sched, kt) = (ctx.sym, ctx.sched, ctx.kt);
     let last = first + ncol;
     let n = sym.n;
     // SAFETY: a factored supernode's record is written once, before its
@@ -278,14 +391,31 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             Layout::new(nck, ol.len()).rect(),
             Layout::new(nck, ou.len()).rect(),
         );
-        (nck, ol, ou, &lk[rl..], &uk[ru..])
+        UpdaterBlock {
+            nck,
+            ol,
+            ou,
+            lk: &lk[rl..],
+            uk: &uk[ru..],
+        }
     };
     {
         let gloc = Gloc::new(n, rows);
         let gloc_u = Gloc::second(n, cols);
+        let lf = LuFront {
+            front,
+            lp,
+            up,
+            urect,
+            cn_u,
+            nfs,
+            first,
+            gloc: &gloc,
+            gloc_u: &gloc_u,
+        };
         for p in 0..ncol {
             let c = first + p;
-            for (g, v) in inp.col(c) {
+            for (g, v) in ctx.inp.col(c) {
                 debug_assert!(gloc[g] != Li::MAX, "entry outside the L structure");
                 // SAFETY: an entry of the front.
                 unsafe {
@@ -293,7 +423,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     *e = *e + v;
                 }
             }
-            for (g, v) in inp.row(c) {
+            for (g, v) in ctx.inp.row(c) {
                 debug_assert!(gloc_u[g] != Li::MAX, "entry outside the U structure");
                 // SAFETY: an entry of the front.
                 unsafe {
@@ -315,7 +445,6 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
         let (spans, tiled) = (&plan.spans, plan.forks);
 
         if tiled {
-            let (gloc_ref, gloc_u_ref) = (&gloc, &gloc_u);
             let rows_ref = &rows[..];
             let nb = PANEL_BLOCK;
             let (ncb, nub) = (ncol.div_ceil(nb), cn_u.div_ceil(nb));
@@ -326,7 +455,8 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             let mut landing_l: Vec<(usize, u32, u32, u32)> = Vec::new();
             let mut landing_u: Vec<(usize, u32, u32, u32)> = Vec::new();
             for (si, sp) in spans.iter().enumerate() {
-                let (nck, ol, ou, _, _) = updater(sp.k);
+                let ub = updater(sp.k);
+                let (nck, ol, ou) = (ub.nck, ub.ol, ub.ou);
                 let ((p0l, p1l), (p0u, p1u)) = (sp.l, sp.u);
                 let mut c = p0u;
                 while c < p1u {
@@ -334,23 +464,17 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     let ce = c + ou[c..p1u].partition_point(|&g| (g as usize - first) / nb == cb);
                     landing_l.push((cb, si as u32, c as u32, ce as u32));
                     if sorted_rows {
-                        let mut r = p0l;
-                        while r < ol.len() {
-                            let rb = crate::numeric::supernodal::row_block(
-                                gloc[ol[r] as usize] as usize,
-                                ncol,
-                                ncb,
-                            );
-                            let re = r + ol[r..].partition_point(|&g| {
-                                crate::numeric::supernodal::row_block(
-                                    gloc[g as usize] as usize,
-                                    ncol,
-                                    ncb,
-                                ) == rb
-                            });
-                            wl_2d[cb * nrb + rb] += ((ce - c) * (re - r) * nck) as f64;
-                            r = re;
-                        }
+                        accumulate_row_weights(
+                            ol,
+                            p0l,
+                            &gloc,
+                            ncol,
+                            ncb,
+                            nrb,
+                            cb,
+                            (ce - c) * nck,
+                            &mut wl_2d,
+                        );
                     } else {
                         wl_2d[cb] += ((ce - c) * (ol.len() - p0l) * nck) as f64;
                     }
@@ -400,10 +524,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                         &landing_l[by_cb[ca]..by_cb[ce]],
                     );
                     let (r0, r1) = if sorted_rows {
-                        (
-                            crate::numeric::supernodal::block_rows(rb0, ncol, ncb, nrow_l).0,
-                            crate::numeric::supernodal::block_rows(rb1 - 1, ncol, ncb, nrow_l).1,
-                        )
+                        unit_row_range(rb0, rb1, ncol, ncb, nrow_l)
                     } else {
                         (0, nrow_l)
                     };
@@ -412,65 +533,25 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     for &(si, q0, q1) in &ups {
                         let sp = spans[si as usize];
                         let (q0, q1) = (q0 as usize, q1 as usize);
-                        let (nck, ol, ou, lk, uk) = updater(sp.k);
+                        let u = updater(sp.k);
                         let p0l = sp.l.0;
                         let (a, b) = if sorted_rows {
                             let a = if r0 == 0 {
                                 p0l
                             } else {
-                                p0l + ol[p0l..].partition_point(|&g| g < rows_ref[r0])
+                                p0l + u.ol[p0l..].partition_point(|&g| g < rows_ref[r0])
                             };
                             let b = if r1 == nrow_l {
-                                ol.len()
+                                u.ol.len()
                             } else {
-                                p0l + ol[p0l..].partition_point(|&g| g < rows_ref[r1])
+                                p0l + u.ol[p0l..].partition_point(|&g| g < rows_ref[r1])
                             };
                             (a, b)
                         } else {
-                            (p0l, ol.len())
+                            (p0l, u.ol.len())
                         };
-                        let npk = q1 - q0;
-                        let mrows = b - a;
-                        if npk == 0 || mrows == 0 {
-                            continue;
-                        }
-                        crate::memory::grow(&mut lupd, mrows * npk);
-                        // SAFETY: lhs/rhs/dst pairwise disjoint; strides in bounds.
-                        unsafe {
-                            crate::dense::gemm_backend::gemm(
-                                mrows,
-                                npk,
-                                nck,
-                                lupd.as_mut_ptr(),
-                                mrows as isize,
-                                1,
-                                false,
-                                lk.as_ptr().add(a),
-                                ol.len() as isize,
-                                1,
-                                uk.as_ptr().add(q0),
-                                1,
-                                ou.len() as isize,
-                                T::zero(),
-                                T::one(),
-                                false,
-                                false,
-                                false,
-                                gemm::Parallelism::None,
-                            );
-                        }
-                        // SAFETY: the entries of the front in this block.
-                        unsafe {
-                            scatter(
-                                &front,
-                                (lp.get(), up.get()),
-                                &lupd[..mrows * npk],
-                                (mrows, npk),
-                                |i| gloc_ref[ol[a + i] as usize] as usize,
-                                |jj| ou[q0 + jj] as usize - first,
-                                &mut rmap,
-                            )
-                        };
+                        // SAFETY: lhs/rhs/dst pairwise disjoint; target entries belong to this block.
+                        unsafe { lf.update_l(&u, (a, b), (q0, q1), &mut lupd, &mut rmap) };
                     }
                 } else {
                     let u = idx - nl;
@@ -481,50 +562,9 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     let mut uupd = pools.slab.take();
                     for &(si, t0, t1) in &ups {
                         let sp = spans[si as usize];
-                        let (t0, t1) = (t0 as usize, t1 as usize);
-                        let (nck, ol, ou, lk, uk) = updater(sp.k);
-                        let (p0l, p1l) = sp.l;
-                        let (ntr, npk) = (t1 - t0, p1l - p0l);
-                        if ntr == 0 || npk == 0 {
-                            continue;
-                        }
-                        crate::memory::grow(&mut uupd, npk * ntr);
-                        // SAFETY: lhs/rhs/dst pairwise disjoint; strides in bounds.
-                        unsafe {
-                            crate::dense::gemm_backend::gemm(
-                                npk,
-                                ntr,
-                                nck,
-                                uupd.as_mut_ptr(),
-                                1,
-                                ntr as isize,
-                                false,
-                                lk.as_ptr().add(p0l),
-                                ol.len() as isize,
-                                1,
-                                uk.as_ptr().add(t0),
-                                1,
-                                ou.len() as isize,
-                                T::zero(),
-                                T::one(),
-                                false,
-                                false,
-                                false,
-                                gemm::Parallelism::None,
-                            );
-                        }
-                        for i in 0..npk {
-                            let row_off = urect + (ol[p0l + i] as usize - first) * cn_u;
-                            let urow = &uupd[i * ntr..(i + 1) * ntr];
-                            for jj in 0..ntr {
-                                let lt = gloc_u_ref[ou[t0 + jj] as usize] as usize;
-                                // SAFETY: column `lt` lies in this run.
-                                unsafe {
-                                    let d = up.get().add(row_off + lt - nfs);
-                                    *d = *d - urow[jj];
-                                }
-                            }
-                        }
+                        let ub = updater(sp.k);
+                        // SAFETY: lhs/rhs/dst pairwise disjoint; target columns lie in this run.
+                        unsafe { lf.update_u(&ub, sp.l, (t0 as usize, t1 as usize), &mut uupd) };
                     }
                 }
             };
@@ -532,123 +572,61 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
         }
 
         for sp in spans.iter().filter(|_| !tiled) {
-            let (nck, ol, ou, lk, uk) = updater(sp.k);
-            let (ml, mu) = (ol.len(), ou.len());
+            let ub = updater(sp.k);
             let ((p0l, p1l), (p0u, p1u)) = (sp.l, sp.u);
-            let (mrows, npk_u) = (ol.len() - p0l, p1u - p0u);
-            let (npk_l, ntrail) = (p1l - p0l, ou.len() - p1u);
-            if (mrows * npk_u + npk_l * ntrail) * nck < ll_gemm_gate {
-                for jj in 0..npk_u {
-                    let tcol = ou[p0u + jj] as usize - first;
-                    for i in 0..mrows {
-                        let mut acc = T::zero();
-                        for ck in 0..nck {
-                            acc = acc + lk[p0l + i + ck * ml] * uk[ck * mu + p0u + jj];
-                        }
-                        // SAFETY: an entry of the front.
-                        unsafe {
-                            let d = at(gloc[ol[p0l + i] as usize] as usize, tcol);
-                            *d = *d - acc;
-                        }
-                    }
-                }
-                for jj in 0..ntrail {
-                    let tu = gloc_u[ou[p1u + jj] as usize] as usize;
-                    for i in 0..npk_l {
-                        let mut acc = T::zero();
-                        for ck in 0..nck {
-                            acc = acc + lk[p0l + i + ck * ml] * uk[ck * mu + p1u + jj];
-                        }
-                        // SAFETY: an entry of the front.
-                        unsafe {
-                            let d = at(ol[p0l + i] as usize - first, tu);
-                            *d = *d - acc;
-                        }
-                    }
+            let dims = span_dims(*sp, ub.ol.len(), ub.ou.len());
+            if is_scalar_update(dims, ub.nck, kt.k.scalar_gate) {
+                // SAFETY: entries of the front.
+                unsafe {
+                    scalar_cmod_block(
+                        &ub,
+                        (p0l, ub.ol.len()),
+                        (p0u, p1u),
+                        |g| gloc[g] as usize,
+                        |g| g - first,
+                        at,
+                    );
+                    scalar_cmod_block(
+                        &ub,
+                        (p0l, p1l),
+                        (p1u, ub.ou.len()),
+                        |g| g - first,
+                        |g| gloc_u[g] as usize,
+                        at,
+                    );
                 }
                 continue;
             }
-            if mrows > 0 && npk_u > 0 {
-                crate::memory::grow(lupd, mrows * npk_u);
-                // SAFETY: lhs (lk off-diag rows), rhs (uk landing columns), dst
-                // (lupd) are disjoint; strides in bounds.
-                unsafe {
-                    crate::dense::gemm_backend::gemm(
-                        mrows,
-                        npk_u,
-                        nck,
-                        lupd.as_mut_ptr(),
-                        mrows as isize,
-                        1,
-                        false,
-                        lk.as_ptr().add(p0l),
-                        ml as isize,
-                        1,
-                        uk.as_ptr().add(p0u),
-                        1,
-                        mu as isize,
-                        T::zero(),
-                        T::one(),
-                        false,
-                        false,
-                        false,
-                        gemm::Parallelism::None,
-                    );
-                }
-                // SAFETY: entries of the front.
-                unsafe {
-                    scatter(
-                        &front,
-                        (lp.get(), up.get()),
-                        &lupd[..mrows * npk_u],
-                        (mrows, npk_u),
-                        |i| gloc[ol[p0l + i] as usize] as usize,
-                        |jj| ou[p0u + jj] as usize - first,
-                        row_map,
-                    )
-                };
-            }
-            if npk_l > 0 && ntrail > 0 {
-                crate::memory::grow(uupd, npk_l * ntrail);
-                // SAFETY: as above; rhs is the trailing U columns of `uk`.
-                unsafe {
-                    crate::dense::gemm_backend::gemm(
-                        npk_l,
-                        ntrail,
-                        nck,
-                        uupd.as_mut_ptr(),
-                        1,
-                        ntrail as isize,
-                        false,
-                        lk.as_ptr().add(p0l),
-                        ml as isize,
-                        1,
-                        uk.as_ptr().add(p1u),
-                        1,
-                        mu as isize,
-                        T::zero(),
-                        T::one(),
-                        false,
-                        false,
-                        false,
-                        gemm::Parallelism::None,
-                    );
-                }
-                for i in 0..npk_l {
-                    let row_off = urect + (ol[p0l + i] as usize - first) * cn_u;
-                    let urow = &uupd[i * ntrail..(i + 1) * ntrail];
-                    for jj in 0..ntrail {
-                        let lt = gloc_u[ou[p1u + jj] as usize] as usize;
-                        // SAFETY: an entry of the front.
-                        unsafe {
-                            let d = up.get().add(row_off + lt - nfs);
-                            *d = *d - urow[jj];
-                        }
-                    }
-                }
+            // SAFETY: lhs/rhs/dst pairwise disjoint; target entries belong to this front.
+            unsafe {
+                lf.update_l(&ub, (p0l, ub.ol.len()), (p0u, p1u), lupd, row_map);
+                lf.update_u(&ub, (p0l, p1l), (p1u, ub.ou.len()), uupd);
             }
         }
 
+        let add_passed = |outer: &[Li],
+                          inner: &[Li],
+                          vals: &[T],
+                          outer_map: &Gloc<'_>,
+                          inner_map: &Gloc<'_>,
+                          transpose: bool| {
+            let stride = inner.len();
+            for (k, &go) in outer.iter().enumerate() {
+                let ko = outer_map[go as usize] as usize;
+                for (&gi, &v) in inner.iter().zip(&vals[k * stride..(k + 1) * stride]) {
+                    debug_assert!(
+                        inner_map[gi as usize] != Li::MAX,
+                        "delayed index outside the front"
+                    );
+                    let ki = inner_map[gi as usize] as usize;
+                    // SAFETY: an entry of the front.
+                    unsafe {
+                        let d = if transpose { at(ko, ki) } else { at(ki, ko) };
+                        *d = *d + v;
+                    }
+                }
+            }
+        };
         for &c in &snode.children {
             let pc = done(c);
             let passed = pc.passed();
@@ -656,34 +634,15 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                 continue;
             }
             let (npc, olc, ouc) = pc.off(st, c, sym.supernodes[c].ncol);
-            let (ml, mu) = (olc.len(), ouc.len() - passed);
-            for (j, &gc) in pc.cols[npc..].iter().enumerate() {
-                let col = gloc_u[gc as usize] as usize;
-                let src = &pc.passed_cols[j * ml..(j + 1) * ml];
-                for (&g, &v) in olc.iter().zip(src) {
-                    debug_assert!(gloc[g as usize] != Li::MAX, "delayed row outside the front");
-                    // SAFETY: an entry of the front.
-                    unsafe {
-                        let d = at(gloc[g as usize] as usize, col);
-                        *d = *d + v;
-                    }
-                }
-            }
-            for (i, &gr) in pc.rows[npc..].iter().enumerate() {
-                let r = gloc[gr as usize] as usize;
-                let src = &pc.passed_rows[i * mu..(i + 1) * mu];
-                for (&g, &v) in ouc[passed..].iter().zip(src) {
-                    debug_assert!(
-                        gloc_u[g as usize] != Li::MAX,
-                        "delayed column outside the front"
-                    );
-                    // SAFETY: an entry of the front.
-                    unsafe {
-                        let d = at(r, gloc_u[g as usize] as usize);
-                        *d = *d + v;
-                    }
-                }
-            }
+            add_passed(&pc.cols[npc..], olc, &pc.passed_cols, &gloc_u, &gloc, false);
+            add_passed(
+                &pc.rows[npc..],
+                &ouc[passed..],
+                &pc.passed_rows,
+                &gloc,
+                &gloc_u,
+                true,
+            );
         }
     }
 
@@ -783,18 +742,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                     }
                     rows.swap(k, piv_row);
                 }
-                let mut piv = lbuf[dk];
-                match perturb_floor {
-                    Some(floor) if piv.magnitude() < floor => {
-                        let lifted = perturb_pivot(piv, floor);
-                        floors.push((k, lifted - piv));
-                        piv = lifted;
-                    }
-                    None if piv == T::zero() => {
-                        return Err(RslabError::NumericallyRankDeficient);
-                    }
-                    _ => {}
-                }
+                let piv = accept_pivot(lbuf[dk], k, ctx.perturb_floor, &mut floors)?;
                 lbuf[dk] = piv;
                 let pinv = piv.recip();
                 lbuf[dk + 1..dk + nfs - k]
@@ -876,34 +824,12 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
             .iter()
             .map(|&(p0, p1)| p1.saturating_sub(p0).div_ceil(TRSM_ROWS))
             .sum::<usize>();
-        if allow_par && trsm_runs > 1 && trsm_work.width(trsm_runs) > 1 {
-            let run = TRSM_ROWS;
-            let runs: Vec<(usize, usize)> = (parts.iter())
-                .flat_map(|&(p0, p1)| (p0..p1).step_by(run).map(move |t| (t, (t + run).min(p1))))
-                .collect();
-            rspool::ranges(runs.len(), trsm_work, |r| {
-                r.for_each(|q| trsm(runs[q].0, runs[q].1))
-            });
-        } else {
-            for &(p0, p1) in &parts {
-                if p1 > p0 {
-                    trsm(p0, p1);
-                }
-            }
-        }
+        let trsm_par = allow_par && trsm_runs > 1 && trsm_work.width(trsm_runs) > 1;
+        run_part_chunks(parts, TRSM_ROWS, trsm_par, trsm_work, trsm);
         let (mt_l, mt_u, cw) = (nrow_l - ke, nrow_u - ke, nfs - ke);
         if cw > 0 {
-            let gather = |g: &mut Vec<T>, buf: &[T], lay: Layout, mt: usize| {
-                crate::memory::grow(g, mt * pw);
-                for q in 0..pw {
-                    for r in lay.runs(ke..ke + mt, kb + q..kb + q + 1) {
-                        let (r0, len) = (r.rows.start - ke, r.rows.len());
-                        g[r0 + q * mt..r0 + len + q * mt].copy_from_slice(&buf[r.off..r.off + len]);
-                    }
-                }
-            };
-            gather(lupd, lbuf, front.l, mt_l);
-            gather(uupd, ut, front.u, mt_u);
+            gather_panel_cols(lupd, lbuf, front.l, kb, ke, mt_l);
+            gather_panel_cols(uupd, ut, front.u, kb, ke, mt_u);
             let schur_l = || unsafe {
                 schur_tiles(
                     lp.get(),
@@ -1081,21 +1007,18 @@ pub(super) fn lu_node_scratch<T: Scalar>(
     let lists = (nrow_l + cols_u.len()) * std::mem::size_of::<Li>();
     let tile = PANEL_BLOCK.max(SCHUR_TILE).min(ncol);
     let cdiv = (nrow_l + (nrow_l + cols_u.len()) * nb + tile * tile * workers.max(1)) * vb + lists;
-    let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
-        sym,
-        s,
-        sched.updaters(s),
-        |k| {
-            let nck = sym.supernodes[k].ncol;
-            (nck, &st.rows_l(k)[nck..], &st.cols_u(k)[nck..])
-        },
-        true,
-        k,
-    );
     let updater = |kk: usize| {
         let nck = sym.supernodes[kk].ncol;
         (nck, &st.rows_l(kk)[nck..], &st.cols_u(kk)[nck..])
     };
+    let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
+        sym,
+        s,
+        sched.updaters(s),
+        updater,
+        true,
+        k,
+    );
     let workers = workers.max(1);
     if plan.forks {
         let tw = (SCHUR_TILE / PANEL_BLOCK).max(1) * PANEL_BLOCK;
@@ -1134,19 +1057,17 @@ pub(super) fn lu_node_scratch<T: Scalar>(
         (slabs * vb + cdiv) as u64
     } else {
         let (mut lupd, mut uupd) = (0, 0);
-        for sp in &plan.spans {
+        for &sp in &plan.spans {
             let (nck, ol, ou) = updater(sp.k);
-            let ((p0l, p1l), (p0u, p1u)) = (sp.l, sp.u);
-            let (mrows, npk_u) = (ol.len() - p0l, p1u - p0u);
-            let (npk_l, ntrail) = (p1l - p0l, ou.len() - p1u);
-            if (mrows * npk_u + npk_l * ntrail) * nck < k.scalar_gate {
+            let dims = span_dims(sp, ol.len(), ou.len());
+            if is_scalar_update(dims, nck, k.scalar_gate) {
                 continue;
             }
-            if mrows > 0 && npk_u > 0 {
-                lupd = grown(lupd, mrows * npk_u);
+            if dims.0 > 0 && dims.1 > 0 {
+                lupd = grown(lupd, dims.0 * dims.1);
             }
-            if npk_l > 0 && ntrail > 0 {
-                uupd = grown(uupd, npk_l * ntrail);
+            if dims.2 > 0 && dims.3 > 0 {
+                uupd = grown(uupd, dims.2 * dims.3);
             }
         }
         ((lupd + uupd) * vb + cdiv) as u64

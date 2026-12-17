@@ -677,11 +677,7 @@ pub(super) fn factor_impl<T: Scalar>(
     if a.nnz() != sym.nnz {
         return Err(pattern_mismatch());
     }
-    if n as u64 >= KI_FBIT as u64 || sym.nnz as u64 >= KI_FBIT as u64 {
-        return Err(RslabError::InvalidInput(
-            "klu: dimension/nnz exceeds the 31-bit index range of this path".to_string(),
-        ));
-    }
+    check_index_range(n, sym.nnz)?;
 
     let rs_inv = row_scale_inv(a, settings.row_scaled());
     let positions = |perm: &[usize]| crate::ordering::inverse_as(perm, |k| k as Ki);
@@ -864,26 +860,14 @@ pub(super) fn factor_impl<T: Scalar>(
             let (mut uri, mut uv) = (u_rowidx.as_mut_slice(), u_val.as_mut_slice());
             let (mut fri, mut fv) = (f_rowidx.as_mut_slice(), f_val.as_mut_slice());
             for out in &outs {
-                let (a1, r1) = std::mem::take(&mut lri).split_at_mut(out.l_rowidx.len());
-                lri = r1;
-                let (a2, r2) = std::mem::take(&mut lv).split_at_mut(out.l_val.len());
-                lv = r2;
-                let (a3, r3) = std::mem::take(&mut uri).split_at_mut(out.u_rowidx.len());
-                uri = r3;
-                let (a4, r4) = std::mem::take(&mut uv).split_at_mut(out.u_val.len());
-                uv = r4;
-                let (a5, r5) = std::mem::take(&mut fri).split_at_mut(out.f_row.len());
-                fri = r5;
-                let (a6, r6) = std::mem::take(&mut fv).split_at_mut(out.f_val.len());
-                fv = r6;
                 jobs.push((
                     Chunks {
-                        l_ri: a1,
-                        l_v: a2,
-                        u_ri: a3,
-                        u_v: a4,
-                        f_ri: a5,
-                        f_v: a6,
+                        l_ri: take_prefix(&mut lri, out.l_rowidx.len()),
+                        l_v: take_prefix(&mut lv, out.l_val.len()),
+                        u_ri: take_prefix(&mut uri, out.u_rowidx.len()),
+                        u_v: take_prefix(&mut uv, out.u_val.len()),
+                        f_ri: take_prefix(&mut fri, out.f_row.len()),
+                        f_v: take_prefix(&mut fv, out.f_val.len()),
                     },
                     out,
                 ));

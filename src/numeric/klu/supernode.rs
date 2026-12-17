@@ -91,6 +91,23 @@ impl<T> LayoutScratch<T> {
     }
 }
 
+fn sort_col<T: Copy, K: Ord>(
+    rowidx: &mut [Ki],
+    val: &mut [T],
+    lo: usize,
+    hi: usize,
+    pairs: &mut Vec<(Ki, T)>,
+    key: impl Fn(Ki) -> K,
+) {
+    pairs.clear();
+    pairs.extend((lo..hi).map(|k| (rowidx[k], val[k])));
+    pairs.sort_unstable_by_key(|&(r, _)| key(r));
+    for (k, &(r, v)) in (lo..hi).zip(pairs.iter()) {
+        rowidx[k] = r;
+        val[k] = v;
+    }
+}
+
 // https://github.com/milanofthe/rslab/issues/290
 pub(super) fn layout<T: Scalar>(
     bs: usize,
@@ -141,10 +158,7 @@ pub(super) fn layout<T: Scalar>(
                 shared_rank[loc(r)] = (q - c + 1 + i) as Ki;
             }
             for p in c..q {
-                let (lo, hi) = (l_colptr[p], l_colptr[p + 1]);
-                pairs.clear();
-                pairs.extend((lo..hi).map(|k| (l_rowidx[k], l_val[k])));
-                pairs.sort_unstable_by_key(|&(r, _)| {
+                sort_col(l_rowidx, l_val, l_colptr[p], l_colptr[p + 1], pairs, |r| {
                     let r = loc(r);
                     if r <= q {
                         r - c
@@ -152,10 +166,6 @@ pub(super) fn layout<T: Scalar>(
                         shared_rank[r] as usize
                     }
                 });
-                for (k, &(r, v)) in (lo..hi).zip(pairs.iter()) {
-                    l_rowidx[k] = r;
-                    l_val[k] = v;
-                }
             }
         }
         c = q + 1;
@@ -166,14 +176,7 @@ pub(super) fn layout<T: Scalar>(
             .any(|&p| loc(sn_last[loc(p)]).min(j - 1) > loc(p))
     }));
     for j in (0..bn).filter(|&j| u_dense[j]) {
-        let (lo, hi) = (u_colptr[j], u_colptr[j + 1]);
-        pairs.clear();
-        pairs.extend((lo..hi).map(|k| (u_rowidx[k], u_val[k])));
-        pairs.sort_unstable_by_key(|&(r, _)| r);
-        for (k, &(r, v)) in (lo..hi).zip(pairs.iter()) {
-            u_rowidx[k] = r;
-            u_val[k] = v;
-        }
+        sort_col(u_rowidx, u_val, u_colptr[j], u_colptr[j + 1], pairs, |r| r);
     }
 }
 

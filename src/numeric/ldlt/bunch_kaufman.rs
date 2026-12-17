@@ -4,10 +4,10 @@
 //! the deep rows, and the deferred trailing update with panel lookahead.
 
 use super::factor::LlEmitLdlt;
+use super::node::times_d;
 use crate::constants::{GROWTH_EPS, PANEL_BLOCK, TRAILING_BLOCK};
 use crate::numeric::gemm_tuning::panel_width;
-use crate::numeric::supernodal::perturb_pivot;
-use crate::numeric::supernodal::schur_tiles;
+use crate::numeric::supernodal::{accept_pivot, gather_panel_cols, run_part_chunks, schur_tiles};
 
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::KernelTuning;
@@ -19,21 +19,38 @@ use crate::scalar::Scalar;
 use crate::symbolic::SymbolicFactorization;
 use std::sync::atomic::Ordering;
 
+struct PanelBufs<T> {
+    l1: Vec<T>,
+    l2: Vec<T>,
+    deep_swaps: Vec<usize>,
+    mult_snap: Vec<T>,
+}
+
+impl<T> PanelBufs<T> {
+    fn heap_bytes(&self) -> u64 {
+        use crate::memory::vec_bytes as b;
+        b(&self.l1) + b(&self.l2) + b(&self.deep_swaps) + b(&self.mult_snap)
+    }
+
+    fn reset(&mut self, nrow: usize, nb: usize)
+    where
+        T: Scalar,
+    {
+        reset(&mut self.l1, nrow, T::zero());
+        reset(&mut self.l2, nrow, T::zero());
+        reset(&mut self.mult_snap, nb * nb, T::zero());
+        reset(&mut self.deep_swaps, nb, usize::MAX);
+    }
+}
+
 pub(super) struct BkScratch<T> {
     d: Vec<T>,
     d_subdiag: Vec<T>,
     two_by_two: Vec<bool>,
     lperm: Vec<usize>,
-    l1: Vec<T>,
-    l2: Vec<T>,
     l21buf: Vec<T>,
     gbuf: Vec<T>,
-    deep_swaps: Vec<usize>,
-    mult_snap: Vec<T>,
-    l1b: Vec<T>,
-    l2b: Vec<T>,
-    deep_swaps_b: Vec<usize>,
-    mult_snap_b: Vec<T>,
+    panels: [PanelBufs<T>; 2],
 }
 
 impl<T> crate::memory::HeapBytes for BkScratch<T> {
@@ -43,16 +60,9 @@ impl<T> crate::memory::HeapBytes for BkScratch<T> {
             + b(&self.d_subdiag)
             + b(&self.two_by_two)
             + b(&self.lperm)
-            + b(&self.l1)
-            + b(&self.l2)
             + b(&self.l21buf)
             + b(&self.gbuf)
-            + b(&self.deep_swaps)
-            + b(&self.mult_snap)
-            + b(&self.l1b)
-            + b(&self.l2b)
-            + b(&self.deep_swaps_b)
-            + b(&self.mult_snap_b)
+            + self.panels.iter().map(PanelBufs::heap_bytes).sum::<u64>()
     }
 }
 
@@ -63,16 +73,14 @@ impl<T> Default for BkScratch<T> {
             d_subdiag: Vec::new(),
             two_by_two: Vec::new(),
             lperm: Vec::new(),
-            l1: Vec::new(),
-            l2: Vec::new(),
             l21buf: Vec::new(),
             gbuf: Vec::new(),
-            deep_swaps: Vec::new(),
-            mult_snap: Vec::new(),
-            l1b: Vec::new(),
-            l2b: Vec::new(),
-            deep_swaps_b: Vec::new(),
-            mult_snap_b: Vec::new(),
+            panels: std::array::from_fn(|_| PanelBufs {
+                l1: Vec::new(),
+                l2: Vec::new(),
+                deep_swaps: Vec::new(),
+                mult_snap: Vec::new(),
+            }),
         }
     }
 }
@@ -319,24 +327,22 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
     base: *mut T,
     lay: Layout,
     nrow: usize,
-    kb: usize,
-    ke: usize,
-    nb: usize,
+    (kb, ke, nb): (usize, usize, usize),
     alpha: f64,
     perturb_floor: Option<f64>,
     allow_par: bool,
     trailing_block: usize,
-    d: &mut [T],
-    d_subdiag: &mut [T],
-    two_by_two: &mut [bool],
-    lperm: &mut [usize],
-    l1: &mut [T],
-    l2: &mut [T],
-    deep_swaps: &mut [usize],
-    mult_snap: &mut [T],
+    (d, d_subdiag, two_by_two, lperm): (&mut [T], &mut [T], &mut [bool], &mut [usize]),
+    bufs: &mut PanelBufs<T>,
     wpool: &ScratchPool<Vec<T>>,
     floors: &mut Vec<(usize, T)>,
 ) -> Result<(), RslabError> {
+    let PanelBufs {
+        l1,
+        l2,
+        deep_swaps,
+        mult_snap,
+    } = bufs;
     for ds in deep_swaps.iter_mut() {
         *ds = usize::MAX;
     }
@@ -399,19 +405,8 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
                 lperm.swap(k, kp);
                 deep_swaps[k - kb] = kp;
             }
-            let mut dk = *a(k, k);
-            match perturb_floor {
-                Some(floor) if dk.magnitude() < floor => {
-                    let lifted = perturb_pivot(dk, floor);
-                    floors.push((k, lifted - dk));
-                    dk = lifted;
-                    *a(k, k) = dk;
-                }
-                None if dk == T::zero() => {
-                    return Err(RslabError::NumericallyRankDeficient);
-                }
-                _ => {}
-            }
+            let dk = accept_pivot(*a(k, k), k, perturb_floor, floors)?;
+            *a(k, k) = dk;
             d[k] = dk;
             let dinv = dk.recip();
             let ck = a(k, k);
@@ -500,11 +495,14 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
         let deep = nrow - ke;
         let pw = ke - kb;
         let parts = [(ke, lay.w.max(ke)), (lay.w.max(ke), nrow)];
+        let pp = LdltPanelPtr(base);
+        let (d, d_subdiag, two_by_two) = (&*d, &*d_subdiag, &*two_by_two);
+        let (deep_swaps, mult_snap) = (&*deep_swaps, &*mult_snap);
         let replay = |r0: usize, r1: usize, w: &mut Vec<T>| {
             // SAFETY: disjoint row chunk; see `apply_bk_panel_trailing`.
             unsafe {
                 apply_bk_panel_trailing(
-                    base,
+                    pp.get(),
                     lay,
                     kb,
                     ke,
@@ -523,47 +521,11 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
         };
         let work = crate::dense::gemm_backend::gemm_work::<T>((deep * pw * pw) as f64);
         let nthreads = rspool::threads();
-        if allow_par && work.width(nthreads) > 1 {
-            let pp = LdltPanelPtr(base);
-            let cs = deep.div_ceil(nthreads).max(1);
-            let chunks: Vec<(usize, usize)> = (parts.iter())
-                .flat_map(|&(p0, p1)| (p0..p1).step_by(cs).map(move |r| (r, (r + cs).min(p1))))
-                .collect();
-            let (d, d_subdiag, two_by_two) = (&*d, &*d_subdiag, &*two_by_two);
-            let (deep_swaps, mult_snap) = (&*deep_swaps, &*mult_snap);
-            rspool::ranges(chunks.len(), work, |r| {
-                r.for_each(|c| {
-                    let (r0, r1) = chunks[c];
-                    let mut w = wpool.take();
-                    // SAFETY: disjoint row chunk; see `apply_bk_panel_trailing`.
-                    unsafe {
-                        apply_bk_panel_trailing(
-                            pp.get(),
-                            lay,
-                            kb,
-                            ke,
-                            d,
-                            d_subdiag,
-                            two_by_two,
-                            deep_swaps,
-                            mult_snap,
-                            nb,
-                            r0,
-                            r1,
-                            trailing_block,
-                            &mut w,
-                        )
-                    };
-                })
-            });
-        } else {
+        let par = allow_par && work.width(nthreads) > 1;
+        run_part_chunks(parts, deep.div_ceil(nthreads), par, work, |r0, r1| {
             let mut w = wpool.take();
-            for &(p0, p1) in &parts {
-                if p1 > p0 {
-                    replay(p0, p1, &mut w);
-                }
-            }
-        }
+            replay(r0, r1, &mut w);
+        });
     }
 
     Ok(())
@@ -641,37 +603,19 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
         d_subdiag,
         two_by_two,
         lperm,
-        l1,
-        l2,
         l21buf,
         gbuf,
-        deep_swaps,
-        mult_snap,
-        l1b,
-        l2b,
-        deep_swaps_b,
-        mult_snap_b,
+        panels: [panel_a, panel_b],
     } = &mut *lent;
     reset(d, ncol, T::zero());
     reset(d_subdiag, ncol, T::zero());
     reset(two_by_two, ncol, false);
     lperm.clear();
     lperm.extend(0..nrow);
-    for (v, len) in [
-        (&mut *l1, nrow),
-        (&mut *l2, nrow),
-        (&mut *l1b, nrow),
-        (&mut *l2b, nrow),
-    ] {
-        reset(v, len, T::zero());
-    }
-    reset(mult_snap, nb * nb, T::zero());
-    reset(mult_snap_b, nb * nb, T::zero());
-    reset(deep_swaps, nb, usize::MAX);
-    reset(deep_swaps_b, nb, usize::MAX);
-    for v in [&mut *l21buf, &mut *gbuf] {
-        v.clear();
-    }
+    panel_a.reset(nrow, nb);
+    panel_b.reset(nrow, nb);
+    l21buf.clear();
+    gbuf.clear();
     let mut floors: Vec<(usize, T)> = Vec::new();
     let mut done_through = 0usize;
     let mut kb = 0;
@@ -680,68 +624,37 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
         if kb >= done_through {
             let _p = rsprobe::scope!(TRACE, "panel");
             // SAFETY: the node's own slot, no other task touches it.
-            let r = unsafe {
+            unsafe {
                 ll_bk_panel_step(
                     base.get(),
                     lay,
                     nrow,
-                    kb,
-                    ke,
-                    nb,
+                    (kb, ke, nb),
                     alpha,
                     perturb_floor,
                     allow_par,
                     TRAILING_BLOCK,
-                    &mut *d,
-                    &mut *d_subdiag,
-                    &mut *two_by_two,
-                    &mut *lperm,
-                    &mut *l1,
-                    &mut *l2,
-                    &mut *deep_swaps,
-                    &mut *mult_snap,
+                    (d, d_subdiag, two_by_two, lperm),
+                    panel_a,
                     &pools.w,
                     &mut floors,
                 )
-            };
-            r?;
+            }?;
         }
         let pw = ke - kb;
         let cw = ncol - ke;
         let mt = nrow - ke;
         if pw > 0 && cw > 0 && mt > 0 {
-            l21buf.clear();
-            l21buf.resize(mt * pw, T::zero());
-            for cc in 0..pw {
-                let c = kb + cc;
-                for run in lay.runs(ke..nrow, c..c + 1) {
-                    let (r0, len) = (run.rows.start - ke, run.rows.len());
-                    l21buf[r0 + cc * mt..r0 + len + cc * mt]
-                        .copy_from_slice(&panel[run.off..run.off + len]);
-                }
-            }
-            gbuf.clear();
-            gbuf.resize(mt * pw, T::zero());
-            let mut cc = 0;
-            while cc < pw {
-                let c = kb + cc;
-                if two_by_two[c] {
-                    let (d11, d21, d22) = (d[c], d_subdiag[c], d[c + 1]);
-                    for rr in 0..mt {
-                        let a = l21buf[rr + cc * mt];
-                        let b = l21buf[rr + (cc + 1) * mt];
-                        gbuf[rr + cc * mt] = a * d11 + b * d21;
-                        gbuf[rr + (cc + 1) * mt] = a * d21 + b * d22;
-                    }
-                    cc += 2;
-                } else {
-                    let dc = d[c];
-                    for rr in 0..mt {
-                        gbuf[rr + cc * mt] = l21buf[rr + cc * mt] * dc;
-                    }
-                    cc += 1;
-                }
-            }
+            gather_panel_cols(l21buf, panel, lay, kb, ke, mt);
+            crate::memory::grow(gbuf, mt * pw);
+            times_d(
+                &mut gbuf[..mt * pw],
+                l21buf,
+                0,
+                mt,
+                mt,
+                (&d[kb..ke], &d_subdiag[kb..ke], &two_by_two[kb..ke]),
+            );
             let schur = |range: (usize, usize)| {
                 let _s = rsprobe::scope!(TRACE, "schur");
                 // SAFETY: the trailing rows of the columns in `range`, the
@@ -781,21 +694,13 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                                 base.get(),
                                 lay,
                                 nrow,
-                                ke,
-                                ke2,
-                                nb,
+                                (ke, ke2, nb),
                                 alpha,
                                 perturb_floor,
                                 allow_par,
                                 TRAILING_BLOCK,
-                                &mut *d,
-                                &mut *d_subdiag,
-                                &mut *two_by_two,
-                                &mut *lperm,
-                                &mut *l1b,
-                                &mut *l2b,
-                                &mut *deep_swaps_b,
-                                &mut *mult_snap_b,
+                                (d, d_subdiag, two_by_two, lperm),
+                                panel_b,
                                 &pools.w,
                                 floors_ref,
                             )

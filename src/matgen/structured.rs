@@ -5,35 +5,23 @@
 
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
+use crate::sparse::layout::Triplets;
 
-use super::Rng;
+use super::{build_sym_triplets, diag_loaded_triplets, Rng};
 
 /// Symmetric **banded** SPD matrix: random off-diagonals within `bandwidth`, with
 /// each diagonal set to its row's absolute off-diagonal sum plus `alpha`. Strict
 /// diagonal dominance => SPD; `alpha` is the conditioning knob (small => ill).
 pub fn banded<T: Scalar>(n: usize, bandwidth: usize, alpha: f64, seed: u64) -> CscMatrix<T> {
-    let mut rng = Rng::new(seed);
     let bw = bandwidth.max(1);
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    let mut vals = Vec::new();
-    let mut absum = vec![0.0f64; n];
-    for j in 0..n {
-        for i in (j + 1)..(j + 1 + bw).min(n) {
-            let w = rng.range(-1.0, 1.0);
-            rows.push(i);
-            cols.push(j);
-            vals.push(T::from_real(w));
-            absum[i] += w.abs();
-            absum[j] += w.abs();
+    let t = diag_loaded_triplets(n, alpha, true, seed, |rng, push| {
+        for j in 0..n {
+            for i in (j + 1)..(j + 1 + bw).min(n) {
+                push(i, j, rng.range(-1.0, 1.0));
+            }
         }
-    }
-    for k in 0..n {
-        rows.push(k);
-        cols.push(k);
-        vals.push(T::from_real(absum[k] + alpha));
-    }
-    super::build_sym(n, &rows, &cols, &vals)
+    });
+    build_sym_triplets(n, &t)
 }
 
 /// **Arrow / bordered KKT** saddle-point matrix (symmetric **indefinite**):
@@ -44,34 +32,22 @@ pub fn banded<T: Scalar>(n: usize, bandwidth: usize, alpha: f64, seed: u64) -> C
 pub fn arrow<T: Scalar>(n: usize, border: usize, gamma: f64, seed: u64) -> CscMatrix<T> {
     let mut rng = Rng::new(seed);
     let interior = n.saturating_sub(border).max(1);
-    let border = n - interior;
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    let mut vals = Vec::new();
+    let mut t = Triplets::default();
     for j in 0..interior {
-        rows.push(j);
-        cols.push(j);
-        vals.push(T::from_real(2.0));
+        t.push(j, j, T::from_real(2.0));
         if j + 1 < interior {
-            rows.push(j + 1);
-            cols.push(j);
-            vals.push(T::from_real(-1.0));
+            t.push(j + 1, j, T::from_real(-1.0));
         }
     }
     for j in 0..interior {
         for r in interior..n {
-            rows.push(r);
-            cols.push(j);
-            vals.push(T::from_real(rng.range(-1.0, 1.0)));
+            t.push(r, j, T::from_real(rng.range(-1.0, 1.0)));
         }
     }
     for r in interior..n {
-        rows.push(r);
-        cols.push(r);
-        vals.push(T::from_real(-gamma));
+        t.push(r, r, T::from_real(-gamma));
     }
-    let _ = border;
-    super::build_sym(n, &rows, &cols, &vals)
+    build_sym_triplets(n, &t)
 }
 
 #[cfg(test)]

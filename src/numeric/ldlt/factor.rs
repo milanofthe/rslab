@@ -2,15 +2,16 @@
 //! driver over the assembly forest, and the emit of each finished panel.
 
 use super::bunch_kaufman::BkPools;
-use super::node::ll_factor_node;
 use super::pivots::LdltPivots;
 use crate::numeric::supernodal::analysis::SupernodalAnalysis;
 
 use crate::error::RslabError;
 use crate::inertia::Inertia;
-use crate::numeric::settings::{Settings, ZeroPivotAction};
+use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::panel::{PanelArena, PanelFactor, PanelOut, PanelStorage};
-use crate::numeric::supernodal::{emit_refcount_offsets, Cells, Input, InputProgram, LlSchedule};
+use crate::numeric::supernodal::{
+    emit_refcount_offsets, static_pivot_floor, Cells, FactorCtx, Input, InputProgram, LlSchedule,
+};
 use crate::refine::PivotFloor;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
@@ -188,17 +189,6 @@ fn ldlt_emit_and_free<T: Scalar>(
     unsafe { emit.panels.set(k, out) };
 }
 
-fn static_pivot_floor<T: Scalar>(values: impl Iterator<Item = T>, opts: &Settings) -> Option<f64> {
-    match opts.pivoting.on_zero_pivot {
-        ZeroPivotAction::Fail => None,
-        ZeroPivotAction::PerturbToEps { abs_floor } => Some(abs_floor.max(0.0)),
-        ZeroPivotAction::ForceAccept => {
-            let anorm = values.map(|v| v.magnitude()).fold(0.0, f64::max);
-            Some(anorm.max(1.0) * f64::EPSILON)
-        }
-    }
-}
-
 fn factor_left_looking<T: Scalar>(
     sym: &SymbolicFactorization,
     sched: &LlSchedule,
@@ -212,9 +202,14 @@ fn factor_left_looking<T: Scalar>(
     let perturb_floor = static_pivot_floor(inp.values(), opts);
 
     let emit = LlEmitLdlt::<T>::new(sym, sched, storage);
-    let kt = opts.kernel();
-    let factor_node =
-        |s: usize| ll_factor_node(s, sym, inp, sched, pools, &emit, perturb_floor, kt);
+    let ctx = FactorCtx {
+        sym,
+        inp,
+        sched,
+        perturb_floor,
+        kt: opts.kernel(),
+    };
+    let factor_node = |s: usize| emit.factor_node(s, ctx, pools);
     let emit_free = |k: usize| ldlt_emit_and_free(k, &emit, sym, sched, pools);
     // https://github.com/milanofthe/rslab/issues/288
     crate::numeric::supernodal::ll_forest(sym, sched, &emit.refcount, &factor_node, &emit_free)?;

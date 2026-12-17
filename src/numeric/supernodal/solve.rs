@@ -220,6 +220,28 @@ fn cut(
     (is_top, leaf_roots)
 }
 
+fn children_of(parent: &[u32]) -> Vec<Vec<u32>> {
+    let mut children = vec![Vec::new(); parent.len()];
+    for (s, &p) in parent.iter().enumerate() {
+        if p != NONE {
+            children[p as usize].push(s as u32);
+        }
+    }
+    children
+}
+
+fn subtree_nodes(root: u32, children: &[Vec<u32>]) -> Vec<u32> {
+    let mut nodes = vec![root];
+    let mut stack = vec![root];
+    while let Some(s) = stack.pop() {
+        for &c in &children[s as usize] {
+            nodes.push(c);
+            stack.push(c);
+        }
+    }
+    nodes
+}
+
 pub(crate) struct LayoutSize {
     /// Bytes of the schedule (all but the values and the reciprocal diagonal).
     pub held: u64,
@@ -255,18 +277,8 @@ pub(crate) fn layout_size<'r>(
     let n: usize = w.iter().sum();
     let m: Vec<usize> = (0..ns).map(|s| off_rows(s).len()).collect();
     let rows: usize = m.iter().sum();
-    let parent: Vec<u32> = (0..ns)
-        .map(|s| match parent[s] {
-            p if p != usize::MAX && p < ns && p > s => p as u32,
-            _ => NONE,
-        })
-        .collect();
-    let mut children: Vec<Vec<u32>> = vec![Vec::new(); ns];
-    for s in 0..ns {
-        if parent[s] != NONE {
-            children[parent[s] as usize].push(s as u32);
-        }
-    }
+    let parent = tree_parent(parent);
+    let children = children_of(&parent);
     let (is_top, leaf_roots) = cut(&parent, &children, cfg.leaf_subtrees, |s| {
         (w[s] * (w[s] + m[s])) as u64
     });
@@ -280,14 +292,7 @@ pub(crate) fn layout_size<'r>(
     let (mut ext, mut ext_runs, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
     let mut list: Vec<u32> = Vec::new();
     for (t, &r) in leaf_roots.iter().enumerate() {
-        let mut nodes = vec![r];
-        let mut stack = vec![r];
-        while let Some(s) = stack.pop() {
-            for &k in &children[s as usize] {
-                nodes.push(k);
-                stack.push(k);
-            }
-        }
+        let nodes = subtree_nodes(r, &children);
         for &s in &nodes {
             subtree_of[s as usize] = t as u32;
         }
@@ -489,12 +494,7 @@ impl<T: Scalar> SolvePlan<T> {
                 })
                 .collect()
         };
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); ns];
-        for s in 0..ns {
-            if parent[s] != NONE {
-                children[parent[s] as usize].push(s as u32);
-            }
-        }
+        let children = children_of(&parent);
         let width = |s: usize| (sn_col[s + 1] - sn_col[s]) as usize;
         let (is_top, leaf_roots) = cut(&parent, &children, cfg.leaf_subtrees, |s| {
             let w = width(s) as u64;
@@ -503,14 +503,7 @@ impl<T: Scalar> SolvePlan<T> {
 
         let mut subtrees: Vec<Subtree> = Vec::with_capacity(leaf_roots.len());
         for &r in &leaf_roots {
-            let mut nodes = vec![r];
-            let mut stack = vec![r];
-            while let Some(s) = stack.pop() {
-                for &c in &children[s as usize] {
-                    nodes.push(c);
-                    stack.push(c);
-                }
-            }
+            let mut nodes = subtree_nodes(r, &children);
             nodes.sort_unstable();
             subtrees.push(Subtree {
                 nodes,
@@ -846,18 +839,23 @@ impl<T: Scalar> SolvePlan<T> {
         let critical = self.nodes_work(&path.iter().map(|&t| self.top[t]).collect::<Vec<_>>());
         let (mut tri, mut off, mut wide) = (0usize, 0usize, Vec::new());
         for &t in &path {
-            let (_, w, _, m, _, _) = self.node(self.top[t]);
-            tri += w * (w + 1) / 2;
-            off += w * m;
-            if w >= PANEL_BLOCK {
-                wide.push((w, m));
+            let nd = self.view(self.top[t]);
+            tri += nd.w * (nd.w + 1) / 2;
+            off += nd.w * nd.m;
+            if nd.w >= PANEL_BLOCK {
+                wide.push((nd.w, nd.m));
             }
         }
         let slots: usize = self.subtrees.iter().map(|st| st.ext.len()).sum();
         let big = self.top.iter().copied().max_by_key(|&s| entries(s));
         let big = big.map_or(String::new(), |s| {
-            let (_, w, _, m, _, _) = self.node(s);
-            format!(" largest ancestor {} entries (w={w} m={m})", entries(s))
+            let nd = self.view(s);
+            format!(
+                " largest ancestor {} entries (w={} m={})",
+                entries(s),
+                nd.w,
+                nd.m
+            )
         });
         format!(
             "solve layout: n={} chain={} entries={} subtrees={} entries={} (max {} mean {:.0}) \
@@ -909,15 +907,28 @@ impl<T: Scalar> SolvePlan<T> {
     }
 
     #[inline]
-    fn node(&self, s: u32) -> (usize, usize, usize, usize, usize, &[T]) {
+    pub(super) fn view(&self, s: u32) -> NodeView<'_, T> {
         let s = s as usize;
         let c0 = self.sn_col[s] as usize;
         let w = self.sn_col[s + 1] as usize - c0;
         let r0 = self.row_ptr[s];
         let m = self.row_ptr[s + 1] - r0;
         let (v0, v1) = self.val_rng[s];
-        let panel = &self.vals[v0..v1];
-        (c0, w, r0, m, w + m, panel)
+        NodeView {
+            c0,
+            w,
+            r0,
+            m,
+            lay: Layout::new(w, m),
+            panel: &self.vals[v0..v1],
+            diag_inv: self.diag_inv.get(c0..c0 + w).unwrap_or(&[]),
+        }
+    }
+
+    #[cfg(test)]
+    fn node(&self, s: u32) -> (usize, usize, usize, usize, usize, &[T]) {
+        let v = self.view(s);
+        (v.c0, v.w, v.r0, v.m, v.w + v.m, v.panel)
     }
 
     fn in_pool<R: Send>(par: bool, f: impl FnOnce() -> R + Send) -> R {
@@ -981,15 +992,15 @@ impl<T: Scalar> SolvePlan<T> {
         par: bool,
         t: &mut Vec<T>,
     ) {
-        let (c0, w, r0, m, _, _) = self.node(s);
-        self.fwd_node_core(s, nr, &mut y[c0 * nr..(c0 + w) * nr], par, t);
-        if m == 0 {
+        let nd = self.view(s);
+        self.fwd_node_core(s, nr, &mut y[nd.c0 * nr..(nd.c0 + nd.w) * nr], par, t);
+        if nd.m == 0 {
             return;
         }
-        let rows = &self.rows[r0..r0 + m];
-        let slots = &self.ext_slot[r0..r0 + m];
+        let rows = &self.rows[nd.r0..nd.r0 + nd.m];
+        let slots = &self.ext_slot[nd.r0..nd.r0 + nd.m];
         let _s = rsprobe::scope!(TRACE, "scatter");
-        for (i, ti) in t[..m * nr].chunks_exact(nr).enumerate() {
+        for (i, ti) in t[..nd.m * nr].chunks_exact(nr).enumerate() {
             let sl = slots[i];
             if sl == NONE {
                 let r = rows[i] as usize;
@@ -1007,132 +1018,76 @@ impl<T: Scalar> SolvePlan<T> {
     }
 
     pub(super) fn fwd_node_core(&self, s: u32, nr: usize, yb: &mut [T], par: bool, t: &mut Vec<T>) {
-        let (c0, w, _, m, _, panel) = self.node(s);
-        let lay = Layout::new(w, m);
-        let dinv = self.diag_inv.get(c0..c0 + w).unwrap_or(&[]);
-        let pp = Shared(panel.as_ptr() as *mut T, panel.len());
-        for (jb, je, off, ld) in lay.blocks() {
-            let d = dinv.get(jb..je).unwrap_or(&[]);
-            {
-                let _s = rsprobe::scope!(TRACE, "triangle");
-                tri_rows(
-                    &mut yb[jb * nr..je * nr],
-                    &panel[off..],
-                    d,
-                    ld,
-                    nr,
-                    0,
-                    je - jb,
-                );
-            }
-            let k = je - jb;
-            let own = self.node_chunks(par, w - je, k, nr);
+        let nd = self.view(s);
+        for blk @ (jb, je, _, _) in nd.lay.blocks() {
+            nd.tri_block::<false>(&mut yb[jb * nr..je * nr], blk, nr);
+            let own = self.node_chunks(par, nd.w - je, je - jb, nr);
             let yp = Shared(yb.as_mut_ptr(), yb.len());
             run_chunks(own, |i| {
-                let r = chunk_rows(i, own, w - je, nr);
+                let r = chunk_rows(i, own, nd.w - je, nr);
                 // SAFETY: a chunk writes its own rows of `yb` (below `je`); the
                 // block's solved rows `jb..je` and the panel are only read.
-                unsafe {
-                    fwd_own(
-                        yp.ptr(),
-                        pp.ptr().add(off),
-                        ld,
-                        jb,
-                        je,
-                        je + r.start..je + r.end,
-                        nr,
-                    )
-                }
+                unsafe { nd.fwd_own(yp.ptr(), blk, je + r.start..je + r.end, nr) }
             });
         }
-        if m == 0 {
+        if nd.m == 0 {
             return;
         }
-        grow(t, m * nr);
-        let below = self.node_chunks(par, m, w, nr);
+        grow(t, nd.m * nr);
+        let below = self.node_chunks(par, nd.m, nd.w, nr);
         let (yp, tp) = (
             Shared(yb.as_mut_ptr(), yb.len()),
             Shared(t.as_mut_ptr(), t.len()),
         );
         run_chunks(below, |i| {
-            let r = chunk_rows(i, below, m, nr);
-            for (b, (jb, je, _, _)) in lay.blocks().enumerate() {
+            let r = chunk_rows(i, below, nd.m, nr);
+            for (b, (jb, je, _, _)) in nd.lay.blocks().enumerate() {
                 // SAFETY: a chunk writes its own rows of `t`; the solved rows of `yb`
                 // and the panel are only read.
-                unsafe {
-                    fwd_below(
-                        tp.ptr(),
-                        pp.ptr().add(lay.rect()),
-                        m,
-                        jb,
-                        je,
-                        yp.ptr(),
-                        r.clone(),
-                        nr,
-                        b > 0,
-                    )
-                }
+                unsafe { nd.fwd_below(tp.ptr(), yp.ptr(), jb, je, r.clone(), nr, b > 0) }
             }
         });
     }
 
     fn bwd_node_gemm(&self, s: u32, nr: usize, x: &mut [T], par: bool, g: &mut Vec<T>) {
-        let (c0, w, r0, m, _, panel) = self.node(s);
-        let lay = Layout::new(w, m);
-        let dinv = self.diag_inv.get(c0..c0 + w).unwrap_or(&[]);
-        if m > 0 {
+        let nd = self.view(s);
+        if nd.m > 0 {
             let _s = rsprobe::scope!(TRACE, "gather");
-            grow(g, m * nr);
-            let rows = &self.rows[r0..r0 + m];
+            grow(g, nd.m * nr);
+            let rows = &self.rows[nd.r0..nd.r0 + nd.m];
             if nr == 1 {
-                for (gi, &r) in g[..m].iter_mut().zip(rows) {
+                for (gi, &r) in g[..nd.m].iter_mut().zip(rows) {
                     *gi = x[r as usize];
                 }
             } else {
-                for (dst, &r) in g[..m * nr].chunks_exact_mut(nr).zip(rows) {
+                for (dst, &r) in g[..nd.m * nr].chunks_exact_mut(nr).zip(rows) {
                     let r = r as usize * nr;
                     dst.copy_from_slice(&x[r..r + nr]);
                 }
             }
         }
-        let xb = &mut x[c0 * nr..(c0 + w) * nr];
-        let (pp, gp, xp) = (
-            Shared(panel.as_ptr() as *mut T, panel.len()),
-            Shared(g.as_mut_ptr(), g.len()),
-            Shared(xb.as_mut_ptr(), xb.len()),
-        );
-        if m > 0 {
-            let count = self.node_chunks(par, w, m, nr);
+        let xb = &mut x[nd.c0 * nr..(nd.c0 + nd.w) * nr];
+        let xp = Shared(xb.as_mut_ptr(), xb.len());
+        if nd.m > 0 {
+            let count = self.node_chunks(par, nd.w, nd.m, nr);
             run_chunks(count, |q| {
-                let r = chunk_rows(q, count, w, nr);
+                let r = chunk_rows(q, count, nd.w, nr);
                 // SAFETY: the chunk writes its own rows of the node; the panel and
                 // the gathered rows are only read.
-                unsafe { bwd_off(xp.ptr(), pp.ptr().add(lay.rect()), m, gp.ptr(), r, nr) }
+                unsafe { nd.bwd_off(xp.ptr(), g.as_ptr(), r, nr) }
             });
         }
-        for (jb, je, off, ld) in lay.blocks().rev() {
-            if je < w {
-                let count = self.node_chunks(par, je - jb, w - je, nr);
+        for blk @ (jb, je, _, _) in nd.lay.blocks().rev() {
+            if je < nd.w {
+                let count = self.node_chunks(par, je - jb, nd.w - je, nr);
                 run_chunks(count, |q| {
-                    let r = chunk_rows(q, count, je - jb, nr);
+                    let rows = tile_chunk_rows(q, count, jb, je, nr);
                     // SAFETY: the chunk writes its own rows of `jb..je`, rows `je..w`
                     // are read: disjoint.
-                    unsafe {
-                        bwd_in(
-                            xp.ptr(),
-                            pp.ptr().add(off),
-                            ld,
-                            w,
-                            jb,
-                            je,
-                            jb + r.start..jb + r.end,
-                            nr,
-                        )
-                    }
+                    unsafe { nd.bwd_in(xp.ptr(), blk, rows, nr) }
                 });
             }
-            let _s = rsprobe::scope!(TRACE, "triangle");
-            tri_up(xb, &panel[off..], dinv, ld, nr, jb, je);
+            nd.tri_block::<true>(&mut xb[jb * nr..je * nr], blk, nr);
         }
     }
 
@@ -1191,15 +1146,15 @@ impl<T: Scalar> SolvePlan<T> {
                 }
                 let _s = rsprobe::scope!(DEBUG, "ancestors");
                 for &s in &self.top {
-                    let (c0, w, r0, m, _, _) = self.node(s);
+                    let nd = self.view(s);
                     self.fwd_node_core(
                         s,
                         nr,
-                        &mut y[c0 * nr..(c0 + w) * nr],
+                        &mut y[nd.c0 * nr..(nd.c0 + nd.w) * nr],
                         false,
                         &mut work.top_acc,
                     );
-                    for (i, &r) in self.rows[r0..r0 + m].iter().enumerate() {
+                    for (i, &r) in self.rows[nd.r0..nd.r0 + nd.m].iter().enumerate() {
                         sub_assign(
                             &mut y[r as usize * nr..(r as usize + 1) * nr],
                             &work.top_acc[i * nr..(i + 1) * nr],
@@ -1242,6 +1197,125 @@ impl<T: Scalar> SolvePlan<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct NodeView<'a, T> {
+    pub c0: usize,
+    pub w: usize,
+    pub r0: usize,
+    pub m: usize,
+    pub lay: Layout,
+    pub panel: &'a [T],
+    pub diag_inv: &'a [T],
+}
+
+impl<'a, T: Scalar> NodeView<'a, T> {
+    #[inline]
+    pub(super) fn block(&self, b: usize) -> (usize, usize, usize, usize) {
+        self.lay.blocks().nth(b).unwrap_or((0, 0, 0, 0))
+    }
+
+    #[inline(always)]
+    pub(super) fn tri_block<const UPPER: bool>(
+        &self,
+        v: &mut [T],
+        (jb, je, off, ld): (usize, usize, usize, usize),
+        nr: usize,
+    ) {
+        let diag = self.diag_inv.get(jb..je).unwrap_or(&[]);
+        tri_block::<T, UPPER>(v, &self.panel[off..], diag, ld, nr, je - jb);
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn fwd_own(
+        &self,
+        y: *mut T,
+        (jb, je, off, ld): (usize, usize, usize, usize),
+        rows: std::ops::Range<usize>,
+        nr: usize,
+    ) {
+        debug_assert!(rows.start >= je);
+        rhs_gemm::<T, false, true>(
+            rows.len(),
+            nr,
+            je - jb,
+            y.add(rows.start * nr),
+            true,
+            self.panel.as_ptr().add(off + rows.start - jb),
+            ld,
+            y.add(jb * nr),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) unsafe fn fwd_below(
+        &self,
+        t: *mut T,
+        y: *const T,
+        jb: usize,
+        je: usize,
+        rows: std::ops::Range<usize>,
+        nr: usize,
+        add: bool,
+    ) {
+        rhs_gemm::<T, false, false>(
+            rows.len(),
+            nr,
+            je - jb,
+            t.add(rows.start * nr),
+            add,
+            self.panel
+                .as_ptr()
+                .add(self.lay.rect() + jb * self.m + rows.start),
+            self.m,
+            y.add(jb * nr),
+        );
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn bwd_off(
+        &self,
+        x: *mut T,
+        g: *const T,
+        rows: std::ops::Range<usize>,
+        nr: usize,
+    ) {
+        rhs_gemm::<T, true, true>(
+            rows.len(),
+            nr,
+            self.m,
+            x.add(rows.start * nr),
+            true,
+            self.panel.as_ptr().add(self.lay.rect() + rows.start * self.m),
+            self.m,
+            g,
+        );
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn bwd_in(
+        &self,
+        x: *mut T,
+        (jb, je, off, ld): (usize, usize, usize, usize),
+        rows: std::ops::Range<usize>,
+        nr: usize,
+    ) {
+        debug_assert!(jb <= rows.start && rows.end <= je);
+        rhs_gemm::<T, true, true>(
+            rows.len(),
+            nr,
+            self.w - je,
+            x.add(rows.start * nr),
+            true,
+            self.panel
+                .as_ptr()
+                .add(off + je - jb + (rows.start - jb) * ld),
+            ld,
+            x.add(je * nr),
+        );
+    }
+}
+
 #[inline(always)]
 fn sub_assign<T: Scalar>(y: &mut [T], x: &[T]) {
     let n = y.len().min(x.len());
@@ -1259,45 +1333,46 @@ fn add_assign<T: Scalar>(y: &mut [T], x: &[T]) {
 }
 
 #[inline(always)]
-fn tri_dispatch<T: Scalar, const UPPER: bool>(
+fn tri_step<T: Scalar, const UPPER: bool, const W: usize>(
     v: &mut [T],
     panel: &[T],
     diag_inv: &[T],
     ld: usize,
     nr: usize,
-    (jb, je): (usize, usize),
+    c0: usize,
+    k: usize,
 ) {
+    if UPPER {
+        tri_up_tile::<T, W>(v, panel, diag_inv, ld, nr, c0, k);
+    } else {
+        tri_tile::<T, W>(v, panel, diag_inv, ld, nr, c0, k);
+    }
+}
+
+// https://github.com/milanofthe/rslab/issues/289
+#[inline(always)]
+pub(super) fn tri_block<T: Scalar, const UPPER: bool>(
+    v: &mut [T],
+    panel: &[T],
+    diag_inv: &[T],
+    ld: usize,
+    nr: usize,
+    k: usize,
+) {
+    let _s = rsprobe::scope!(TRACE, "triangle");
     let mut c0 = 0;
     while c0 < nr {
         let w = (nr - c0).min(SOLVE_RHS_TILE);
-        match (UPPER, w) {
-            (false, 4) => tri_tile::<T, 4>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (false, 3) => tri_tile::<T, 3>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (false, 2) => tri_tile::<T, 2>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (false, _) => tri_tile::<T, 1>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (true, 4) => tri_up_tile::<T, 4>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (true, 3) => tri_up_tile::<T, 3>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (true, 2) => tri_up_tile::<T, 2>(v, panel, diag_inv, ld, nr, c0, jb, je),
-            (true, _) => tri_up_tile::<T, 1>(v, panel, diag_inv, ld, nr, c0, jb, je),
+        match w {
+            4 => tri_step::<T, UPPER, 4>(v, panel, diag_inv, ld, nr, c0, k),
+            3 => tri_step::<T, UPPER, 3>(v, panel, diag_inv, ld, nr, c0, k),
+            2 => tri_step::<T, UPPER, 2>(v, panel, diag_inv, ld, nr, c0, k),
+            _ => tri_step::<T, UPPER, 1>(v, panel, diag_inv, ld, nr, c0, k),
         }
         c0 += w;
     }
 }
 
-// https://github.com/milanofthe/rslab/issues/289
-fn tri_rows<T: Scalar>(
-    v: &mut [T],
-    panel: &[T],
-    diag_inv: &[T],
-    ld: usize,
-    nr: usize,
-    jb: usize,
-    je: usize,
-) {
-    tri_dispatch::<T, false>(v, panel, diag_inv, ld, nr, (jb, je));
-}
-
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn tri_tile<T: Scalar, const W: usize>(
     v: &mut [T],
@@ -1306,17 +1381,16 @@ fn tri_tile<T: Scalar, const W: usize>(
     ld: usize,
     nr: usize,
     c0: usize,
-    jb: usize,
-    je: usize,
+    n: usize,
 ) {
-    let mut i = jb;
-    while i < je {
-        let rn = TILE_ROWS.min(je - i);
+    let mut i = 0;
+    while i < n {
+        let rn = TILE_ROWS.min(n - i);
         let mut acc = [[T::zero(); W]; TILE_ROWS];
         for r in 0..rn {
             acc[r].copy_from_slice(&v[(i + r) * nr + c0..(i + r) * nr + c0 + W]);
         }
-        for k in jb..i {
+        for k in 0..i {
             let vk = &v[k * nr + c0..k * nr + c0 + W];
             let col = &panel[k * ld + i..k * ld + i + rn];
             for (ar, &l) in acc.iter_mut().zip(col) {
@@ -1346,19 +1420,6 @@ fn tri_tile<T: Scalar, const W: usize>(
     }
 }
 
-fn tri_up<T: Scalar>(
-    v: &mut [T],
-    block: &[T],
-    diag_inv: &[T],
-    ld: usize,
-    nr: usize,
-    jb: usize,
-    je: usize,
-) {
-    tri_dispatch::<T, true>(v, block, diag_inv, ld, nr, (jb, je));
-}
-
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn tri_up_tile<T: Scalar, const W: usize>(
     v: &mut [T],
@@ -1367,15 +1428,14 @@ fn tri_up_tile<T: Scalar, const W: usize>(
     ld: usize,
     nr: usize,
     c0: usize,
-    jb: usize,
-    je: usize,
+    n: usize,
 ) {
-    for k in (jb..je).rev() {
+    for k in (0..n).rev() {
         let mut acc = [T::zero(); W];
         acc.copy_from_slice(&v[k * nr + c0..k * nr + c0 + W]);
-        let col = &block[(k - jb) * ld..];
-        for i in k + 1..je {
-            let l = col[i - jb];
+        let col = &block[k * ld..];
+        for i in k + 1..n {
+            let l = col[i];
             let vi = &v[i * nr + c0..i * nr + c0 + W];
             for (a, &x) in acc.iter_mut().zip(vi) {
                 *a = *a - l * x;
@@ -1411,6 +1471,18 @@ fn chunk_rows(i: usize, count: usize, rows: usize, nr: usize) -> std::ops::Range
     at(i)..at(i + 1)
 }
 
+#[inline]
+pub(super) fn tile_chunk_rows(
+    q: usize,
+    count: usize,
+    jb: usize,
+    je: usize,
+    nr: usize,
+) -> std::ops::Range<usize> {
+    let r = chunk_rows(q, count, je - jb, nr);
+    jb + r.start..jb + r.end
+}
+
 fn run_chunks(count: usize, f: impl Fn(usize) + Sync + Send) {
     let _s = rsprobe::scope!(TRACE, "product");
     rsprobe::add!(TRACE, "chunks", count);
@@ -1422,133 +1494,39 @@ fn run_chunks(count: usize, f: impl Fn(usize) + Sync + Send) {
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn fwd_own<T: Scalar>(
-    y: *mut T,
-    block: *const T,
+#[inline(always)]
+unsafe fn rhs_gemm<T: Scalar, const TRANS_A: bool, const SUB: bool>(
+    m: usize,
+    nr: usize,
+    k: usize,
+    dst: *mut T,
+    read_dst: bool,
+    lhs: *const T,
     ld: usize,
-    jb: usize,
-    je: usize,
-    rows: std::ops::Range<usize>,
-    nr: usize,
+    rhs: *const T,
 ) {
-    debug_assert!(rows.start >= je);
+    let (lhs_cs, lhs_rs) = if TRANS_A {
+        (1, ld as isize)
+    } else {
+        (ld as isize, 1)
+    };
+    let beta = if SUB { T::from_real(-1.0) } else { T::one() };
     crate::dense::gemm_backend::gemm(
-        rows.len(),
-        nr,
-        je - jb,
-        y.add(rows.start * nr),
-        1,
-        nr as isize,
-        true,
-        block.add(rows.start - jb),
-        ld as isize,
-        1,
-        y.add(jb * nr) as *const T,
-        1,
-        nr as isize,
-        T::one(),
-        T::from_real(-1.0),
-        false,
-        false,
-        false,
-        gemm::Parallelism::None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn fwd_below<T: Scalar>(
-    t: *mut T,
-    rect: *const T,
-    m: usize,
-    jb: usize,
-    je: usize,
-    y: *const T,
-    rows: std::ops::Range<usize>,
-    nr: usize,
-    add: bool,
-) {
-    crate::dense::gemm_backend::gemm(
-        rows.len(),
-        nr,
-        je - jb,
-        t.add(rows.start * nr),
-        1,
-        nr as isize,
-        add,
-        rect.add(jb * m + rows.start),
-        m as isize,
-        1,
-        y.add(jb * nr),
-        1,
-        nr as isize,
-        T::one(),
-        T::one(),
-        false,
-        false,
-        false,
-        gemm::Parallelism::None,
-    );
-}
-
-unsafe fn bwd_off<T: Scalar>(
-    x: *mut T,
-    rect: *const T,
-    m: usize,
-    g: *const T,
-    rows: std::ops::Range<usize>,
-    nr: usize,
-) {
-    crate::dense::gemm_backend::gemm(
-        rows.len(),
-        nr,
         m,
-        x.add(rows.start * nr),
-        1,
-        nr as isize,
-        true,
-        rect.add(rows.start * m),
-        1,
-        m as isize,
-        g,
-        1,
-        nr as isize,
-        T::one(),
-        T::from_real(-1.0),
-        false,
-        false,
-        false,
-        gemm::Parallelism::None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn bwd_in<T: Scalar>(
-    x: *mut T,
-    block: *const T,
-    ld: usize,
-    w: usize,
-    jb: usize,
-    je: usize,
-    rows: std::ops::Range<usize>,
-    nr: usize,
-) {
-    debug_assert!(jb <= rows.start && rows.end <= je);
-    crate::dense::gemm_backend::gemm(
-        rows.len(),
         nr,
-        w - je,
-        x.add(rows.start * nr),
+        k,
+        dst,
         1,
         nr as isize,
-        true,
-        block.add(je - jb + (rows.start - jb) * ld),
-        1,
-        ld as isize,
-        x.add(je * nr) as *const T,
+        read_dst,
+        lhs,
+        lhs_cs,
+        lhs_rs,
+        rhs,
         1,
         nr as isize,
         T::one(),
-        T::from_real(-1.0),
+        beta,
         false,
         false,
         false,

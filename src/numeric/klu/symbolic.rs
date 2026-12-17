@@ -406,11 +406,7 @@ impl KluOrdering {
         let _s = rsprobe::scope!("analyze");
         rsprobe::add!("nonzeros", a.nnz());
         let n = a.n;
-        if n as u64 >= KI_FBIT as u64 || a.nnz() as u64 >= KI_FBIT as u64 {
-            return Err(RslabError::InvalidInput(
-                "klu: dimension/nnz exceeds the 31-bit index range of this path".to_string(),
-            ));
-        }
+        check_index_range(n, a.nnz())?;
         let weighted = if settings.matching {
             let _s = rsprobe::scope!(DEBUG, "matching");
             let cache = crate::scaling::mc64::compute_matching_general(a)?;

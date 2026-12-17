@@ -17,7 +17,7 @@ use crate::constants::SCAN_NS_PER_ENTRY;
 use crate::error::RslabError;
 use crate::parallel::ScalarRates;
 use crate::scalar::Scalar;
-use crate::sparse::layout::CscLayout;
+use crate::sparse::layout::{bucket_entries, CscLayout};
 use rspool::{chunks_mut, Work};
 
 static PASS_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
@@ -212,31 +212,7 @@ impl EntryRows {
     /// The entries at `(rows[k], cols[k])` of an `n x n` matrix. Fails if the
     /// lists differ in length or an entry lies outside the matrix.
     pub fn new(n: usize, rows: &[usize], cols: &[usize]) -> Result<Self, RslabError> {
-        if rows.len() != cols.len() {
-            return Err(RslabError::InvalidInput(format!(
-                "EntryRows: {} rows but {} cols",
-                rows.len(),
-                cols.len()
-            )));
-        }
-        if let Some((&r, &c)) = (rows.iter().zip(cols)).find(|&(&r, &c)| r >= n || c >= n) {
-            return Err(RslabError::InvalidInput(format!(
-                "EntryRows: index ({r}, {c}) out of bounds for {n}x{n}"
-            )));
-        }
-        let mut start = vec![0usize; n + 1];
-        for &r in rows {
-            start[r + 1] += 1;
-        }
-        for r in 0..n {
-            start[r + 1] += start[r];
-        }
-        let mut next = start[..n].to_vec();
-        let mut entry = vec![0usize; rows.len()];
-        for (k, &r) in rows.iter().enumerate() {
-            entry[next[r]] = k;
-            next[r] += 1;
-        }
+        let (start, entry) = bucket_entries("EntryRows", n, rows, cols, true)?;
         let cols = entry.iter().map(|&k| cols[k]).collect();
         Ok(EntryRows { start, entry, cols })
     }
@@ -251,48 +227,40 @@ impl EntryRows {
         self.entry.len()
     }
 
-    fn rows_into<T: Scalar>(&self, y: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+    fn row_dot_into<T: Scalar>(
+        &self,
+        vals: &[f64],
+        x: &[T],
+        y: &mut [T],
+        term: impl Fn(f64, T) -> T + Sync,
+    ) {
+        assert_eq!(vals.len(), self.entries(), "EntryRows: one value per entry");
+        assert!(
+            x.len() == self.n() && y.len() == self.n(),
+            "EntryRows: vectors of length n"
+        );
         let ops = (self.entry.len() + self.n()) as f64;
         let work = Work::of(ops, PASS_RATE.of::<T>());
         chunks_mut(y, 1, work, |r0, part| {
             for (r, o) in (r0..).zip(part) {
-                f(r, o);
+                let p = self.start[r]..self.start[r + 1];
+                let mut s = T::zero();
+                for (&k, &c) in self.entry[p.clone()].iter().zip(&self.cols[p]) {
+                    s = s + term(vals[k], x[c]);
+                }
+                *o = s;
             }
         });
     }
 
     /// `y = A x`, `A` the entries with the values `vals` (entry order).
     pub fn mul_into<T: Scalar>(&self, vals: &[f64], x: &[T], y: &mut [T]) {
-        self.check(vals.len(), x.len(), y.len());
-        self.rows_into(y, |r, o| {
-            let p = self.start[r]..self.start[r + 1];
-            let mut s = T::zero();
-            for (&k, &c) in self.entry[p.clone()].iter().zip(&self.cols[p]) {
-                s = s + T::from_real(vals[k]) * x[c];
-            }
-            *o = s;
-        });
+        self.row_dot_into(vals, x, y, |v, xj| T::from_real(v) * xj);
     }
 
     /// `y = |A| |x|`, entry by entry: duplicate positions are not merged,
     /// so the sum bounds the rounding of a sum over the entries.
     pub fn abs_mul_into(&self, vals: &[f64], x: &[f64], y: &mut [f64]) {
-        self.check(vals.len(), x.len(), y.len());
-        self.rows_into(y, |r, o| {
-            let p = self.start[r]..self.start[r + 1];
-            let mut s = 0.0;
-            for (&k, &c) in self.entry[p.clone()].iter().zip(&self.cols[p]) {
-                s += vals[k].abs() * x[c].abs();
-            }
-            *o = s;
-        });
-    }
-
-    fn check(&self, vals: usize, x: usize, y: usize) {
-        assert_eq!(vals, self.entries(), "EntryRows: one value per entry");
-        assert!(
-            x == self.n() && y == self.n(),
-            "EntryRows: vectors of length n"
-        );
+        self.row_dot_into(vals, x, y, |v, xj| v.abs() * xj.abs());
     }
 }
