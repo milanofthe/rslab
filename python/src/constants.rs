@@ -9,14 +9,6 @@
 /// Contract: format (the Python API).
 pub const KRYLOV_RESULT_FIELDS: usize = 5;
 
-/// Bytes per index of the CSC arrays the bindings hold for a factor
-/// (`usize` column pointers and row indices), as the memory plan counts
-/// them (bytes).
-/// Used by: `common::memory_plan_dict`.
-/// Why: 64-bit indices on the platforms the wheels are built for.
-/// Contract: estimate.
-pub const INDEX_BYTES: u64 = 8;
-
 /// Itemsizes of the four scalar fields, which name them in the dtype
 /// dispatch (bytes).
 /// Used by: `common::scalar_kind`, `with_dtype_name!`.

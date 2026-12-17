@@ -34,8 +34,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::constants::{
-    IDX32_BYTES, PANEL_BLOCK, SCAN_NS_PER_ENTRY, SOLVE_BUILD_NODE_BYTES, SOLVE_GEMV_ROWS,
-    SOLVE_RHS_TILE, TILE_ROWS, WORD_BYTES,
+    PANEL_BLOCK, SCAN_NS_PER_ENTRY, SOLVE_GEMV_ROWS, SOLVE_RHS_TILE, TILE_ROWS,
 };
 use crate::error::RslabError;
 use crate::memory::grow;
@@ -232,6 +231,18 @@ pub(crate) struct LayoutSize {
     pub solve_per_rhs: u64,
 }
 
+pub(crate) fn layout_size_for<'r>(
+    sym: &crate::symbolic::SymbolicFactorization,
+    off_rows: &dyn Fn(usize) -> &'r [u32],
+    cfg: &crate::Sweeps,
+    threads: usize,
+) -> LayoutSize {
+    let widths: Vec<usize> = sym.supernodes.iter().map(|sn| sn.ncol).collect();
+    let kept: Vec<bool> = sym.supernodes.iter().map(|sn| sn.ncol > 0).collect();
+    let parent = crate::symbolic::supernode_parents(&sym.supernodes, &kept);
+    layout_size(&parent, &widths, off_rows, cfg, threads)
+}
+
 pub(crate) fn layout_size<'r>(
     parent: &[usize],
     w: &[usize],
@@ -295,7 +306,7 @@ pub(crate) fn layout_size<'r>(
         sizes.push(nodes.len());
     }
     let top: Vec<usize> = (0..ns).filter(|&s| is_top[s]).collect();
-    let (idx, word) = (IDX32_BYTES, WORD_BYTES);
+    let (idx, word) = (std::mem::size_of::<u32>(), std::mem::size_of::<usize>());
     let sn_col_bytes = idx * (ns + 1);
     let row_ptr_bytes = word * (ns + 1);
     let val_rng_bytes = 2 * word * ns;
@@ -324,8 +335,13 @@ pub(crate) fn layout_size<'r>(
         + pull_ptr
         + std::mem::size_of::<(u32, u32, u32)>() * pulls;
     let sn_of_and_slot_of_bytes = 2 * idx * n;
-    let seen_bytes = word * n.div_ceil(u64::BITS as usize);
-    let build = sn_of_and_slot_of_bytes + seen_bytes + ns * SOLVE_BUILD_NODE_BYTES;
+    let seen_bytes = std::mem::size_of::<u64>() * n.div_ceil(u64::BITS as usize);
+    let build_per_node = std::mem::size_of::<[u32; 5]>()
+        + std::mem::size_of::<Vec<u32>>()
+        + std::mem::size_of::<u64>()
+        + std::mem::size_of::<(u64, u32)>()
+        + std::mem::size_of::<bool>();
+    let build = sn_of_and_slot_of_bytes + seen_bytes + ns * build_per_node;
     let max_ld = (0..ns).map(|s| w[s] + m[s]).max().unwrap_or(0);
     let solve_per_rhs = ext.iter().sum::<usize>()
         + top.iter().map(|&t| m[t]).sum::<usize>()

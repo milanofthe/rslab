@@ -26,11 +26,7 @@
 
 use super::factor::{factor_numeric, LdltNumeric};
 use super::pivots::LdltPivots;
-use crate::constants::{
-    DISCRIMINANT_FACTOR, IDX32_BYTES, INPUT_PROGRAM_BYTES_PER_ENTRY,
-    LDLT_INPUT_BUILD_BYTES_PER_COL, LDLT_NODE_CELL_BYTES, LDLT_SCRATCH_POOLS, VEC_HEADER_BYTES,
-    WORD_BYTES,
-};
+use crate::constants::{DISCRIMINANT_FACTOR, LDLT_SCRATCH_POOLS};
 use crate::error::RslabError;
 use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::analysis::{
@@ -399,78 +395,72 @@ impl LdltSymbolic {
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
         let threads = rspool::threads();
-        let mut plan = crate::MemoryPlan {
-            threads,
-            nrhs,
-            ..Default::default()
-        };
         let (Some((sym, _)), Some(inner), Some(sched)) = (
             self.symbolic.sym_and_levels(),
             self.symbolic.inner.as_ref(),
             self.symbolic.ll_schedule(),
         ) else {
-            return plan;
+            return crate::MemoryPlan {
+                threads,
+                nrhs,
+                ..Default::default()
+            };
         };
-        plan.analysis_bytes = self.heap_bytes();
         let vb = std::mem::size_of::<T>();
         let k = opts.kernel().k;
         let (n, nnz, ns) = (sym.n, self.nnz, sym.supernodes.len());
         let w = |s: usize| sym.supernodes[s].ncol;
         let r = |s: usize| sched.rows(s).len();
-        let widths: Vec<usize> = (0..ns).map(w).collect();
         let off: Vec<usize> = (0..ns).map(|s| r(s) - w(s)).collect();
         let panels: usize = (0..ns)
             .map(|s| crate::numeric::supernodal::panel::Layout::new(w(s), off[s]).len())
             .sum();
         let rows: usize = off.iter().sum();
-        let kept: Vec<bool> = sym.supernodes.iter().map(|sn| sn.ncol > 0).collect();
-        let parent = crate::symbolic::supernode_parents(&sym.supernodes, &kept);
-        let layout = crate::numeric::supernodal::solve::layout_size(
-            &parent,
-            &widths,
+        let layout = crate::numeric::supernodal::solve::layout_size_for(
+            sym,
             &|s| &sched.rows(s)[w(s)..],
             &opts.tuning.solve,
             threads,
         );
-        let (growth, growth_build) = if inner.input.get().is_some() {
-            (0, 0)
-        } else {
-            (
-                INPUT_PROGRAM_BYTES_PER_ENTRY * nnz + 2 * WORD_BYTES * (n + 1),
-                INPUT_PROGRAM_BYTES_PER_ENTRY * nnz + LDLT_INPUT_BUILD_BYTES_PER_COL * n,
-            )
-        };
-        let factor_with = |panels: usize| {
-            vb * panels
-                + layout.held as usize
-                + n * (2 * vb + 2 * vb + 1 + WORD_BYTES + WORD_BYTES)
-                + WORD_BYTES * ns
-        };
-        let factor = factor_with(panels);
-        let cells = ns * LDLT_NODE_CELL_BYTES + n * (WORD_BYTES + WORD_BYTES + 2 * vb + 1);
+        let (idx, word) = (
+            std::mem::size_of::<crate::numeric::supernodal::Li>(),
+            std::mem::size_of::<usize>(),
+        );
+        let factor = vb * panels
+            + layout.held as usize
+            + n * (std::mem::size_of::<[T; 4]>()
+                + std::mem::size_of::<bool>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<f64>())
+            + word * ns;
+        let cells = super::factor::LlEmitLdlt::<T>::planned_bytes(n, ns);
         let slots: usize = (0..ns)
-            .map(|s| w(s) * (2 * vb + 1) + WORD_BYTES * r(s))
+            .map(|s| {
+                w(s) * (std::mem::size_of::<[T; 2]>() + std::mem::size_of::<bool>()) + word * r(s)
+            })
             .sum::<usize>()
-            + IDX32_BYTES * rows;
-        let scratch: Vec<u64> = (0..ns)
-            .map(|s| super::node::ll_node_scratch::<T>(s, sym, sched, &k, threads))
-            .collect();
-        let (workers, kept) = crate::memory::worker_bytes(n, 1, threads);
-        let largest = scratch.iter().copied().max().unwrap_or(0);
-        let pooled = crate::memory::pooled_bytes(LDLT_SCRATCH_POOLS, threads, largest);
-        let nodes = crate::memory::concurrent_peak(sym, threads, |s| scratch[s]);
-        let during =
-            (2 * WORD_BYTES * n + vb * panels + cells + slots) as u64 + workers + pooled + nodes;
-        let after = factor_with(panels) as u64
-            + (IDX32_BYTES * rows + VEC_HEADER_BYTES * ns) as u64
+            + idx * rows;
+        let after = factor as u64
+            + (idx * rows + std::mem::size_of::<Vec<u32>>() * ns) as u64
             + layout.build;
-        plan.analysis_growth_bytes = growth as u64;
-        plan.factor_bytes = factor as u64;
-        plan.kept_bytes = kept + pooled;
-        plan.factor_peak_bytes = (growth_build as u64).max(growth as u64 + during.max(after))
-            + crate::constants::BOOKKEEPING;
-        plan.solve_bytes = (nrhs * vb) as u64 * (2 * n as u64 + layout.solve_per_rhs);
-        plan
+        crate::memory::supernodal_plan(
+            sym,
+            threads,
+            crate::memory::SupernodalPlanInputs {
+                nrhs,
+                analysis_bytes: self.heap_bytes(),
+                nnz,
+                input_built: inner.input.get().is_some(),
+                general: false,
+                factor,
+                during_fixed: std::mem::size_of::<[f64; 2]>() * n + vb * panels + cells + slots,
+                after,
+                pools: LDLT_SCRATCH_POOLS,
+                value_bytes: vb,
+                solve_per_rhs: layout.solve_per_rhs,
+            },
+            |s| super::node::ll_node_scratch::<T>(s, sym, sched, &k, threads),
+        )
     }
 
     /// Phases 2-3: equilibrate and factor `a`, reusing this analysis. `a` must

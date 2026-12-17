@@ -132,6 +132,18 @@ impl RefinePolicy {
         self.system = system;
         self
     }
+
+    /// Builder: stop once the backward error reaches `target`.
+    pub fn with_target(mut self, target: f64) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// Builder: measure this backward error.
+    pub fn with_measure(mut self, measure: BackwardError) -> Self {
+        self.measure = measure;
+        self
+    }
 }
 
 /// What refinement achieved.

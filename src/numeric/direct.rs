@@ -380,6 +380,34 @@ where
     Ok((x, outcome))
 }
 
+pub(crate) fn solve_refined_many<T, S, A>(
+    s: &S,
+    a: &A,
+    b: &[T],
+    nrhs: usize,
+    policy: &RefinePolicy,
+) -> Result<(Vec<T>, Vec<RefineOutcome>), RslabError>
+where
+    T: Scalar,
+    S: SolveCore<T>,
+    A: RefineOperator<T> + ?Sized,
+{
+    let n = s.dim();
+    check(n, b.len(), nrhs)?;
+    let _s = rsprobe::scope!("solve");
+    let mut x = s.solve_raw(b, nrhs, false)?;
+    let mut outcomes = Vec::with_capacity(nrhs);
+    let mut total_steps = 0usize;
+    for c in 0..nrhs {
+        let range = c * n..(c + 1) * n;
+        let outcome = refine_into(s, a, &b[range.clone()], &mut x[range], policy)?;
+        total_steps += outcome.steps;
+        outcomes.push(outcome);
+    }
+    record(s, nrhs, total_steps);
+    Ok((x, outcomes))
+}
+
 pub(crate) fn refine_into_recorded<T, S, A>(
     s: &S,
     a: &A,
@@ -470,6 +498,19 @@ macro_rules! direct_solver {
                 policy: &$crate::RefinePolicy,
             ) -> Result<(Vec<T>, $crate::RefineOutcome), $crate::RslabError> {
                 $crate::numeric::direct::solve_refined(self, a, b, policy)
+            }
+
+            /// Solve `A X = B` for a column-major `n x nrhs` block in one
+            /// batched initial pass, then refine each column against `a`
+            /// under `policy`.
+            pub fn solve_refined_many<A: $crate::refine::RefineOperator<T> + ?Sized>(
+                &self,
+                a: &A,
+                b: &[T],
+                nrhs: usize,
+                policy: &$crate::RefinePolicy,
+            ) -> Result<(Vec<T>, Vec<$crate::RefineOutcome>), $crate::RslabError> {
+                $crate::numeric::direct::solve_refined_many(self, a, b, nrhs, policy)
             }
 
             /// The determinant of `A` as `(phase, log|det A|)`: `phase` has unit
@@ -573,6 +614,15 @@ macro_rules! direct_solver {
                 policy: &$crate::RefinePolicy,
             ) -> Result<(Vec<T>, $crate::RefineOutcome), $crate::RslabError> {
                 $solver::solve_refined(self, a, b, policy)
+            }
+            fn solve_refined_many(
+                &self,
+                a: &dyn $crate::refine::RefineOperator<T>,
+                b: &[T],
+                nrhs: usize,
+                policy: &$crate::RefinePolicy,
+            ) -> Result<(Vec<T>, Vec<$crate::RefineOutcome>), $crate::RslabError> {
+                $solver::solve_refined_many(self, a, b, nrhs, policy)
             }
             fn factor_nnz(&self) -> usize {
                 $solver::factor_nnz(self)

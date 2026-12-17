@@ -3,6 +3,10 @@
 use super::LlSchedule;
 use crate::error::RslabError;
 
+pub(crate) const fn node_overhead() -> usize {
+    std::mem::size_of::<[usize; 3]>() + std::mem::size_of::<f64>() + std::mem::size_of::<bool>()
+}
+
 pub(crate) fn ll_forest(
     sym: &crate::symbolic::SymbolicFactorization,
     sched: &LlSchedule,

@@ -196,8 +196,8 @@ def _parts(M):
         raise ValueError(f"matrix must be square, got {M.shape}")
     return (
         n,
-        np.ascontiguousarray(M.indptr, dtype=np.int64),
-        np.ascontiguousarray(M.indices, dtype=np.int64),
+        np.ascontiguousarray(M.indptr),
+        np.ascontiguousarray(M.indices),
         np.ascontiguousarray(_normalize_dtype(M.data)),
     )
 
@@ -663,14 +663,10 @@ def spsolve(A, b, *, symmetric: bool | None = None, refine: int = 0, **kwargs):
     elif symmetric is False:
         f = lu(A, **kwargs)
     else:
-        kwargs.setdefault("symmetry_tol", 1e-12)
         f = auto(A, **kwargs)
     rhs = _match_dtype(b, f.dtype)
     if rhs.ndim == 1:
         return f.solve(rhs, refine)
     if rhs.ndim == 2:
-        if refine:
-            cols = [f.solve(np.ascontiguousarray(rhs[:, c]), refine) for c in range(rhs.shape[1])]
-            return np.stack(cols, axis=1)
-        return f.solve_many(rhs)
+        return f.solve_many(rhs, refine)
     raise ValueError("b must be 1-D (vector) or 2-D (n x nrhs block)")

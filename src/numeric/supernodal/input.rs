@@ -21,6 +21,25 @@ pub(crate) struct InputProgram {
 }
 
 impl InputProgram {
+    pub(crate) fn planned_bytes(
+        built: bool,
+        n: usize,
+        nnz: usize,
+        general: bool,
+    ) -> (usize, usize) {
+        if built {
+            return (0, 0);
+        }
+        let held =
+            std::mem::size_of::<[Li; 2]>() * nnz + std::mem::size_of::<[usize; 2]>() * (n + 1);
+        let extra = if general {
+            std::mem::size_of::<[usize; 3]>() * n
+        } else {
+            std::mem::size_of::<[usize; 2]>() * n
+        };
+        (held, held + extra)
+    }
+
     pub(crate) fn heap_bytes(&self) -> u64 {
         use crate::memory::vec_bytes;
         vec_bytes(&self.col_ptr)

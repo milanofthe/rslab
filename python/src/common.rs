@@ -136,7 +136,7 @@ pub fn csc_bytes<T>(col_ptr: &Vec<usize>, row_idx: &Vec<usize>, values: &Vec<T>)
 }
 
 impl Pattern {
-    pub fn new(n: usize, indptr: &[i64], indices: &[i64]) -> PyResult<Self> {
+    fn from_indices<I: CscIndex>(n: usize, indptr: &[I], indices: &[I]) -> PyResult<Self> {
         if indptr.len() != n + 1 {
             return Err(PyValueError::new_err(format!(
                 "indptr has length {}, expected n + 1 = {}",
@@ -144,11 +144,11 @@ impl Pattern {
                 n + 1
             )));
         }
-        let conv = |v: &[i64]| -> PyResult<Vec<usize>> {
+        let conv = |v: &[I]| -> PyResult<Vec<usize>> {
             v.iter()
                 .map(|&x| {
-                    usize::try_from(x)
-                        .map_err(|_| PyValueError::new_err("negative index in the CSC pattern"))
+                    x.to_usize()
+                        .ok_or_else(|| PyValueError::new_err("negative index in the CSC pattern"))
                 })
                 .collect()
         };
@@ -159,12 +159,26 @@ impl Pattern {
         })
     }
 
-    pub fn from_py(
+    pub fn from_any(
         n: usize,
-        indptr: &PyReadonlyArray1<i64>,
-        indices: &PyReadonlyArray1<i64>,
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        Self::new(n, indptr.as_slice()?, indices.as_slice()?)
+        macro_rules! try_index {
+            ($I:ty) => {
+                if let (Ok(ip), Ok(ix)) = (
+                    indptr.extract::<PyReadonlyArray1<$I>>(),
+                    indices.extract::<PyReadonlyArray1<$I>>(),
+                ) {
+                    return Self::from_indices(n, ip.as_slice()?, ix.as_slice()?);
+                }
+            };
+        }
+        try_index!(i32);
+        try_index!(i64);
+        Err(PyValueError::new_err(
+            "indptr and indices must both be int32 or both int64",
+        ))
     }
 
     pub fn nnz(&self) -> usize {
@@ -418,20 +432,20 @@ pub fn array2<T: Element + Copy + Default>(
 pub fn memory_plan_dict(
     py: Python<'_>,
     mut p: rslab::MemoryPlan,
-    pattern: &Pattern,
+    n: usize,
+    extra_pattern: Option<&Pattern>,
     value_bytes: usize,
 ) -> PyResult<PyObject> {
-    let (n, nnz, vb) = (
-        pattern.n as u64,
-        pattern.row_idx.len() as u64,
-        value_bytes as u64,
-    );
-    let idx = crate::constants::INDEX_BYTES;
-    let matrix = idx * (n + 1) + (idx + vb) * nnz;
-    p.analysis_bytes += csc_bytes(&pattern.col_ptr, &pattern.row_idx, &Vec::<u8>::new());
-    p.factor_bytes += matrix;
-    p.factor_peak_bytes += matrix;
-    p.solve_bytes += n * p.nrhs as u64 * vb;
+    let vb = value_bytes as u64;
+    if let Some(pattern) = extra_pattern {
+        let (pn, nnz) = (pattern.n as u64, pattern.row_idx.len() as u64);
+        let idx = std::mem::size_of::<usize>() as u64;
+        let matrix = idx * (pn + 1) + (idx + vb) * nnz;
+        p.analysis_bytes += csc_bytes(&pattern.col_ptr, &pattern.row_idx, &Vec::<u8>::new());
+        p.factor_bytes += matrix;
+        p.factor_peak_bytes += matrix;
+    }
+    p.solve_bytes += n as u64 * p.nrhs as u64 * vb;
     let d = PyDict::new_bound(py);
     d.set_item("threads", p.threads)?;
     d.set_item("nrhs", p.nrhs)?;

@@ -9,7 +9,7 @@
 //! to the kernels). Buffers grown by `Vec`'s amortized doubling are counted
 //! at the capacity the allocator hands out ([`grown`]).
 
-use crate::constants::{GEMM_SLAB, IDX32_BYTES, NODES_PER_WORKER, SCRATCH_KEEP};
+use crate::constants::{GEMM_SLAB, NODES_PER_WORKER, SCRATCH_KEEP};
 use crate::symbolic::SymbolicFactorization;
 use std::fmt;
 
@@ -138,13 +138,61 @@ impl fmt::Display for MemoryPlan {
 }
 
 pub(crate) fn worker_bytes(n: usize, maps: usize, workers: usize) -> (u64, u64) {
-    let during = workers * (NODES_PER_WORKER * maps * IDX32_BYTES * n + GEMM_SLAB);
-    let kept = (workers * maps * IDX32_BYTES * n) as u64;
+    let idx = std::mem::size_of::<u32>();
+    let during = workers * (NODES_PER_WORKER * maps * idx * n + GEMM_SLAB);
+    let kept = (workers * maps * idx * n) as u64;
     (during as u64, kept)
 }
 
 pub(crate) fn pooled_bytes(pools: usize, workers: usize, largest: u64) -> u64 {
     (pools * NODES_PER_WORKER * workers.max(1)) as u64 * largest.min(SCRATCH_KEEP)
+}
+
+pub(crate) struct SupernodalPlanInputs {
+    pub nrhs: usize,
+    pub analysis_bytes: u64,
+    pub nnz: usize,
+    pub input_built: bool,
+    pub general: bool,
+    pub factor: usize,
+    pub during_fixed: usize,
+    pub after: u64,
+    pub pools: usize,
+    pub value_bytes: usize,
+    pub solve_per_rhs: u64,
+}
+
+pub(crate) fn supernodal_plan(
+    sym: &SymbolicFactorization,
+    threads: usize,
+    p: SupernodalPlanInputs,
+    node_scratch: impl Fn(usize) -> u64,
+) -> MemoryPlan {
+    let (growth, growth_build) = crate::numeric::supernodal::InputProgram::planned_bytes(
+        p.input_built,
+        sym.n,
+        p.nnz,
+        p.general,
+    );
+    let ns = sym.supernodes.len();
+    let scratch: Vec<u64> = (0..ns).map(node_scratch).collect();
+    let maps = if p.general { 2 } else { 1 };
+    let (workers, kept) = worker_bytes(sym.n, maps, threads);
+    let largest = scratch.iter().copied().max().unwrap_or(0);
+    let pooled = pooled_bytes(p.pools, threads, largest);
+    let nodes = concurrent_peak(sym, threads, |s| scratch[s]);
+    let during = p.during_fixed as u64 + workers + pooled + nodes;
+    MemoryPlan {
+        threads,
+        nrhs: p.nrhs,
+        analysis_bytes: p.analysis_bytes,
+        analysis_growth_bytes: growth as u64,
+        factor_bytes: p.factor as u64,
+        factor_peak_bytes: (growth_build as u64).max(growth as u64 + during.max(p.after))
+            + crate::constants::BOOKKEEPING,
+        solve_bytes: (p.nrhs * p.value_bytes) as u64 * (2 * sym.n as u64 + p.solve_per_rhs),
+        kept_bytes: kept + pooled,
+    }
 }
 
 pub(crate) fn concurrent_peak(

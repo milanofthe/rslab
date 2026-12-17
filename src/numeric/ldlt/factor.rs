@@ -99,6 +99,18 @@ pub(super) struct LlEmitLdlt<T> {
 }
 
 impl<T: Scalar> LlEmitLdlt<T> {
+    pub(super) fn planned_bytes(n: usize, ns: usize) -> usize {
+        let per_node = std::mem::size_of::<AtomicUsize>()
+            + std::mem::size_of::<usize>()
+            + std::mem::size_of::<PanelOut>()
+            + PanelArena::<T>::node_overhead()
+            + crate::numeric::supernodal::forest_node_overhead();
+        let per_col = std::mem::size_of::<[usize; 2]>()
+            + std::mem::size_of::<[T; 2]>()
+            + std::mem::size_of::<bool>();
+        ns * per_node + n * per_col
+    }
+
     fn new(
         sym: &SymbolicFactorization,
         sched: &LlSchedule,

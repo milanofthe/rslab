@@ -2,7 +2,6 @@
 //! factor many value sets on it. Also the one-shot factor functions, which
 //! are the analysis and the factorization of one value set.
 
-use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rslab::{
@@ -138,14 +137,14 @@ impl<S: Analysis> Analyzed<S> {
     fn analyze(
         py: Python<'_>,
         n: usize,
-        indptr: PyReadonlyArray1<i64>,
-        indices: PyReadonlyArray1<i64>,
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
         data: &Bound<'_, PyAny>,
         settings: Option<PySettings>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let st = settings_from(settings, kwargs)?;
-        let pattern = Pattern::from_py(n, &indptr, &indices)?;
+        let pattern = Pattern::from_any(n, indptr, indices)?;
         with_dtype!(data, |T| {
             let a = S::matrix::<T>(&pattern, vector(data, "data")?)?;
             let opts = st.resolved();
@@ -200,7 +199,7 @@ impl<S: Analysis> Analyzed<S> {
             heavy(py, || sym.plan::<T>(&opts, nrhs)),
             std::mem::size_of::<T>()
         ))?;
-        memory_plan_dict(py, plan, &self.pattern, vb)
+        memory_plan_dict(py, plan, self.pattern.n, Some(&self.pattern), vb)
     }
 
     fn heap_bytes(&self) -> u64 {
@@ -383,8 +382,8 @@ impl PyLdltSymbolic {
 pub fn analyze_ldlt(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -399,8 +398,8 @@ pub fn analyze_ldlt(
 pub fn ldlt_factor(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -580,8 +579,8 @@ impl PyLuSymbolic {
 pub fn analyze_lu(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -596,8 +595,8 @@ pub fn analyze_lu(
 pub fn lu_factor(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -777,8 +776,8 @@ impl PyKluSymbolic {
 pub fn analyze_klu(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -793,8 +792,8 @@ pub fn analyze_klu(
 pub fn klu_factor(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
@@ -810,7 +809,6 @@ pub fn klu_factor(
 #[pyclass(name = "AutoSymbolic", module = "rslab")]
 pub struct PyAutoSymbolic {
     sym: std::sync::Arc<rslab::AutoSymbolic>,
-    pattern: Pattern,
     settings: PySettings,
 }
 
@@ -837,8 +835,7 @@ impl PyAutoSymbolic {
     /// included.
     #[getter]
     fn heap_bytes(&self) -> u64 {
-        let p = &self.pattern;
-        self.sym.heap_bytes() + csc_bytes(&p.col_ptr, &p.row_idx, &Vec::<u8>::new())
+        self.sym.heap_bytes()
     }
 
     /// The heap a factorization needs, predicted from the analysis (see
@@ -878,7 +875,7 @@ impl PyAutoSymbolic {
         let plan = plan.ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("the pattern is not analyzed yet")
         })?;
-        memory_plan_dict(py, plan, &self.pattern, vb)
+        memory_plan_dict(py, plan, self.sym.n(), None, vb)
     }
 
     /// Numeric factorization of ``data`` on the analyzed pattern.
@@ -901,16 +898,23 @@ impl PyAutoSymbolic {
     /// RuntimeError
     ///     If the matrix is numerically singular.
     fn factor(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Auto> {
-        let p = &self.pattern;
-        let values = Values::of(py, data, &p.col_ptr, &p.row_idx, false)?;
+        let layout = self.sym.layout();
+        let values = Values::of(py, data, layout.col_ptr(), layout.row_idx(), false)?;
         with_dtype!(values.data(), |T| {
-            let a = p.general::<T>(values.read()?)?;
+            let d = values.read::<T>()?;
+            if d.len() != layout.nnz() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "data length {} does not match the pattern nnz {}",
+                    d.len(),
+                    layout.nnz()
+                )));
+            }
             let mut s = rslab::AutoSolver::<T>::new(self.sym.clone());
-            s.values_mut().copy_from_slice(&a.values);
+            s.values_mut().copy_from_slice(&d);
             let opts = self.settings.resolved();
             heavy(py, || s.refactor(&opts)).map_err(map_err)?;
             Ok(Auto {
-                inner: T::auto(Pair::new(s, a)),
+                inner: T::auto(Pair::new(s, ())),
                 settings: opts,
             })
         })
@@ -928,15 +932,15 @@ impl PyAutoSymbolic {
 pub fn analyze_auto(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyAutoSymbolic> {
     let settings = settings_from(settings, kwargs)?;
     let st = settings.resolved();
-    let pattern = Pattern::from_py(n, &indptr, &indices)?;
+    let pattern = Pattern::from_any(n, indptr, indices)?;
     with_dtype!(data, |T| {
         let a = pattern.general::<T>(vector(data, "data")?)?;
         let sym = heavy(py, || {
@@ -945,7 +949,6 @@ pub fn analyze_auto(
         .map_err(map_err)?;
         Ok(PyAutoSymbolic {
             sym: std::sync::Arc::new(sym),
-            pattern: pattern.clone(),
             settings: settings.clone(),
         })
     })
@@ -958,19 +961,19 @@ pub fn analyze_auto(
 pub fn auto_factor(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Auto> {
     let st = settings_from(settings, kwargs)?.resolved();
-    let pattern = Pattern::from_py(n, &indptr, &indices)?;
+    let pattern = Pattern::from_any(n, indptr, indices)?;
     with_dtype!(data, |T| {
         let a = pattern.general::<T>(vector(data, "data")?)?;
         let s = heavy(py, || rslab::AutoSolver::<T>::factor(&a, &st)).map_err(map_err)?;
         Ok(Auto {
-            inner: T::auto(Pair::new(s, a)),
+            inner: T::auto(Pair::new(s, ())),
             settings: st.clone(),
         })
     })

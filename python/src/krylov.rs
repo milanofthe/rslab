@@ -1,7 +1,6 @@
 //! The Krylov solvers: the shared implementations behind the handle methods
 //! (factor as preconditioner) and the unpreconditioned module functions.
 
-use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 use rslab::{
     cocg as cocg_core, cocr as cocr_core, gmres as gmres_core, gmres_block as gmres_block_core,
@@ -17,8 +16,8 @@ use rslab::constants::{KRYLOV_MAX_ITER, KRYLOV_TOL};
 /// An explicit CSC operator handed in from Python: `(n, indptr, indices, data)`.
 pub type Operator<'py> = (
     usize,
-    PyReadonlyArray1<'py, i64>,
-    PyReadonlyArray1<'py, i64>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
     Bound<'py, PyAny>,
 );
 
@@ -279,7 +278,7 @@ fn plain(
     method: Method<'_, '_>,
 ) -> PyResult<PyObject> {
     let (n, indptr, indices, data) = operator;
-    let pat = Pattern::from_py(n, &indptr, &indices)?;
+    let pat = Pattern::from_any(n, &indptr, &indices)?;
     let data = &data;
     with_dtype!(data, |T| {
         let a = pat.operator::<T>(vector(data, "data")?)?;
@@ -307,8 +306,8 @@ fn plain(
 pub fn gmres_plain(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     b: &Bound<'_, PyAny>,
     tol: f64,
@@ -322,7 +321,7 @@ pub fn gmres_plain(
     };
     plain(
         py,
-        (n, indptr, indices, data.clone()),
+        (n, indptr.clone(), indices.clone(), data.clone()),
         b,
         tol,
         maxit,
@@ -340,8 +339,8 @@ pub fn gmres_plain(
 pub fn gmres_block_plain(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     b: &Bound<'_, PyAny>,
     tol: f64,
@@ -355,7 +354,7 @@ pub fn gmres_block_plain(
     };
     plain(
         py,
-        (n, indptr, indices, data.clone()),
+        (n, indptr.clone(), indices.clone(), data.clone()),
         b,
         tol,
         maxit,
@@ -373,8 +372,8 @@ pub fn gmres_block_plain(
 pub fn cocg_plain(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     b: &Bound<'_, PyAny>,
     tol: f64,
@@ -383,7 +382,7 @@ pub fn cocg_plain(
 ) -> PyResult<PyObject> {
     plain(
         py,
-        (n, indptr, indices, data.clone()),
+        (n, indptr.clone(), indices.clone(), data.clone()),
         b,
         tol,
         maxit,
@@ -401,8 +400,8 @@ pub fn cocg_plain(
 pub fn cocr_plain(
     py: Python<'_>,
     n: usize,
-    indptr: PyReadonlyArray1<i64>,
-    indices: PyReadonlyArray1<i64>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
     b: &Bound<'_, PyAny>,
     tol: f64,
@@ -411,7 +410,7 @@ pub fn cocr_plain(
 ) -> PyResult<PyObject> {
     plain(
         py,
-        (n, indptr, indices, data.clone()),
+        (n, indptr.clone(), indices.clone(), data.clone()),
         b,
         tol,
         maxit,

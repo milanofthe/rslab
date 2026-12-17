@@ -307,6 +307,33 @@ pub trait Factorization<T: Scalar>: Preconditioner<T> {
         b: &[T],
         policy: &crate::refine::RefinePolicy,
     ) -> Result<(Vec<T>, crate::refine::RefineOutcome), RslabError>;
+    /// Solve `A X = B` for a column-major `n x nrhs` block with iterative
+    /// refinement against `a`.
+    fn solve_refined_many(
+        &self,
+        a: &dyn crate::refine::RefineOperator<T>,
+        b: &[T],
+        nrhs: usize,
+        policy: &crate::refine::RefinePolicy,
+    ) -> Result<(Vec<T>, Vec<crate::refine::RefineOutcome>), RslabError> {
+        let n = self.n();
+        let mut x = self.solve_many(b, nrhs)?;
+        let floors = self.perturbations();
+        let mut outcomes = Vec::with_capacity(nrhs);
+        for c in 0..nrhs {
+            let range = c * n..(c + 1) * n;
+            let outcome = crate::refine::refine_in_place(
+                a,
+                &floors,
+                &b[range.clone()],
+                &mut x[range],
+                policy,
+                |r| self.solve(r),
+            )?;
+            outcomes.push(outcome);
+        }
+        Ok((x, outcomes))
+    }
     /// Stored factor entries, the memory metric.
     fn factor_nnz(&self) -> usize;
     /// Pivots lifted by the static regularization (0 for an exact factor).

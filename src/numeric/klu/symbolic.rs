@@ -1,10 +1,7 @@
 //! The analysis: the block triangular form and the per-block orderings.
 
 use super::*;
-use crate::constants::{
-    IDX32_BYTES, KLU_DFS_BYTES_PER_COL, KLU_FACTOR_ARRAYS, KLU_F_RESERVE_DIV, KLU_L_RESERVE,
-    KLU_PAR_BLOCK_BYTES, KLU_U_RESERVE, WORD_BYTES,
-};
+use crate::constants::{KLU_FACTOR_ARRAYS, KLU_F_RESERVE_DIV, KLU_L_RESERVE, KLU_U_RESERVE};
 use crate::sparse::csc::CscPattern;
 use crate::symbolic::OrderingMethod::{self, Amd, Amf};
 
@@ -113,12 +110,15 @@ impl KluSymbolic {
             }
         }
         let n1 = (n + 1) as u64;
-        let (idx, word) = (IDX32_BYTES as u64, WORD_BYTES as u64);
+        let (idx, word) = (
+            std::mem::size_of::<Ki>() as u64,
+            std::mem::size_of::<usize>() as u64,
+        );
         let (seq_arrays, seq_block) = if nblocks == 1 {
             let moved = |s: &BlockCaps| {
                 (
                     (s.l + s.u + s.diag) as u64,
-                    (IDX32_BYTES * (s.l + s.u) + WORD_BYTES * (s.colptr[0] + s.colptr[1])) as u64,
+                    idx * (s.l + s.u) as u64 + word * (s.colptr[0] + s.colptr[1]) as u64,
                 )
             };
             let (m1, m2) = (moved(&seq), moved(&seq_second));
@@ -130,7 +130,7 @@ impl KluSymbolic {
             )
         } else {
             let entries = cap.iter().sum::<usize>() as u64;
-            let colptrs = (KLU_FACTOR_ARRAYS * WORD_BYTES) as u64;
+            let colptrs = KLU_FACTOR_ARRAYS as u64 * word;
             let (a1, a2) = (seq.bytes(), seq_second.bytes());
             (
                 (entries + n as u64, idx * entries + colptrs * n1),
@@ -235,19 +235,22 @@ impl KluSymbolic {
         let (n, nnz) = (self.n as u64, self.nnz as u64);
         let nblocks = (self.block_ptr.len() - 1) as u64;
         let price = |(v, o): (u64, u64)| v * vb + o;
-        let (idx, word) = (IDX32_BYTES as u64, WORD_BYTES as u64);
+        let (idx, word) = (
+            std::mem::size_of::<Ki>() as u64,
+            std::mem::size_of::<usize>() as u64,
+        );
         let parallel = self.parallel_blocks::<T>();
         let threads = if parallel { rspool::threads() } else { 1 };
         let entries = fill.l_nnz + fill.u_nnz + fill.f_nnz;
-        let colptrs = (KLU_FACTOR_ARRAYS * WORD_BYTES) as u64;
+        let colptrs = KLU_FACTOR_ARRAYS as u64 * word;
         let exact = (entries + n) * vb + idx * entries + colptrs * (n + 1);
         let arrays = if parallel {
             exact
         } else {
             price(fill.seq_arrays)
         };
-        let supernode_layout = (idx + 1) * n;
-        let row_scaling = word * n;
+        let supernode_layout = (idx + std::mem::size_of::<bool>() as u64) * n;
+        let row_scaling = std::mem::size_of::<f64>() as u64 * n;
         let row_perm_and_input_columns = word * (2 * n + 1);
         let col_perm = word * n;
         let block_ptr = word * (nblocks + 1);
@@ -265,7 +268,7 @@ impl KluSymbolic {
             if super::factor::planned(bn, nlev) {
                 planned += 1;
                 levels += (std::mem::size_of::<Ki>() * bn
-                    + IDX32_BYTES * (nlev + 1)
+                    + std::mem::size_of::<u32>() * (nlev + 1)
                     + std::mem::size_of::<u64>() * nlev) as u64;
             }
         }
@@ -273,15 +276,12 @@ impl KluSymbolic {
         let around = around + (crate::memory::pushed(planned) * entry) as u64 + levels;
         let factor = arrays + around;
         let max_bn = self.max_block_size() as u64;
-        let sort_entry = std::mem::size_of::<(Ki, T)>() as u64;
-        let scratch = max_bn * (KLU_DFS_BYTES_PER_COL + vb + sort_entry);
+        let scratch = max_bn * super::factor::KluScratch::<T>::bytes_per_col();
         let second_pinv = self.second.as_ref().map_or(0, |_| idx * n);
         let base = word * n + word * nnz + word * n + second_pinv + supernode_layout;
+        let par_block = std::mem::size_of::<super::factor::BlockFactor<T>>() as u64;
         let during = if parallel {
-            base + price(fill.par_blocks)
-                + exact
-                + threads as u64 * scratch
-                + KLU_PAR_BLOCK_BYTES * nblocks
+            base + price(fill.par_blocks) + exact + threads as u64 * scratch + par_block * nblocks
         } else {
             base + arrays + price(fill.seq_block) + scratch
         };
