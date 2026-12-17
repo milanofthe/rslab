@@ -10,69 +10,48 @@
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
+use crate::sparse::layout::Triplets;
 
-use super::Rng;
+use super::{build_gen_triplets, build_sym_triplets, diag_loaded_triplets, Rng};
+
+fn random_triplets<T: Scalar>(
+    n: usize,
+    per: usize,
+    alpha: f64,
+    symmetric: bool,
+    seed: u64,
+) -> Triplets<T> {
+    diag_loaded_triplets(n, alpha, symmetric, seed, |rng, push| {
+        for a in 0..n {
+            for _ in 0..per {
+                let b = (rng.next_u64() as usize) % n;
+                if symmetric {
+                    if b < a {
+                        push(a, b, rng.range(-1.0, 1.0));
+                    }
+                } else if b != a {
+                    push(b, a, rng.range(-1.0, 1.0));
+                }
+            }
+        }
+    })
+}
 
 /// Random **symmetric** sparse SPD matrix: ~`avg_deg` random off-diagonals per
 /// row, each diagonal loaded to its row's |off|-sum plus `alpha` (strict diagonal
 /// dominance => SPD). `alpha` is the conditioning knob.
 pub fn random_spd<T: Scalar>(n: usize, avg_deg: usize, alpha: f64, seed: u64) -> CscMatrix<T> {
-    let mut rng = Rng::new(seed);
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    let mut vals = Vec::new();
-    let mut absum = vec![0.0f64; n];
-    let per = (avg_deg / 2).max(1);
-    for i in 0..n {
-        for _ in 0..per {
-            let j = (rng.next_u64() as usize) % n;
-            if j >= i {
-                continue;
-            }
-            let w = rng.range(-1.0, 1.0);
-            rows.push(i);
-            cols.push(j);
-            vals.push(T::from_real(w));
-            absum[i] += w.abs();
-            absum[j] += w.abs();
-        }
-    }
-    for k in 0..n {
-        rows.push(k);
-        cols.push(k);
-        vals.push(T::from_real(absum[k] + alpha));
-    }
-    super::build_sym(n, &rows, &cols, &vals)
+    build_sym_triplets(
+        n,
+        &random_triplets(n, (avg_deg / 2).max(1), alpha, true, seed),
+    )
 }
 
 /// Random **unsymmetric** sparse matrix with diagonal loading. `avg_deg` random
 /// entries per column anywhere off-diagonal; the diagonal is loaded to dominate
 /// the column's |off|-sum plus `alpha`, keeping it nonsingular.
 pub fn random_unsym<T: Scalar>(n: usize, avg_deg: usize, alpha: f64, seed: u64) -> GeneralCsc<T> {
-    let mut rng = Rng::new(seed);
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    let mut vals = Vec::new();
-    let mut colsum = vec![0.0f64; n];
-    for j in 0..n {
-        for _ in 0..avg_deg.max(1) {
-            let i = (rng.next_u64() as usize) % n;
-            if i == j {
-                continue;
-            }
-            let w = rng.range(-1.0, 1.0);
-            rows.push(i);
-            cols.push(j);
-            vals.push(T::from_real(w));
-            colsum[j] += w.abs();
-        }
-    }
-    for k in 0..n {
-        rows.push(k);
-        cols.push(k);
-        vals.push(T::from_real(colsum[k] + alpha));
-    }
-    super::build_gen(n, &rows, &cols, &vals)
+    build_gen_triplets(n, &random_triplets(n, avg_deg.max(1), alpha, false, seed))
 }
 
 /// Spectral generator (`xLATMS`-style): `A = Q Lambda Q^T` with a prescribed spectrum so
@@ -121,21 +100,17 @@ pub fn spectral<T: Scalar>(n: usize, kappa: f64, indefinite: bool, seed: u64) ->
             q[r * n + col] = sn * a + cs * b;
         }
     }
-    let mut rows = Vec::with_capacity(n * (n + 1) / 2);
-    let mut cols = Vec::with_capacity(n * (n + 1) / 2);
-    let mut vals = Vec::with_capacity(n * (n + 1) / 2);
+    let mut t = Triplets::with_capacity(n * (n + 1) / 2);
     for i in 0..n {
         for j in 0..=i {
             let mut s = 0.0;
             for k in 0..n {
                 s += q[i * n + k] * eig[k] * q[j * n + k];
             }
-            rows.push(i);
-            cols.push(j);
-            vals.push(T::from_real(s));
+            t.push(i, j, T::from_real(s));
         }
     }
-    super::build_sym(n, &rows, &cols, &vals)
+    build_sym_triplets(n, &t)
 }
 
 #[cfg(test)]

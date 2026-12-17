@@ -15,8 +15,9 @@ mod store;
 pub(crate) use forest::{ll_forest, node_overhead as forest_node_overhead};
 pub(crate) use input::{Input, InputProgram};
 pub(crate) use node::{
-    block_rows, cut, cut_2d, index_landing, merge_updaters, perturb_pivot, row_block,
-    schur_tile_dims, schur_tiles, unit_share, CmodPlan, Gloc, Span,
+    accept_pivot, accumulate_row_weights, cut, cut_2d, gather_panel_cols, gemm_outer,
+    index_landing, merge_updaters, run_part_chunks, schur_tile_dims, schur_tiles,
+    static_pivot_floor, unit_row_range, unit_share, CmodPlan, FactorCtx, Gloc, Span,
 };
 pub(crate) use schedule::{emit_refcount_offsets, Li, LlSchedule};
 pub(crate) use store::{Cells, PanelPtr, ScratchPool};

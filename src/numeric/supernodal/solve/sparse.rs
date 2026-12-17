@@ -42,7 +42,7 @@
 //! pairs are fixed by the columns, so `Z` has the same bits for every thread
 //! count.
 
-use super::{solve_diagonal, sub_assign, SolvePlan, NONE};
+use super::{solve_diagonal, sub_assign, supernode_of, SolvePlan, NONE};
 use crate::constants::SOLVE_PORT_BLOCK;
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
@@ -113,10 +113,7 @@ struct ForwardBlock<T> {
 
 impl<T: Scalar> SolvePlan<T> {
     pub(crate) fn column_maps(&self, perm: &[usize]) -> ColumnMaps {
-        let mut sn_of = vec![0u32; self.n];
-        for s in 0..self.sn_col.len() - 1 {
-            sn_of[self.sn_col[s] as usize..self.sn_col[s + 1] as usize].fill(s as u32);
-        }
+        let sn_of = supernode_of(&self.sn_col, self.n);
         let elim_of = crate::ordering::inverse(perm);
         ColumnMaps { sn_of, elim_of }
     }
@@ -193,9 +190,9 @@ impl<T: Scalar> SolvePlan<T> {
         t: &mut Vec<T>,
     ) {
         debug_assert!(self.diag_inv.is_empty(), "the plan is not unit-diagonal");
-        let (_, w, r0, m, _, _) = self.node(s);
-        self.fwd_node_core(s, nr, &mut y[base * nr..(base + w) * nr], false, t);
-        for (r, &row) in self.rows[r0..r0 + m].iter().enumerate() {
+        let nd = self.view(s);
+        self.fwd_node_core(s, nr, &mut y[base * nr..(base + nd.w) * nr], false, t);
+        for (r, &row) in self.rows[nd.r0..nd.r0 + nd.m].iter().enumerate() {
             let q = map[row as usize] as usize;
             sub_assign(&mut y[q * nr..(q + 1) * nr], &t[r * nr..(r + 1) * nr]);
         }

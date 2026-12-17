@@ -177,14 +177,13 @@ impl<T: Scalar> BlockArnoldi<T> {
 
     fn orthonormalize_block(&mut self, cols: usize) -> usize {
         let (n, p, chunk) = (self.n, self.p, self.chunk);
-        self.sub.iter_mut().for_each(|v| *v = T::zero());
+        self.sub.fill(T::zero());
         for c in 0..p {
             self.norms[c] = norm2(&self.basis[(cols + c) * n..(cols + c + 1) * n]);
         }
         {
             let (v, w) = self.basis.split_at_mut(cols * n);
-            panel_project(v, cols, w, p, n, chunk, &mut self.proj, &mut self.scratch);
-            panel_subtract(v, cols, w, p, n, chunk, &self.proj);
+            panel_orth(v, cols, w, p, n, chunk, &mut self.proj, &mut self.scratch);
         }
         let mut rank = 0;
         for c in 0..p {
@@ -192,12 +191,10 @@ impl<T: Scalar> BlockArnoldi<T> {
             let (vq, rest) = self.basis.split_at_mut(k * n);
             let wc = &mut rest[..n];
             let own = &mut self.own[..c];
-            panel_project(&vq[cols * n..], c, wc, 1, n, chunk, own, &mut self.scratch);
-            panel_subtract(&vq[cols * n..], c, wc, 1, n, chunk, own);
+            panel_orth(&vq[cols * n..], c, wc, 1, n, chunk, own, &mut self.scratch);
             if norm2(wc) < self.reorth_eta * self.norms[c] {
                 let again = &mut self.again[..k];
-                panel_project(vq, k, wc, 1, n, chunk, again, &mut self.scratch);
-                panel_subtract(vq, k, wc, 1, n, chunk, again);
+                panel_orth(vq, k, wc, 1, n, chunk, again, &mut self.scratch);
                 for (j, &g) in again[..cols].iter().enumerate() {
                     self.proj[j * p + c] = self.proj[j * p + c] + g;
                 }
@@ -349,6 +346,21 @@ impl<T: Scalar> BlockArnoldi<T> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn panel_orth<T: Scalar>(
+    v: &[T],
+    cols: usize,
+    w: &mut [T],
+    q: usize,
+    n: usize,
+    chunk: usize,
+    coef: &mut [T],
+    scratch: &mut [T],
+) {
+    panel_project(v, cols, w, q, n, chunk, coef, scratch);
+    panel_subtract(v, cols, w, q, n, chunk, coef);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn replace<T: Scalar>(
     vq: &[T],
     wc: &mut [T],
@@ -360,11 +372,10 @@ fn replace<T: Scalar>(
     scratch: &mut [T],
 ) {
     for i in 0..n {
-        wc.iter_mut().for_each(|v| *v = T::zero());
+        wc.fill(T::zero());
         wc[i] = T::one();
         for _ in 0..2 {
-            panel_project(vq, k, wc, 1, n, chunk, coef, scratch);
-            panel_subtract(vq, k, wc, 1, n, chunk, coef);
+            panel_orth(vq, k, wc, 1, n, chunk, coef, scratch);
         }
         let nrm = norm2(wc);
         if nrm >= eta {
@@ -373,7 +384,7 @@ fn replace<T: Scalar>(
             return;
         }
     }
-    wc.iter_mut().for_each(|v| *v = T::zero());
+    wc.fill(T::zero());
 }
 
 #[cfg(test)]

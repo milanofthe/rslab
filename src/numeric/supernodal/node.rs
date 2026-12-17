@@ -2,8 +2,182 @@
 //! the global-to-local row map.
 
 use super::Li;
+use crate::error::RslabError;
+use crate::numeric::gemm_tuning::KernelTuning;
+use crate::numeric::settings::{Settings, ZeroPivotAction};
 use crate::numeric::supernodal::panel::Layout;
 use crate::scalar::Scalar;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FactorCtx<'a, T> {
+    pub sym: &'a crate::symbolic::SymbolicFactorization,
+    pub inp: super::Input<'a, T>,
+    pub sched: &'a super::LlSchedule,
+    pub perturb_floor: Option<f64>,
+    pub kt: KernelTuning<'a>,
+}
+
+impl<'a, T> FactorCtx<'a, T> {
+    #[inline]
+    pub(crate) fn start_node(
+        &self,
+        s: usize,
+    ) -> Result<(&'a crate::symbolic::Supernode, usize, usize), RslabError> {
+        self.kt.interrupted()?;
+        let snode = &self.sym.supernodes[s];
+        Ok((snode, snode.first_col, snode.ncol))
+    }
+}
+
+pub(crate) fn static_pivot_floor<T: Scalar>(
+    values: impl Iterator<Item = T>,
+    opts: &Settings,
+) -> Option<f64> {
+    match opts.pivoting.on_zero_pivot {
+        ZeroPivotAction::Fail => None,
+        ZeroPivotAction::PerturbToEps { abs_floor } => Some(abs_floor.max(0.0)),
+        ZeroPivotAction::ForceAccept => {
+            let anorm = values.map(|v| v.magnitude()).fold(0.0, f64::max);
+            Some(anorm.max(1.0) * f64::EPSILON)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn accept_pivot<T: Scalar>(
+    piv: T,
+    k: usize,
+    perturb_floor: Option<f64>,
+    floors: &mut Vec<(usize, T)>,
+) -> Result<T, RslabError> {
+    match perturb_floor {
+        Some(floor) if piv.magnitude() < floor => {
+            let lifted = perturb_pivot(piv, floor);
+            floors.push((k, lifted - piv));
+            Ok(lifted)
+        }
+        None if piv == T::zero() => Err(RslabError::NumericallyRankDeficient),
+        _ => Ok(piv),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) unsafe fn gemm_outer<T: Scalar, const ROW_MAJOR: bool>(
+    m: usize,
+    n: usize,
+    k: usize,
+    dst: &mut Vec<T>,
+    lhs: *const T,
+    lhs_cs: usize,
+    rhs: *const T,
+    rhs_rs: usize,
+) {
+    crate::memory::grow(dst, m * n);
+    let (dst_cs, dst_rs) = if ROW_MAJOR {
+        (1, n as isize)
+    } else {
+        (m as isize, 1)
+    };
+    crate::dense::gemm_backend::gemm(
+        m,
+        n,
+        k,
+        dst.as_mut_ptr(),
+        dst_cs,
+        dst_rs,
+        false,
+        lhs,
+        lhs_cs as isize,
+        1,
+        rhs,
+        1,
+        rhs_rs as isize,
+        T::zero(),
+        T::one(),
+        false,
+        false,
+        false,
+        gemm::Parallelism::None,
+    );
+}
+
+pub(crate) fn gather_panel_cols<T: Scalar>(
+    dst: &mut Vec<T>,
+    buf: &[T],
+    lay: Layout,
+    kb: usize,
+    ke: usize,
+    mt: usize,
+) {
+    let pw = ke - kb;
+    crate::memory::grow(dst, mt * pw);
+    for q in 0..pw {
+        for r in lay.runs(ke..ke + mt, kb + q..kb + q + 1) {
+            let (r0, len) = (r.rows.start - ke, r.rows.len());
+            dst[r0 + q * mt..r0 + len + q * mt].copy_from_slice(&buf[r.off..r.off + len]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accumulate_row_weights(
+    rows: &[Li],
+    mut r: usize,
+    gloc: &Gloc<'_>,
+    ncol: usize,
+    ncb: usize,
+    nrb: usize,
+    cb: usize,
+    col_flops: usize,
+    weight: &mut [f64],
+) {
+    while r < rows.len() {
+        let rb = row_block(gloc[rows[r] as usize] as usize, ncol, ncb);
+        let re = r + rows[r..]
+            .partition_point(|&g| row_block(gloc[g as usize] as usize, ncol, ncb) == rb);
+        weight[cb * nrb + rb] += ((re - r) * col_flops) as f64;
+        r = re;
+    }
+}
+
+pub(crate) fn unit_row_range(
+    rb0: usize,
+    rb1: usize,
+    ncol: usize,
+    ncb: usize,
+    nrow: usize,
+) -> (usize, usize) {
+    (
+        block_rows(rb0, ncol, ncb, nrow).0,
+        block_rows(rb1 - 1, ncol, ncb, nrow).1,
+    )
+}
+
+pub(crate) fn run_part_chunks(
+    parts: [(usize, usize); 2],
+    chunk_size: usize,
+    par: bool,
+    work: rspool::Work<'_>,
+    f: impl Fn(usize, usize) + Sync + Send,
+) {
+    if par {
+        let step = chunk_size.max(1);
+        let chunks: Vec<(usize, usize)> = parts
+            .iter()
+            .flat_map(|&(p0, p1)| (p0..p1).step_by(step).map(move |t| (t, (t + step).min(p1))))
+            .collect();
+        rspool::ranges(chunks.len(), work, |r| {
+            r.for_each(|q| f(chunks[q].0, chunks[q].1))
+        });
+    } else {
+        for (p0, p1) in parts {
+            if p1 > p0 {
+                f(p0, p1);
+            }
+        }
+    }
+}
 
 // https://github.com/milanofthe/rslab/issues/289
 pub(crate) struct CmodPlan {
@@ -123,10 +297,26 @@ pub(crate) struct Span {
 }
 
 impl CmodPlan {
-    /// The plan of supernode `s` over its `updaters`; `lists(k)` gives an
-    /// updater's pivot count and its off-block `L` row and `U` column lists
-    /// (the rows and columns of its panel past its pivots). With `count_u`
-    /// the `U12` updates count as work too (the LU kernel).
+    pub(crate) fn symmetric<T: Scalar>(
+        sym: &crate::symbolic::SymbolicFactorization,
+        s: usize,
+        sched: &super::LlSchedule,
+        k: &crate::Kernels,
+    ) -> Self {
+        Self::new::<T>(
+            sym,
+            s,
+            sched.updaters(s),
+            |kk| {
+                let nck = sym.supernodes[kk].ncol;
+                let ok = &sched.rows(kk)[nck..];
+                (nck, ok, ok)
+            },
+            false,
+            k,
+        )
+    }
+
     pub fn new<'a, T: Scalar>(
         sym: &crate::symbolic::SymbolicFactorization,
         s: usize,
@@ -326,27 +516,15 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
         unsafe {
             if is_diagonal_block {
                 let mut diag = pool.take();
-                crate::memory::grow(&mut diag, w * w);
-                gemm(
+                gemm_outer::<T, false>(
                     w,
                     w,
                     pw,
-                    diag.as_mut_ptr(),
-                    w as isize,
-                    1,
-                    false,
+                    &mut diag,
                     g.as_ptr().add(a),
-                    mt as isize,
-                    1,
+                    mt,
                     r.as_ptr().add(a),
-                    1,
-                    r_ld as isize,
-                    T::zero(),
-                    T::one(),
-                    false,
-                    false,
-                    false,
-                    mode,
+                    r_ld,
                 );
                 for j in 0..w {
                     let col = base.get().add(lay.at(k0 + a + j, k0 + a + j));

@@ -13,11 +13,17 @@ use crate::sparse::general::GeneralCsc;
 
 /// Sparse entries as parallel `(rows, cols, vals)` lists (coordinate form),
 /// duplicate positions summing.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Triplets<T = f64> {
     pub rows: Vec<usize>,
     pub cols: Vec<usize>,
     pub vals: Vec<T>,
+}
+
+impl<T> Default for Triplets<T> {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
 }
 
 impl<T> Triplets<T> {
@@ -90,36 +96,48 @@ pub struct CscLayout {
     slot: Vec<usize>,
 }
 
+pub(crate) fn bucket_entries(
+    ty: &str,
+    n: usize,
+    rows: &[usize],
+    cols: &[usize],
+    by_row: bool,
+) -> Result<(Vec<usize>, Vec<usize>), RslabError> {
+    if rows.len() != cols.len() {
+        return Err(RslabError::InvalidInput(format!(
+            "{ty}: {} rows but {} cols",
+            rows.len(),
+            cols.len()
+        )));
+    }
+    if let Some((&r, &c)) = (rows.iter().zip(cols)).find(|&(&r, &c)| r >= n || c >= n) {
+        return Err(RslabError::InvalidInput(format!(
+            "{ty}: index ({r}, {c}) out of bounds for {n}x{n}"
+        )));
+    }
+    let keys = if by_row { rows } else { cols };
+    let mut start = vec![0usize; n + 1];
+    for &k in keys {
+        start[k + 1] += 1;
+    }
+    for j in 0..n {
+        start[j + 1] += start[j];
+    }
+    let mut next = start[..n].to_vec();
+    let mut order = vec![0usize; keys.len()];
+    for (idx, &k) in keys.iter().enumerate() {
+        order[next[k]] = idx;
+        next[k] += 1;
+    }
+    Ok((start, order))
+}
+
 impl CscLayout {
     /// The layout of the entries at `(rows[k], cols[k])` in an `n x n`
     /// matrix. Fails if the lists differ in length or an entry lies outside
     /// the matrix.
     pub fn new(n: usize, rows: &[usize], cols: &[usize]) -> Result<Self, RslabError> {
-        if rows.len() != cols.len() {
-            return Err(RslabError::InvalidInput(format!(
-                "CscLayout: {} rows but {} cols",
-                rows.len(),
-                cols.len()
-            )));
-        }
-        if let Some((&r, &c)) = (rows.iter().zip(cols)).find(|&(&r, &c)| r >= n || c >= n) {
-            return Err(RslabError::InvalidInput(format!(
-                "CscLayout: index ({r}, {c}) out of bounds for {n}x{n}"
-            )));
-        }
-        let mut col_start = vec![0usize; n + 1];
-        for &c in cols {
-            col_start[c + 1] += 1;
-        }
-        for j in 0..n {
-            col_start[j + 1] += col_start[j];
-        }
-        let mut order = vec![0usize; rows.len()];
-        let mut next = col_start[..n].to_vec();
-        for (k, &c) in cols.iter().enumerate() {
-            order[next[c]] = k;
-            next[c] += 1;
-        }
+        let (col_start, mut order) = bucket_entries("CscLayout", n, rows, cols, false)?;
         let mut col_ptr = Vec::with_capacity(n + 1);
         col_ptr.push(0);
         let mut row_idx = Vec::with_capacity(rows.len());

@@ -55,14 +55,42 @@ impl<T: Scalar> MtxMatrix<T> {
     }
 }
 
+fn read_text(path: &Path) -> Result<String, RslabError> {
+    std::fs::read_to_string(path)
+        .map_err(|e| RslabError::IoError(format!("{}: {}", path.display(), e)))
+}
+
+fn parse_complex_pair(toks: &[&str]) -> Option<Complex<f64>> {
+    Some(Complex::new(
+        toks[0].parse::<f64>().ok()?,
+        toks[1].parse::<f64>().ok()?,
+    ))
+}
+
+fn parse_usize_field(
+    source: &str,
+    line_no: usize,
+    what: &str,
+    tok: &str,
+) -> Result<usize, RslabError> {
+    tok.parse().map_err(|_| {
+        RslabError::IoError(format!(
+            "{}: line {}: invalid {} '{}'",
+            source,
+            line_no + 1,
+            what,
+            tok
+        ))
+    })
+}
+
 /// Read a **real** symmetric Matrix Market file (`mtype 2`).
 ///
 /// Accepts only `%%MatrixMarket matrix coordinate real symmetric`. Indices are
 /// converted from 1-based (MTX) to 0-based; upper-triangle entries are
 /// transposed to the lower triangle.
 pub fn read_mtx(path: &Path) -> Result<MtxMatrix<f64>, RslabError> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| RslabError::IoError(format!("{}: {}", path.display(), e)))?;
+    let contents = read_text(path)?;
     parse_mtx(&contents, path.to_string_lossy().as_ref())
 }
 
@@ -71,8 +99,7 @@ pub fn read_mtx(path: &Path) -> Result<MtxMatrix<f64>, RslabError> {
 /// Accepts `%%MatrixMarket matrix coordinate complex symmetric`. Each data line
 /// is `i j re im`. Indices 1-based -> 0-based; upper triangle -> lower triangle.
 pub fn read_mtx_complex(path: &Path) -> Result<MtxMatrix<Complex<f64>>, RslabError> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| RslabError::IoError(format!("{}: {}", path.display(), e)))?;
+    let contents = read_text(path)?;
     parse_mtx_complex(&contents, path.to_string_lossy().as_ref())
 }
 
@@ -92,8 +119,7 @@ pub enum MtxLoaded {
 /// `pattern`, `hermitian`, and `skew-symmetric` are rejected (not the
 /// complex-symmetric / general forms the solvers take).
 pub fn read_mtx_any(path: &Path) -> Result<MtxLoaded, RslabError> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| RslabError::IoError(format!("{}: {}", path.display(), e)))?;
+    let contents = read_text(path)?;
     let source = path.to_string_lossy();
     let header = contents.lines().next().unwrap_or("");
     let t: Vec<String> = header
@@ -155,11 +181,14 @@ pub fn parse_mtx_complex(
     contents: &str,
     source: &str,
 ) -> Result<MtxMatrix<Complex<f64>>, RslabError> {
-    parse_mtx_with(contents, source, "complex", "symmetric", 2, |toks| {
-        let re = toks[0].parse::<f64>().ok()?;
-        let im = toks[1].parse::<f64>().ok()?;
-        Some(Complex::new(re, im))
-    })
+    parse_mtx_with(
+        contents,
+        source,
+        "complex",
+        "symmetric",
+        2,
+        parse_complex_pair,
+    )
 }
 
 /// Parse a **complex general** Matrix Market string (both triangles stored, e.g.
@@ -171,11 +200,14 @@ pub fn parse_mtx_complex_general(
     contents: &str,
     source: &str,
 ) -> Result<MtxMatrix<Complex<f64>>, RslabError> {
-    parse_mtx_with(contents, source, "complex", "general", 2, |toks| {
-        let re = toks[0].parse::<f64>().ok()?;
-        let im = toks[1].parse::<f64>().ok()?;
-        Some(Complex::new(re, im))
-    })
+    parse_mtx_with(
+        contents,
+        source,
+        "complex",
+        "general",
+        2,
+        parse_complex_pair,
+    )
 }
 
 /// `a` as a Matrix Market `coordinate general` file: `real` or `complex` by
@@ -320,30 +352,9 @@ fn parse_mtx_with<T: Scalar>(
             size_text
         )));
     }
-    let rows: usize = parts[0].parse().map_err(|_| {
-        RslabError::IoError(format!(
-            "{}: line {}: invalid row count '{}'",
-            source,
-            size_line_no + 1,
-            parts[0]
-        ))
-    })?;
-    let cols: usize = parts[1].parse().map_err(|_| {
-        RslabError::IoError(format!(
-            "{}: line {}: invalid col count '{}'",
-            source,
-            size_line_no + 1,
-            parts[1]
-        ))
-    })?;
-    let nnz: usize = parts[2].parse().map_err(|_| {
-        RslabError::IoError(format!(
-            "{}: line {}: invalid nnz '{}'",
-            source,
-            size_line_no + 1,
-            parts[2]
-        ))
-    })?;
+    let rows = parse_usize_field(source, size_line_no, "row count", parts[0])?;
+    let cols = parse_usize_field(source, size_line_no, "col count", parts[1])?;
+    let nnz = parse_usize_field(source, size_line_no, "nnz", parts[2])?;
 
     if rows != cols {
         return Err(RslabError::IoError(format!(
@@ -375,22 +386,8 @@ fn parse_mtx_with<T: Scalar>(
                 trimmed
             )));
         }
-        let i: usize = parts[0].parse().map_err(|_| {
-            RslabError::IoError(format!(
-                "{}: line {}: invalid row index '{}'",
-                source,
-                line_no + 1,
-                parts[0]
-            ))
-        })?;
-        let j: usize = parts[1].parse().map_err(|_| {
-            RslabError::IoError(format!(
-                "{}: line {}: invalid col index '{}'",
-                source,
-                line_no + 1,
-                parts[1]
-            ))
-        })?;
+        let i = parse_usize_field(source, line_no, "row index", parts[0])?;
+        let j = parse_usize_field(source, line_no, "col index", parts[1])?;
         let v: T = parse_val(&parts[2..]).ok_or_else(|| {
             RslabError::IoError(format!(
                 "{}: line {}: invalid value '{}'",

@@ -312,6 +312,16 @@ fn in_place<S>(
     }
 }
 
+enum ActiveFactor<'a, T> {
+    Klu(&'a KluSolver<T>),
+    Ldlt(&'a LdltSolver<T>),
+    Lu(&'a LuSolver<T>),
+}
+
+fn no_factor_err() -> RslabError {
+    RslabError::InvalidInput("auto: no successful factorization to solve with".to_string())
+}
+
 /// A factorization on the automatic path: the values to factor (one per
 /// slot of the layout), each path's factor, kept while another path serves
 /// a value set so that its next factorization is again in place, and the
@@ -404,8 +414,16 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         f
     }
 
-    fn klu_factor(&self) -> Option<&KluSolver<T>> {
-        self.own.as_ref().or(self.klu.as_ref())
+    fn active_factor(&self) -> Option<ActiveFactor<'_, T>> {
+        match self.active? {
+            AutoBackend::Klu => self
+                .own
+                .as_ref()
+                .or(self.klu.as_ref())
+                .map(ActiveFactor::Klu),
+            AutoBackend::Ldlt => self.ldlt.as_ref().map(ActiveFactor::Ldlt),
+            AutoBackend::Lu => self.lu.as_ref().map(ActiveFactor::Lu),
+        }
     }
 
     /// The values the next [`refactor`](Self::refactor) factors, one per
@@ -560,10 +578,10 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
 
     /// Stored entries of the active factor; `0` without one.
     pub fn factor_nnz(&self) -> usize {
-        match self.active {
-            Some(AutoBackend::Klu) => self.klu_factor().map_or(0, |s| s.factor_nnz()),
-            Some(AutoBackend::Ldlt) => self.ldlt.as_ref().map_or(0, |s| s.factor_nnz()),
-            Some(AutoBackend::Lu) => self.lu.as_ref().map_or(0, |s| s.factor_nnz()),
+        match self.active_factor() {
+            Some(ActiveFactor::Klu(s)) => s.factor_nnz(),
+            Some(ActiveFactor::Ldlt(s)) => s.factor_nnz(),
+            Some(ActiveFactor::Lu(s)) => s.factor_nnz(),
             None => 0,
         }
     }
@@ -571,13 +589,12 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
     /// The active factor's [`Diagnostics`](crate::Diagnostics) with this
     /// solver's solve accounts; empty without a factor.
     pub fn diagnostics(&self) -> crate::Diagnostics {
-        let mut d = match self.active {
-            Some(AutoBackend::Klu) => self.klu_factor().map(|s| s.diagnostics()),
-            Some(AutoBackend::Ldlt) => self.ldlt.as_ref().map(|s| s.diagnostics()),
-            Some(AutoBackend::Lu) => self.lu.as_ref().map(|s| s.diagnostics()),
-            None => None,
-        }
-        .unwrap_or_default();
+        let mut d = match self.active_factor() {
+            Some(ActiveFactor::Klu(s)) => s.diagnostics(),
+            Some(ActiveFactor::Ldlt(s)) => s.diagnostics(),
+            Some(ActiveFactor::Lu(s)) => s.diagnostics(),
+            None => crate::Diagnostics::default(),
+        };
         d.solves = self.solves.snapshot();
         d
     }
@@ -620,25 +637,12 @@ impl<T: Scalar> SolveCore<T> for AutoSolver<'_, T> {
         x: &mut [T],
         work: &mut SolveWork<T>,
     ) -> Result<(), RslabError> {
-        match self.active {
-            Some(AutoBackend::Klu) => self
-                .klu_factor()
-                .map(|s| s.solve_raw_into(b, nrhs, transpose, x, work)),
-            Some(AutoBackend::Ldlt) => self
-                .ldlt
-                .as_ref()
-                .map(|s| s.solve_raw_into(b, nrhs, transpose, x, work)),
-            Some(AutoBackend::Lu) => self
-                .lu
-                .as_ref()
-                .map(|s| s.solve_raw_into(b, nrhs, transpose, x, work)),
-            None => None,
+        match self.active_factor() {
+            Some(ActiveFactor::Klu(s)) => s.solve_raw_into(b, nrhs, transpose, x, work),
+            Some(ActiveFactor::Ldlt(s)) => s.solve_raw_into(b, nrhs, transpose, x, work),
+            Some(ActiveFactor::Lu(s)) => s.solve_raw_into(b, nrhs, transpose, x, work),
+            None => Err(no_factor_err()),
         }
-        .unwrap_or_else(|| {
-            Err(RslabError::InvalidInput(
-                "auto: no successful factorization to solve with".to_string(),
-            ))
-        })
     }
 
     fn counter(&self) -> &crate::diagnostics::SolveCounter {
@@ -649,26 +653,21 @@ impl<T: Scalar> SolveCore<T> for AutoSolver<'_, T> {
     }
 
     fn perturbations(&self) -> &[crate::PivotFloor<T>] {
-        match self.active {
-            Some(AutoBackend::Klu) => self.klu_factor().map_or(&[], |s| s.perturbations()),
-            Some(AutoBackend::Ldlt) => self.ldlt.as_ref().map_or(&[], |s| s.perturbations()),
-            Some(AutoBackend::Lu) => self.lu.as_ref().map_or(&[], |s| s.perturbations()),
+        match self.active_factor() {
+            Some(ActiveFactor::Klu(s)) => s.perturbations(),
+            Some(ActiveFactor::Ldlt(s)) => s.perturbations(),
+            Some(ActiveFactor::Lu(s)) => s.perturbations(),
             None => &[],
         }
     }
 
     fn log_det_raw(&self) -> Result<crate::numeric::direct::LogDet<T>, RslabError> {
-        match self.active {
-            Some(AutoBackend::Klu) => self.klu_factor().map(|s| s.log_det_raw()),
-            Some(AutoBackend::Ldlt) => self.ldlt.as_ref().map(|s| s.log_det_raw()),
-            Some(AutoBackend::Lu) => self.lu.as_ref().map(|s| s.log_det_raw()),
-            None => None,
+        match self.active_factor() {
+            Some(ActiveFactor::Klu(s)) => s.log_det_raw(),
+            Some(ActiveFactor::Ldlt(s)) => s.log_det_raw(),
+            Some(ActiveFactor::Lu(s)) => s.log_det_raw(),
+            None => Err(no_factor_err()),
         }
-        .unwrap_or_else(|| {
-            Err(RslabError::InvalidInput(
-                "auto: no successful factorization to solve with".to_string(),
-            ))
-        })
     }
 }
 

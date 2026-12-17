@@ -10,7 +10,7 @@ use num_complex::Complex;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 
-use super::Rng;
+use super::{assemble_sym, grid_strides, Rng};
 
 /// Knobs for the grid Laplacian.
 #[derive(Clone)]
@@ -42,10 +42,7 @@ impl Default for StencilOpts {
 fn laplacian_weights(dims: &[usize], opts: &StencilOpts) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
     let ndim = dims.len();
     let n: usize = dims.iter().product();
-    let mut stride = vec![1usize; ndim];
-    for d in 1..ndim {
-        stride[d] = stride[d - 1] * dims[d - 1];
-    }
+    let stride = grid_strides(dims);
     let coeff: Vec<f64> = if opts.jump_contrast > 1.0 {
         let mut rng = Rng::new(opts.seed);
         let ln_c = opts.jump_contrast.ln();
@@ -80,22 +77,8 @@ fn laplacian_weights(dims: &[usize], opts: &StencilOpts) -> (Vec<f64>, Vec<(usiz
 /// Real SPD grid Laplacian (Dirichlet), generic over the scalar type. `dims` is
 /// `[nx, ny]` (2D) or `[nx, ny, nz]` (3D).
 pub fn laplacian<T: Scalar>(dims: &[usize], opts: &StencilOpts) -> CscMatrix<T> {
-    let n: usize = dims.iter().product();
     let (diag, tri) = laplacian_weights(dims, opts);
-    let mut rows = Vec::with_capacity(n + tri.len());
-    let mut cols = Vec::with_capacity(n + tri.len());
-    let mut vals = Vec::with_capacity(n + tri.len());
-    for i in 0..n {
-        rows.push(i);
-        cols.push(i);
-        vals.push(T::from_real(diag[i]));
-    }
-    for (r, c, w) in tri {
-        rows.push(r);
-        cols.push(c);
-        vals.push(T::from_real(w));
-    }
-    super::build_sym(n, &rows, &cols, &vals)
+    assemble_sym(diag.len(), &diag, T::zero(), tri)
 }
 
 /// Complex-symmetric **Helmholtz** operator `Lap - k^2 I` on a grid (lower triangle).
@@ -103,22 +86,8 @@ pub fn laplacian<T: Scalar>(dims: &[usize], opts: &StencilOpts) -> CscMatrix<T> 
 /// real `k2` makes the operator indefinite; an imaginary part models loss. This is
 /// the complex-symmetric EM-FEM analogue (`A = A^T`, not Hermitian).
 pub fn helmholtz(dims: &[usize], k2: Complex<f64>, opts: &StencilOpts) -> CscMatrix<Complex<f64>> {
-    let n: usize = dims.iter().product();
     let (diag, tri) = laplacian_weights(dims, opts);
-    let mut rows = Vec::with_capacity(n + tri.len());
-    let mut cols = Vec::with_capacity(n + tri.len());
-    let mut vals = Vec::with_capacity(n + tri.len());
-    for i in 0..n {
-        rows.push(i);
-        cols.push(i);
-        vals.push(Complex::new(diag[i], 0.0) - k2);
-    }
-    for (r, c, w) in tri {
-        rows.push(r);
-        cols.push(c);
-        vals.push(Complex::new(w, 0.0));
-    }
-    super::build_sym(n, &rows, &cols, &vals)
+    assemble_sym(diag.len(), &diag, -k2, tri)
 }
 
 #[cfg(test)]

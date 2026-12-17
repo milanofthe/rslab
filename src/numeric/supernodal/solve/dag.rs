@@ -40,11 +40,10 @@
 //! inputs were made.
 
 use super::{
-    bwd_in, bwd_off, chunk_align, chunk_rows, fwd_below, fwd_own, sub_assign, tri_rows, tri_up,
-    PlanWork, Shared, SolvePlan, NONE,
+    chunk_align, chunk_rows, sub_assign, tile_chunk_rows, NodeView, PlanWork, Shared, SolvePlan,
+    NONE,
 };
 use crate::constants::PANEL_BLOCK;
-use crate::numeric::supernodal::panel::Layout;
 use crate::scalar::Scalar;
 use rspool::Spawn;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -116,6 +115,35 @@ fn run<'s, D: Dag>(dag: &'s D, sc: &dyn Spawn<'s>, task: D::Task) {
         dag.step(t, &mut ready);
         next = ready.next;
     }
+}
+
+fn run_dag<D: Dag>(
+    dag: &D,
+    work: &DagWork,
+    seeds: impl IntoIterator<Item = D::Task> + Send,
+    sweep: &str,
+) {
+    rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
+        for t in seeds {
+            sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| run(dag, sc, t)));
+        }
+    });
+    assert!(
+        work.drained(),
+        "solve DAG: a task of the {sweep} sweep did not run once"
+    );
+}
+
+#[inline]
+unsafe fn run_tri_tile<T: Scalar, const UPPER: bool>(
+    node: &NodeView<'_, T>,
+    base: *mut T,
+    nr: usize,
+    b: usize,
+) {
+    let blk @ (jb, je, _, _) = node.block(b);
+    let v = std::slice::from_raw_parts_mut(base.add(jb * nr), (je - jb) * nr);
+    node.tri_block::<UPPER>(v, blk, nr);
 }
 
 fn tiles_of(w: usize) -> usize {
@@ -190,15 +218,15 @@ struct Fwd<'a, T> {
 }
 
 fn fwd_node<T: Scalar>(plan: &SolvePlan<T>, dag: &DagWork, nr: usize, ti: usize) -> FwdNode {
-    let (c0, w, _, m, _, _) = plan.node(plan.top[ti]);
-    let nb = tiles_of(w);
+    let nd = plan.view(plan.top[ti]);
+    let nb = tiles_of(nd.w);
     FwdNode {
-        c0,
-        w,
-        m,
+        c0: nd.c0,
+        w: nd.w,
+        m: nd.m,
         nb,
         nc: dag.chunk_ptr[ti + 1] - dag.chunk_ptr[ti],
-        last_tile_merged: nb > 2 && w - (nb - 1) * PANEL_BLOCK < chunk_align(nr),
+        last_tile_merged: nb > 2 && nd.w - (nb - 1) * PANEL_BLOCK < chunk_align(nr),
         base: dag.base[ti],
     }
 }
@@ -301,9 +329,7 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
             | FwdTask::Below(t, ..) => t as usize,
         };
         let nd = self.node(ti);
-        let (_, w, _, m, _, panel) = plan.node(plan.top[ti]);
-        let lay = Layout::new(w, m);
-        let block = |b: usize| lay.blocks().nth(b).unwrap_or((0, 0, 0, 0));
+        let view = plan.view(plan.top[ti]);
         // SAFETY: the node's rows; every task of the node writes rows of it no
         // other task writes meanwhile, and reads only rows that are final
         // (the open inputs order them).
@@ -311,7 +337,7 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
         match task {
             FwdTask::Take(_, b) => {
                 let b = b as usize;
-                let (j0, j1) = (b * PANEL_BLOCK, ((b + 1) * PANEL_BLOCK).min(w));
+                let (j0, j1) = (b * PANEL_BLOCK, ((b + 1) * PANEL_BLOCK).min(view.w));
                 // SAFETY: the tile's rows, this task's alone.
                 let yc = unsafe { std::slice::from_raw_parts_mut(yn.add(j0 * nr), (j1 - j0) * nr) };
                 {
@@ -333,14 +359,8 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
             }
             FwdTask::Tri(_, b) => {
                 let b = b as usize;
-                let (jb, je, off, ld) = block(b);
-                let d = plan.diag_inv.get(nd.c0 + jb..nd.c0 + je).unwrap_or(&[]);
                 // SAFETY: the tile's rows, this task's alone.
-                let v = unsafe { std::slice::from_raw_parts_mut(yn.add(jb * nr), (je - jb) * nr) };
-                {
-                    let _s = rsprobe::scope!(TRACE, "triangle");
-                    tri_rows(v, &panel[off..], d, ld, nr, 0, je - jb);
-                }
+                unsafe { run_tri_tile::<T, false>(&view, yn, nr, b) };
                 for g in b + 1..nd.nb {
                     if let Some(g) = nd.own_task(g, b) {
                         if dag.close(nd.own(g, b)) {
@@ -359,12 +379,12 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
             }
             FwdTask::Own(_, g, s) => {
                 let (g, s) = (g as usize, s as usize);
-                let (jb, je, off, ld) = block(s);
+                let blk = view.block(s);
                 let rows = nd.own_rows(g, s);
-                let joined = rows.end > ((g + 1) * PANEL_BLOCK).min(w);
+                let joined = rows.end > ((g + 1) * PANEL_BLOCK).min(view.w);
                 {
                     let _s = rsprobe::scope!(TRACE, "product");
-                    unsafe { fwd_own(yn, panel.as_ptr().add(off), ld, jb, je, rows, nr) };
+                    unsafe { view.fwd_own(yn, blk, rows, nr) };
                 }
                 if s + 1 == g {
                     ready.push(FwdTask::Tri(ti as u32, g as u32));
@@ -377,24 +397,12 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
             }
             FwdTask::Below(_, c, s) => {
                 let (c, s) = (c as usize, s as usize);
-                let (jb, je, _, _) = block(s);
-                let rows = chunk_rows(c, nd.nc, m, nr);
+                let (jb, je, _, _) = view.block(s);
+                let rows = chunk_rows(c, nd.nc, view.m, nr);
                 let acc = unsafe { self.acc.ptr().add(plan.top_acc_off[ti] * nr) };
                 {
                     let _s = rsprobe::scope!(TRACE, "product");
-                    unsafe {
-                        fwd_below(
-                            acc,
-                            panel.as_ptr().add(lay.rect()),
-                            m,
-                            jb,
-                            je,
-                            yn,
-                            rows,
-                            nr,
-                            s > 0,
-                        )
-                    };
+                    unsafe { view.fwd_below(acc, yn, jb, je, rows, nr, s > 0) };
                 }
                 if s + 1 < nd.nb {
                     if dag.close(nd.below(c, s + 1)) {
@@ -441,14 +449,38 @@ impl<T: Scalar> Bwd<'_, T> {
     }
 
     fn stepped<'s>(&'s self, ti: usize, b: usize, ready: &mut Ready<'_, 's, Self>) {
-        let (_, w, _, m, _, _) = self.plan.node(self.plan.top[ti]);
-        let (jb, je, _, _) = Layout::new(w, m).blocks().nth(b).unwrap_or((0, 0, 0, 0));
-        let (_, inner) = self.chunks(w, m, jb, je);
+        let view = self.plan.view(self.plan.top[ti]);
+        let (jb, je, _, _) = view.block(b);
+        let (_, inner) = self.chunks(view.w, view.m, jb, je);
         if inner == 0 {
             return ready.push(BwdTask::Tri(ti as u32, b as u32));
         }
         for q in 0..inner {
             ready.push(BwdTask::In(ti as u32, b as u32, q as u32));
+        }
+    }
+
+    fn step_chunk(
+        &self,
+        view: &NodeView<'_, T>,
+        xn: *mut T,
+        g: *const T,
+        b: usize,
+        q: u32,
+        inner: bool,
+    ) {
+        let blk @ (jb, je, _, _) = view.block(b);
+        let (c_off, c_in) = self.chunks(view.w, view.m, jb, je);
+        let count = if inner { c_in } else { c_off };
+        let rows = tile_chunk_rows(q as usize, count, jb, je, self.nr);
+        let _s = rsprobe::scope!(TRACE, "product");
+        // SAFETY: the chunk writes its own rows of tile `b`; inputs are final.
+        unsafe {
+            if inner {
+                view.bwd_in(xn, blk, rows, self.nr);
+            } else {
+                view.bwd_off(xn, g, rows, self.nr);
+            }
         }
     }
 }
@@ -463,21 +495,19 @@ impl<T: Scalar> Dag for Bwd<'_, T> {
                 t as usize
             }
         };
-        let (c0, w, r0, m, _, panel) = plan.node(plan.top[ti]);
-        let nb = tiles_of(w);
+        let view = plan.view(plan.top[ti]);
+        let nb = tiles_of(view.w);
         let base = dag.base[ti];
         let (step, tri_open) = (|b: usize| base + b, |b: usize| base + nb + b);
-        let lay = Layout::new(w, m);
-        let block = |b: usize| lay.blocks().nth(b).unwrap_or((0, 0, 0, 0));
         // SAFETY: as in the forward DAG; the rows below (`g`) are written by
         // `Start` alone, before any task reads them.
-        let xn = unsafe { self.x.ptr().add(c0 * nr) };
+        let xn = unsafe { self.x.ptr().add(view.c0 * nr) };
         let g = unsafe { self.g.ptr().add(plan.top_acc_off[ti] * nr) };
         match task {
             BwdTask::Start(_) => {
                 {
                     let _s = rsprobe::scope!(TRACE, "take");
-                    for (k, &r) in plan.rows[r0..r0 + m].iter().enumerate() {
+                    for (k, &r) in plan.rows[view.r0..view.r0 + view.m].iter().enumerate() {
                         // SAFETY: the rows below lie in complete ancestors.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
@@ -488,70 +518,34 @@ impl<T: Scalar> Dag for Bwd<'_, T> {
                         }
                     }
                 }
-                if m == 0 {
+                if view.m == 0 {
                     return ready.push(BwdTask::Tri(ti as u32, nb as u32 - 1));
                 }
                 for b in (0..nb).rev() {
-                    let (jb, je, _, _) = block(b);
-                    for q in 0..self.chunks(w, m, jb, je).0 {
+                    let (jb, je, _, _) = view.block(b);
+                    for q in 0..self.chunks(view.w, view.m, jb, je).0 {
                         ready.push(BwdTask::Off(ti as u32, b as u32, q as u32));
                     }
                 }
             }
             BwdTask::Off(_, b, q) => {
                 let b = b as usize;
-                let (jb, je, _, _) = block(b);
-                let r = chunk_rows(q as usize, self.chunks(w, m, jb, je).0, je - jb, nr);
-                {
-                    let _s = rsprobe::scope!(TRACE, "product");
-                    unsafe {
-                        bwd_off(
-                            xn,
-                            panel.as_ptr().add(lay.rect()),
-                            m,
-                            g,
-                            jb + r.start..jb + r.end,
-                            nr,
-                        )
-                    };
-                }
+                self.step_chunk(&view, xn, g, b, q, false);
                 if dag.close(step(b)) {
                     self.stepped(ti, b, ready);
                 }
             }
             BwdTask::In(_, b, q) => {
                 let b = b as usize;
-                let (jb, je, off, ld) = block(b);
-                let r = chunk_rows(q as usize, self.chunks(w, m, jb, je).1, je - jb, nr);
-                {
-                    let _s = rsprobe::scope!(TRACE, "product");
-                    unsafe {
-                        bwd_in(
-                            xn,
-                            panel.as_ptr().add(off),
-                            ld,
-                            w,
-                            jb,
-                            je,
-                            jb + r.start..jb + r.end,
-                            nr,
-                        )
-                    };
-                }
+                self.step_chunk(&view, xn, g, b, q, true);
                 if dag.close(tri_open(b)) {
                     ready.push(BwdTask::Tri(ti as u32, b as u32));
                 }
             }
             BwdTask::Tri(_, b) => {
                 let b = b as usize;
-                let (jb, je, off, ld) = block(b);
-                let d = plan.diag_inv.get(c0 + jb..c0 + je).unwrap_or(&[]);
                 // SAFETY: the tile's rows, this task's alone.
-                let v = unsafe { std::slice::from_raw_parts_mut(xn.add(jb * nr), (je - jb) * nr) };
-                {
-                    let _s = rsprobe::scope!(TRACE, "triangle");
-                    tri_up(v, &panel[off..], d, ld, nr, 0, je - jb);
-                }
+                unsafe { run_tri_tile::<T, true>(&view, xn, nr, b) };
                 if b > 0 {
                     if dag.close(step(b - 1)) {
                         self.stepped(ti, b - 1, ready);
@@ -576,9 +570,9 @@ impl<T: Scalar> SolvePlan<T> {
         dag.chunk_ptr.clear();
         let (mut at, mut chunks) = (0, 0);
         for ti in 0..nt {
-            let (_, w, _, m, _, _) = self.node(self.top[ti]);
-            let nb = tiles_of(w);
-            let nc = self.node_chunks(true, m, w.min(PANEL_BLOCK), nr);
+            let nd = self.view(self.top[ti]);
+            let nb = tiles_of(nd.w);
+            let nc = self.node_chunks(true, nd.m, nd.w.min(PANEL_BLOCK), nr);
             dag.base.push(at);
             dag.chunk_ptr.push(chunks);
             at += nb * (nb + 1) / 2 + nc * nb + 2;
@@ -660,16 +654,11 @@ impl<T: Scalar> SolvePlan<T> {
             subs: &work.subtrees,
             dag: &work.dag,
         };
-        let fwd = &fwd;
-        rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
-            for &(ti, b) in &fwd.dag.first {
-                let t = FwdTask::Take(ti, b);
-                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| run(fwd, sc, t)));
-            }
-        });
-        assert!(
-            work.dag.drained(),
-            "solve DAG: a task of the forward sweep did not run once"
+        run_dag(
+            &fwd,
+            &work.dag,
+            work.dag.first.iter().map(|&(ti, b)| FwdTask::Take(ti, b)),
+            "forward",
         );
     }
 
@@ -680,9 +669,9 @@ impl<T: Scalar> SolvePlan<T> {
         dag.base.clear();
         let mut at = 0;
         for ti in 0..nt {
-            let (_, w, _, _, _, _) = self.node(self.top[ti]);
+            let nd = self.view(self.top[ti]);
             dag.base.push(at);
-            at += 2 * tiles_of(w);
+            at += 2 * tiles_of(nd.w);
         }
         dag.base.push(at);
         dag.reset(at);
@@ -694,26 +683,20 @@ impl<T: Scalar> SolvePlan<T> {
             dag: &work.dag,
         };
         for ti in 0..nt {
-            let (_, w, _, m, _, _) = self.node(self.top[ti]);
-            let (nb, base) = (tiles_of(w), bwd.dag.base[ti]);
-            for (b, (jb, je, _, _)) in Layout::new(w, m).blocks().enumerate() {
-                let (off, inner) = bwd.chunks(w, m, jb, je);
+            let view = self.view(self.top[ti]);
+            let (nb, base) = (tiles_of(view.w), bwd.dag.base[ti]);
+            for (b, (jb, je, _, _)) in view.lay.blocks().enumerate() {
+                let (off, inner) = bwd.chunks(view.w, view.m, jb, je);
                 let set = |i: usize, v: usize| bwd.dag.open[i].store(v as u32, Ordering::Relaxed);
                 set(base + b, off + usize::from(b + 1 < nb));
                 set(base + nb + b, inner);
             }
         }
-        let bwd = &bwd;
-        rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
-            for &r in &self.top_roots {
-                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
-                    run(bwd, sc, BwdTask::Start(r))
-                }));
-            }
-        });
-        assert!(
-            work.dag.drained(),
-            "solve DAG: a task of the backward sweep did not run once"
+        run_dag(
+            &bwd,
+            &work.dag,
+            self.top_roots.iter().map(|&r| BwdTask::Start(r)),
+            "backward",
         );
     }
 }

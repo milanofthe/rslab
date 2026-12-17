@@ -10,7 +10,9 @@ static DIAGONAL_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS
 
 use crate::error::RslabError;
 use crate::numeric::settings::Settings;
-use crate::numeric::supernodal::analysis::analyze_with;
+use crate::numeric::supernodal::analysis::{
+    analyze_with, memory_estimate, require_factored, MemoryPlanParts,
+};
 use crate::numeric::supernodal::panel::{PanelFactor, PanelStorage};
 use crate::scalar::Scalar;
 use crate::sparse::general::GeneralCsc;
@@ -251,7 +253,6 @@ impl LuSymbolic {
         RslabError,
     > {
         let estimate = self.estimate_memory::<T>();
-        let resolved_threads = rspool::threads();
         let mut warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Lu);
         let growth = super::factor::delay_growth(opts);
         let numeric = factor_general_lu_numeric(self, a, opts, growth, storage, pools)?;
@@ -265,8 +266,7 @@ impl LuSymbolic {
             ));
         }
         let (l, ut, factors) = numeric.into_parts();
-        let mut decisions = self.symb.decisions(self.requested_ordering);
-        decisions.scaling = match (
+        let scaling = match (
             &self.matching,
             &opts.equilibration(crate::numeric::settings::FactorPath::Lu),
         ) {
@@ -274,30 +274,26 @@ impl LuSymbolic {
             (None, crate::scaling::ScalingStrategy::InfNorm) => "TwoSidedRuiz",
             (None, crate::scaling::ScalingStrategy::Identity) => "Identity",
             (None, _) => "TwoSidedRowCol",
-        }
-        .to_string();
-        decisions.method = "LeftLooking".to_string();
-        let diagnostics = crate::diagnostics::Diagnostics {
-            threads: resolved_threads,
-            n: self.n,
-            nnz_a: self.nnz as u64,
-            factor_nnz: nnz,
-            factor_bytes,
-            estimate: Some(estimate),
-            decisions,
-            numeric: crate::diagnostics::NumericReport {
-                perturbed: factors.floors.len(),
-                two_by_two: None,
-                inertia: None,
-                min_pivot: None,
-                delayed: Some(delayed),
-                forced: Some(forced),
-                growth: None,
-            },
-            warnings,
-            ..Default::default()
         };
-        diagnostics.probe();
+        let diagnostics = self.symb.finish_diagnostics(
+            self.requested_ordering,
+            scaling,
+            crate::diagnostics::Diagnostics {
+                n: self.n,
+                nnz_a: self.nnz as u64,
+                factor_nnz: nnz,
+                factor_bytes,
+                estimate: Some(estimate),
+                numeric: crate::diagnostics::NumericReport {
+                    perturbed: factors.floors.len(),
+                    delayed: Some(delayed),
+                    forced: Some(forced),
+                    ..Default::default()
+                },
+                warnings,
+                ..Default::default()
+            },
+        );
         Ok((l, ut, factors, nnz as usize, diagnostics, opts.clone()))
     }
 
@@ -371,22 +367,13 @@ impl LuSymbolic {
             .sum();
         let settings = Settings::default();
         let plan = self.memory_plan::<T>(&settings, 1);
-        crate::diagnostics::MemoryEstimate {
-            value_bytes,
-            factor_nnz: panels,
-            factor_bytes: plan.factor_bytes,
-            panels_all_bytes: panels * value_bytes as u64,
-            panel_live_peak_bytes: panels * value_bytes as u64,
-            transient_peak_bytes: plan.peak_bytes(),
-            factor_flops: (0..nsuper)
-                .map(|s| {
-                    let nc = sym.supernodes[s].ncol as u64;
-                    (st.rows_l(s).len() * st.cols_u(s).len()) as u64 * nc
-                })
-                .sum(),
-            critical_path_flops: 0,
-            max_tree_width: 0,
-        }
+        let factor_flops = (0..nsuper)
+            .map(|s| {
+                let nc = sym.supernodes[s].ncol as u64;
+                (st.rows_l(s).len() * st.cols_u(s).len()) as u64 * nc
+            })
+            .sum();
+        memory_estimate::<T>(panels, &plan, factor_flops, 0, 0)
     }
 
     /// The heap a factorization of scalar type `T` under `opts` needs, and a
@@ -397,72 +384,64 @@ impl LuSymbolic {
     /// with the worker count, so plan with the threads the factorization
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
-        let threads = rspool::threads();
-        let (Some((sym, _)), Some(sched)) = (self.symb.sym_and_levels(), self.symb.ll_schedule())
-        else {
-            return crate::MemoryPlan {
-                threads,
-                nrhs,
-                ..Default::default()
-            };
-        };
         let st = &self.structure;
-        let vb = std::mem::size_of::<T>();
-        let k = opts.kernel().k;
-        let (n, nnz, ns) = (sym.n, self.nnz, sym.supernodes.len());
-        let w = |s: usize| sym.supernodes[s].ncol;
-        let delay_growth = super::factor::delay_growth(opts);
-        let (l_slots, u_slots) = super::factor::lu_slots(sym, st);
-        let allowance = super::factor::delay_allowance(&l_slots, &u_slots, delay_growth);
-        let panels: usize = l_slots
-            .iter()
-            .chain(&u_slots)
-            .map(|&(v, _)| v)
-            .sum::<usize>()
-            + allowance;
-        let rows: usize = l_slots.iter().chain(&u_slots).map(|&(_, m)| m).sum();
-        let passing: usize = if delay_growth > 0.0 {
-            (0..ns)
-                .map(|s| st.rows_l(s).len() + st.cols_u(s).len())
-                .sum()
-        } else {
-            0
-        };
-        use crate::numeric::supernodal::solve::layout_size_for;
-        let layout_l =
-            layout_size_for(sym, &|s| &st.rows_l(s)[w(s)..], &opts.tuning.solve, threads);
-        let layout_u =
-            layout_size_for(sym, &|s| &st.cols_u(s)[w(s)..], &opts.tuning.solve, threads);
-        let (idx, word) = (
-            std::mem::size_of::<crate::numeric::supernodal::Li>(),
-            std::mem::size_of::<usize>(),
-        );
-        let factor = vb * (panels + n)
-            + (layout_l.held + layout_u.held) as usize
-            + (std::mem::size_of::<[usize; 2]>() + std::mem::size_of::<[f64; 2]>()) * n
-            + word * ns;
-        let cells = super::factor::LlEmit::<T>::planned_bytes(n, ns, passing);
-        let slots = word * (0..ns).map(|s| st.rows_l(s).len()).sum::<usize>() + idx * rows;
-        let after = factor as u64
-            + (idx * rows + 2 * std::mem::size_of::<Vec<u32>>() * ns) as u64
-            + layout_l.build.max(layout_u.build);
-        crate::memory::supernodal_plan(
-            sym,
-            threads,
-            crate::memory::SupernodalPlanInputs {
-                nrhs,
-                analysis_bytes: self.heap_bytes(),
-                nnz,
-                input_built: self.input.get().is_some(),
-                general: true,
-                factor,
-                during_fixed: std::mem::size_of::<[f64; 4]>() * n + vb * panels + cells + slots,
-                after,
-                pools: LU_SCRATCH_POOLS,
-                value_bytes: vb,
-                solve_per_rhs: layout_l.solve_per_rhs.max(layout_u.solve_per_rhs),
+        self.symb.memory_plan::<T>(
+            opts,
+            nrhs,
+            self.nnz,
+            self.heap_bytes(),
+            self.input.get().is_some(),
+            true,
+            LU_SCRATCH_POOLS,
+            |sym, _sched, threads| {
+                let vb = std::mem::size_of::<T>();
+                let (n, ns) = (sym.n, sym.supernodes.len());
+                let w = |s: usize| sym.supernodes[s].ncol;
+                let delay_growth = super::factor::delay_growth(opts);
+                let (l_slots, u_slots) = super::factor::lu_slots(sym, st);
+                let allowance = super::factor::delay_allowance(&l_slots, &u_slots, delay_growth);
+                let panels: usize = l_slots
+                    .iter()
+                    .chain(&u_slots)
+                    .map(|&(v, _)| v)
+                    .sum::<usize>()
+                    + allowance;
+                let rows: usize = l_slots.iter().chain(&u_slots).map(|&(_, m)| m).sum();
+                let passing: usize = if delay_growth > 0.0 {
+                    (0..ns)
+                        .map(|s| st.rows_l(s).len() + st.cols_u(s).len())
+                        .sum()
+                } else {
+                    0
+                };
+                use crate::numeric::supernodal::solve::layout_size_for;
+                let layout_l =
+                    layout_size_for(sym, &|s| &st.rows_l(s)[w(s)..], &opts.tuning.solve, threads);
+                let layout_u =
+                    layout_size_for(sym, &|s| &st.cols_u(s)[w(s)..], &opts.tuning.solve, threads);
+                let (idx, word) = (
+                    std::mem::size_of::<crate::numeric::supernodal::Li>(),
+                    std::mem::size_of::<usize>(),
+                );
+                let factor = vb * (panels + n)
+                    + (layout_l.held + layout_u.held) as usize
+                    + (std::mem::size_of::<[usize; 2]>() + std::mem::size_of::<[f64; 2]>()) * n
+                    + word * ns;
+                let cells = super::factor::LlEmit::<T>::planned_bytes(n, ns, passing);
+                let slots = word * (0..ns).map(|s| st.rows_l(s).len()).sum::<usize>() + idx * rows;
+                MemoryPlanParts {
+                    panels,
+                    rows,
+                    factor,
+                    cells,
+                    slots,
+                    layout_build: layout_l.build.max(layout_u.build),
+                    solve_per_rhs: layout_l.solve_per_rhs.max(layout_u.solve_per_rhs),
+                }
             },
-            |s| super::node::lu_node_scratch::<T>(s, sym, sched, st, &k, threads),
+            |sym, sched, k, threads, s| {
+                super::node::lu_node_scratch::<T>(s, sym, sched, st, k, threads)
+            },
         )
     }
 }
@@ -540,11 +519,7 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for LuSolver<T> {
     }
 
     fn log_det_raw(&self) -> Result<crate::numeric::direct::LogDet<T>, RslabError> {
-        if !self.factored {
-            return Err(RslabError::InvalidInput(
-                "the last refactorization failed; refactor before solving".to_string(),
-            ));
-        }
+        require_factored(self.factored)?;
         let f = &self.factors;
         let mut d = crate::numeric::direct::LogDet::one();
         for &r in self.plan_u.diag_inv() {
@@ -566,11 +541,7 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for LuSolver<T> {
         x: &mut [T],
         work: &mut crate::SolveWork<T>,
     ) -> Result<(), RslabError> {
-        if !self.factored {
-            return Err(RslabError::InvalidInput(
-                "the last refactorization failed; refactor before solving".to_string(),
-            ));
-        }
+        require_factored(self.factored)?;
         let f = &self.factors;
         let n = f.n;
         let (gather, g_scale, scatter, s_scale) = if transpose {

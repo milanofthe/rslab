@@ -15,6 +15,7 @@
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
+use crate::sparse::layout::Triplets;
 
 pub(crate) fn build_sym<T: Scalar>(
     n: usize,
@@ -32,6 +33,63 @@ pub(crate) fn build_gen<T: Scalar>(
     vals: &[T],
 ) -> GeneralCsc<T> {
     built(GeneralCsc::from_triplets(n, rows, cols, vals))
+}
+
+pub(crate) fn build_sym_triplets<T: Scalar>(n: usize, t: &Triplets<T>) -> CscMatrix<T> {
+    build_sym(n, &t.rows, &t.cols, &t.vals)
+}
+
+pub(crate) fn build_gen_triplets<T: Scalar>(n: usize, t: &Triplets<T>) -> GeneralCsc<T> {
+    build_gen(n, &t.rows, &t.cols, &t.vals)
+}
+
+pub(crate) fn grid_strides(dims: &[usize]) -> Vec<usize> {
+    let mut s = vec![1usize; dims.len()];
+    for d in 1..dims.len() {
+        s[d] = s[d - 1] * dims[d - 1];
+    }
+    s
+}
+
+pub(crate) fn assemble_sym<T: Scalar>(
+    n: usize,
+    diag: &[f64],
+    shift: T,
+    off: impl IntoIterator<Item = (usize, usize, f64)>,
+) -> CscMatrix<T> {
+    let off = off.into_iter();
+    let mut t = Triplets::with_capacity(n + off.size_hint().0);
+    for (i, &d) in diag.iter().enumerate() {
+        t.push(i, i, T::from_real(d) + shift);
+    }
+    for (r, c, w) in off {
+        t.push(r, c, T::from_real(w));
+    }
+    build_sym_triplets(n, &t)
+}
+
+pub(crate) fn diag_loaded_triplets<T: Scalar>(
+    n: usize,
+    alpha: f64,
+    symmetric: bool,
+    seed: u64,
+    mut emit: impl FnMut(&mut Rng, &mut dyn FnMut(usize, usize, f64)),
+) -> Triplets<T> {
+    let mut rng = Rng::new(seed);
+    let mut t = Triplets::default();
+    let mut absum = vec![0.0f64; n];
+    emit(&mut rng, &mut |r, c, w| {
+        t.push(r, c, T::from_real(w));
+        let aw = w.abs();
+        absum[c] += aw;
+        if symmetric {
+            absum[r] += aw;
+        }
+    });
+    for (k, &s) in absum.iter().enumerate() {
+        t.push(k, k, T::from_real(s + alpha));
+    }
+    t
 }
 
 fn built<M>(m: Result<M, crate::error::RslabError>) -> M {

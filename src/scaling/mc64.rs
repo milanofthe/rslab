@@ -43,7 +43,7 @@ use crate::constants::LOG_HUGE;
 use crate::error::RslabError;
 use crate::sparse::csc::CscMatrix;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Mc64Cache {
     pub perm: Vec<usize>,
     pub u: Vec<f64>,
@@ -52,16 +52,21 @@ pub(crate) struct Mc64Cache {
     pub n_matched: usize,
 }
 
+fn guarded_exp(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 1.0;
+    }
+    let s = x.clamp(-LOG_HUGE, LOG_HUGE).exp();
+    if s == 0.0 || !s.is_finite() {
+        1.0
+    } else {
+        s
+    }
+}
+
 pub(crate) fn compute_matching(matrix: &CscMatrix) -> Result<Mc64Cache, RslabError> {
-    let n = matrix.n;
-    if n == 0 {
-        return Ok(Mc64Cache {
-            perm: Vec::new(),
-            u: Vec::new(),
-            v: Vec::new(),
-            cmax: Vec::new(),
-            n_matched: 0,
-        });
+    if matrix.n == 0 {
+        return Ok(Mc64Cache::default());
     }
     let (cost_graph, cmax) = build_cost_graph(matrix)?;
     let Matching {
@@ -89,13 +94,7 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
 ) -> Result<Mc64Cache, RslabError> {
     let n = a.n;
     if n == 0 {
-        return Ok(Mc64Cache {
-            perm: Vec::new(),
-            u: Vec::new(),
-            v: Vec::new(),
-            cmax: Vec::new(),
-            n_matched: 0,
-        });
+        return Ok(Mc64Cache::default());
     }
     let entries = a.values.len() as f64;
     let logs = rspool::Work::of(entries, &LOG_RATE);
@@ -166,20 +165,12 @@ pub(crate) fn compute_matching_general<T: crate::scalar::Scalar>(
 }
 
 pub(crate) fn unsymmetric_scaling(cache: &Mc64Cache) -> (Vec<f64>, Vec<f64>) {
-    let guard = |x: f64| {
-        let s = x.clamp(-LOG_HUGE, LOG_HUGE).exp();
-        if s == 0.0 || !s.is_finite() {
-            1.0
-        } else {
-            s
-        }
-    };
-    let r: Vec<f64> = cache.u.iter().map(|&u| guard(u)).collect();
+    let r: Vec<f64> = cache.u.iter().map(|&u| guarded_exp(u)).collect();
     let c: Vec<f64> = cache
         .v
         .iter()
         .zip(&cache.cmax)
-        .map(|(&v, &cm)| guard(v - cm))
+        .map(|(&v, &cm)| guarded_exp(v - cm))
         .collect();
     (r, c)
 }
@@ -211,32 +202,11 @@ pub(crate) fn scaling_from_cache(cache: &Mc64Cache) -> (Vec<f64>, ScalingInfo) {
 
     let mut scaling = vec![1.0_f64; n];
     for i in 0..n {
-        if !cmax[i].is_finite() {
-            scaling[i] = 1.0;
-            continue;
-        }
-
-        if perm[i] == usize::MAX || !row_matched[i] {
-            scaling[i] = 1.0;
-            continue;
-        }
-
-        let mut arg = (u[i] + v[i] - cmax[i]) / 2.0;
-
-        if !arg.is_finite() {
-            scaling[i] = 1.0;
+        if !cmax[i].is_finite() || perm[i] == usize::MAX || !row_matched[i] {
             continue;
         }
         // https://github.com/milanofthe/rslab/issues/291
-        arg = arg.clamp(-LOG_HUGE, LOG_HUGE);
-
-        let s = arg.exp();
-
-        if s == 0.0 || !s.is_finite() {
-            scaling[i] = 1.0;
-        } else {
-            scaling[i] = s;
-        }
+        scaling[i] = guarded_exp((u[i] + v[i] - cmax[i]) / 2.0);
     }
 
     let info = if *n_matched == n {

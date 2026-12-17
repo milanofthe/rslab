@@ -2,6 +2,22 @@
 
 use super::*;
 
+#[inline(always)]
+fn sub_dot<T: Scalar>(mut acc: T, w: &[T], rows: &[Ki], vals: &[T]) -> T {
+    for (&r, &v) in rows.iter().zip(vals) {
+        acc = acc - v * w[r as usize];
+    }
+    acc
+}
+
+#[inline(always)]
+fn sub_col<T: Scalar>(w: &mut [T], xj: T, rows: &[Ki], vals: &[T]) {
+    if xj != T::zero() {
+        // SAFETY: factor row indices are `< n == w.len()`.
+        unsafe { axpy(w, 0, rows, vals.as_ptr(), T::zero() - xj) };
+    }
+}
+
 impl<T: Scalar> crate::numeric::direct::SolveCore<T> for KluSolver<T> {
     const NAME: &'static str = "klu";
 
@@ -240,25 +256,16 @@ impl<T: Scalar> KluSolver<T> {
         for b in 0..f.block_ptr.len() - 1 {
             let (bs, be) = (f.block_ptr[b], f.block_ptr[b + 1]);
             for j in bs..be {
-                let mut acc = w[j];
-                for k in f.f_colptr[j]..f.f_colptr[j + 1] {
-                    acc = acc - f.f_val[k] * w[f.f_rowidx[k] as usize];
-                }
-                w[j] = acc;
+                let (lo, hi) = (f.f_colptr[j], f.f_colptr[j + 1]);
+                w[j] = sub_dot(w[j], w, &f.f_rowidx[lo..hi], &f.f_val[lo..hi]);
             }
             for j in bs..be {
-                let mut acc = w[j];
-                for k in f.u_colptr[j]..f.u_colptr[j + 1] {
-                    acc = acc - f.u_val[k] * w[f.u_rowidx[k] as usize];
-                }
-                w[j] = acc / f.udiag[j];
+                let (lo, hi) = (f.u_colptr[j], f.u_colptr[j + 1]);
+                w[j] = sub_dot(w[j], w, &f.u_rowidx[lo..hi], &f.u_val[lo..hi]) / f.udiag[j];
             }
             for j in (bs..be).rev() {
-                let mut acc = w[j];
-                for k in f.l_colptr[j]..f.l_colptr[j + 1] {
-                    acc = acc - f.l_val[k] * w[f.l_rowidx[k] as usize];
-                }
-                w[j] = acc;
+                let (lo, hi) = (f.l_colptr[j], f.l_colptr[j + 1]);
+                w[j] = sub_dot(w[j], w, &f.l_rowidx[lo..hi], &f.l_val[lo..hi]);
             }
         }
     }
@@ -313,48 +320,19 @@ impl<T: Scalar> KluSolver<T> {
                     j = q + 1;
                     continue;
                 }
-                let xj = w[j];
-                if xj != T::zero() {
-                    let nxj = T::zero() - xj;
-                    for k in f.l_colptr[j]..f.l_colptr[j + 1] {
-                        let lr = f.l_rowidx[k] as usize;
-                        debug_assert!(lr < w.len());
-                        // SAFETY: `lr < n == w.len()`.
-                        unsafe {
-                            *w.get_unchecked_mut(lr) = fmadd(f.l_val[k], nxj, *w.get_unchecked(lr));
-                        }
-                    }
-                }
+                let (lo, hi) = (f.l_colptr[j], f.l_colptr[j + 1]);
+                sub_col(w, w[j], &f.l_rowidx[lo..hi], &f.l_val[lo..hi]);
                 j += 1;
             }
             for j in (bs..be).rev() {
                 let xj = w[j] / f.udiag[j];
                 w[j] = xj;
-                if xj != T::zero() {
-                    let nxj = T::zero() - xj;
-                    for k in f.u_colptr[j]..f.u_colptr[j + 1] {
-                        let ur = f.u_rowidx[k] as usize;
-                        debug_assert!(ur < w.len());
-                        // SAFETY: `ur < n == w.len()`.
-                        unsafe {
-                            *w.get_unchecked_mut(ur) = fmadd(f.u_val[k], nxj, *w.get_unchecked(ur));
-                        }
-                    }
-                }
+                let (lo, hi) = (f.u_colptr[j], f.u_colptr[j + 1]);
+                sub_col(w, xj, &f.u_rowidx[lo..hi], &f.u_val[lo..hi]);
             }
             for j in bs..be {
-                let xj = w[j];
-                if xj != T::zero() {
-                    let nxj = T::zero() - xj;
-                    for k in f.f_colptr[j]..f.f_colptr[j + 1] {
-                        let fr = f.f_rowidx[k] as usize;
-                        debug_assert!(fr < w.len());
-                        // SAFETY: `fr < n == w.len()`.
-                        unsafe {
-                            *w.get_unchecked_mut(fr) = fmadd(f.f_val[k], nxj, *w.get_unchecked(fr));
-                        }
-                    }
-                }
+                let (lo, hi) = (f.f_colptr[j], f.f_colptr[j + 1]);
+                sub_col(w, w[j], &f.f_rowidx[lo..hi], &f.f_val[lo..hi]);
             }
         }
     }

@@ -7,20 +7,23 @@ use super::factors::LuNumeric;
 use super::node::{lu_ll_factor_node, LuPools};
 use super::solver::LuSymbolic;
 use super::structure::LuStructure;
-use crate::numeric::supernodal::{Input, InputProgram};
-
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::KernelTuning;
-use crate::numeric::settings::{Settings, ZeroPivotAction};
+use crate::numeric::settings::Settings;
+use crate::numeric::supernodal as sn;
 use crate::numeric::supernodal::panel::{
     PanelArena, PanelFactor, PanelOut, PanelScratch, PanelStorage,
 };
-use crate::numeric::supernodal::{emit_refcount_offsets, Cells, LlSchedule, ScratchPool};
 use crate::refine::PivotFloor;
 use crate::scalar::Scalar;
 use crate::sparse::general::GeneralCsc;
 use crate::symbolic::SymbolicFactorization;
 use std::sync::atomic::AtomicUsize;
+
+use sn::{
+    emit_refcount_offsets, static_pivot_floor, Cells, FactorCtx, Input, InputProgram, LlSchedule,
+    ScratchPool,
+};
 
 fn finish_matching<T: Scalar>(fac: &mut LuNumeric<T>, lusym: &LuSymbolic) {
     if let Some(m) = &lusym.matching {
@@ -228,8 +231,14 @@ fn factor_lu_left_looking<T: Scalar>(
         storage,
         std::mem::take(&mut *records),
     );
-    let factor_node =
-        |s: usize| lu_ll_factor_node(s, sym, inp, sched, st, pools, &emit, perturb_floor, kt);
+    let ctx = FactorCtx {
+        sym,
+        inp,
+        sched,
+        perturb_floor,
+        kt,
+    };
+    let factor_node = |s: usize| lu_ll_factor_node(ctx, s, st, pools, &emit);
     let emit_free = |k: usize| {
         if !emit.delays {
             emit_and_free(k, &emit, sym, st, &pools.finish)
@@ -354,14 +363,7 @@ pub(crate) fn factor_general_lu_numeric<T: Scalar>(
         });
     }
 
-    let perturb_floor: Option<f64> = match opts.pivoting.on_zero_pivot {
-        ZeroPivotAction::Fail => None,
-        ZeroPivotAction::PerturbToEps { abs_floor } => Some(abs_floor.max(0.0)),
-        ZeroPivotAction::ForceAccept => {
-            let anorm = a.values.iter().map(|v| v.magnitude()).fold(0.0, f64::max);
-            Some(anorm.max(1.0) * f64::EPSILON)
-        }
-    };
+    let perturb_floor = static_pivot_floor(a.values.iter().copied(), opts);
 
     let (sym, _by_level) = lusym
         .symb

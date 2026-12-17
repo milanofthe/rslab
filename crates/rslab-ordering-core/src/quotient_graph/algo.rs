@@ -380,32 +380,15 @@ pub fn finalize_step<M: Metric>(
         let (mut wf3, mut wf4): (i64, i64) = (0, 0);
         let nvi = -ws.nv[i];
 
-        if aggressive {
-            for p in p1..p2 {
-                let e = ws.iw[p] as usize;
-                let we = ws.w[e];
-                if we != 0 {
-                    let dext = we - ws.wflg;
-                    if dext > 0 {
-                        if M::FILL {
-                            wf4 += element_surface(ws, e, dext);
-                        }
-                        deg += dext as usize;
-                        ws.iw[pn] = e as i32;
-                        pn += 1;
-                        hash = hash.wrapping_add(e);
-                    } else {
-                        ws.pe[e] = flip(me as i32);
-                        ws.w[e] = 0;
-                    }
-                }
-            }
-        } else {
-            for p in p1..p2 {
-                let e = ws.iw[p] as usize;
-                let we = ws.w[e];
-                if we != 0 {
-                    let dext = we - ws.wflg;
+        for p in p1..p2 {
+            let e = ws.iw[p] as usize;
+            let we = ws.w[e];
+            if we != 0 {
+                let dext = we - ws.wflg;
+                if aggressive && dext <= 0 {
+                    ws.pe[e] = flip(me as i32);
+                    ws.w[e] = 0;
+                } else {
                     debug_assert!(
                         dext >= 0,
                         "stale mark: w[e]={we} < wflg={} would wrap as usize",

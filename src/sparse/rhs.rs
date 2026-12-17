@@ -4,6 +4,7 @@
 
 use crate::error::RslabError;
 use crate::scalar::Scalar;
+use crate::sparse::pattern::CscPattern;
 
 /// An `n x ncols` block of sparse columns in compressed-column form: column
 /// `c` holds the rows `row_idx[col_ptr[c]..col_ptr[c + 1]]` with their
@@ -11,9 +12,7 @@ use crate::scalar::Scalar;
 /// with the sum of its values; a column may be empty.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseRhs<T = f64> {
-    n: usize,
-    col_ptr: Vec<usize>,
-    row_idx: Vec<usize>,
+    pattern: CscPattern,
     values: Vec<T>,
 }
 
@@ -46,9 +45,11 @@ impl<T: Scalar> SparseRhs<T> {
             )));
         }
         Ok(SparseRhs {
-            n,
-            col_ptr,
-            row_idx,
+            pattern: CscPattern {
+                n,
+                col_ptr,
+                row_idx,
+            },
             values,
         })
     }
@@ -70,33 +71,34 @@ impl<T: Scalar> SparseRhs<T> {
 
     /// Rows of the block.
     pub fn n(&self) -> usize {
-        self.n
+        self.pattern.n
     }
 
     /// Columns of the block.
     pub fn ncols(&self) -> usize {
-        self.col_ptr.len() - 1
+        self.pattern.col_ptr.len() - 1
     }
 
     /// Stored entries.
     pub fn nnz(&self) -> usize {
-        self.row_idx.len()
+        self.pattern.row_idx.len()
     }
 
     /// Rows and values of column `c`.
     pub fn column(&self, c: usize) -> (&[usize], &[T]) {
-        let (a, b) = (self.col_ptr[c], self.col_ptr[c + 1]);
-        (&self.row_idx[a..b], &self.values[a..b])
+        let (a, b) = (self.pattern.col_ptr[c], self.pattern.col_ptr[c + 1]);
+        (&self.pattern.row_idx[a..b], &self.values[a..b])
     }
 
     /// The block as a dense column-major `n x ncols` array (`x[c * n + i]`),
     /// duplicates summed.
     pub fn to_dense(&self) -> Vec<T> {
-        let mut x = vec![T::zero(); self.n * self.ncols()];
+        let n = self.n();
+        let mut x = vec![T::zero(); n * self.ncols()];
         for c in 0..self.ncols() {
             let (rows, vals) = self.column(c);
             for (&r, &v) in rows.iter().zip(vals) {
-                x[c * self.n + r] = x[c * self.n + r] + v;
+                x[c * n + r] = x[c * n + r] + v;
             }
         }
         x
@@ -105,9 +107,10 @@ impl<T: Scalar> SparseRhs<T> {
     /// `B^T X` (the plain transpose) for a dense column-major `n x k` block
     /// `x`: the `ncols x k` result column-major.
     pub fn transpose_times(&self, x: &[T], k: usize) -> Result<Vec<T>, RslabError> {
-        if x.len() != self.n * k {
+        let n = self.n();
+        if x.len() != n * k {
             return Err(RslabError::DimensionMismatch {
-                expected: self.n * k,
+                expected: n * k,
                 got: x.len(),
             });
         }
@@ -118,7 +121,7 @@ impl<T: Scalar> SparseRhs<T> {
                 let (rows, vals) = self.column(c);
                 let mut s = T::zero();
                 for (&r, &v) in rows.iter().zip(vals) {
-                    s = s + v * x[j * self.n + r];
+                    s = s + v * x[j * n + r];
                 }
                 out[j * p + c] = s;
             }
