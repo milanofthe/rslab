@@ -175,13 +175,11 @@ impl<T: Scalar> Work<T> {
                 return Ok((steps, true));
             }
             let alpha = rho * denom.recip();
-            for i in 0..x.len() {
-                x[i] = x[i] + alpha * p[i];
-                r[i] = r[i] - alpha * ap[i];
-            }
-            for i in 0..az.len() {
-                z[i] = z[i] - alpha * w[i];
-                az[i] = az[i] - alpha * aw[i];
+            axpy(p, alpha, x);
+            axpy(ap, -alpha, r);
+            if residual {
+                axpy(w, -alpha, z);
+                axpy(aw, -alpha, az);
             }
             steps += 1;
             if norm2(r) / bnorm <= tol {
@@ -194,11 +192,9 @@ impl<T: Scalar> Work<T> {
                 dotu(r, z)
             };
             let beta = rho_new * rho.recip();
-            for i in 0..p.len() {
-                p[i] = z[i] + beta * p[i];
-            }
-            for i in 0..az.len() {
-                ap[i] = az[i] + beta * ap[i];
+            xpay(z, beta, p);
+            if residual {
+                xpay(az, beta, ap);
             }
             rho = rho_new;
         }

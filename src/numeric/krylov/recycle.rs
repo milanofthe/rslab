@@ -1,6 +1,6 @@
 //! GCRO-DR: restarted GMRES that carries a recycled subspace across solves.
 
-use super::gmres::fgmres;
+use super::gmres::fgmres_recycled;
 use super::util::*;
 use super::*;
 
@@ -353,12 +353,5 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
-    fgmres(
-        op,
-        b,
-        precond,
-        settings,
-        x0,
-        Some((recycle, update_recycle::<T>)),
-    )
+    fgmres_recycled(op, b, precond, settings, x0, recycle, update_recycle::<T>)
 }

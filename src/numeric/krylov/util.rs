@@ -2,10 +2,11 @@
 //! sesquilinear products, Givens rotations, the least-squares rank guard and the batched
 //! Gram-Schmidt passes of the block solvers.
 
+use super::simd;
 use crate::constants::DELAYED_UPDATE_PANEL_VECTORS;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
-use crate::stored::{axpy_as, dotc_as, Rows, Stored};
+use crate::stored::{Rows, Stored};
 use rspool::Disjoint;
 
 pub(super) fn start<T: Scalar>(n: usize, b: &[T], x0: Option<&[T]>) -> Result<Vec<T>, RslabError> {
@@ -129,26 +130,27 @@ impl<T: Scalar> HessenbergQr<T> {
 
 #[inline]
 pub(super) fn dotu<T: Scalar>(x: &[T], y: &[T]) -> T {
-    let mut s = T::zero();
-    for (&xi, &yi) in x.iter().zip(y) {
-        s = s + xi * yi;
-    }
-    s
+    simd::dotu(x, y)
 }
 
 #[inline]
 pub(super) fn norm2<T: Scalar>(x: &[T]) -> f64 {
-    x.iter().map(|v| v.magnitude_sq()).sum::<f64>().sqrt()
+    simd::norm2(x)
 }
 
 #[inline]
 pub(super) fn dotc<T: Scalar>(x: &[T], y: &[T]) -> T {
-    dotc_as(x, y, |v| v)
+    simd::dotc(x, y)
 }
 
 #[inline]
 pub(super) fn axpy<T: Scalar>(x: &[T], a: T, out: &mut [T]) {
-    axpy_as(x, a, out, |v| v)
+    simd::axpy(x, a, out)
+}
+
+#[inline]
+pub(super) fn xpay<T: Scalar>(x: &[T], a: T, out: &mut [T]) {
+    simd::xpay(x, a, out)
 }
 
 #[inline]
@@ -203,9 +205,12 @@ pub(super) fn column_chunks<T: Scalar>(
     });
 }
 
+static FOLD_RATE: crate::parallel::ScalarRates =
+    crate::parallel::ScalarRates::new(crate::constants::GEMM_NS_PER_FLOP);
+
 fn fold<T: Scalar>(part: &[T], width: usize, out: &mut [T]) {
     let nchunks = part.len() / width;
-    let work = rspool::Work::of((nchunks * width) as f64, ORTHO_RATE.of::<T>());
+    let work = rspool::Work::of((nchunks * width) as f64, FOLD_RATE.of::<T>());
     rspool::chunks_mut(&mut out[..width], 1, work, |t0, o| {
         for (t, o) in (t0..).zip(o) {
             *o = (0..nchunks).fold(T::zero(), |e, ci| e + part[ci * width + t]);
@@ -216,7 +221,8 @@ fn fold<T: Scalar>(part: &[T], width: usize, out: &mut [T]) {
 // https://doi.org/10.1016/j.parco.2022.102940
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn delayed_project<'v, T: Scalar>(
+pub(super) unsafe fn delayed_project<'v, T: Scalar>(
+    cols: &[Delayed<T>],
     layers: &(dyn Fn(usize) -> &'v Stored<T> + Sync),
     off: &[usize],
     u: &[T],
@@ -234,23 +240,44 @@ pub(super) fn delayed_project<'v, T: Scalar>(
         proj[..width].iter_mut().for_each(|p| *p = T::zero());
         return;
     }
+    let sa = cols.len();
     let nchunks = n.div_ceil(chunk);
     assert!(nchunks <= scratch.len() / width);
     let part = &mut scratch[..nchunks * width];
     let sums = Disjoint::new(part);
-    column_chunks::<T>(off.len() - 1, n, chunk, n * width, |a, r0, r1| {
-        let v = layers(a);
-        let k = (off[a + 1] - off[a]) / 2 - 1;
+    column_chunks::<T>(sa, n, chunk, n * width, |a, r0, r1| {
+        let d = &cols[a];
+        let span = off[a + 1] - off[a];
+        let ci = r0 / chunk;
+        let base = off[a] * nchunks + ci * span;
         let (ua, wa) = (&u[a * n + r0..a * n + r1], &w[a * n + r0..a * n + r1]);
-        let base = (r0 / chunk) * width;
-        // SAFETY: the checked offsets partition each chunk into disjoint columns.
-        let o = unsafe { sums.range(base + off[a]..base + off[a + 1]) };
-        for i in 0..k {
-            (o[i], o[k + i]) = v.dotc2(i * n + r0, ua, wa);
+        // SAFETY: `(a, ci)` uniquely owns `[base, base + span)`, and layers `0..d.k`
+        // of `d.v` are written and read-only during projection.
+        unsafe {
+            let o = sums.range(base..base + span);
+            if simd::is_simd_scalar::<T>() {
+                simd::delayed_project_chunk(d.v, d.k, n, r0, ua, wa, o);
+            } else {
+                let v = layers(a);
+                for i in 0..d.k {
+                    (o[i], o[d.k + i]) = v.dotc2(i * n + r0, ua, wa);
+                }
+                (o[2 * d.k], o[2 * d.k + 1]) = (dotc(ua, ua), dotc(ua, wa));
+            }
         }
-        (o[2 * k], o[2 * k + 1]) = (dotc(ua, ua), dotc(ua, wa));
     });
-    fold(part, width, proj);
+    for a in 0..sa {
+        let span = off[a + 1] - off[a];
+        let src = &part[off[a] * nchunks..off[a + 1] * nchunks];
+        let dst = &mut proj[off[a]..off[a + 1]];
+        dst.copy_from_slice(&src[..span]);
+        for ci in 1..nchunks {
+            let row = &src[ci * span..(ci + 1) * span];
+            for (d, &v) in dst.iter_mut().zip(row) {
+                *d = *d + v;
+            }
+        }
+    }
 }
 
 pub(super) struct Delayed<T: Scalar> {
@@ -260,6 +287,19 @@ pub(super) struct Delayed<T: Scalar> {
     pub h: T,
     pub v: Rows<T>,
     pub z: Option<Rows<T>>,
+}
+
+impl<T: Scalar> Delayed<T> {
+    pub(super) fn new(k: usize, v: Rows<T>, z: Option<Rows<T>>) -> Self {
+        Self {
+            k,
+            inv_u: 0.0,
+            inv_nrm: 0.0,
+            h: T::zero(),
+            v,
+            z,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,27 +328,33 @@ pub(super) unsafe fn delayed_update<T: Scalar>(
         let s = &proj[off[a]..off[a] + k];
         let q = &proj[off[a] + k..off[a] + 2 * k];
         let at = a * n + r0..a * n + r1;
-        // SAFETY: piece (a, chunk) alone holds these rows of column `a` (and of its layers
-        // `k` and `k + 1`, the layers before it only read).
-        let (ua, wa) = unsafe { (up.range(at.clone()), wp.range(at.clone())) };
-        for i in 0..k {
-            unsafe { d.v.axpy2(i * n + r0, (-s[i], &mut *ua), (-q[i], &mut *wa)) };
-        }
         let (su, iu) = (T::from_real(d.inv_u * d.inv_nrm), T::from_real(d.inv_u));
-        let mut nn = 0.0;
-        for (x, y) in ua.iter_mut().zip(wa.iter_mut()) {
-            *x = *x * su;
-            *y = *y * iu - d.h * *x;
-            nn += y.magnitude_sq();
-        }
+        // SAFETY: piece `(a, chunk)` alone holds these rows of column `a` and of its
+        // layers `k` and `k + 1` (and `k` of `z`); layers before `k` are only read.
         unsafe {
-            d.v.write(k * n + r0, ua);
-            d.v.write((k + 1) * n + r0, wa);
-            if let Some(zr) = d.z {
-                let za = zp.range(at);
-                za.iter_mut().for_each(|e| *e = *e * iu);
-                zr.write(k * n + r0, za);
-            }
+            let (ua, wa) = (up.range(at.clone()), wp.range(at.clone()));
+            let nn = if simd::is_simd_scalar::<T>() {
+                let zpair = d.z.map(|zr| (zr, zp.range(at)));
+                simd::delayed_update_chunk(d.v, zpair, k, n, r0, s, q, ua, wa, su, iu, d.h)
+            } else {
+                for i in 0..k {
+                    d.v.axpy2(i * n + r0, (-s[i], &mut *ua), (-q[i], &mut *wa));
+                }
+                let mut acc = 0.0;
+                for (x, y) in ua.iter_mut().zip(wa.iter_mut()) {
+                    *x = *x * su;
+                    *y = *y * iu - d.h * *x;
+                    acc += y.magnitude_sq();
+                }
+                d.v.write(k * n + r0, ua);
+                d.v.write((k + 1) * n + r0, wa);
+                if let Some(zr) = d.z {
+                    let za = zp.range(at);
+                    za.iter_mut().for_each(|e| *e = *e * iu);
+                    zr.write(k * n + r0, za);
+                }
+                acc
+            };
             let c = a * nchunks + r0 / chunk;
             sp.range(c..c + 1)[0] = nn;
         }
@@ -318,6 +364,18 @@ pub(super) unsafe fn delayed_update<T: Scalar>(
             .iter()
             .sum::<f64>()
             .sqrt();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MutPtr<T>(*mut T);
+// SAFETY: parallel chunks in `panel_subtract` touch disjoint row ranges `[r0, r1)`.
+unsafe impl<T: Send> Send for MutPtr<T> {}
+unsafe impl<T: Sync> Sync for MutPtr<T> {}
+impl<T> MutPtr<T> {
+    #[inline]
+    fn get(self) -> *mut T {
+        self.0
     }
 }
 
@@ -340,23 +398,39 @@ pub(super) fn panel_project<T: Scalar>(
     }
     let nchunks = n.div_ceil(chunk);
     let part = &mut scratch[..nchunks * width];
-    let arch = pulp::Arch::new();
     let sums = |ci: usize, out: &mut [T]| {
         let r0 = ci * chunk;
-        let r1 = (r0 + chunk).min(n);
-        arch.dispatch(|| {
-            for j in 0..cols {
-                let vj = &v[j * n + r0..j * n + r1];
-                for c in 0..q {
-                    let wc = &w[c * n + r0..c * n + r1];
-                    let mut s = T::zero();
-                    for (&a, &b) in vj.iter().zip(wc) {
-                        s = s + a.conj() * b;
-                    }
-                    out[j * q + c] = s;
-                }
+        let rows = (r0 + chunk).min(n) - r0;
+        if q <= 2 {
+            simd::panel_dotc_small(v, (cols, n, r0, rows), w, q, out);
+        } else {
+            // SAFETY: `v[r0..]` (`cols x rows`, rs=n, cs=1) and `w[r0..]` (`rows x q`,
+            // rs=1, cs=n) are valid non-overlapping submatrices; `out` is `cols x q`
+            // row-major (`rs=q, cs=1`).
+            unsafe {
+                T::gemm(
+                    cols,
+                    q,
+                    rows,
+                    out.as_mut_ptr(),
+                    1,
+                    q as isize,
+                    false,
+                    v.as_ptr().add(r0),
+                    1,
+                    n as isize,
+                    w.as_ptr().add(r0),
+                    n as isize,
+                    1,
+                    T::zero(),
+                    T::one(),
+                    false,
+                    true,
+                    false,
+                    gemm::Parallelism::None,
+                );
             }
-        });
+        }
     };
     if nchunks == 1 {
         sums(0, part);
@@ -381,33 +455,68 @@ pub(super) fn panel_subtract<T: Scalar>(
     chunk: usize,
     coef: &[T],
 ) {
-    let arch = pulp::Arch::new();
-    for c in 0..q {
-        let wc = &mut w[c * n..(c + 1) * n];
-        let update = |ci: usize, part: &mut [T]| {
-            let r0 = ci * chunk;
-            arch.dispatch(|| {
-                for j in 0..cols {
-                    let h = coef[j * q + c];
-                    if h == T::zero() {
-                        continue;
-                    }
-                    let vj = &v[j * n + r0..j * n + r0 + part.len()];
-                    for (x, &y) in part.iter_mut().zip(vj) {
-                        *x = *x - h * y;
-                    }
-                }
-            });
-        };
-        if n <= chunk {
-            update(0, wc);
+    if cols == 0 || q == 0 || n == 0 {
+        return;
+    }
+    let nchunks = n.div_ceil(chunk);
+    let wp = MutPtr(w.as_mut_ptr());
+    let update = |ci: usize| {
+        let r0 = ci * chunk;
+        let rows = (r0 + chunk).min(n) - r0;
+        if q == 1 {
+            // SAFETY: chunk `ci` uniquely owns `w[r0..r0 + rows]` and reads `v`.
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(wp.get().add(r0), rows);
+                simd::panel_axpy_chunk(
+                    Rows::Full(v.as_ptr().cast_mut()),
+                    (cols, n, r0),
+                    coef,
+                    true,
+                    dst,
+                );
+            }
+        } else if q == 2 {
+            // SAFETY: chunk `ci` uniquely owns `w[r0..r0 + rows]` and `w[n + r0..n + r0 + rows]`.
+            unsafe {
+                let u = std::slice::from_raw_parts_mut(wp.get().add(r0), rows);
+                let w1 = std::slice::from_raw_parts_mut(wp.get().add(n + r0), rows);
+                simd::panel_sub2_chunk(v, (cols, n, r0), coef, (u, w1));
+            }
         } else {
-            let work = rspool::Work::of((n * cols) as f64, ORTHO_RATE.of::<T>());
-            rspool::chunks_mut(wc, chunk, work, |c0, parts| {
-                for (ci, part) in (c0..).zip(parts.chunks_mut(chunk)) {
-                    update(ci, part);
-                }
-            });
+            // SAFETY: chunk `ci` uniquely owns rows `r0..r0 + rows` of all `q` columns of `w`.
+            unsafe {
+                T::gemm(
+                    rows,
+                    q,
+                    cols,
+                    wp.get().add(r0),
+                    n as isize,
+                    1,
+                    true,
+                    v.as_ptr().add(r0),
+                    n as isize,
+                    1,
+                    coef.as_ptr(),
+                    1,
+                    q as isize,
+                    T::one(),
+                    -T::one(),
+                    false,
+                    false,
+                    false,
+                    gemm::Parallelism::None,
+                );
+            }
         }
+    };
+    if nchunks == 1 {
+        update(0);
+    } else {
+        let work = rspool::Work::of((n * cols * q) as f64, ORTHO_RATE.of::<T>());
+        rspool::ranges(nchunks, work, |r| {
+            for ci in r {
+                update(ci);
+            }
+        });
     }
 }
