@@ -146,14 +146,21 @@ impl<T: Scalar> LowRank<T> {
         x: MatRef<'_, T>,
         y: MatMut<'_, T>,
     ) {
+        let rank = self.rank();
+        let cols = x.cols();
+        if rank == 0 || cols == 0 {
+            return;
+        }
         let (onto, from) = if transposed {
             (&self.v, &self.u)
         } else {
             (&self.u, &self.v)
         };
-        let mut inner = Mat::zeros(self.rank(), x.cols());
-        gemm(inner.as_mut(), false, from.as_ref().t(), x, T::one());
-        gemm(y, true, onto.as_ref(), inner.as_ref(), alpha);
+        with_inner_scratch(rank * cols, |buf: &mut [T]| {
+            let mut inner = MatMut::from_col_major(buf, rank, cols);
+            gemm(inner.rb_mut(), false, from.as_ref().t(), x, T::one());
+            gemm(y, true, onto.as_ref(), inner.rb(), alpha);
+        });
     }
 
     /// `self <- self + alpha other`, as the factors of both side by side:
@@ -246,4 +253,29 @@ impl<T: Scalar> LowRank<T> {
         }
         Ok(())
     }
+}
+
+std::thread_local! {
+    static INNER_SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_inner_scratch<T: Scalar>(len: usize, f: impl FnOnce(&mut [T])) {
+    debug_assert!(std::mem::align_of::<T>() <= std::mem::align_of::<u64>());
+    let words = (len * std::mem::size_of::<T>()).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = INNER_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if buf.len() < words {
+        buf.resize(words, 0);
+    }
+    // SAFETY: `T` is a plain numeric `Scalar` (`Copy`, valid for all bit
+    // patterns, alignment <= 8) and `buf` holds at least `len * size_of::<T>()`
+    // initialized bytes exclusively owned by this call.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<T>(), len) };
+    f(slice);
+    INNER_SCRATCH.with(|cell| {
+        let mut held = cell.borrow_mut();
+        let bytes = (buf.capacity() * std::mem::size_of::<u64>()) as u64;
+        if held.capacity() < buf.capacity() && bytes <= crate::constants::SCRATCH_KEEP {
+            *held = buf;
+        }
+    });
 }

@@ -186,6 +186,11 @@ impl<T: Scalar> Elimination<'_, T> {
             let _s = rsprobe::scope!(TRACE, "add");
             lock(&self.sums[into]).add(-one, (0, 0), u, v, self.bound)
         };
+        let dense_of = |at: usize, transposed: bool, r: usize, c: usize| {
+            let mut out = Mat::zeros(r, c);
+            self.blocks().to_dense(at, transposed, out.as_mut());
+            out
+        };
         match (a, b) {
             (Some(Leaf::LowRank(a)), _) => {
                 let (u, v) = a.factors();
@@ -200,21 +205,19 @@ impl<T: Scalar> Elimination<'_, T> {
                 Mat::identity(rows).as_ref(),
                 times_right(a.as_ref().t()).as_ref(),
             ),
-            (Some(Leaf::Dense(a)), None) => add(
-                a.as_ref(),
-                times_right(Mat::identity(inner).as_ref()).as_ref(),
-            ),
+            (Some(Leaf::Dense(a)), None) => {
+                add(a.as_ref(), dense_of(right, true, cols, inner).as_ref())
+            }
             (None, Some(Leaf::Dense(b))) if cols <= inner => add(
                 left_times(b.as_ref()).as_ref(),
                 Mat::identity(cols).as_ref(),
             ),
-            (None, Some(Leaf::Dense(b))) => add(
-                left_times(Mat::identity(inner).as_ref()).as_ref(),
-                b.as_ref().t(),
-            ),
+            (None, Some(Leaf::Dense(b))) => {
+                add(dense_of(left, false, rows, inner).as_ref(), b.as_ref().t())
+            }
             (None, None) => add(
-                left_times(Mat::identity(inner).as_ref()).as_ref(),
-                times_right(Mat::identity(inner).as_ref()).as_ref(),
+                dense_of(left, false, rows, inner).as_ref(),
+                dense_of(right, true, cols, inner).as_ref(),
             ),
         }
     }

@@ -92,9 +92,18 @@ pub fn construct_separator(graph: &Graph, labels: &mut [u8]) -> usize {
 
     let mut match_a: Vec<i32> = vec![-1; na];
     let mut match_b: Vec<i32> = vec![-1; nb];
+    let mut visited: Vec<u32> = vec![0; nb];
+    let mut path: Vec<(i32, usize)> = Vec::new();
     for ai in 0..na {
-        let mut visited: Vec<bool> = vec![false; nb];
-        try_augment(ai as i32, &adj, &mut match_a, &mut match_b, &mut visited);
+        try_augment(
+            ai as i32,
+            (ai + 1) as u32,
+            &adj,
+            &mut match_a,
+            &mut match_b,
+            &mut visited,
+            &mut path,
+        );
     }
 
     let mut in_z_a: Vec<bool> = vec![false; na];
@@ -138,12 +147,15 @@ pub fn construct_separator(graph: &Graph, labels: &mut [u8]) -> usize {
 // https://github.com/milanofthe/rslab/issues/291
 fn try_augment(
     start: i32,
+    stamp: u32,
     adj: &[Vec<i32>],
     match_a: &mut [i32],
     match_b: &mut [i32],
-    visited: &mut [bool],
+    visited: &mut [u32],
+    path: &mut Vec<(i32, usize)>,
 ) -> bool {
-    let mut path: Vec<(i32, usize)> = vec![(start, 0)];
+    path.clear();
+    path.push((start, 0));
     while let Some(top) = path.last_mut() {
         let (u, next) = (top.0 as usize, top.1);
         let Some(&v) = adj[u].get(next) else {
@@ -151,16 +163,16 @@ fn try_augment(
             continue;
         };
         top.1 += 1;
-        if visited[v as usize] {
+        if visited[v as usize] == stamp {
             continue;
         }
-        visited[v as usize] = true;
+        visited[v as usize] = stamp;
         let w = match_b[v as usize];
         if w >= 0 {
             path.push((w, 0));
             continue;
         }
-        for &(u, taken) in &path {
+        for &(u, taken) in path.iter() {
             let v = adj[u as usize][taken - 1];
             match_a[u as usize] = v;
             match_b[v as usize] = u;

@@ -402,6 +402,64 @@ impl<L: ?Sized> Blocks<'_, L> {
             || onto_half(1, y1),
         );
     }
+
+    pub(super) fn to_dense<T: Scalar>(self, at: usize, transposed: bool, mut out: MatMut<'_, T>)
+    where
+        L: Leaves<T>,
+    {
+        let kids = match self.nodes[at].kind {
+            Kind::Leaf(leaf) => {
+                match self.leaves.get(leaf) {
+                    Leaf::Dense(entries) if transposed => {
+                        for j in 0..entries.rows() {
+                            for i in 0..entries.cols() {
+                                out.set(i, j, entries[(j, i)]);
+                            }
+                        }
+                    }
+                    Leaf::Dense(entries) => {
+                        for j in 0..entries.cols() {
+                            for i in 0..entries.rows() {
+                                out.set(i, j, entries[(i, j)]);
+                            }
+                        }
+                    }
+                    Leaf::LowRank(block) => {
+                        let (u, v) = block.factors();
+                        if transposed {
+                            gemm(out, false, v, u.t(), T::one());
+                        } else {
+                            gemm(out, false, u, v.t(), T::one());
+                        }
+                    }
+                }
+                return;
+            }
+            Kind::Split(kids) => kids,
+        };
+        let first = self.nodes[kids[0]];
+        let (r, c) = if transposed {
+            (first.cols, first.rows)
+        } else {
+            (first.rows, first.cols)
+        };
+        let (top, bot) = out.split_rows(r);
+        let (tl, tr) = top.split_cols(c);
+        let (bl, br) = bot.split_cols(c);
+        let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
+        let flops = self.nodes[at].stored as f64;
+        join(
+            Work::of(flops, APPLY_RATE.of::<T>()),
+            || {
+                self.to_dense(kid(0, 0), transposed, tl);
+                self.to_dense(kid(0, 1), transposed, tr);
+            },
+            || {
+                self.to_dense(kid(1, 0), transposed, bl);
+                self.to_dense(kid(1, 1), transposed, br);
+            },
+        );
+    }
 }
 
 /// A hierarchical matrix: a dense operator on a [`ClusterTree`] of its

@@ -66,9 +66,14 @@ fn reflect<T: Scalar>(w: MatRef<'_, T>, x: MatMut<'_, T>, scratch: &mut Mat<T>) 
     gemm(x, true, w, w_h_x.rb(), -T::one());
 }
 
-fn times<T: Scalar>(x: T, factor: f64) -> T {
+fn split_factor<T: Scalar>(factor: f64) -> (T, T) {
     let root = factor.sqrt();
-    x * T::from_real(root) * T::from_real(factor / root)
+    (T::from_real(root), T::from_real(factor / root))
+}
+
+fn times<T: Scalar>(x: T, factor: f64) -> T {
+    let (s1, s2) = split_factor(factor);
+    x * s1 * s2
 }
 
 fn swap_cols<T: Scalar>(a: &mut Mat<T>, i: usize, j: usize) {
@@ -122,9 +127,8 @@ impl<T: Scalar> Qr<T> {
             let on_diagonal = -(phase * T::from_real(length));
             if length > 0.0 {
                 x[0] = x[0] - on_diagonal;
-                let to_norm_sqrt_two = 1.0 / (length * (length + head)).sqrt();
-                x.iter_mut()
-                    .for_each(|entry| *entry = times(*entry, to_norm_sqrt_two));
+                let (s1, s2) = split_factor(1.0 / (length * (length + head)).sqrt());
+                x.iter_mut().for_each(|entry| *entry = *entry * s1 * s2);
             }
             reflects.push(length > 0.0);
             diagonal.push(on_diagonal);
