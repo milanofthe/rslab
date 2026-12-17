@@ -13,14 +13,15 @@
 //!   per-eigenvalue floor and overflow rescaling.
 //!
 //! The eigenvalues are those of [`crate::dense::schur`]. The public, checked
-//! entry points are [`crate::dense`]'s. `harmonic_ritz_smallest` serves GCRO-DR and are best effort: the
+//! entry points are [`crate::dense`]'s. `harmonic_ritz_subspace` serves GCRO-DR and is best effort: the
 //! harmonic-Ritz vectors only seed the recycle subspace, which *accelerates*
 //! convergence, and the outer GMRES true-residual test is authoritative, so a
 //! defective or inaccurate subspace can only make the solve slower, never wrong.
 
-use crate::constants::{DENSE_SINGULAR_TOL, INVERSE_ITERATION_SHIFT, TINY};
+use crate::constants::{DENSE_SINGULAR_TOL, TINY};
 use crate::dense::lu::Lu;
-use crate::dense::mat::{MatMut, MatRef};
+use crate::dense::mat::{Mat, MatMut, MatRef};
+use crate::scalar::Scalar;
 use num_complex::Complex;
 
 type C = Complex<f64>;
@@ -91,33 +92,6 @@ pub(crate) fn triangular_eigenvector(t: &[C], d: usize, k: usize, left: bool) ->
     Some(y)
 }
 
-fn inverse_iteration(a: &[C], d: usize, mu: C) -> Option<Vec<C>> {
-    let scale = {
-        let mut s = 0.0f64;
-        for v in a.iter() {
-            s = s.max(v.norm());
-        }
-        s.max(1.0)
-    };
-    let eps = C::new(
-        INVERSE_ITERATION_SHIFT * scale,
-        INVERSE_ITERATION_SHIFT * scale,
-    );
-    let mut shifted = a.to_vec();
-    let shift = mu + eps;
-    for i in 0..d {
-        shifted[i * d + i] -= shift;
-    }
-    let mut w = vec![C::new(1.0, 0.0); d];
-    normalize(&mut w);
-    for _ in 0..2 {
-        let sol = lu(&shifted, d, &w, 1)?;
-        w = sol;
-        normalize(&mut w);
-    }
-    Some(w)
-}
-
 pub(crate) fn normalize(w: &mut [C]) {
     let mut nrm = 0.0f64;
     for v in w.iter() {
@@ -132,49 +106,35 @@ pub(crate) fn normalize(w: &mut [C]) {
     }
 }
 
-/// The `k` harmonic-Ritz pairs of **smallest magnitude** for the GCRO-DR
-/// generalized eigenproblem `M_1 g = theta M_2 g` (both `dxd`, row-major). Returns
-/// `(theta_i, g_i)` sorted by ascending `|theta|`, at most `k` of them. The standard-form
-/// matrix `T = M_2^-1 M_1` is formed by an LU solve; its eigenvalues are the
-/// harmonic-Ritz values and its eigenvectors (via inverse iteration) the
-/// coefficient vectors `g_i`. On a singular `M_2` the empty list is returned (the
-/// caller then keeps its previous recycle subspace).
-pub fn harmonic_ritz_smallest(m1: &[C], m2: &[C], d: usize, k: usize) -> Vec<(C, Vec<C>)> {
+pub(crate) fn harmonic_ritz_subspace<W: Scalar>(
+    mut m1: Mat<W>,
+    m2: Mat<W>,
+    k: usize,
+) -> Option<(Mat<W>, usize)> {
+    let d = m1.rows();
     if d == 0 || k == 0 {
-        return Vec::new();
+        return None;
     }
-    let t = match lu(m2, d, m1, d) {
-        Some(t) => t,
-        None => return Vec::new(),
-    };
-    let Ok(eigs) = crate::dense::schur::eigenvalues(MatRef::from_col_major(&t, d, d).t().to_mat())
-    else {
-        return Vec::new();
-    };
-    let mut order: Vec<usize> = (0..d).collect();
-    order.sort_by(|&i, &j| {
-        eigs[i]
-            .norm()
-            .partial_cmp(&eigs[j].norm())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let take = k.min(d);
-    let mut out = Vec::with_capacity(take);
-    for &idx in order.iter().take(take) {
-        let theta = eigs[idx];
-        if let Some(g) = inverse_iteration(&t, d, theta) {
-            if g.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
-                out.push((theta, g));
-            }
-        }
+    let row_sum = |i: usize| (0..d).map(|j| m2[(i, j)].magnitude()).sum::<f64>();
+    let floor = DENSE_SINGULAR_TOL * (0..d).map(row_sum).fold(0.0, f64::max).max(1.0);
+    let lu = Lu::factor(m2, floor)?;
+    lu.solve(m1.as_mut());
+    let (mut t, mut q) = crate::dense::schur::schur(m1).ok()?;
+    let kept = crate::dense::schur::reorder_smallest(&mut t, &mut q, k);
+    if kept == 0
+        || !q.col_major()[..d * kept]
+            .iter()
+            .all(|z| z.real().is_finite() && z.imag().is_finite())
+    {
+        return None;
     }
-    out
+    Some((q, kept))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_constants::{solve_backward_error, UC64};
+    use crate::test_constants::{eig_backward_error, solve_backward_error, UC64};
 
     fn eigenvalues(a: &[C], d: usize) -> Vec<C> {
         crate::dense::eigenvalues(a, d).unwrap()
@@ -300,24 +260,23 @@ mod tests {
     #[test]
     fn harmonic_ritz_recovers_smallest() {
         let d = 4;
-        let mut m1 = vec![C::new(0.0, 0.0); d * d];
-        let mut m2 = vec![C::new(0.0, 0.0); d * d];
-        for i in 0..d {
-            m1[i * d + i] = C::new((i + 1) as f64, 0.0);
-            m2[i * d + i] = C::new(1.0, 0.0);
+        let m1 = Mat::from_fn(d, d, |i, j| {
+            if i == j {
+                C::new((d - i) as f64, 0.0)
+            } else {
+                C::new(0.0, 0.0)
+            }
+        });
+        let m2 = Mat::<C>::identity(d);
+        let (q, kept) = harmonic_ritz_subspace(m1, m2, 2).unwrap();
+        assert_eq!(kept, 2);
+        let bound = eig_backward_error(d, UC64);
+        for j in 0..kept {
+            let weight: f64 = (2..d).map(|i| q[(i, j)].norm_sqr()).sum();
+            assert!(
+                (weight - 1.0).abs() <= bound,
+                "column {j} should lie in span(e_2, e_3), weight = {weight}"
+            );
         }
-        let pairs = harmonic_ritz_smallest(&m1, &m2, d, 2);
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].0, C::new(1.0, 0.0));
-        assert_eq!(pairs[1].0, C::new(2.0, 0.0));
-        let g = &pairs[0].1;
-        let dom = g
-            .iter()
-            .map(|z| z.norm())
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
-            .unwrap()
-            .0;
-        assert_eq!(dom, 0, "dominant component should be e_0");
     }
 }

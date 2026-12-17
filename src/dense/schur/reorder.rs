@@ -67,11 +67,14 @@ impl Reflection {
 
     fn local(&self, d: &mut [[f64; SWAP_ROWS]; SWAP_ROWS], k: usize, nd: usize) {
         let [u0, u1, u2] = self.u;
-        for c in 0..nd {
-            let sum = self.tau * (u0 * d[k][c] + u1 * d[k + 1][c] + u2 * d[k + 2][c]);
-            d[k][c] -= sum * u0;
-            d[k + 1][c] -= sum * u1;
-            d[k + 2][c] -= sum * u2;
+        let [r0, r1, r2, ..] = &mut d[k..] else {
+            unreachable!()
+        };
+        for ((a, b), c) in r0[..nd].iter_mut().zip(&mut r1[..nd]).zip(&mut r2[..nd]) {
+            let sum = self.tau * (u0 * *a + u1 * *b + u2 * *c);
+            *a -= sum * u0;
+            *b -= sum * u1;
+            *c -= sum * u2;
         }
         for row in d.iter_mut().take(nd) {
             let sum = self.tau * (u0 * row[k] + u1 * row[k + 1] + u2 * row[k + 2]);
@@ -243,4 +246,71 @@ pub(super) fn move_up<T: Scalar>(t: &mut Mat<T>, v: &mut Mat<T>, from: usize, to
         here -= above;
     }
     here
+}
+
+pub(super) fn sort_blocks<T: Scalar>(
+    t: &mut Mat<T>,
+    v: &mut Mat<T>,
+    from: usize,
+    limit: usize,
+    in_order: impl Fn(&Mat<T>, usize, usize, usize, usize) -> bool,
+) {
+    let mut end = limit;
+    let mut sorted = false;
+    while !sorted && end > from {
+        sorted = true;
+        let mut i = from;
+        let mut last_swap = from;
+        while i < end {
+            let si = block_size(t, i, limit);
+            let k = i + si;
+            if k >= end {
+                break;
+            }
+            let sk = block_size(t, k, limit);
+            if in_order(t, i, si, k, sk) {
+                i = k;
+            } else if swap(t, v, i, si, sk) {
+                sorted = false;
+                i += sk;
+                last_swap = i;
+            } else {
+                i = k;
+            }
+        }
+        end = last_swap;
+    }
+}
+
+fn block_modulus_sq<T: Scalar>(t: &Mat<T>, i: usize, size: usize) -> f64 {
+    if size == 1 {
+        t[(i, i)].magnitude_sq()
+    } else {
+        let a = t[(i, i)].real();
+        a * a - t[(i, i + 1)].real() * t[(i + 1, i)].real()
+    }
+}
+
+pub(crate) fn reorder_smallest<T: Scalar>(t: &mut Mat<T>, q: &mut Mat<T>, k: usize) -> usize {
+    let n = t.rows();
+    if n == 0 || k == 0 {
+        return 0;
+    }
+    sort_blocks(t, q, 0, n, |m, i, si, j, sj| {
+        block_modulus_sq(m, i, si) <= block_modulus_sq(m, j, sj)
+    });
+    let target = k.min(n);
+    let mut kept = 0;
+    while kept < target {
+        let s = block_size(t, kept, n);
+        if kept + s > target {
+            break;
+        }
+        kept += s;
+    }
+    if kept == 0 {
+        target
+    } else {
+        kept
+    }
 }

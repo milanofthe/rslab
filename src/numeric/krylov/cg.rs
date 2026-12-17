@@ -125,20 +125,7 @@ where
         iters += done.steps;
         breakdown = done.breakdown;
     };
-    let converged = final_res <= tol;
-    Ok(KrylovResult {
-        x,
-        iters,
-        converged,
-        final_res,
-        stop: if converged {
-            StopReason::Converged
-        } else if breakdown {
-            StopReason::Breakdown
-        } else {
-            StopReason::MaxIter
-        },
-    })
+    Ok(KrylovResult::finish(x, iters, final_res, tol, breakdown))
 }
 
 struct Work<T> {

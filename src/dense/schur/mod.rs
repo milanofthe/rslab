@@ -230,6 +230,8 @@ fn chosen_shifts<T: Scalar>(h: &Mat<T>, kbot: usize, ns: usize, from_window: Vec
     shifts
 }
 
+pub(crate) use reorder::reorder_smallest;
+
 pub(crate) fn schur<T: Scalar>(mut a: Mat<T>) -> Result<(Mat<T>, Mat<T>), usize> {
     let _s = rsprobe::scope!("schur");
     let n = a.rows();
