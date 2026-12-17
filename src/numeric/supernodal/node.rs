@@ -19,6 +19,50 @@ pub(crate) struct CmodPlan {
     pub forks: bool,
 }
 
+pub(crate) fn row_block(loc: usize, ncol: usize, ncb: usize) -> usize {
+    let nb = crate::constants::PANEL_BLOCK;
+    if loc < ncol {
+        loc / nb
+    } else {
+        ncb + (loc - ncol) / nb
+    }
+}
+
+pub(crate) fn block_rows(rb: usize, ncol: usize, ncb: usize, nrow: usize) -> (usize, usize) {
+    let nb = crate::constants::PANEL_BLOCK;
+    if rb < ncb {
+        (rb * nb, ((rb + 1) * nb).min(ncol))
+    } else {
+        let r = ncol + (rb - ncb) * nb;
+        (r, (r + nb).min(nrow))
+    }
+}
+
+pub(crate) fn index_landing(landing: &mut [(usize, u32, u32, u32)], nblocks: usize) -> Vec<usize> {
+    landing.sort_by_key(|e| e.0);
+    let mut by = vec![0usize; nblocks + 1];
+    for e in landing.iter() {
+        by[e.0 + 1] += 1;
+    }
+    for b in 0..nblocks {
+        by[b + 1] += by[b];
+    }
+    by
+}
+
+pub(crate) fn merge_updaters(slice: &[(usize, u32, u32, u32)]) -> Vec<(u32, u32, u32)> {
+    let mut ups: Vec<(u32, u32, u32)> = slice.iter().map(|e| (e.1, e.2, e.3)).collect();
+    ups.sort_by_key(|e| e.0);
+    ups.dedup_by(|b, a| {
+        let same = a.0 == b.0;
+        if same {
+            (a.1, a.2) = (a.1.min(b.1), a.2.max(b.2));
+        }
+        same
+    });
+    ups
+}
+
 // https://github.com/milanofthe/rslab/issues/289
 pub(crate) fn unit_share(total: f64, workers: usize) -> f64 {
     total / (workers.max(1) * crate::constants::UPDATE_UNITS_PER_WORKER) as f64
@@ -58,7 +102,7 @@ impl CmodPlan {
     /// updater's pivot count and its off-block `L` row and `U` column lists
     /// (the rows and columns of its panel past its pivots). With `count_u`
     /// the `U12` updates count as work too (the LU kernel).
-    pub fn new<'a>(
+    pub fn new<'a, T: Scalar>(
         sym: &crate::symbolic::SymbolicFactorization,
         s: usize,
         updaters: &[Li],
@@ -97,7 +141,16 @@ impl CmodPlan {
             flops += lwork + uwork;
             spans.push(Span { k, l, u });
         }
-        let forks = flops >= k.fork_min_flops.max(k.par_gemm);
+        let forks = if k.fork_min_flops == usize::MAX || k.par_gemm == usize::MAX {
+            false
+        } else if k.fork_min_flops == 0 && k.par_gemm == 0 {
+            true
+        } else {
+            let units = (ncol.div_ceil(crate::constants::PANEL_BLOCK)
+                * crate::constants::UPDATE_UNITS_PER_WORKER)
+                .max(2);
+            crate::dense::gemm_backend::gemm_work::<T>(flops as f64).width(units) > 1
+        };
         CmodPlan { spans, forks }
     }
 }
@@ -188,14 +241,24 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
     g: &[T],
     (r, r_ld): (&[T], usize),
     (c0, c1): (usize, usize),
-    (tw, rb): (usize, usize),
-    par: bool,
+    allow_par: bool,
     pool: &crate::numeric::supernodal::ScratchPool<Vec<T>>,
 ) {
-    use crate::constants::PANEL_BLOCK;
-    use crate::dense::gemm_backend::gemm;
+    use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
+    use crate::dense::gemm_backend::{gemm, gemm_work};
     debug_assert!(g.len() >= mt * pw && c1 <= mt);
     debug_assert!(pw == 0 || c1 <= c0 || r.len() >= (pw - 1) * r_ld + c1);
+    let est_flops =
+        (c1.saturating_sub(c0) as f64) * (mt.saturating_sub((c0 + c1) / 2) as f64) * (pw as f64);
+    let work = gemm_work::<T>(est_flops);
+    let est_pieces =
+        (c1.saturating_sub(c0).div_ceil(PANEL_BLOCK) * mt.div_ceil(PANEL_BLOCK)).max(1);
+    let par = allow_par && work.width(est_pieces) > 1;
+    let (tw, rb) = if par {
+        (PANEL_BLOCK, PANEL_BLOCK)
+    } else {
+        (SCHUR_TILE, mt)
+    };
     let (tw, rb) = (tw.max(1), rb.max(1));
     let diag_end = lay.w.saturating_sub(k0).min(mt);
     let mut pieces = Vec::new();
@@ -285,9 +348,7 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
     };
     let total = pieces.len();
     if par && total > 1 {
-        rspool::ranges(total, rspool::Work::ns(f64::INFINITY), |r| {
-            r.for_each(&piece)
-        });
+        rspool::ranges(total, work, |r| r.for_each(&piece));
     } else {
         (0..total).for_each(piece);
     }

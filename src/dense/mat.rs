@@ -480,12 +480,7 @@ pub(crate) fn product<T: Scalar>(
         }
         return;
     }
-    let flops = dst.rows * dst.cols * a.cols;
-    let parallelism = if flops >= crate::constants::PAR_GEMM_MIN_FLOPS {
-        gemm::Parallelism::Rayon(0)
-    } else {
-        gemm::Parallelism::None
-    };
+    let parallelism = gemm::Parallelism::Rayon(0);
     // SAFETY: the views describe valid matrices of these sizes and strides;
     // `dst` holds its entries uniquely, so neither factor overlaps it.
     unsafe {

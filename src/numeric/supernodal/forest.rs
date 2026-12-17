@@ -67,35 +67,64 @@ pub(crate) fn ll_forest(
             }
         }
     } else {
-        // https://github.com/milanofthe/rslab/issues/289
-        fn run<'s>(
-            scope: &dyn rspool::Spawn<'s>,
-            s: usize,
-            node: &'s (dyn Fn(usize) -> bool + Sync),
-            parent: &'s [usize],
-            pending: &'s [AtomicUsize],
-        ) {
-            if !node(s) {
-                return;
+        let ns = sym.supernodes.len();
+        let mut sub_first = vec![0usize; ns];
+        let mut sub_count = vec![0usize; ns];
+        let mut sub_work = vec![0.0f64; ns];
+        let mut fused = vec![false; ns];
+        for (s, sn) in sym.supernodes.iter().enumerate() {
+            let mut first = s;
+            let mut count = 1usize;
+            let mut contig = true;
+            let mut work = (sn.nrow as f64) * (sn.ncol as f64) * (sn.ncol as f64);
+            for &c in &sn.children {
+                first = first.min(sub_first[c]);
+                count += sub_count[c];
+                contig &= fused[c];
+                work += sub_work[c];
             }
-            let p = parent[s];
-            if p != NONE && pending[p].fetch_sub(1, Ordering::AcqRel) == 1 {
-                scope.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
-                    run(sc, p, node, parent, pending)
-                }));
-            }
+            sub_first[s] = first;
+            sub_count[s] = count;
+            sub_work[s] = work;
+            fused[s] = contig
+                && s + 1 - first == count
+                && rspool::Work::ns(work * crate::constants::GEMM_NS_PER_FLOP as f64).width(2) == 1;
         }
         let pending: Vec<AtomicUsize> = sym
             .supernodes
             .iter()
             .map(|sn| AtomicUsize::new(sn.children.len()))
             .collect();
+        let mut roots = Vec::new();
+        for s in 0..ns {
+            let p = sched.parent[s];
+            if fused[s] && (p == NONE || !fused[p]) {
+                roots.push((sub_first[s], s));
+            } else if !fused[s] && sym.supernodes[s].children.is_empty() {
+                roots.push((s, s));
+            }
+        }
         let node: &(dyn Fn(usize) -> bool + Sync) = &node;
         let (parent, pending) = (&sched.parent[..], &pending[..]);
         rspool::scope(rspool::Work::ns(f64::INFINITY), |sc| {
-            for &leaf in &sched.leaves {
-                sc.spawn(Box::new(move |sc: &dyn rspool::Spawn<'_>| {
-                    run(sc, leaf, node, parent, pending)
+            for (first, last) in roots {
+                sc.spawn(Box::new(move |_sc: &dyn rspool::Spawn<'_>| {
+                    for s in first..=last {
+                        if !node(s) {
+                            return;
+                        }
+                    }
+                    let mut s = last;
+                    loop {
+                        let p = parent[s];
+                        if p == NONE || pending[p].fetch_sub(1, Ordering::AcqRel) != 1 {
+                            return;
+                        }
+                        if !node(p) {
+                            return;
+                        }
+                        s = p;
+                    }
                 }));
             }
         });

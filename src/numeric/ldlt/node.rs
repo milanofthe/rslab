@@ -10,14 +10,12 @@ use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
 use crate::numeric::supernodal::panel::Layout;
 use crate::numeric::supernodal::{Input, Span};
 
+use crate::dense::gemm_backend::gemm_work;
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::KernelTuning;
 use crate::numeric::supernodal::LlSchedule;
 use crate::scalar::Scalar;
 use crate::symbolic::SymbolicFactorization;
-
-static UPDATE_RATE: crate::parallel::ScalarRates =
-    crate::parallel::ScalarRates::new(crate::constants::GEMM_NS_PER_FLOP);
 
 #[inline]
 fn local_of(
@@ -128,7 +126,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
         input_sq.sqrt().to_bits(),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let plan = crate::numeric::supernodal::CmodPlan::new(
+    let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
         sym,
         s,
         sched.updaters(s),
@@ -147,21 +145,6 @@ pub(super) fn ll_factor_node<T: Scalar>(
             let ncb = ncol.div_ceil(nb);
             let nrb = ncb + (nrow - ncol).div_ceil(nb);
             let rows_s = sched.rows(s);
-            let row_block = |loc: usize| {
-                if loc < ncol {
-                    loc / nb
-                } else {
-                    ncb + (loc - ncol) / nb
-                }
-            };
-            let block_rows = |rb: usize| {
-                if rb < ncb {
-                    (rb * nb, ((rb + 1) * nb).min(ncol))
-                } else {
-                    let r = ncol + (rb - ncb) * nb;
-                    (r, (r + nb).min(nrow))
-                }
-            };
             let mut weight = vec![0.0f64; ncb * nrb];
             let mut landing: Vec<(usize, u32, u32, u32)> = Vec::new();
             for (
@@ -181,28 +164,26 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     landing.push((cb, si as u32, c as u32, ce as u32));
                     let mut r = c;
                     while r < ok.len() {
-                        let rb = row_block(local(r));
-                        let re =
-                            r + ok[r..].partition_point(|&g| row_block(local_of(&gloc, g)) == rb);
+                        let rb = crate::numeric::supernodal::row_block(local(r), ncol, ncb);
+                        let re = r
+                            + ok[r..].partition_point(|&g| {
+                                crate::numeric::supernodal::row_block(local_of(&gloc, g), ncol, ncb)
+                                    == rb
+                            });
                         weight[cb * nrb + rb] += ((ce - c) * (re - r) * nck) as f64;
                         r = re;
                     }
                     c = ce;
                 }
             }
-            landing.sort_by_key(|e| e.0);
+            let by_cb = crate::numeric::supernodal::index_landing(&mut landing, ncb);
             debug_assert!(landing
                 .windows(2)
                 .all(|w| w[0].0 < w[1].0 || w[0].1 <= w[1].1));
-            let mut by_cb = vec![0usize; ncb + 1];
-            for e in &landing {
-                by_cb[e.0 + 1] += 1;
-            }
-            for cb in 0..ncb {
-                by_cb[cb + 1] += by_cb[cb];
-            }
             let flops: f64 = weight.iter().sum();
-            let share = crate::numeric::supernodal::unit_share(flops, kt.workers);
+            let work = gemm_work::<T>(flops);
+            let width = work.width((ncb * nrb).max(1)).min(kt.workers.max(1));
+            let share = crate::numeric::supernodal::unit_share(flops, width);
             let col_w: Vec<f64> = (0..ncb)
                 .map(|cb| weight[cb * nrb..(cb + 1) * nrb].iter().sum())
                 .collect();
@@ -217,7 +198,6 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     units.push((ca, ce, ca + r0, ca + r1));
                 }
             }
-            let work = rspool::Work::of(flops, UPDATE_RATE.of::<T>());
             let gloc_ref = &gloc;
             let base = crate::numeric::supernodal::PanelPtr(panel.as_mut_ptr());
             let unit = |u: usize| {
@@ -229,19 +209,11 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     row_map,
                     ..
                 } = &mut *bufs;
-                let mut ups: Vec<(u32, u32, u32)> = landing[by_cb[ca]..by_cb[ce]]
-                    .iter()
-                    .map(|e| (e.1, e.2, e.3))
-                    .collect();
-                ups.sort_by_key(|e| e.0);
-                ups.dedup_by(|b, a| {
-                    let same = a.0 == b.0;
-                    if same {
-                        (a.1, a.2) = (a.1.min(b.1), a.2.max(b.2));
-                    }
-                    same
-                });
-                let (r0, r1) = (block_rows(rb0).0, block_rows(rb1 - 1).1);
+                let ups = crate::numeric::supernodal::merge_updaters(&landing[by_cb[ca]..by_cb[ce]]);
+                let (r0, r1) = (
+                    crate::numeric::supernodal::block_rows(rb0, ncol, ncb, nrow).0,
+                    crate::numeric::supernodal::block_rows(rb1 - 1, ncol, ncb, nrow).1,
+                );
                 let diag = rb0 == ca;
                 for &(si, q0, q1) in &ups {
                     let kk = spans[si as usize].k;
@@ -423,7 +395,7 @@ pub(super) fn ll_node_scratch<T: Scalar>(
     let vb = std::mem::size_of::<T>();
     let ncol = sym.supernodes[s].ncol;
     let cdiv = super::bunch_kaufman::ll_cdiv_scratch::<T>(ncol, sched.rows(s).len(), k, workers);
-    let plan = crate::numeric::supernodal::CmodPlan::new(
+    let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
         sym,
         s,
         sched.updaters(s),
