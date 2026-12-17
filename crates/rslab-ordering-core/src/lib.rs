@@ -1,10 +1,9 @@
-//! Shared contract types for RSLAB's fill-reducing ordering crates.
+//! Shared contract types and bottom-up fill-reducing orderings (AMD, AMF, RCM)
+//! for RSLAB.
 //!
-//! This crate exists so that `rslab-amd`, `rslab-amf`, and `rslab-metis`
-//! all accept the same input type and emit the same error type
-//! without a type-conversion layer at their boundary. It also hosts the shared quotient-graph engine
-//! ([`quotient_graph`]) behind AMD and AMF, and an RCM ordering
-//! ([`rcm_order`]).
+//! This crate defines the shared input/error types used by `rslab-metis` and
+//! `rslab`, and hosts the quotient-graph engine ([`quotient_graph`]) behind
+//! [`amd_order`], [`amf_order`], and [`rcm_order`].
 //!
 //! The public surface is deliberately minimal:
 //!
@@ -176,6 +175,98 @@ impl fmt::Display for OrderingError {
 }
 
 impl std::error::Error for OrderingError {}
+
+/// Tunable parameters for quotient-graph AMD and AMF orderings.
+#[derive(Debug, Clone)]
+pub struct OrderOptions {
+    /// Enable aggressive element absorption in the AMD Pass-2 loop
+    /// (AMF always uses aggressive absorption).
+    pub aggressive: bool,
+    /// Dense-row threshold multiplier (see [`quotient_graph::WorkspaceOptions`]).
+    pub dense_alpha: f64,
+    /// Called with the variables eliminated so far out of `n`.
+    pub progress: Option<Progress>,
+}
+
+impl Default for OrderOptions {
+    fn default() -> Self {
+        Self {
+            aggressive: true,
+            dense_alpha: constants::DENSE_ALPHA,
+            progress: None,
+        }
+    }
+}
+
+/// Diagnostic counters collected during an AMD or AMF ordering.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrderStats {
+    /// Number of garbage-collection compactions fired.
+    pub ncmpa: u32,
+    /// Number of mark-array generation-counter resets.
+    pub n_clear_flag: u32,
+    /// Number of variables absorbed by mass elimination.
+    pub n_mass_elim: u32,
+    /// Number of supervariable merges detected.
+    pub n_supervar_merge: u32,
+    /// Number of variables placed into the dense-deferred bucket.
+    pub n_dense_deferred: u32,
+    /// Flop counter: divisions.
+    pub ndiv: u64,
+    /// Flop counter: LU multiply-subtracts.
+    pub nms_lu: u64,
+    /// Flop counter: LDL^T multiply-subtracts.
+    pub nms_ldl: u64,
+}
+
+fn order_metric<M: quotient_graph::Metric>(
+    pattern: &CscPattern<'_>,
+    opts: &OrderOptions,
+    aggressive: bool,
+) -> Result<(Vec<i32>, OrderStats), OrderingError> {
+    let ws_opts = quotient_graph::WorkspaceOptions {
+        dense_alpha: opts.dense_alpha,
+    };
+    let (perm, diag) =
+        quotient_graph::order::<M>(pattern, &ws_opts, aggressive, opts.progress.as_ref())?;
+    let stats = OrderStats {
+        ncmpa: diag.ncmpa,
+        n_clear_flag: 0,
+        n_mass_elim: diag.n_mass_elim,
+        n_supervar_merge: diag.n_supervar_merge,
+        n_dense_deferred: diag.ndense.max(0) as u32,
+        ndiv: diag.flops.ndiv.max(0.0) as u64,
+        nms_lu: diag.flops.nms_lu.max(0.0) as u64,
+        nms_ldl: diag.flops.nms_ldl.max(0.0) as u64,
+    };
+    Ok((perm, stats))
+}
+
+/// Compute a fill-reducing Approximate Minimum Degree (AMD) ordering.
+pub fn amd_order(pattern: &CscPattern<'_>) -> Result<Vec<i32>, OrderingError> {
+    amd_order_opts(pattern, &OrderOptions::default()).map(|(perm, _)| perm)
+}
+
+/// Compute an AMD ordering with explicit options, returning `(perm, stats)`.
+pub fn amd_order_opts(
+    pattern: &CscPattern<'_>,
+    opts: &OrderOptions,
+) -> Result<(Vec<i32>, OrderStats), OrderingError> {
+    order_metric::<quotient_graph::MinDegree>(pattern, opts, opts.aggressive)
+}
+
+/// Compute a fill-reducing Approximate Minimum Fill (AMF / HAMF4) ordering.
+pub fn amf_order(pattern: &CscPattern<'_>) -> Result<Vec<i32>, OrderingError> {
+    amf_order_opts(pattern, &OrderOptions::default()).map(|(perm, _)| perm)
+}
+
+/// Compute an AMF ordering with explicit options, returning `(perm, stats)`.
+pub fn amf_order_opts(
+    pattern: &CscPattern<'_>,
+    opts: &OrderOptions,
+) -> Result<(Vec<i32>, OrderStats), OrderingError> {
+    order_metric::<quotient_graph::MinFill>(pattern, opts, true)
+}
 
 #[cfg(test)]
 mod tests {

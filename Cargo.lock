@@ -1230,8 +1230,6 @@ dependencies = [
  "num-complex",
  "proc-macro2",
  "pulp",
- "rslab-amd",
- "rslab-amf",
  "rslab-metis",
  "rslab-ordering-core",
  "rspool",
@@ -1242,24 +1240,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "rslab-amd"
-version = "2.0.0"
-dependencies = [
- "rslab-ordering-core",
-]
-
-[[package]]
-name = "rslab-amf"
-version = "2.0.0"
-dependencies = [
- "rslab-ordering-core",
-]
-
-[[package]]
 name = "rslab-metis"
 version = "2.0.0"
 dependencies = [
- "rslab-amd",
  "rslab-ordering-core",
  "rspool",
 ]

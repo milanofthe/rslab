@@ -125,20 +125,20 @@ fn ordered(
         OrderingMethod::Amd => {
             let _s = rsprobe::scope!(DEBUG, "amd");
             rsprobe::add!(DEBUG, "entries", entries);
-            let opts = rslab_amd::AmdOptions {
+            let opts = rslab_ordering_core::OrderOptions {
                 progress: progress.clone(),
                 ..Default::default()
             };
-            rslab_amd::amd_order_opts(&pat, &opts).map(|(perm, _)| perm)
+            rslab_ordering_core::amd_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
         OrderingMethod::Amf => {
             let _s = rsprobe::scope!(DEBUG, "amf");
             rsprobe::add!(DEBUG, "entries", entries);
-            let opts = rslab_amf::AmfOptions {
+            let opts = rslab_ordering_core::OrderOptions {
                 progress: progress.clone(),
                 ..Default::default()
             };
-            rslab_amf::amf_order_opts(&pat, &opts).map(|(perm, _)| perm)
+            rslab_ordering_core::amf_order_opts(&pat, &opts).map(|(perm, _)| perm)
         }
         OrderingMethod::MetisND => {
             let _s = rsprobe::scope!(DEBUG, "nested dissection");

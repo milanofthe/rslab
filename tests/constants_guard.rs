@@ -31,10 +31,6 @@ const EXEMPT_FILES: &[(&str, &str)] = &[
         "test-matrix generators: the numbers are test data",
     ),
     (
-        "crates/rslab-amd/src/bin/",
-        "benchmark tool, not library code",
-    ),
-    (
         "crates/rslab-metis/src/rng.rs",
         "SplitMix64: published algorithm constants",
     ),

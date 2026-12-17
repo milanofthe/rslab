@@ -47,7 +47,7 @@ import tarfile
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CRATES = ["rslab-ordering-core", "rslab-amd", "rslab-amf", "rslab-metis"]
+CRATES = ["rslab-ordering-core", "rslab-metis"]
 LICENSES = ["LICENSE", "NOTICE", "LICENSE-THIRD-PARTY"]
 DROP = ["src/bin"] + [f"crates/{c}/{d}" for c in CRATES for d in ("tests", "examples", "benches")]
 

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rslab-ordering-core", "crates/rslab-amd", "crates/rslab-amf", "crates/rslab-metis"]
+members = [".", "crates/rslab-ordering-core", "crates/rslab-metis"]
 # The PyO3 bindings live in `python/` and are built by maturin, not cargo. They
 # depend on `rslab` via path and carry a `cdylib` linking libpython, so they are
 # explicitly excluded from the pure-Rust workspace (FFI lives only in tooling /
@@ -71,8 +71,6 @@ pulp = "0.22"
 crossbeam-utils = "0.8"
 # The fill-reducing orderings behind `OrderingMethod`.
 rslab-ordering-core = { path = "crates/rslab-ordering-core", version = "2.0" }
-rslab-amd = { path = "crates/rslab-amd", version = "2.0" }
-rslab-amf = { path = "crates/rslab-amf", version = "2.0" }
 rslab-metis = { path = "crates/rslab-metis", version = "2.0" }
 # Optional, only for the `matgen-download` feature (SuiteSparse/Matrix Market
 # fetcher). Pure Rust: ureq+rustls (no OpenSSL), flate2/miniz_oxide, tar.
