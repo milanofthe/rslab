@@ -1242,7 +1242,6 @@ fn add_assign<T: Scalar>(y: &mut [T], x: &[T]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn tri_dispatch<T: Scalar, const UPPER: bool>(
     v: &mut [T],
@@ -1250,8 +1249,7 @@ fn tri_dispatch<T: Scalar, const UPPER: bool>(
     diag_inv: &[T],
     ld: usize,
     nr: usize,
-    jb: usize,
-    je: usize,
+    (jb, je): (usize, usize),
 ) {
     let mut c0 = 0;
     while c0 < nr {
@@ -1280,7 +1278,7 @@ fn tri_rows<T: Scalar>(
     jb: usize,
     je: usize,
 ) {
-    tri_dispatch::<T, false>(v, panel, diag_inv, ld, nr, jb, je);
+    tri_dispatch::<T, false>(v, panel, diag_inv, ld, nr, (jb, je));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1341,7 +1339,7 @@ fn tri_up<T: Scalar>(
     jb: usize,
     je: usize,
 ) {
-    tri_dispatch::<T, true>(v, block, diag_inv, ld, nr, jb, je);
+    tri_dispatch::<T, true>(v, block, diag_inv, ld, nr, (jb, je));
 }
 
 #[allow(clippy::too_many_arguments)]
