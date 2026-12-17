@@ -17,26 +17,15 @@
 //!
 //! ## Orthogonalization (GMRES paths)
 //!
-//! The two GMRES paths orthogonalize the Arnoldi basis by **different**, both
-//! backward-stable, schemes:
-//!
-//! - **Single-RHS [`gmres`]:** *modified* Gram-Schmidt (each projection updates
-//!   `w` before the next is taken) with a conditional DGKS second pass, triggered
-//!   when one MGS sweep cancels more than `1/sqrt2` of `||w||`.
-//! - **Block [`gmres_block`]:** *classical* Gram-Schmidt with an unconditional
-//!   second pass, delayed to the next step (**DCGS2**, Bielich, Langou, Thomas,
-//!   Swirydowicz, Yamazaki, Boman, Parallel Computing 2022): the second pass of a
-//!   step's vector and the first pass of the next one share one pass over the
-//!   basis for their products and one for their update, batched over the whole
-//!   panel.
-//!
-//! Consequently a **block solve with `s = 1` is *not* bit-identical to the single-
-//! RHS [`gmres`]**: MGS and CGS accumulate the projections in a different order, so
-//! the two can differ by a rounding ULP per step and hence by up to +/-1 iteration
-//! at a residual that straddles `tol`. Both converge to the same solution within
-//! the requested tolerance. This is a deliberate design point (DCGS2's panel-wide
-//! reductions are what make the multi-RHS path fast and thread-count deterministic),
-//! not a bug; see the `gmres_block_single_rhs_matches_scalar_gmres` test.
+//! - **[`gmres`] and [`gmres_block`] ([`BlockGmres`]):** *classical* Gram-Schmidt
+//!   with an unconditional second pass, delayed to the next step (**DCGS2**,
+//!   Bielich, Langou, Thomas, Swirydowicz, Yamazaki, Boman, Parallel Computing
+//!   2022). Single-RHS [`gmres`] delegates to [`gmres_block`] with `s = 1`, so
+//!   both share the same thread-parallel, thread-count deterministic, SIMD-blocked
+//!   orthogonalization.
+//! - **Recycled [`gmres_recycled`]:** *modified* Gram-Schmidt against the
+//!   recycled and Arnoldi bases with a conditional DGKS second pass triggered
+//!   when one sweep cancels more than `1/sqrt2` of `||w||`.
 
 mod arnoldi;
 mod block;
@@ -47,6 +36,7 @@ mod operator;
 mod recycle;
 mod result;
 mod settings;
+mod simd;
 #[cfg(test)]
 mod tests;
 mod util;
@@ -54,7 +44,7 @@ mod util;
 mod warmstart_tests;
 
 pub use arnoldi::BlockArnoldi;
-pub use block::{gmres_block, BlockGmres, BlockKrylovResult, BlockProgress, StepProgress};
+pub use block::{gmres_block, BlockGmres};
 pub use cg::{cocg, cocr};
 pub use closures::{FnOperator, FnPreconditioner};
 pub use gmres::gmres;
@@ -63,5 +53,5 @@ pub use operator::{
     NoPreconditioner, Preconditioner,
 };
 pub use recycle::{gmres_recycled, Recycle, RecycleScalar};
-pub use result::{KrylovResult, StopReason};
+pub use result::{BlockKrylovResult, BlockProgress, KrylovResult, StepProgress, StopReason};
 pub use settings::{BasisSwitch, BlockBasis, KrylovSettings, KrylovTuning};

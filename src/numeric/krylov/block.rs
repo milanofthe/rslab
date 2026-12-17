@@ -12,81 +12,6 @@ use crate::scalar::Scalar;
 use crate::stored::Stored;
 use rspool::Disjoint;
 
-/// Outcome of a block (multi-RHS) Krylov solve.
-#[derive(Debug, Clone)]
-pub struct BlockKrylovResult<T> {
-    /// Solutions, column-major `nxs` (RHS `c` is the slice `[c*n, (c+1)*n)`).
-    pub x: Vec<T>,
-    /// Block iterations performed: steps of the batched applies, each advancing
-    /// every column stepping.
-    pub iters: usize,
-    /// `true` iff **every** RHS reached `tol`.
-    pub converged: bool,
-    /// Per-RHS final relative residual `||b_c - A x_c|| / ||b_c||`.
-    pub final_res: Vec<f64>,
-    /// Why the block iteration stopped: `Converged` when every RHS met `tol`,
-    /// `Stalled` when the monitor cancelled it, else `MaxIter`.
-    pub stop: StopReason,
-    /// Cycles closed before the restart because the bases filled the memory
-    /// ([`KrylovSettings::room_bytes`], [`BlockGmres::within`]), over all calls so far.
-    pub closed: usize,
-    /// The representation the bases ended in.
-    pub basis: BlockBasis,
-    /// The representations they were lowered to for memory and when
-    /// ([`KrylovSettings::downgrade`]), over all calls so far.
-    pub lowered: Vec<BasisSwitch>,
-}
-
-/// What the monitor of a block GMRES ([`BlockGmres::solve`]) receives after every
-/// check of true residuals.
-#[derive(Debug, Clone, Copy)]
-pub struct BlockProgress<'p> {
-    /// Block iterations of this call.
-    pub iterations: usize,
-    /// The worst over the columns not waiting: their last true residuals and
-    /// their open cycles' estimates, a non-finite one counting as infinite.
-    pub worst: f64,
-    /// The columns stepping next.
-    pub active: usize,
-    /// The columns waiting for memory ([`KrylovSettings::room_bytes`],
-    /// [`BlockGmres::within`]).
-    pub waiting: usize,
-    /// The columns whose true residual this check formed.
-    pub checked: &'p [usize],
-    /// The columns of `checked` whose cycles close for memory short of the
-    /// restart: the check ends no cycle of theirs.
-    pub closing: &'p [usize],
-    /// Every column's last true relative residual, `None` once it stepped since.
-    pub residuals: &'p [Option<f64>],
-    /// Heap bytes the solve holds ([`BlockGmres::resident_bytes`]).
-    pub resident: u64,
-    /// The representation of the bases.
-    pub basis: BlockBasis,
-    /// The representations they were lowered to for memory and when
-    /// ([`KrylovSettings::downgrade`]), over all calls so far.
-    pub lowered: &'p [BasisSwitch],
-}
-
-/// What the step monitor of a block GMRES ([`BlockGmres::solve_watched`])
-/// receives after every block step: the residuals the open cycles would hand
-/// out now (their least-squares estimates, in exact arithmetic the true
-/// residuals), between the checks of true residuals.
-#[derive(Debug, Clone, Copy)]
-pub struct StepProgress<'p> {
-    /// Block iterations of this call.
-    pub iterations: usize,
-    /// The worst over the columns not waiting: an open cycle's estimate, else
-    /// the last true residual, a non-finite one counting as infinite.
-    pub worst: f64,
-    /// The columns stepping next.
-    pub active: usize,
-    /// Per column its estimate where its cycle is open, else its last true
-    /// residual (`None` where it has none yet).
-    pub estimates: &'p [Option<f64>],
-    /// The representation of the bases.
-    pub basis: BlockBasis,
-}
-
 struct Column<T: Scalar> {
     v: Stored<T>,
     zb: Stored<T>,
@@ -162,6 +87,56 @@ impl<T: Scalar> Column<T> {
         for i in 0..jd {
             y[i] = (i..jd).fold(T::zero(), |a, k| a + self.su[packed_offset(k) + i] * y[k]);
         }
+    }
+
+    fn dcgs2_rotate(&mut self, k: usize, o: &[T]) -> (f64, f64, T) {
+        let unorm = o[2 * k].real().max(0.0).sqrt();
+        let inv_u = if unorm > 0.0 { 1.0 / unorm } else { 0.0 };
+        let iu = T::from_real(inv_u);
+        let ss: f64 = o[..k].iter().map(|e| e.magnitude_sq()).sum::<f64>() * inv_u * inv_u;
+        let nrm = (1.0 - ss).max(0.0).sqrt();
+        let inv_nrm = if nrm > 0.0 { 1.0 / nrm } else { 0.0 };
+        let sq = (0..k).fold(T::zero(), |acc, i| acc + o[i].conj() * o[k + i]);
+        let h = (o[2 * k + 1] - sq) * T::from_real(inv_u * inv_u * inv_nrm);
+        let su = &mut self.su[packed_offset(k)..packed_offset(k + 1)];
+        for (dst, &oi) in su[..k].iter_mut().zip(&o[..k]) {
+            *dst = oi * iu;
+        }
+        su[k] = T::from_real(nrm);
+        if k == 0 {
+            self.qr.set_rhs(0, T::from_real(unorm));
+        } else {
+            for (rc, &oi) in self.raw_column[..k].iter_mut().zip(&o[..k]) {
+                *rc = *rc + oi;
+            }
+            self.raw_column[k] = T::from_real(unorm * nrm);
+            self.qr.rotate(k - 1, &self.raw_column, self.gp);
+        }
+        for (rc, &oki) in self.raw_column[..k].iter_mut().zip(&o[k..2 * k]) {
+            *rc = oki * iu;
+        }
+        self.raw_column[k] = h;
+        (inv_u, inv_nrm, h)
+    }
+
+    unsafe fn finish_step(&mut self, k: usize, norm: f64, flexible: bool, n: usize) {
+        // SAFETY: caller's update wrote layers `k` and `k + 1` of `v` and layer `k` of `z`.
+        unsafe {
+            self.v.written((k + 2) * n);
+            if flexible {
+                self.zb.written((k + 1) * n);
+            }
+        }
+        self.raw_column[k + 1] = T::from_real(norm);
+        self.gp = self.qr.rhs(k);
+        self.qr.rotate(k, &self.raw_column, self.gp);
+        self.steps = Some(k + 1);
+        self.stepped += 1;
+    }
+
+    fn total_bytes(&self) -> u64 {
+        use crate::memory::vec_bytes;
+        self.basis_bytes() + self.qr.bytes() + vec_bytes(&self.raw_column) + vec_bytes(&self.su)
     }
 }
 
@@ -345,12 +320,8 @@ where
     /// [`KrylovSettings::block_bytes`] predicts it for a given depth.
     pub fn resident_bytes(&self) -> u64 {
         use crate::memory::vec_bytes;
-        let cols: u64 = self
-            .cols
-            .iter()
-            .map(|c| c.basis_bytes() + c.qr.bytes() + vec_bytes(&c.raw_column) + vec_bytes(&c.su))
-            .sum();
-        cols + [
+        let cols: u64 = self.cols.iter().map(Column::total_bytes).sum();
+        let scalars: u64 = [
             &self.x,
             &self.out,
             &self.panel,
@@ -362,17 +333,21 @@ where
         ]
         .into_iter()
         .map(vec_bytes)
-        .sum::<u64>()
-            + vec_bytes(&self.bnorm)
+        .sum();
+        let reals: u64 = [&self.bnorm, &self.norms, &self.norm_scratch]
+            .into_iter()
+            .map(vec_bytes)
+            .sum();
+        let idx: u64 = [&self.jd, &self.off, &self.chk, &self.closing]
+            .into_iter()
+            .map(vec_bytes)
+            .sum();
+        cols + scalars
+            + reals
+            + idx
             + vec_bytes(&self.res)
-            + vec_bytes(&self.norms)
-            + vec_bytes(&self.norm_scratch)
-            + vec_bytes(&self.jd)
             + vec_bytes(&self.delayed)
-            + vec_bytes(&self.off)
             + vec_bytes(&self.act)
-            + vec_bytes(&self.chk)
-            + vec_bytes(&self.closing)
     }
 
     /// The operator the solve runs on, for the caller's own products between
@@ -724,68 +699,73 @@ where
     }
 
     fn check_product(&mut self) -> Result<(), RslabError> {
-        let (n, m, k, chunk) = (self.n, self.m, self.chk.len(), self.chunk);
-        for (a, &c) in self.chk.iter().enumerate() {
-            let col = &self.cols[c];
+        let (n, m, k, chunk, flexible) = (
+            self.n,
+            self.m,
+            self.chk.len(),
+            self.chunk,
+            self.basis.flexible,
+        );
+        self.delayed.clear();
+        for a in 0..k {
+            let col = &mut self.cols[self.chk[a]];
             let y = &mut self.y[a * m..(a + 1) * m];
             let jd = col.coefficients(y);
             self.jd[a] = jd;
-            if !self.basis.flexible {
+            let basis = if flexible {
+                col.zb.rows(jd * n)
+            } else {
                 col.lift(jd, y);
-            }
-        }
-        let (cols, chk, jds, y, x) = (&self.cols, &self.chk, &self.jd, &self.y, &self.x);
-        let depth: usize = (0..k).map(|a| jds[a] + 1).sum();
-        let form = |(op, pp): (&Disjoint<T>, &Disjoint<T>),
-                    a: usize,
-                    r0: usize,
-                    r1: usize,
-                    z: Option<&[T]>| {
-            let c = chk[a];
-            // SAFETY: piece (a, chunk) alone holds these rows of column `c` of `out` and of
-            // column `a` of the panel.
-            let (o, p) = unsafe {
-                (
-                    op.range(c * n + r0..c * n + r1),
-                    pp.range(a * n + r0..a * n + r1),
-                )
+                col.v.rows(jd * n)
             };
-            o.copy_from_slice(&x[c * n + r0..c * n + r1]);
-            match z {
-                Some(z) => o
-                    .iter_mut()
-                    .zip(&z[a * n + r0..a * n + r1])
-                    .for_each(|(o, &z)| *o = *o + z),
-                None => {
-                    for i in 0..jds[a] {
-                        cols[c].zb.axpy(i * n + r0, y[a * m + i], o);
-                    }
-                }
+            self.delayed.push(Delayed::new(jd, basis, None));
+        }
+        let (delayed, chk, y, x) = (&self.delayed, &self.chk, &self.y, &self.x);
+        let depth: usize = delayed.iter().map(|d| d.k + 1).sum();
+        let combine = |a: usize, r0: usize, dst: &mut [T]| {
+            // SAFETY: layers `0..delayed[a].k` are written and read-only.
+            unsafe {
+                simd::panel_axpy_chunk(
+                    delayed[a].v,
+                    (delayed[a].k, n, r0),
+                    &y[a * m..a * m + delayed[a].k],
+                    false,
+                    dst,
+                );
             }
-            p.copy_from_slice(o);
         };
-        if self.basis.flexible {
-            let (op, pp) = (Disjoint::new(&mut self.out), Disjoint::new(&mut self.panel));
-            column_chunks::<T>(k, n, chunk, n * depth, |a, r0, r1| {
-                form((&op, &pp), a, r0, r1, None)
-            });
+        if flexible {
+            write_out_panel(
+                chk,
+                x,
+                &mut self.out,
+                &mut self.panel,
+                (n, chunk, n * depth),
+                |a, r0, _, o| combine(a, r0, o),
+            );
         } else {
             let pp = Disjoint::new(&mut self.panel);
             column_chunks::<T>(k, n, chunk, n * depth, |a, r0, r1| {
-                // SAFETY: piece (a, chunk) alone holds these rows of column `a`.
+                // SAFETY: piece `(a, chunk)` owns rows `r0..r1` of `panel[:,a]`.
                 let p = unsafe { pp.range(a * n + r0..a * n + r1) };
-                p.iter_mut().for_each(|e| *e = T::zero());
-                for i in 0..jds[a] {
-                    cols[chk[a]].v.axpy(i * n + r0, y[a * m + i], p);
-                }
+                p.fill(T::zero());
+                combine(a, r0, p);
             });
             self.precond
                 .apply_block(&self.panel[..k * n], &mut self.z[..k * n], k, n)?;
             let z = &self.z;
-            let (op, pp) = (Disjoint::new(&mut self.out), Disjoint::new(&mut self.panel));
-            column_chunks::<T>(k, n, chunk, n * 2, |a, r0, r1| {
-                form((&op, &pp), a, r0, r1, Some(z))
-            });
+            write_out_panel(
+                chk,
+                x,
+                &mut self.out,
+                &mut self.panel,
+                (n, chunk, n * 2),
+                |a, r0, r1, o| {
+                    for (oi, &zi) in o.iter_mut().zip(&z[a * n + r0..a * n + r1]) {
+                        *oi = *oi + zi;
+                    }
+                },
+            );
         }
         self.op
             .apply_block(&self.panel[..k * n], &mut self.w[..k * n], k);
@@ -881,83 +861,52 @@ where
         } = self;
         let off = &off[..=sa];
         let (panel, z, w) = (&mut panel[..sa * n], &mut z[..sa * n], &mut w[..sa * n]);
+        delayed.clear();
+        for &(c, k) in act.iter() {
+            let col = &mut cols[c];
+            let zr = basis.flexible.then(|| col.zb.rows((k + 1) * n));
+            delayed.push(Delayed::new(k, col.v.rows((k + 2) * n), zr));
+        }
+        // SAFETY: layers `0..k` of each active column's `v` are written and read-only.
         {
             let (cols, act) = (&*cols, &*act);
             let layers = |a: usize| &cols[act[a].0].v;
-            delayed_project(&layers, off, panel, w, n, chunk, proj, proj_scratch);
-        }
-        delayed.clear();
-        for a in 0..sa {
-            let (c, k) = act[a];
-            let o = &proj[off[a]..off[a + 1]];
-            let unorm = o[2 * k].real().max(0.0).sqrt();
-            let inv_u = if unorm > 0.0 { 1.0 / unorm } else { 0.0 };
-            let iu = T::from_real(inv_u);
-            let ss: f64 = o[..k].iter().map(|e| e.magnitude_sq()).sum::<f64>() * inv_u * inv_u;
-            let nrm = (1.0 - ss).max(0.0).sqrt();
-            let inv_nrm = if nrm > 0.0 { 1.0 / nrm } else { 0.0 };
-            let sq = (0..k).fold(T::zero(), |acc, i| acc + o[i].conj() * o[k + i]);
-            let h = (o[2 * k + 1] - sq) * T::from_real(inv_u * inv_u * inv_nrm);
-            let col = &mut cols[c];
-            let su = &mut col.su[packed_offset(k)..packed_offset(k + 1)];
-            for i in 0..k {
-                su[i] = o[i] * iu;
-            }
-            su[k] = T::from_real(nrm);
-            if k == 0 {
-                col.qr.set_rhs(0, T::from_real(unorm));
-            } else {
-                for i in 0..k {
-                    col.raw_column[i] = col.raw_column[i] + o[i];
-                }
-                col.raw_column[k] = T::from_real(unorm * nrm);
-                col.qr.rotate(k - 1, &col.raw_column, col.gp);
-            }
-            for i in 0..k {
-                col.raw_column[i] = o[k + i] * iu;
-            }
-            col.raw_column[k] = h;
-            delayed.push(Delayed {
-                k,
-                inv_u,
-                inv_nrm,
-                h,
-                v: col.v.rows((k + 2) * n),
-                z: basis.flexible.then(|| col.zb.rows((k + 1) * n)),
-            });
-        }
-        {
-            let delayed = &*delayed;
-            // SAFETY: every column's rows reach its layers `k + 1` of `v` and `k` of
-            // `z` (just taken), and the columns of a step are distinct.
             unsafe {
-                delayed_update(
+                delayed_project(
                     delayed,
+                    &layers,
                     off,
-                    proj,
-                    (panel, z, w),
+                    panel,
+                    w,
                     n,
                     chunk,
-                    norms,
-                    norm_scratch,
+                    proj,
+                    proj_scratch,
                 )
             };
         }
-        for a in 0..sa {
-            let (c, k) = self.act[a];
-            let col = &mut self.cols[c];
-            // SAFETY: the update wrote layers `k` and `k + 1` of `v` and layer `k` of `z`.
-            unsafe {
-                col.v.written((k + 2) * n);
-                if self.basis.flexible {
-                    col.zb.written((k + 1) * n);
-                }
-            }
-            col.raw_column[k + 1] = T::from_real(self.norms[a]);
-            col.gp = col.qr.rhs(k);
-            col.qr.rotate(k, &col.raw_column, col.gp);
-            col.steps = Some(k + 1);
-            col.stepped += 1;
+        for (a, &(c, k)) in act.iter().enumerate() {
+            let (inv_u, inv_nrm, h) = cols[c].dcgs2_rotate(k, &proj[off[a]..off[a + 1]]);
+            let d = &mut delayed[a];
+            (d.inv_u, d.inv_nrm, d.h) = (inv_u, inv_nrm, h);
+        }
+        // SAFETY: every column's rows reach its layers `k + 1` of `v` and `k` of `z`, and
+        // the columns of a step are distinct.
+        unsafe {
+            delayed_update(
+                delayed,
+                off,
+                proj,
+                (panel, z, w),
+                n,
+                chunk,
+                norms,
+                norm_scratch,
+            );
+        }
+        for (a, &(c, k)) in self.act.iter().enumerate() {
+            // SAFETY: `delayed_update` wrote layers `k` and `k + 1` of `v` and layer `k` of `z`.
+            unsafe { self.cols[c].finish_step(k, self.norms[a], self.basis.flexible, n) };
             self.res[c] = None;
             self.deepest = self.deepest.max(k + 2);
         }
@@ -998,6 +947,30 @@ where
     }
 }
 
+fn write_out_panel<T: Scalar>(
+    chk: &[usize],
+    x: &[T],
+    out: &mut [T],
+    panel: &mut [T],
+    (n, chunk, work): (usize, usize, usize),
+    fill: impl Fn(usize, usize, usize, &mut [T]) + Sync,
+) {
+    let (op, pp) = (Disjoint::new(out), Disjoint::new(panel));
+    column_chunks::<T>(chk.len(), n, chunk, work, |a, r0, r1| {
+        let c = chk[a];
+        // SAFETY: piece `(a, chunk)` owns rows `r0..r1` of `out[:,c]` and `panel[:,a]`.
+        let (o, p) = unsafe {
+            (
+                op.range(c * n + r0..c * n + r1),
+                pp.range(a * n + r0..a * n + r1),
+            )
+        };
+        o.copy_from_slice(&x[c * n + r0..c * n + r1]);
+        fill(a, r0, r1, o);
+        p.copy_from_slice(o);
+    });
+}
+
 pub(super) fn block_bytes<T: Scalar>(
     n: usize,
     s: usize,
@@ -1028,44 +1001,14 @@ pub(super) fn block_bytes<T: Scalar>(
 }
 
 /// Right-preconditioned restarted **block GMRES** for `s` right-hand sides `b`
-/// (column-major `nxs`) to `settings.tol`: one [`BlockGmres::solve`]. The `s`
-/// systems advance in lockstep so the two expensive operations - the operator
-/// matvec and the preconditioner solve - are issued once per step as **block**
+/// (column-major `n x s`) to `settings.tol`: one [`BlockGmres::solve`].
+///
+/// The `s` systems advance in lockstep over batched operator and preconditioner
 /// applies ([`LinearOperator::apply_block`] / [`Preconditioner::apply_block`]),
-/// each factor / matrix value touched once for all `s` columns. Each RHS keeps
-/// its own Arnoldi basis / Hessenberg / Givens, so a column converges as the
-/// single-RHS [`gmres`] does; the systems share only the batched operator and
-/// preconditioner calls. Solves `A X = B` from the optional initial guess `x0`
-/// (column-major `nxs`, default `X_0 = 0`).
-///
-/// **Warm start:** `x0 = Some(prev)` seeds every column from a related
-/// previous solution. Each column's convergence is relative to its own
-/// `||B[:,c]||`.
-///
-/// **Deflation:** a RHS whose least-squares residual reaches `tol` leaves the
-/// batched applies, so they shrink to the active width as columns converge.
-///
-/// **Memory:** every column's bases `V` and `Z` (`V` alone when not
-/// [`flexible`](KrylovSettings::flexible)) reserve the restart's layers of address
-/// space while a cycle is open and hold what its cycles have written, in single
-/// precision with [`basis_single`](KrylovSettings::basis_single); the solve
-/// holds about [`KrylovSettings::block_bytes`] for the depth it reaches, within
-/// [`KrylovSettings::room_bytes`] where set, lowering its bases there first with
-/// [`downgrade`](KrylovSettings::downgrade). An unset
-/// [`KrylovSettings::restart`] is capped to
-/// [`KrylovSettings::basis_budget_bytes`]; an explicit value is honoured exactly.
-///
-/// **Threads:** the orthogonalization reductions run on the pool the caller
-/// lends, as wide as they are worth. The row-chunk fold is thread-count
-/// independent, so the result is too.
-///
-/// **Orthogonalization:** delayed CGS2 (classical Gram-Schmidt with an
-/// unconditional second pass taken in the next step's pass over the basis, see
-/// the module-level note), not the MGS+DGKS of the single-RHS [`gmres`]: a block
-/// solve with `s = 1` is not bit-identical to [`gmres`] and may differ by +/-1
-/// iteration (see the module-level note).
-///
-/// **Budget and monitor:** see [`BlockGmres::solve`].
+/// with independent per-column Arnoldi bases orthogonalized by thread-parallel,
+/// thread-count deterministic delayed CGS2 (see [`BlockGmres`] for flexible vs
+/// fixed storage, warm starts, per-column deflation, memory room, and monitor
+/// semantics).
 pub fn gmres_block<T, A, M>(
     op: &A,
     b: &[T],

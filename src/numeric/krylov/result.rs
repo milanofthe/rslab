@@ -1,4 +1,6 @@
-//! Outcome of a Krylov solve.
+//! Outcome and progress types of the Krylov solvers.
+
+use super::settings::{BasisSwitch, BlockBasis};
 
 /// Why a Krylov iteration stopped (audit finding L5). Additive diagnostic
 /// alongside the boolean `converged`: `Converged` is exactly `converged == true`,
@@ -94,4 +96,80 @@ impl<T: crate::scalar::Scalar> KrylovResult<T> {
             },
         }
     }
+}
+
+/// Outcome of a block (multi-RHS) Krylov solve.
+#[derive(Debug, Clone)]
+pub struct BlockKrylovResult<T> {
+    /// Solutions, column-major `nxs` (RHS `c` is the slice `[c*n, (c+1)*n)`).
+    pub x: Vec<T>,
+    /// Block iterations performed: steps of the batched applies, each advancing
+    /// every column stepping.
+    pub iters: usize,
+    /// `true` iff **every** RHS reached `tol`.
+    pub converged: bool,
+    /// Per-RHS final relative residual `||b_c - A x_c|| / ||b_c||`.
+    pub final_res: Vec<f64>,
+    /// Why the block iteration stopped: `Converged` when every RHS met `tol`,
+    /// `Stalled` when the monitor cancelled it, else `MaxIter`.
+    pub stop: StopReason,
+    /// Cycles closed before the restart because the bases filled the memory
+    /// ([`KrylovSettings::room_bytes`](super::KrylovSettings::room_bytes),
+    /// [`BlockGmres::within`](super::BlockGmres::within)), over all calls so far.
+    pub closed: usize,
+    /// The representation the bases ended in.
+    pub basis: BlockBasis,
+    /// The representations they were lowered to for memory and when
+    /// ([`KrylovSettings::downgrade`](super::KrylovSettings::downgrade)), over all calls so far.
+    pub lowered: Vec<BasisSwitch>,
+}
+
+/// What the monitor of a block GMRES ([`BlockGmres::solve`](super::BlockGmres::solve))
+/// receives after every check of true residuals.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockProgress<'p> {
+    /// Block iterations of this call.
+    pub iterations: usize,
+    /// The worst over the columns not waiting: their last true residuals and
+    /// their open cycles' estimates, a non-finite one counting as infinite.
+    pub worst: f64,
+    /// The columns stepping next.
+    pub active: usize,
+    /// The columns waiting for memory ([`KrylovSettings::room_bytes`](super::KrylovSettings::room_bytes),
+    /// [`BlockGmres::within`](super::BlockGmres::within)).
+    pub waiting: usize,
+    /// The columns whose true residual this check formed.
+    pub checked: &'p [usize],
+    /// The columns of `checked` whose cycles close for memory short of the
+    /// restart: the check ends no cycle of theirs.
+    pub closing: &'p [usize],
+    /// Every column's last true relative residual, `None` once it stepped since.
+    pub residuals: &'p [Option<f64>],
+    /// Heap bytes the solve holds ([`BlockGmres::resident_bytes`](super::BlockGmres::resident_bytes)).
+    pub resident: u64,
+    /// The representation of the bases.
+    pub basis: BlockBasis,
+    /// The representations they were lowered to for memory and when
+    /// ([`KrylovSettings::downgrade`](super::KrylovSettings::downgrade)), over all calls so far.
+    pub lowered: &'p [BasisSwitch],
+}
+
+/// What the step monitor of a block GMRES ([`BlockGmres::solve_watched`](super::BlockGmres::solve_watched))
+/// receives after every block step: the residuals the open cycles would hand
+/// out now (their least-squares estimates, in exact arithmetic the true
+/// residuals), between the checks of true residuals.
+#[derive(Debug, Clone, Copy)]
+pub struct StepProgress<'p> {
+    /// Block iterations of this call.
+    pub iterations: usize,
+    /// The worst over the columns not waiting: an open cycle's estimate, else
+    /// the last true residual, a non-finite one counting as infinite.
+    pub worst: f64,
+    /// The columns stepping next.
+    pub active: usize,
+    /// Per column its estimate where its cycle is open, else its last true
+    /// residual (`None` where it has none yet).
+    pub estimates: &'p [Option<f64>],
+    /// The representation of the bases.
+    pub basis: BlockBasis,
 }

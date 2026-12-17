@@ -44,16 +44,29 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
-    fgmres(op, b, precond, settings, x0, None)
+    let mut single = settings.clone();
+    single.flexible = true;
+    single.basis_single = false;
+    single.room_bytes = None;
+    single.downgrade = false;
+    let r = gmres_block(op, b, 1, precond, &single, x0, None)?;
+    Ok(KrylovResult {
+        x: r.x,
+        iters: r.iters,
+        converged: r.converged,
+        final_res: r.final_res[0],
+        stop: r.stop,
+    })
 }
 
-pub(super) fn fgmres<T, A, M>(
+pub(super) fn fgmres_recycled<T, A, M>(
     op: &A,
     b: &[T],
     precond: &M,
     settings: &KrylovSettings,
     x0: Option<&[T]>,
-    mut recycle: Option<(&mut Recycle<T>, UpdateRecycleFn<T>)>,
+    rec: &mut Recycle<T>,
+    update: UpdateRecycleFn<T>,
 ) -> Result<KrylovResult<T>, RslabError>
 where
     T: Scalar,
@@ -63,7 +76,7 @@ where
     let n = op.n();
     let mut x = start(n, b, x0)?;
     let (tol, max_iter, reorth_eta) = (settings.tol, settings.max_iter, settings.tuning.reorth_eta);
-    let k = recycle.as_ref().map_or(0, |(rec, _)| rec.k);
+    let k = rec.k;
     let flexible_bases = 2;
     let scalar_bytes = std::mem::size_of::<T>();
     let budget = settings
@@ -72,38 +85,21 @@ where
     let m = settings.restart_with_budget(n, 1, scalar_bytes, flexible_bases, budget);
     let bnorm = norm2(b);
     if bnorm == 0.0 {
-        if let Some((rec, _)) = recycle {
-            rec.clear();
-        }
+        rec.clear();
         return Ok(KrylovResult::zero_rhs(n));
     }
 
-    let recycling = recycle.is_some();
-    let (mut u, mut ncur) = match recycle.as_mut() {
-        Some((rec, _)) => {
-            if rec.n != n {
-                rec.clear();
-            }
-            let ncur = rec.kc.min(k);
-            let mut u = rec.u.clone();
-            u.truncate(ncur * n);
-            (u, ncur)
-        }
-        None => (Vec::new(), 0),
-    };
+    if rec.n != n {
+        rec.clear();
+    }
+    let mut ncur = rec.kc.min(k);
+    let mut u = rec.u.clone();
+    u.truncate(ncur * n);
     let mut products: Option<(Vec<T>, Vec<T>)> = None;
     let mut rp = Vec::<T>::new();
     let mut has_predicted = false;
-    let mut hbar = if recycling {
-        vec![T::zero(); (m + 1) * m]
-    } else {
-        Vec::new()
-    };
-    let mut bmat = if recycling {
-        vec![T::zero(); k.max(1) * m]
-    } else {
-        Vec::new()
-    };
+    let mut hbar = vec![T::zero(); (m + 1) * m];
+    let mut bmat = vec![T::zero(); k.max(1) * m];
 
     let mut total = 0usize;
     let mut r = vec![T::zero(); n];
@@ -139,19 +135,15 @@ where
         }
 
         let from_update = products.is_some();
-        let (pmat, cmat) = if recycling {
-            match products.take() {
-                Some(built) => built,
-                None => {
-                    let want = ncur.min(max_iter - total);
-                    let (pmat, cmat, kept) = rebuild(op, precond, &mut u, n, want)?;
-                    total += want;
-                    ncur = kept;
-                    (pmat, cmat)
-                }
+        let (pmat, cmat) = match products.take() {
+            Some(built) => built,
+            None => {
+                let want = ncur.min(max_iter - total);
+                let (pmat, cmat, kept) = rebuild(op, precond, &mut u, n, want)?;
+                total += want;
+                ncur = kept;
+                (pmat, cmat)
             }
-        } else {
-            (Vec::new(), Vec::new())
         };
 
         for i in 0..ncur {
@@ -169,10 +161,8 @@ where
         grow(&mut v, n);
         scale_into(&r, beta, &mut v[..n]);
         qr.reset(beta);
-        if recycling {
-            hbar.fill(T::zero());
-            bmat.fill(T::zero());
-        }
+        hbar.fill(T::zero());
+        bmat.fill(T::zero());
 
         let mut jdim = 0usize;
         for j in 0..m {
@@ -199,10 +189,8 @@ where
                 hn = norm2(&w);
             }
             raw_col[j + 1] = T::from_real(hn);
-            if recycling {
-                for (i, &val) in raw_col.iter().enumerate().take(j + 2) {
-                    hbar[i * m + j] = val;
-                }
+            for (i, &val) in raw_col.iter().enumerate().take(j + 2) {
+                hbar[i * m + j] = val;
             }
             grow(&mut v, (j + 2) * n);
             scale_into(&w, hn, &mut v[(j + 1) * n..(j + 2) * n]);
@@ -232,46 +220,42 @@ where
             axpy(&pmat[i * n..(i + 1) * n], z1i, &mut x);
         }
 
-        if let Some((_, update)) = recycle.as_ref() {
-            let updated = (k > 0 && jdim > 0)
-                .then(|| {
-                    update(&CycleSubspace {
-                        u: &u,
-                        pmat: &pmat,
-                        cmat: &cmat,
-                        vb: &v,
-                        zb: &zb,
-                        hbar: &hbar,
-                        bmat: &bmat,
-                        n,
-                        ncur,
-                        jdim,
-                        p_arn: m,
-                        k,
-                    })
+        let updated = (k > 0 && jdim > 0)
+            .then(|| {
+                update(&CycleSubspace {
+                    u: &u,
+                    pmat: &pmat,
+                    cmat: &cmat,
+                    vb: &v,
+                    zb: &zb,
+                    hbar: &hbar,
+                    bmat: &bmat,
+                    n,
+                    ncur,
+                    jdim,
+                    p_arn: m,
+                    k,
                 })
-                .flatten();
-            products = Some(match updated {
-                Some((newu, newp, newc)) => {
-                    ncur = newu.len() / n;
-                    u = newu;
-                    (newp, newc)
-                }
-                None => (pmat, cmat),
-            });
-        }
+            })
+            .flatten();
+        products = Some(match updated {
+            Some((newu, newp, newc)) => {
+                ncur = newu.len() / n;
+                u = newu;
+                (newp, newc)
+            }
+            None => (pmat, cmat),
+        });
     };
 
-    if let Some((rec, _)) = recycle {
-        debug_assert_eq!(
-            u.len(),
-            ncur * n,
-            "the recycle space holds its valid columns only"
-        );
-        rec.u = u;
-        rec.kc = ncur;
-        rec.n = n;
-    }
+    debug_assert_eq!(
+        u.len(),
+        ncur * n,
+        "the recycle space holds its valid columns only"
+    );
+    rec.u = u;
+    rec.kc = ncur;
+    rec.n = n;
 
     Ok(KrylovResult::finish(x, total, final_res, tol, false))
 }
