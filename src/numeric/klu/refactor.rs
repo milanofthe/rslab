@@ -153,7 +153,9 @@ fn await_cols((done, epoch): Wait<'_>, lo: usize, hi: usize) {
 
 struct Replay<'a, T> {
     arch: pulp::Arch,
-    a: &'a GeneralCsc<T>,
+    col_ptr: &'a [usize],
+    row_idx: &'a [Ki],
+    values: &'a [T],
     rs_inv: &'a [f64],
     scaled: bool,
     col_perm: &'a [usize],
@@ -329,31 +331,10 @@ impl<T: Scalar> WithSimd for PanelExt<'_, '_, T> {
         for c in cols {
             let j = p + c;
             let orig = replay.col_perm[j];
-            let range = replay.a.col_ptr[orig]..replay.a.col_ptr[orig + 1];
             // SAFETY: caller grants exclusive access to column `j`'s slots in
             // `u_v`, `f_v` and column `c` of `panel`; `x`/`tmp` are private scratch.
             unsafe {
-                if replay.scaled {
-                    scatter_col(
-                        range,
-                        replay.scatter_target,
-                        bs,
-                        f_base,
-                        ptrs.f_v.get(),
-                        x,
-                        |k| replay.a.values[k] * T::from_real(replay.rs_inv[replay.a.row_idx[k]]),
-                    );
-                } else {
-                    scatter_col(
-                        range,
-                        replay.scatter_target,
-                        bs,
-                        f_base,
-                        ptrs.f_v.get(),
-                        x,
-                        |k| replay.a.values[k],
-                    );
-                }
+                replay.scatter_orig_col(orig, bs, f_base, ptrs.f_v.get(), x);
                 let ks = replay.u_colptr[j]..replay.u_colptr[j + 1];
                 let split =
                     ks.start + replay.u_rowidx[ks.clone()].partition_point(|&r| (r as usize) < p);
@@ -611,6 +592,27 @@ impl<T: Scalar> Replay<'_, T> {
     }
 
     #[inline(always)]
+    unsafe fn scatter_orig_col(
+        &self,
+        orig: usize,
+        bs: usize,
+        f_base: usize,
+        f_v: *mut T,
+        x: &mut [T],
+    ) {
+        let range = self.col_ptr[orig]..self.col_ptr[orig + 1];
+        if self.scaled {
+            scatter_col(range, self.scatter_target, bs, f_base, f_v, x, |k| {
+                self.values[k] * T::from_real(self.rs_inv[self.row_idx[k] as usize])
+            });
+        } else {
+            scatter_col(range, self.scatter_target, bs, f_base, f_v, x, |k| {
+                self.values[k]
+            });
+        }
+    }
+
+    #[inline(always)]
     unsafe fn column(
         &self,
         j: usize,
@@ -620,31 +622,10 @@ impl<T: Scalar> Replay<'_, T> {
         x: &mut [T],
         wait: Option<Wait<'_>>,
     ) -> Result<(), RslabError> {
-        let (a, l_colptr, l_rowidx) = (self.a, self.l_colptr, self.l_rowidx);
+        let (l_colptr, l_rowidx) = (self.l_colptr, self.l_rowidx);
         let (x, tmp) = x.split_at_mut(x.len() - self.l_widest);
         let c = self.col_perm[j];
-        let range = a.col_ptr[c]..a.col_ptr[c + 1];
-        if self.scaled {
-            scatter_col(
-                range,
-                self.scatter_target,
-                bs,
-                f_base,
-                p.f_v.get(),
-                x,
-                |k| a.values[k] * T::from_real(self.rs_inv[a.row_idx[k]]),
-            );
-        } else {
-            scatter_col(
-                range,
-                self.scatter_target,
-                bs,
-                f_base,
-                p.f_v.get(),
-                x,
-                |k| a.values[k],
-            );
-        }
+        self.scatter_orig_col(c, bs, f_base, p.f_v.get(), x);
         super::supernode::eliminate(
             (&mut *x, &mut *tmp),
             (j, bs, self.u_dense[j]),
@@ -767,15 +748,7 @@ impl<T: Scalar> KluSolver<T> {
     /// sequential time. A refactor on one worker enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("refactor");
-        self.replay(a)
-    }
-
-    #[allow(clippy::needless_range_loop)]
-    fn replay(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
-        let started = rsprobe::Instant::now();
-        let int_flag = self.factors.interrupt.clone();
-        let int_flag = int_flag.as_deref();
-        let f = &mut self.factors;
+        let f = &self.factors;
         {
             let _s = rsprobe::scope!(DEBUG, "pattern check");
             let same_pattern = a.n == f.n
@@ -797,10 +770,36 @@ impl<T: Scalar> KluSolver<T> {
                 return Err(pattern_mismatch());
             }
         }
+        self.replay_values(&a.values)
+    }
+
+    /// Numeric-only refactorization reading `values` directly in the CSC
+    /// pattern order of the original factorization, without constructing a
+    /// [`GeneralCsc`] and without copying `values`.
+    ///
+    /// Allocates zero bytes once warm, including when a frozen pivot is zero
+    /// or not finite and [`RslabError::SingularBasis`] is returned.
+    pub fn refactor_values(&mut self, values: &[T]) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!("refactor");
+        let expected = self.factors.input_rows.len();
+        if values.len() != expected {
+            return Err(RslabError::DimensionMismatch {
+                expected,
+                got: values.len(),
+            });
+        }
+        self.replay_values(values)
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn replay_values(&mut self, values: &[T]) -> Result<(), RslabError> {
+        let int_flag = self.factors.interrupt.clone();
+        let int_flag = int_flag.as_deref();
+        let f = &mut self.factors;
         let mut rs_inv = std::mem::take(&mut f.rs_next);
-        {
+        if f.scaled {
             let _s = rsprobe::scope!(DEBUG, "row scaling");
-            row_scale_inv_into(a, f.scaled, &mut rs_inv);
+            row_scale_inv_raw(f.n, &f.input_rows, values, true, &mut rs_inv);
         }
 
         struct RJob<'s, T> {
@@ -811,8 +810,88 @@ impl<T: Scalar> KluSolver<T> {
             f_v: &'s mut [T],
         }
         let nblocks = f.block_ptr.len() - 1;
-        let threads = rspool::threads();
+        let threads = if f.serial { 1 } else { rspool::threads() };
         let plan = &f.plan;
+        let forced_mode = {
+            #[cfg(test)]
+            {
+                plan.forced
+            }
+            #[cfg(not(test))]
+            {
+                None::<Mode>
+            }
+        };
+        let fast_serial = (threads <= 1 || (f.tuned.threads == threads && f.tuned.ways.is_empty()))
+            && forced_mode.is_none();
+        if fast_serial {
+            let mut scratch = std::mem::take(&mut f.scratch);
+            let replay = Replay {
+                arch: pulp::Arch::new(),
+                col_ptr: &f.input_col_ptr,
+                row_idx: &f.input_rows,
+                values,
+                rs_inv: if f.scaled { &rs_inv } else { &f.rs_inv },
+                scaled: f.scaled,
+                col_perm: &f.col_perm,
+                scatter_target: &f.scatter_target,
+                l_colptr: &f.l_colptr,
+                l_rowidx: &f.l_rowidx,
+                u_colptr: &f.u_colptr,
+                u_rowidx: &f.u_rowidx,
+                sn_last: &f.sn_last,
+                u_dense: &f.u_dense,
+                l_widest: f.l_widest,
+            };
+            let (mut lv, mut uv) = (f.l_val.as_mut_slice(), f.u_val.as_mut_slice());
+            let (mut ud, mut fv) = (f.udiag.as_mut_slice(), f.f_val.as_mut_slice());
+            let mut res = Ok(());
+            for b in 0..nblocks {
+                if let Err(e) = interrupt_check(int_flag) {
+                    res = Err(e);
+                    break;
+                }
+                let (bs, be) = (f.block_ptr[b], f.block_ptr[b + 1]);
+                let bases = (f.l_colptr[bs], f.u_colptr[bs], f.f_colptr[bs]);
+                let ptrs = BlockPtrs {
+                    l_v: PanelPtr(
+                        take_prefix(&mut lv, f.l_colptr[be] - f.l_colptr[bs]).as_mut_ptr(),
+                    ),
+                    u_v: PanelPtr(
+                        take_prefix(&mut uv, f.u_colptr[be] - f.u_colptr[bs]).as_mut_ptr(),
+                    ),
+                    ud: PanelPtr(take_prefix(&mut ud, be - bs).as_mut_ptr()),
+                    f_v: PanelPtr(
+                        take_prefix(&mut fv, f.f_colptr[be] - f.f_colptr[bs]).as_mut_ptr(),
+                    ),
+                };
+                let need = be - bs + f.l_widest;
+                if scratch.serial.len() < need {
+                    scratch.serial.resize(need, T::zero());
+                }
+                // SAFETY: each block owns its slice prefixes exclusively.
+                if let Err(e) = unsafe {
+                    replay.block(
+                        (bs, be),
+                        bases,
+                        ptrs,
+                        &mut scratch.serial[..need],
+                        &mut scratch.serial_panel,
+                    )
+                } {
+                    res = Err(e);
+                    break;
+                }
+            }
+            f.scratch = scratch;
+            if res.is_ok() && f.scaled {
+                f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
+            } else {
+                f.rs_next = rs_inv;
+            }
+            return res;
+        }
+        let started = rsprobe::Instant::now();
         if f.tuned.threads != threads {
             f.tuned.threads = threads;
             let scale = if T::COMPLEX { COMPLEX_OPS as f64 } else { 1.0 };
@@ -841,8 +920,7 @@ impl<T: Scalar> KluSolver<T> {
             }
             f.tuned.current = Some(way);
         }
-        #[cfg(test)]
-        if let Some(m) = plan.forced {
+        if let Some(m) = forced_mode {
             modes.iter_mut().for_each(|x| *x = m);
             f.tuned.current = None;
         }
@@ -888,8 +966,10 @@ impl<T: Scalar> KluSolver<T> {
         let (u_colptr, f_colptr, l_widest) = (&f.u_colptr, &f.f_colptr, f.l_widest);
         let replay = Replay {
             arch: pulp::Arch::new(),
-            a,
-            rs_inv: &rs_inv,
+            col_ptr: &f.input_col_ptr,
+            row_idx: &f.input_rows,
+            values,
+            rs_inv: if f.scaled { &rs_inv } else { &f.rs_inv },
             scaled: f.scaled,
             col_perm: &f.col_perm,
             scatter_target: &f.scatter_target,
@@ -1131,14 +1211,18 @@ impl<T: Scalar> KluSolver<T> {
             // SAFETY: the block is owned whole by this closure.
             unsafe { replay.block((bs, be), bases, ptrs, x, panel) }
         };
-        if width_blocks > 1 {
+        let res = if width_blocks > 1 {
             let runs = decide.dispatch.ranges(serial, f.n, width_blocks).max(1);
             let target = f.n.div_ceil(runs).max(1);
             let mut pieces: Vec<std::sync::Mutex<Vec<RJob<'_, T>>>> = Vec::new();
             let mut run: Vec<RJob<'_, T>> = Vec::new();
             let mut run_start = 0;
+            let mut prep_err = None;
             for b in 0..nblocks {
-                interrupt_check(int_flag)?;
+                if let Err(e) = interrupt_check(int_flag) {
+                    prep_err = Some(e);
+                    break;
+                }
                 if !run.is_empty() && block_ptr[b + 1] - run_start > target {
                     pieces.push(std::sync::Mutex::new(std::mem::take(&mut run)));
                 }
@@ -1147,53 +1231,75 @@ impl<T: Scalar> KluSolver<T> {
                 }
                 run.push(next_job(b));
             }
-            pieces.push(std::sync::Mutex::new(run));
-            let failed: std::sync::Mutex<Option<(usize, RslabError)>> = std::sync::Mutex::new(None);
-            rspool::run_width(pieces.len(), width_blocks, &|q| {
-                let mut jobs = Some(std::mem::take(
-                    &mut *pieces[q].lock().unwrap_or_else(|e| e.into_inner()),
-                ));
-                with_work(q, &mut |buf: &mut WorkerBuf<T>| {
-                    let mut cursor = 0;
-                    for job in jobs.take().into_iter().flatten() {
-                        let b = job.b;
-                        let at = plan_at(&mut cursor, b);
-                        let r = interrupt_check(int_flag)
-                            .and_then(|()| replay_block(job, &mut buf.x, &mut buf.panel, at));
-                        if let Err(e) = r {
-                            let mut slot = failed.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.as_ref().is_none_or(|(b0, _)| b < *b0) {
-                                *slot = Some((b, e));
+            if let Some(e) = prep_err {
+                Err(e)
+            } else {
+                pieces.push(std::sync::Mutex::new(run));
+                let failed: std::sync::Mutex<Option<(usize, RslabError)>> =
+                    std::sync::Mutex::new(None);
+                rspool::run_width(pieces.len(), width_blocks, &|q| {
+                    let mut jobs = Some(std::mem::take(
+                        &mut *pieces[q].lock().unwrap_or_else(|e| e.into_inner()),
+                    ));
+                    with_work(q, &mut |buf: &mut WorkerBuf<T>| {
+                        let mut cursor = 0;
+                        for job in jobs.take().into_iter().flatten() {
+                            let b = job.b;
+                            let at = plan_at(&mut cursor, b);
+                            let r = interrupt_check(int_flag)
+                                .and_then(|()| replay_block(job, &mut buf.x, &mut buf.panel, at));
+                            if let Err(e) = r {
+                                let mut slot = failed.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.as_ref().is_none_or(|(b0, _)| b < *b0) {
+                                    *slot = Some((b, e));
+                                }
+                                return;
                             }
-                            return;
                         }
-                    }
+                    });
                 });
-            });
-            if let Some((_, e)) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                return Err(e);
+                match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Some((_, e)) => Err(e),
+                    None => Ok(()),
+                }
             }
         } else {
             let mut cursor = 0;
+            let mut err = Ok(());
             for b in 0..nblocks {
-                interrupt_check(int_flag)?;
+                if let Err(e) = interrupt_check(int_flag) {
+                    err = Err(e);
+                    break;
+                }
                 let at = plan_at(&mut cursor, b);
-                replay_block(
+                if let Err(e) = replay_block(
                     next_job(b),
                     &mut scratch.serial,
                     &mut scratch.serial_panel,
                     at,
-                )?;
+                ) {
+                    err = Err(e);
+                    break;
+                }
             }
+            err
+        };
+        if res.is_ok() {
+            let ns = started.elapsed().as_nanos() as u64;
+            f.tuned.fastest.record(at, ns);
+            if matches!(way, Way::Serial) && plan.total > 0 {
+                f.tuned.ns_per_work = ns as f64 / plan.total as f64;
+            }
+            if f.scaled {
+                f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
+            } else {
+                f.rs_next = rs_inv;
+            }
+        } else {
+            f.rs_next = rs_inv;
         }
-        let ns = started.elapsed().as_nanos() as u64;
-        f.tuned.fastest.record(at, ns);
-        if matches!(way, Way::Serial) && plan.total > 0 {
-            f.tuned.ns_per_work = ns as f64 / plan.total as f64;
-        }
-        f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
         f.scratch = scratch;
         f.modes = modes;
-        Ok(())
+        res
     }
 }

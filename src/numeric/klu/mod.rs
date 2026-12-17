@@ -52,7 +52,7 @@ mod symbolic;
 mod tests;
 
 use crate::numeric::settings::{FactorPath, Settings};
-use factor::{factor_csc, factor_impl, row_scale_inv_into};
+use factor::{factor_csc, factor_impl, row_scale_inv_raw};
 pub(crate) use symbolic::KluOrdering;
 
 const UNSET: usize = usize::MAX;
@@ -144,6 +144,7 @@ impl BlockCaps {
 #[derive(Debug, Clone)]
 struct KluFactors<T> {
     interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    serial: bool,
     n: usize,
     block_ptr: Vec<usize>,
     row_perm: Vec<usize>,

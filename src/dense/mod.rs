@@ -5,6 +5,7 @@
 //! the QR factorization [`qr_triangle`], [`least_squares`] and the [`svd`].
 //! The dense kernels of the factorizations (`gemm_backend`) are internal.
 
+pub(crate) mod batch_lu;
 pub(crate) mod eig;
 pub(crate) mod gemm_backend;
 mod general;
@@ -21,6 +22,8 @@ pub(crate) mod svd;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub use batch_lu::{solve_batch_into, solve_batch_scratch_len};
 pub use general::{least_squares, qr_triangle, svd, Svd};
+pub use lu::{solve_dense_into, solve_dense_many_into, solve_dense_scratch_len, DenseLu};
 pub use roots::{log_abs_det, pencil_roots, PencilRoot};
 pub use small::{eigen, eigenvalues, lu_solve, Eigen, Schur};

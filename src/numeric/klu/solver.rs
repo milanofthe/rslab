@@ -247,7 +247,9 @@ impl<T: Scalar> KluSolver<T> {
     fn solve_one(&self, b: &[T], x: &mut [T], work: &mut crate::SolveWork<T>) {
         let f = &self.factors;
         crate::memory::grow(&mut work.y, f.n);
-        let allow_par = rspool::threads() > 1;
+        let allow_par = !f.serial
+            && (f.btf_solve.is_active() || !f.solve_trees.is_empty())
+            && rspool::threads() > 1;
         let widest = f.l_widest.max(f.u_widest);
         let (max_anc, max_ext) = f.max_tree_scratch();
         let workers = if allow_par { rspool::threads() } else { 1 };
@@ -283,7 +285,7 @@ impl<T: Scalar> KluSolver<T> {
 
     fn solve_transpose_block(&self, b: &[T], nrhs: usize, x: &mut [T], w_buf: &mut Vec<T>) {
         let n = self.factors.n;
-        let width = if rspool::threads() > 1 {
+        let width = if !self.factors.serial && nrhs > 1 && rspool::threads() > 1 {
             let ops = (nrhs * self.solve_work_entries()) as f64;
             rspool::Work::of(ops, SOLVE_RATE.of::<T>()).width(nrhs)
         } else {
@@ -339,7 +341,7 @@ impl<T: Scalar> KluSolver<T> {
     fn solve_block(&self, b: &[T], nrhs: usize, x: &mut [T], work: &mut crate::SolveWork<T>) {
         let f = &self.factors;
         let n = f.n;
-        let threads = rspool::threads();
+        let threads = if f.serial { 1 } else { rspool::threads() };
         let widest = f.l_widest.max(f.u_widest);
         let (max_anc, max_ext) = f.max_tree_scratch();
         let per_lane = widest + max_anc;
@@ -426,9 +428,9 @@ impl<T: Scalar> KluSolver<T> {
     ) {
         let f = &self.factors;
         let n = f.n;
-        let perm_work = rspool::Work::of((n * nrhs) as f64, &PERM_RATE);
-        let par_perm = allow_par && perm_work.width(n) > 1;
+        let par_perm = allow_par && rspool::Work::of((n * nrhs) as f64, &PERM_RATE).width(n) > 1;
         if par_perm {
+            let perm_work = rspool::Work::of((n * nrhs) as f64, &PERM_RATE);
             let wp = PanelPtr(w.as_mut_ptr());
             let scaled = f.scaled;
             rspool::ranges(n, perm_work, |r| {
@@ -471,6 +473,7 @@ impl<T: Scalar> KluSolver<T> {
         debug_assert!(gather.iter().all(|v| *v == T::zero()));
         dispatch_tiles(f, nrhs, w, gather, allow_par);
         if par_perm {
+            let perm_work = rspool::Work::of((n * nrhs) as f64, &PERM_RATE);
             let xp = PanelPtr(x.as_mut_ptr());
             rspool::ranges(n, perm_work, |r| {
                 for k in r {

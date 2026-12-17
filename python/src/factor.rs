@@ -5,21 +5,22 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 
-use numpy::Element;
-use pyo3::exceptions::PyValueError;
+use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::PyClass;
 use rslab::constants::{KRYLOV_MAX_ITER, KRYLOV_TOL};
 use rslab::{
     BackwardError, CscMatrix, Factorization, GeneralCsc, KluSolver, KrylovSettings, LdltSolver,
     LinearOperator, LuSolver, MixedPrecision, Recycle, RecycleScalar, RefineOperator, RefinePolicy,
-    RefineSystem, RslabError, Scalar, Settings,
+    RefineSystem, RslabError, Scalar, Settings, SolveWork,
 };
 
 use crate::common::{
     array1, array2, block, csc_bytes, csc_matrix, diagnostics_dict, heavy, index_array, map_err,
     scalar, vector, Pattern, Release, Values, C32, C64,
 };
+use crate::constants::BOUND_DETACH_NNZ;
 use crate::krylov::{self, KrylovMethod, Operator};
 
 type PyVal<'a, 'py> = &'a Bound<'py, PyAny>;
@@ -472,6 +473,11 @@ where
     }
 }
 
+pub enum BoundTarget<'a> {
+    Klu(&'a mut KluSolver<f64>, &'a mut Vec<f64>),
+    Auto(&'a mut AutoFactor<f64>, &'a Settings),
+}
+
 pub trait KluOps: FactorOps {
     fn n_blocks(&self) -> usize;
     fn l_factor(&self, py: Python<'_>) -> PyResult<PyObject>;
@@ -482,6 +488,7 @@ pub trait KluOps: FactorOps {
     fn block_ptr(&self, py: Python<'_>) -> PyObject;
     fn row_scale(&self, py: Python<'_>) -> PyObject;
     fn refactor(&mut self, py: Python<'_>, data: PyVal<'_, '_>) -> PyResult<()>;
+    fn as_bound_f64_mut(&mut self) -> Option<BoundTarget<'_>>;
 }
 
 impl<T: Field> KluOps for Pair<T, KluSolver<T>, GeneralCsc<T>> {
@@ -516,16 +523,23 @@ impl<T: Field> KluOps for Pair<T, KluSolver<T>, GeneralCsc<T>> {
         let (s, a) = (&mut self.s, &self.a);
         crate::logging::run(py, || s.refactor(a)).map_err(map_err)
     }
+    fn as_bound_f64_mut(&mut self) -> Option<BoundTarget<'_>> {
+        let any: &mut dyn Any = self;
+        let pair = any.downcast_mut::<Pair<f64, KluSolver<f64>, GeneralCsc<f64>>>()?;
+        Some(BoundTarget::Klu(&mut pair.s, &mut pair.a.values))
+    }
 }
 
 pub trait AutoOps: FactorOps {
     fn backend(&self) -> &'static str;
     fn refactor(&mut self, py: Python<'_>, data: PyVal<'_, '_>) -> PyResult<()>;
+    fn as_bound_f64_mut(&mut self) -> Option<BoundTarget<'_>>;
 }
 
 impl<T: Field> AutoOps for Pair<T, AutoFactor<T>, Settings> {
     fn backend(&self) -> &'static str {
         match self.s.backend() {
+            Some(rslab::AutoBackend::Dense) => "dense",
             Some(rslab::AutoBackend::Klu) => "klu",
             Some(rslab::AutoBackend::Ldlt) => "ldlt",
             Some(rslab::AutoBackend::Lu) => "lu",
@@ -540,6 +554,11 @@ impl<T: Field> AutoOps for Pair<T, AutoFactor<T>, Settings> {
         let (s, settings) = (&mut self.s, &self.a);
         crate::logging::run(py, || s.refactor(settings)).map_err(map_err)?;
         Ok(())
+    }
+    fn as_bound_f64_mut(&mut self) -> Option<BoundTarget<'_>> {
+        let any: &mut dyn Any = self;
+        let pair = any.downcast_mut::<Pair<f64, AutoFactor<f64>, Settings>>()?;
+        Some(BoundTarget::Auto(&mut pair.s, &pair.a))
     }
 }
 
@@ -604,6 +623,14 @@ impl FactorBase {
         match &mut self.inner {
             FactorInner::Auto(p) => p.as_mut(),
             _ => unreachable!(),
+        }
+    }
+
+    fn as_bound_f64_mut(&mut self) -> Option<BoundTarget<'_>> {
+        match &mut self.inner {
+            FactorInner::Klu(p) => p.as_bound_f64_mut(),
+            FactorInner::Auto(p) => p.as_bound_f64_mut(),
+            _ => None,
         }
     }
 
@@ -931,6 +958,23 @@ impl Klu {
     fn refactor(mut slf: PyRefMut<'_, Self>, py: Python<'_>, data: PyVal<'_, '_>) -> PyResult<()> {
         slf.as_super().as_klu_mut().refactor(py, data)
     }
+    /// Bind C-contiguous ``float64`` buffers ``(values, rhs, out)`` for zero-argument
+    /// Newton-step calls without per-call conversions or allocations.
+    ///
+    /// Returns a :class:`BoundSolve` whose ``__call__()`` and ``refactor_solve()``
+    /// refactor from ``values`` and solve ``A x = rhs`` into ``out``,
+    /// ``refactor_solve_transpose()`` refactors and solves ``A^T x = rhs``, and
+    /// ``solve()`` / ``solve_transpose()`` reuse the current factor. The
+    /// refactor-and-solve methods return ``True`` on success and ``False`` on a
+    /// zero or non-finite pivot.
+    fn bind(
+        slf: &Bound<'_, Self>,
+        values: PyVal<'_, '_>,
+        rhs: PyVal<'_, '_>,
+        out: PyVal<'_, '_>,
+    ) -> PyResult<BoundSolve> {
+        bind_factor(slf.as_any().downcast::<FactorBase>()?, values, rhs, out)
+    }
     fn __repr__(slf: PyRef<'_, Self>) -> String {
         let base = slf.as_super();
         let s = base.ops().stats();
@@ -957,7 +1001,7 @@ impl Auto {
 
 #[pymethods]
 impl Auto {
-    /// Path taken by the last factorization: ``'klu'``, ``'ldlt'`` or ``'lu'``.
+    /// Path taken by the last factorization: ``'dense'``, ``'klu'``, ``'ldlt'`` or ``'lu'``.
     #[getter]
     fn backend(slf: PyRef<'_, Self>) -> &'static str {
         slf.as_super().as_auto().backend()
@@ -965,6 +1009,23 @@ impl Auto {
     /// Factor new values on the same pattern in place.
     fn refactor(mut slf: PyRefMut<'_, Self>, py: Python<'_>, data: PyVal<'_, '_>) -> PyResult<()> {
         slf.as_super().as_auto_mut().refactor(py, data)
+    }
+    /// Bind C-contiguous ``float64`` buffers ``(values, rhs, out)`` for zero-argument
+    /// Newton-step calls without per-call conversions or allocations.
+    ///
+    /// Returns a :class:`BoundSolve` whose ``__call__()`` and ``refactor_solve()``
+    /// refactor from ``values`` and solve ``A x = rhs`` into ``out``,
+    /// ``refactor_solve_transpose()`` refactors and solves ``A^T x = rhs``, and
+    /// ``solve()`` / ``solve_transpose()`` reuse the current factor. The
+    /// refactor-and-solve methods return ``True`` on success and ``False`` on a
+    /// zero or non-finite pivot.
+    fn bind(
+        slf: &Bound<'_, Self>,
+        values: PyVal<'_, '_>,
+        rhs: PyVal<'_, '_>,
+        out: PyVal<'_, '_>,
+    ) -> PyResult<BoundSolve> {
+        bind_factor(slf.as_any().downcast::<FactorBase>()?, values, rhs, out)
     }
     fn __repr__(slf: PyRef<'_, Self>) -> String {
         let base = slf.as_super();
@@ -976,5 +1037,424 @@ impl Auto {
             s.factor_nnz,
             s.dtype
         )
+    }
+}
+
+fn contiguous_f64<'py>(
+    arg: &Bound<'py, PyAny>,
+    name: &str,
+    writable: bool,
+) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    let arr: Bound<'py, PyArrayDyn<f64>> = if let Ok(a) = arg.downcast::<PyArrayDyn<f64>>() {
+        a.clone()
+    } else {
+        let py = arg.py();
+        if !arg.is_instance_of::<pyo3::types::PyMemoryView>() {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must be a float64 ndarray or memoryview"
+            )));
+        }
+        let view = py.import_bound("numpy")?.call_method1("asarray", (arg,))?;
+        view.downcast::<PyArrayDyn<f64>>()
+            .map_err(|_| PyTypeError::new_err(format!("{name} must have dtype float64")))?
+            .clone()
+    };
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a C-contiguous float64 buffer"
+        )));
+    }
+    if writable && arr.try_readwrite().is_err() {
+        return Err(PyValueError::new_err(format!("{name} must be writable")));
+    }
+    Ok(arr)
+}
+
+fn bind_factor(
+    base: &Bound<'_, FactorBase>,
+    values: PyVal<'_, '_>,
+    rhs: PyVal<'_, '_>,
+    out: PyVal<'_, '_>,
+) -> PyResult<BoundSolve> {
+    let (n, nnz) = {
+        let mut b = base.borrow_mut();
+        match b.as_bound_f64_mut() {
+            Some(BoundTarget::Klu(s, a_vals)) => (s.n(), a_vals.len()),
+            Some(BoundTarget::Auto(s, _)) => (s.n(), s.matrix().values.len()),
+            None => {
+                return Err(PyValueError::new_err(
+                    "bind requires a float64 Klu or Auto factor",
+                ));
+            }
+        }
+    };
+    let values = contiguous_f64(values, "values", false)?;
+    let rhs = contiguous_f64(rhs, "rhs", false)?;
+    let out = contiguous_f64(out, "out", true)?;
+    if values.ndim() != 1 || values.len() != nnz {
+        return Err(PyValueError::new_err(format!(
+            "values must be 1-D with length {nnz}, got shape {:?}",
+            values.shape()
+        )));
+    }
+    let nrhs = match rhs.shape() {
+        [r] if *r == n => 1,
+        [r, c] if *r == n && *c >= 1 => *c,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "rhs must have shape ({n},) or ({n}, nrhs), got {other:?}"
+            )));
+        }
+    };
+    if out.shape() != rhs.shape() {
+        return Err(PyValueError::new_err(format!(
+            "out shape {:?} does not match rhs shape {:?}",
+            out.shape(),
+            rhs.shape()
+        )));
+    }
+    Ok(BoundSolve {
+        handle: base.clone().unbind(),
+        values: values.unbind(),
+        rhs: rhs.unbind(),
+        out: out.unbind(),
+        n,
+        nnz,
+        nrhs,
+        rhs_buf: vec![0.0; n * nrhs],
+        out_buf: vec![0.0; n * nrhs],
+        work: SolveWork::new(),
+    })
+}
+
+#[inline]
+fn copy_2d_transposed(src: &[f64], dst: &mut [f64], rows: usize, cols: usize) {
+    if cols == 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    for i in 0..rows {
+        for c in 0..cols {
+            dst[c * rows + i] = src[i * cols + c];
+        }
+    }
+}
+
+#[inline]
+fn validate_bound_slice<S>(
+    res: Result<S, numpy::NotContiguousError>,
+    len: impl FnOnce(&S) -> usize,
+    expected: usize,
+    name: &str,
+) -> PyResult<S> {
+    let s = res.map_err(|_| {
+        PyValueError::new_err(format!("bound {name} buffer is no longer C-contiguous"))
+    })?;
+    if len(&s) != expected {
+        return Err(PyValueError::new_err(format!(
+            "bound {name} buffer length changed after bind"
+        )));
+    }
+    Ok(s)
+}
+
+#[inline]
+fn array_slice<'a>(
+    arr: &'a Bound<'a, PyArrayDyn<f64>>,
+    expected: usize,
+    name: &str,
+) -> PyResult<&'a [f64]> {
+    // SAFETY: the GIL is held and no Rust mutable reference to `arr` is active.
+    validate_bound_slice(unsafe { arr.as_slice() }, |s| s.len(), expected, name)
+}
+
+#[inline]
+fn array_slice_mut<'a>(
+    arr: &'a Bound<'a, PyArrayDyn<f64>>,
+    expected: usize,
+    name: &str,
+) -> PyResult<&'a mut [f64]> {
+    // SAFETY: the GIL is held and `arr` was verified writable; caller guarantees exclusivity.
+    validate_bound_slice(unsafe { arr.as_slice_mut() }, |s| s.len(), expected, name)
+}
+
+trait BoundDirect {
+    fn solve_1(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError>;
+    fn solve_1_t(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError>;
+    fn solve_k(
+        &self,
+        rhs: &[f64],
+        nrhs: usize,
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError>;
+    fn solve_k_t(
+        &self,
+        rhs: &[f64],
+        nrhs: usize,
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError>;
+}
+
+impl BoundDirect for KluSolver<f64> {
+    fn solve_1(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_into(rhs, out, work)
+    }
+    fn solve_1_t(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_transpose_into(rhs, out, work)
+    }
+    fn solve_k(
+        &self,
+        rhs: &[f64],
+        nrhs: usize,
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_many_into(rhs, nrhs, out, work)
+    }
+    fn solve_k_t(
+        &self,
+        rhs: &[f64],
+        nrhs: usize,
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_many_transpose_into(rhs, nrhs, out, work)
+    }
+}
+
+impl BoundDirect for AutoFactor<f64> {
+    fn solve_1(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_into(rhs, out, work)
+    }
+    fn solve_1_t(
+        &self,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_transpose_into(rhs, out, work)
+    }
+    fn solve_k(
+        &self,
+        rhs: &[f64],
+        nrhs: usize,
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_many_into(rhs, nrhs, out, work)
+    }
+    fn solve_k_t(
+        &self,
+        rhs: &[f64],
+        nrhs: usize,
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        self.solve_many_transpose_into(rhs, nrhs, out, work)
+    }
+}
+
+fn dispatch_bound_solve<S: BoundDirect>(
+    solver: &S,
+    transpose: bool,
+    nrhs: usize,
+    rhs: &[f64],
+    out: &mut [f64],
+    work: &mut SolveWork<f64>,
+) -> Result<(), RslabError> {
+    match (nrhs, transpose) {
+        (1, false) => solver.solve_1(rhs, out, work),
+        (1, true) => solver.solve_1_t(rhs, out, work),
+        (_, false) => solver.solve_k(rhs, nrhs, out, work),
+        (_, true) => solver.solve_k_t(rhs, nrhs, out, work),
+    }
+}
+
+impl BoundTarget<'_> {
+    fn factor_nnz(&self) -> usize {
+        match self {
+            BoundTarget::Klu(s, _) => s.factor_nnz(),
+            BoundTarget::Auto(s, _) => s.factor_nnz(),
+        }
+    }
+
+    fn load_values(&mut self, arr: &Bound<'_, PyArrayDyn<f64>>, nnz: usize) -> PyResult<()> {
+        let src = array_slice(arr, nnz, "values")?;
+        let dst = match self {
+            BoundTarget::Klu(_, a_vals) => a_vals.as_mut_slice(),
+            BoundTarget::Auto(s, _) => s.values_mut(),
+        };
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        do_refactor: bool,
+        transpose: bool,
+        nrhs: usize,
+        rhs: &[f64],
+        out: &mut [f64],
+        work: &mut SolveWork<f64>,
+    ) -> Result<(), RslabError> {
+        match self {
+            BoundTarget::Klu(klu, a_vals) => {
+                if do_refactor {
+                    klu.refactor_values(a_vals)?;
+                }
+                dispatch_bound_solve(*klu, transpose, nrhs, rhs, out, work)
+            }
+            BoundTarget::Auto(auto, settings) => {
+                if do_refactor {
+                    auto.refactor(settings)?;
+                }
+                dispatch_bound_solve(*auto, transpose, nrhs, rhs, out, work)
+            }
+        }
+    }
+}
+
+/// Reusable zero-argument Newton-step handle bound to host ``float64`` buffers,
+/// created by :meth:`Klu.bind` or :meth:`Auto.bind`.
+#[pyclass(name = "BoundSolve", module = "rslab")]
+pub struct BoundSolve {
+    handle: Py<FactorBase>,
+    values: Py<PyArrayDyn<f64>>,
+    rhs: Py<PyArrayDyn<f64>>,
+    out: Py<PyArrayDyn<f64>>,
+    n: usize,
+    nnz: usize,
+    nrhs: usize,
+    rhs_buf: Vec<f64>,
+    out_buf: Vec<f64>,
+    work: SolveWork<f64>,
+}
+
+impl BoundSolve {
+    fn execute(&mut self, py: Python<'_>, do_refactor: bool, transpose: bool) -> PyResult<bool> {
+        let (n, nnz, nrhs) = (self.n, self.nnz, self.nrhs);
+        let rhs_arr = self.rhs.bind(py);
+        let out_arr = self.out.bind(py);
+        let mut base = self.handle.borrow_mut(py);
+        let mut target = base
+            .as_bound_f64_mut()
+            .ok_or_else(|| PyValueError::new_err("bound factor is not a float64 Klu or Auto"))?;
+        if do_refactor {
+            target.load_values(self.values.bind(py), nnz)?;
+        }
+        let detach = target.factor_nnz() >= BOUND_DETACH_NNZ;
+        let rhs_ptr = rhs_arr.data() as usize;
+        let out_ptr = out_arr.data() as usize;
+        let span = n * std::mem::size_of::<f64>();
+        let disjoint = rhs_ptr + span <= out_ptr || out_ptr + span <= rhs_ptr;
+        let work = &mut self.work;
+        let result = if !detach && nrhs == 1 && disjoint {
+            let rhs_slice = array_slice(rhs_arr, n, "rhs")?;
+            let out_slice = array_slice_mut(out_arr, n, "out")?;
+            target.run(do_refactor, transpose, 1, rhs_slice, out_slice, work)
+        } else {
+            let rhs_slice = array_slice(rhs_arr, n * nrhs, "rhs")?;
+            copy_2d_transposed(rhs_slice, &mut self.rhs_buf, n, nrhs);
+            let (rhs_buf, out_buf) = (&self.rhs_buf[..], &mut self.out_buf[..]);
+            let r = if detach {
+                crate::logging::run(py, || {
+                    target.run(do_refactor, transpose, nrhs, rhs_buf, out_buf, work)
+                })
+            } else {
+                target.run(do_refactor, transpose, nrhs, rhs_buf, out_buf, work)
+            };
+            if r.is_ok() {
+                let dst = array_slice_mut(out_arr, n * nrhs, "out")?;
+                copy_2d_transposed(&self.out_buf, dst, nrhs, n);
+            }
+            r
+        };
+        drop(base);
+        match result {
+            Ok(()) => Ok(true),
+            Err(RslabError::SingularBasis { .. } | RslabError::NumericallyRankDeficient)
+                if do_refactor =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(map_err(e)),
+        }
+    }
+}
+
+#[pymethods]
+impl BoundSolve {
+    /// Matrix dimension ``n``.
+    #[getter]
+    fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Number of right-hand sides bound.
+    #[getter]
+    fn nrhs(&self) -> usize {
+        self.nrhs
+    }
+
+    /// Refactor from the bound ``values`` buffer and solve ``A x = rhs`` into ``out``.
+    ///
+    /// Returns ``True`` on success and ``False`` on a zero or non-finite pivot.
+    fn __call__(&mut self, py: Python<'_>) -> PyResult<bool> {
+        self.execute(py, true, false)
+    }
+
+    /// Refactor from the bound ``values`` buffer and solve ``A x = rhs`` into ``out``.
+    ///
+    /// Returns ``True`` on success and ``False`` on a zero or non-finite pivot.
+    fn refactor_solve(&mut self, py: Python<'_>) -> PyResult<bool> {
+        self.execute(py, true, false)
+    }
+
+    /// Refactor from the bound ``values`` buffer and solve ``A^T x = rhs`` into ``out``.
+    ///
+    /// Returns ``True`` on success and ``False`` on a zero or non-finite pivot.
+    fn refactor_solve_transpose(&mut self, py: Python<'_>) -> PyResult<bool> {
+        self.execute(py, true, true)
+    }
+
+    /// Solve ``A x = rhs`` into ``out`` using the current factor without refactorization.
+    fn solve(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.execute(py, false, false).map(|_| ())
+    }
+
+    /// Solve ``A^T x = rhs`` into ``out`` using the current factor without refactorization.
+    fn solve_transpose(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.execute(py, false, true).map(|_| ())
+    }
+
+    fn __repr__(&self) -> String {
+        format!("BoundSolve(n={}, nrhs={})", self.n, self.nrhs)
     }
 }

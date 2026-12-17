@@ -26,6 +26,7 @@
 //! Published algorithm coefficients (the Bunch-Kaufman `alpha`, the FNV-1a
 //! hash) stay next to their algorithm; the guard lists them as exemptions.
 
+mod auto;
 mod dense;
 mod format;
 mod kernels;
@@ -40,6 +41,7 @@ mod precision;
 mod scaling;
 mod solve;
 
+pub use auto::*;
 pub use dense::*;
 pub use format::*;
 pub use kernels::*;

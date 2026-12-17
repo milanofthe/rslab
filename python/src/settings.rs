@@ -143,6 +143,8 @@ fn scaling_name(s: &ScalingStrategy) -> &'static str {
 ///     Lower-precision twin for storing the factor (``'float32'`` or ``'complex64'``).
 /// interrupt : Interrupt, optional
 ///     Cancellation flag polled by the numeric phase.
+/// serial : bool, default False
+///     Run factorizations and solves strictly on the calling thread without entering the pool.
 #[pyclass(name = "Settings", module = "rslab")]
 #[derive(Clone, Default)]
 pub struct PySettings {
@@ -198,6 +200,7 @@ impl PySettings {
                 o.interrupt = Some(flag.flag.clone());
                 self.interrupt = Some(flag);
             }
+            "serial" => o.serial = flag(v)?,
             other => return Err(PyTypeError::new_err(format!("unknown setting '{other}'"))),
         }
         Ok(())
@@ -237,6 +240,7 @@ impl PySettings {
         d.set_item("force_accept", self.force_accept)?;
         d.set_item("factor_dtype", self.factor_dtype.as_deref())?;
         d.set_item("interrupt", self.interrupt.clone().map(|i| i.into_py(py)))?;
+        d.set_item("serial", o.serial)?;
         Ok(d.into_any().unbind())
     }
 
