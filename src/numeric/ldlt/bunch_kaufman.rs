@@ -324,7 +324,7 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
     nb: usize,
     alpha: f64,
     perturb_floor: Option<f64>,
-    ll_cdiv_par: usize,
+    allow_par: bool,
     trailing_block: usize,
     d: &mut [T],
     d_subdiag: &mut [T],
@@ -521,16 +521,17 @@ unsafe fn ll_bk_panel_step<T: Scalar>(
                 )
             }
         };
-        if deep * pw * pw >= ll_cdiv_par {
+        let work = crate::dense::gemm_backend::gemm_work::<T>((deep * pw * pw) as f64);
+        let nthreads = rspool::threads();
+        if allow_par && work.width(nthreads) > 1 {
             let pp = LdltPanelPtr(base);
-            let nthreads = rspool::threads();
             let cs = deep.div_ceil(nthreads).max(1);
             let chunks: Vec<(usize, usize)> = (parts.iter())
                 .flat_map(|&(p0, p1)| (p0..p1).step_by(cs).map(move |r| (r, (r + cs).min(p1))))
                 .collect();
             let (d, d_subdiag, two_by_two) = (&*d, &*d_subdiag, &*two_by_two);
             let (deep_swaps, mult_snap) = (&*deep_swaps, &*mult_snap);
-            rspool::ranges(chunks.len(), rspool::Work::ns(f64::INFINITY), |r| {
+            rspool::ranges(chunks.len(), work, |r| {
                 r.for_each(|c| {
                     let (r0, r1) = chunks[c];
                     let mut w = wpool.take();
@@ -632,7 +633,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
     let nrow = sched.rows(s).len();
     let nb = panel_width(kt.k.panel_nb, ncol);
     let nb = nb.min(ncol.max(1));
-    let ll_cdiv_par = kt.k.cdiv_par(nrow, ncol);
+    let allow_par = kt.k.par_cdiv != usize::MAX && kt.k.fork_min_flops != usize::MAX;
     let alpha = bk_alpha();
     let lay = Layout::new(ncol, nrow - ncol);
     debug_assert!(panel.len() >= lay.len());
@@ -692,7 +693,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                     nb,
                     alpha,
                     perturb_floor,
-                    ll_cdiv_par,
+                    allow_par,
                     TRAILING_BLOCK,
                     &mut *d,
                     &mut *d_subdiag,
@@ -744,12 +745,6 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                     cc += 1;
                 }
             }
-            let par = mt * cw * pw >= ll_cdiv_par;
-            let tiles = if par {
-                (PANEL_BLOCK, PANEL_BLOCK)
-            } else {
-                (SCHUR_TILE, mt)
-            };
             let schur = |range: (usize, usize)| {
                 let _s = rsprobe::scope!(TRACE, "schur");
                 // SAFETY: the trailing rows of the columns in `range`, the
@@ -765,8 +760,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                         &gbuf[..],
                         (&l21buf[..], mt),
                         range,
-                        tiles,
-                        par,
+                        allow_par,
                         &pools.w,
                     )
                 }
@@ -774,12 +768,13 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
             let ke2 = (ke + nb).min(ncol);
             let cw_n = ke2 - ke;
             let wide = cw - cw_n;
-            let look = wide > 0 && mt * wide * pw >= kt.k.par_cdiv;
+            let look_work = crate::dense::gemm_backend::gemm_work::<T>((mt * wide * pw) as f64);
+            let look = allow_par && wide > 0 && look_work.width(2) > 1;
             if look {
                 schur((0, cw_n));
                 let floors_ref = &mut floors;
                 let (step_res, ()) = rspool::join(
-                    rspool::Work::ns(f64::INFINITY),
+                    look_work,
                     || {
                         let _p = rsprobe::scope!(TRACE, "panel");
                         // SAFETY: the columns `[ke, ke2)`, which the update
@@ -794,7 +789,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                                 nb,
                                 alpha,
                                 perturb_floor,
-                                ll_cdiv_par,
+                                allow_par,
                                 TRAILING_BLOCK,
                                 &mut *d,
                                 &mut *d_subdiag,

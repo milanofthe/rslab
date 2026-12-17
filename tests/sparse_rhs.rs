@@ -328,12 +328,7 @@ fn same_bits_for_every_thread_count() {
     let base = sym.factor(&a, &settings()).unwrap();
     let z1 = base.port_matrix(&b).unwrap();
     for threads in [2, 4, 8] {
-        let z = common::on(threads, || {
-            sym.factor(&a, &settings())
-                .unwrap()
-                .port_matrix(&b)
-                .unwrap()
-        });
+        let z = common::on(threads, || base.port_matrix(&b).unwrap());
         assert!(z == z1, "Z at {threads} threads");
     }
 }

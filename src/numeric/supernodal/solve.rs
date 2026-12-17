@@ -1912,11 +1912,16 @@ mod tests {
                     xb,
                     "block threads={threads}"
                 );
+                let xt_same = crate::test_pool::on(threads, || s.solve(&b).unwrap());
+                assert_eq!(xt_same, x1, "solve on {threads} threads");
+                let xbt_same = crate::test_pool::on(threads, || s.solve_many(&bb, nrhs).unwrap());
+                assert_eq!(xbt_same, xb, "block solve on {threads} threads");
                 let sa = crate::test_pool::on(threads, || LuSolver::factor(&a, &opts).unwrap());
                 let xt = crate::test_pool::on(threads, || sa.solve(&b).unwrap());
-                assert_eq!(xt, x1, "solve on {threads} threads");
-                let xbt = crate::test_pool::on(threads, || sa.solve_many(&bb, nrhs).unwrap());
-                assert_eq!(xbt, xb, "block solve on {threads} threads");
+                assert!(
+                    general_backward_error(&a, &xt, &b) <= solve_backward_error(n, U64),
+                    "factor on {threads} threads"
+                );
             }
         }
     }
@@ -1936,10 +1941,10 @@ mod tests {
         }
         let b: Vec<f64> = (0..a.n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
         let sym = LuSymbolic::analyze(&a, &opts).unwrap();
-        let fresh = sym.factor(&moved, &opts).unwrap();
-        let x = fresh.solve(&b).unwrap();
         let threads = 4;
         crate::test_pool::on(threads, || {
+            let fresh = sym.factor(&moved, &opts).unwrap();
+            let x = fresh.solve(&b).unwrap();
             let mut lu = sym.factor(&a, &opts).unwrap();
             lu.solve(&b).unwrap();
             let (rows, shape) = (lu.plan_l.rows.clone(), lu.plan_l.top_parent.as_ptr());

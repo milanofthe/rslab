@@ -14,6 +14,9 @@ mod store;
 
 pub(crate) use forest::ll_forest;
 pub(crate) use input::{Input, InputProgram};
-pub(crate) use node::{cut, perturb_pivot, schur_tiles, unit_share, CmodPlan, Gloc, Span};
+pub(crate) use node::{
+    block_rows, cut, cut_2d, index_landing, merge_updaters, perturb_pivot, row_block, schur_tiles,
+    unit_share, CmodPlan, Gloc, Span,
+};
 pub(crate) use schedule::{emit_refcount_offsets, Li, LlSchedule};
 pub(crate) use store::{Cells, PanelPtr, ScratchPool};
