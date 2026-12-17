@@ -77,10 +77,35 @@ impl<T> Default for BkScratch<T> {
     }
 }
 
+pub(super) struct CmodBufs<T> {
+    pub(super) vc: Vec<T>,
+    pub(super) vd: Vec<T>,
+    pub(super) u: Vec<T>,
+    pub(super) row_map: Vec<u32>,
+}
+
+impl<T> Default for CmodBufs<T> {
+    fn default() -> Self {
+        Self {
+            vc: Vec::new(),
+            vd: Vec::new(),
+            u: Vec::new(),
+            row_map: Vec::new(),
+        }
+    }
+}
+
+impl<T> crate::memory::HeapBytes for CmodBufs<T> {
+    fn heap_bytes(&self) -> u64 {
+        use crate::memory::vec_bytes as b;
+        b(&self.vc) + b(&self.vd) + b(&self.u) + b(&self.row_map)
+    }
+}
+
 pub(super) struct BkPools<T> {
     pub(super) node: ScratchPool<BkScratch<T>>,
     pub(super) w: ScratchPool<Vec<T>>,
-    pub(super) cmod: ScratchPool<(Vec<T>, Vec<T>, Vec<T>, Vec<u32>)>,
+    pub(super) cmod: ScratchPool<CmodBufs<T>>,
     pub(super) finish: ScratchPool<crate::numeric::supernodal::panel::PanelScratch<T>>,
 }
 

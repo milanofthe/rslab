@@ -37,12 +37,6 @@ impl<A: HeapBytes, B: HeapBytes, C: HeapBytes> HeapBytes for (A, B, C) {
     }
 }
 
-impl<A: HeapBytes, B: HeapBytes, C: HeapBytes, D: HeapBytes> HeapBytes for (A, B, C, D) {
-    fn heap_bytes(&self) -> u64 {
-        self.0.heap_bytes() + self.1.heap_bytes() + self.2.heap_bytes() + self.3.heap_bytes()
-    }
-}
-
 pub(crate) fn grown(cap: usize, need: usize) -> usize {
     if need <= cap {
         cap

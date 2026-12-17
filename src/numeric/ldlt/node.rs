@@ -58,13 +58,13 @@ fn times_d<T: Scalar>(
 }
 
 unsafe fn scatter_lower<T: Scalar>(
-    base: *mut T,
-    lay: Layout,
-    u_buf: &[T],
-    mrows: usize,
-    ok: &[crate::numeric::supernodal::Li],
-    gloc: &crate::numeric::supernodal::Gloc<'_>,
-    first: usize,
+    (base, lay): (*mut T, Layout),
+    (u_buf, mrows): (&[T], usize),
+    (ok, gloc, first): (
+        &[crate::numeric::supernodal::Li],
+        &crate::numeric::supernodal::Gloc<'_>,
+        usize,
+    ),
     (q0, q1): (usize, usize),
     (a, b): (usize, usize),
     row_map: &mut Vec<u32>,
@@ -110,11 +110,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
     let lay = Layout::new(ncol, nrow - ncol);
     // SAFETY: this task owns supernode `s`; nobody reads its slot before the
     // node is done (its ancestors start after it).
-    let panel: &mut [T] = unsafe {
-        emit.arena
-            .claim(s, lay.len(), nrow - ncol)
-            .expect("fixed slot")
-    };
+    let panel: &mut [T] = unsafe { emit.arena.claim_fixed(s) };
     debug_assert_eq!(panel.len(), lay.len());
 
     // https://github.com/milanofthe/rslab/issues/288
@@ -227,7 +223,12 @@ pub(super) fn ll_factor_node<T: Scalar>(
             let unit = |u: usize| {
                 let (ca, ce, rb0, rb1) = units[u];
                 let mut bufs = pools.cmod.take();
-                let (_, vd_buf, u_buf, row_map) = &mut *bufs;
+                let crate::numeric::ldlt::bunch_kaufman::CmodBufs {
+                    vd: vd_buf,
+                    u: u_buf,
+                    row_map,
+                    ..
+                } = &mut *bufs;
                 let mut ups: Vec<(u32, u32, u32)> = landing[by_cb[ca]..by_cb[ce]]
                     .iter()
                     .map(|e| (e.1, e.2, e.3))
@@ -307,13 +308,9 @@ pub(super) fn ll_factor_node<T: Scalar>(
                     // on or below the diagonal.
                     unsafe {
                         scatter_lower(
-                            base.get(),
-                            lay,
-                            u_buf,
-                            mrows,
-                            ok,
-                            gloc_ref,
-                            first,
+                            (base.get(), lay),
+                            (u_buf, mrows),
+                            (ok, gloc_ref, first),
                             (q0, q1),
                             (a, b),
                             row_map,
@@ -325,7 +322,12 @@ pub(super) fn ll_factor_node<T: Scalar>(
         }
 
         let mut bufs = pools.cmod.take();
-        let (vc, vd_buf, u_buf, row_map) = &mut *bufs;
+        let crate::numeric::ldlt::bunch_kaufman::CmodBufs {
+            vc,
+            vd: vd_buf,
+            u: u_buf,
+            row_map,
+        } = &mut *bufs;
         for &Span {
             k: kk, l: (p0, p1), ..
         } in spans.iter().filter(|_| !tiled)
@@ -395,13 +397,9 @@ pub(super) fn ll_factor_node<T: Scalar>(
                 // SAFETY: `panel` is uniquely owned by this supernode task.
                 unsafe {
                     scatter_lower(
-                        panel.as_mut_ptr(),
-                        lay,
-                        u_buf,
-                        mrows,
-                        ok,
-                        &gloc,
-                        first,
+                        (panel.as_mut_ptr(), lay),
+                        (u_buf, mrows),
+                        (ok, &gloc, first),
                         (p0, p1),
                         (p0, nok),
                         row_map,

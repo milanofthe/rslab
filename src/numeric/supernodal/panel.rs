@@ -407,6 +407,18 @@ impl<T: Scalar> PanelArena<T> {
         Some(self.slot_mut(s))
     }
 
+    /// Claim a fixed supernode slot and zero it before assembly.
+    ///
+    /// # Safety
+    /// Only the owner of `s`, once, before anybody reads the slot, on a fixed arena.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn claim_fixed(&self, s: usize) -> &mut [T] {
+        debug_assert!(!self.lazy, "fixed arena expected");
+        let (start, cap) = *self.slots.get(s);
+        self.zero_slot(start, cap);
+        self.slot_mut(s)
+    }
+
     /// The slot of supernode `s` for writing.
     ///
     /// # Safety
