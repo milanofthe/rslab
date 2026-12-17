@@ -200,7 +200,7 @@ pub fn metis_order_weighted(
 }
 
 #[cfg(test)]
-#[path = "../../rslab-amd/tests/common/patterns.rs"]
+#[path = "../../rslab-ordering-core/tests/common/patterns.rs"]
 mod patterns;
 
 #[cfg(test)]

@@ -208,7 +208,7 @@ fn geometric_nd_amd_perm(m: usize, leaf_max: usize) -> Vec<i32> {
                     col_ptr.push(row_idx.len() as i32);
                 }
                 let pat = CscPattern::new(n, &col_ptr, &row_idx).unwrap();
-                let local = rslab_amd::amd_order(&pat).unwrap();
+                let local = rslab_ordering_core::amd_order(&pat).unwrap();
                 for &l in &local {
                     let l = l as usize;
                     let (lz, rem) = (l / (dx * dy), l % (dx * dy));
@@ -266,7 +266,7 @@ fn main() {
     let pat = CscPattern::new(n, &cp, &ri).unwrap();
 
     let t0 = std::time::Instant::now();
-    let amd_perm = rslab_amd::amd_order(&pat).unwrap();
+    let amd_perm = rslab_ordering_core::amd_order(&pat).unwrap();
     let (fill, flops) = fill_of_perm(n, &cp, &ri, &amd_perm);
     eprintln!(
         "{:<40} fill {:>10.3} M  flops {:>8.3e}  ({} ms)",

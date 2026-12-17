@@ -18,6 +18,5 @@ name = "rslab_metis"
 # The workers the caller lends, and how wide a section goes on them.
 rspool = { git = "https://github.com/milanofthe/rspool", rev = "cc99f4e", version = "0.1.0" }
 rslab-ordering-core = { path = "../rslab-ordering-core", version = "2.0" }
-rslab-amd = { path = "../rslab-amd", version = "2.0" }
 
 [dev-dependencies]

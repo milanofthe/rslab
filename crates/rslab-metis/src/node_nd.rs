@@ -309,7 +309,7 @@ fn amd_leaf(
     }
     let (col_ptr, row_idx) = graph_to_csc_pattern(subgraph);
     let pattern = CscPattern::new(n, &col_ptr, &row_idx).ok_or(OrderingError::MalformedInput)?;
-    let perm_local = rslab_amd::amd_order(&pattern)?;
+    let perm_local = rslab_ordering_core::amd_order(&pattern)?;
     debug_assert_eq!(perm_local.len(), n);
     for (new_pos, &local_id) in perm_local.iter().enumerate() {
         let orig = vtx_map[local_id as usize];

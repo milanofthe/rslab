@@ -27,7 +27,7 @@
 //! This is monotone-increasing in `deg(i)` over deg >= 1, so the
 //! min-`deg` vertex is the strict argmin over score.
 
-use rslab_amf::{amf_order, CscPattern};
+use rslab_ordering_core::{amf_order, CscPattern};
 
 fn arrow_3() -> (Vec<i32>, Vec<i32>) {
     let col_ptr = vec![0, 3, 5, 7];
