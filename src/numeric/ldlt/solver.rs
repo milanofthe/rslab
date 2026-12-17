@@ -202,27 +202,6 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for LdltSolver<T> {
 
 crate::numeric::direct::direct_solver!(LdltSolver);
 
-fn onepass_scale<T: Scalar>(a: &CscMatrix<T>) -> Vec<f64> {
-    let n = a.n;
-    let mut row_max = vec![0.0f64; n];
-    for j in 0..n {
-        for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-            let i = a.row_idx[k];
-            let m = a.values[k].magnitude();
-            if m > row_max[i] {
-                row_max[i] = m;
-            }
-            if i != j && m > row_max[j] {
-                row_max[j] = m;
-            }
-        }
-    }
-    row_max
-        .iter()
-        .map(|&r| crate::scaling::inv_sqrt_scale_guarded(r))
-        .collect()
-}
-
 // https://github.com/milanofthe/rslab/issues/288
 fn equilibration<T: Scalar>(
     a: &CscMatrix<T>,
@@ -230,7 +209,7 @@ fn equilibration<T: Scalar>(
 ) -> Result<Option<Vec<f64>>, RslabError> {
     use crate::scaling::ScalingStrategy;
     let scale = match strategy {
-        ScalingStrategy::OnePassInfNorm => onepass_scale(a),
+        ScalingStrategy::OnePassInfNorm => crate::scaling::compute_onepass(a).0,
         ScalingStrategy::Identity => return Ok(None),
         other => {
             let mag = CscMatrix::<f64> {
@@ -464,7 +443,7 @@ impl LdltSymbolic {
         let factor_with = |panels: usize| {
             vb * panels
                 + layout.held as usize
-                + n * (2 * vb + 1 + WORD_BYTES + WORD_BYTES)
+                + n * (2 * vb + 2 * vb + 1 + WORD_BYTES + WORD_BYTES)
                 + WORD_BYTES * ns
         };
         let factor = factor_with(panels);

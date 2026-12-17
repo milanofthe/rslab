@@ -12,7 +12,6 @@ duplicate = [
     '^src/sparse/general\.rs: .*pub fn demoted\(&self\) -> GeneralCsc<T::Low>',
     '^src/numeric/lu/node\.rs: .*pub\(super\) fn new\(\) -> Self',
     '^src/numeric/settings\.rs: .*pub fn with_threads\(mut self, threads: impl Into<Threads>\) -> Self',
-    '^src/numeric/supernodal/solve\.rs: .*fn tri_up<T: Scalar>\($',
     '^src/scalar\.rs: .*fn le_bytes\(self, out: &mut Vec<u8>\)',
 ]
 test-bound = [

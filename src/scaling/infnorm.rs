@@ -91,24 +91,24 @@ pub fn compute_infnorm(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
 /// The scan folds in the symmetric partner `(j, i)` of every stored `(i, j)`, so
 /// it is correct for a lower-triangular *or* a full symmetric store (`max` is
 /// idempotent).
-pub fn compute_onepass(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
+pub fn compute_onepass<T: crate::scalar::Scalar>(matrix: &CscMatrix<T>) -> (Vec<f64>, ScalingInfo) {
     let n = matrix.n;
-    let mut row_max = vec![0.0f64; n];
+    let mut row_max_sq = vec![0.0f64; n];
     for j in 0..n {
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
             let i = matrix.row_idx[k];
-            let m = matrix.values[k].abs();
-            if m > row_max[i] {
-                row_max[i] = m;
+            let m = matrix.values[k].magnitude_sq();
+            if m > row_max_sq[i] {
+                row_max_sq[i] = m;
             }
-            if i != j && m > row_max[j] {
-                row_max[j] = m;
+            if i != j && m > row_max_sq[j] {
+                row_max_sq[j] = m;
             }
         }
     }
-    let s = row_max
+    let s = row_max_sq
         .iter()
-        .map(|&r| crate::scaling::inv_sqrt_scale_guarded(r))
+        .map(|&r| crate::scaling::inv_sqrt_scale_guarded(r.sqrt()))
         .collect();
     (s, ScalingInfo::Applied)
 }
