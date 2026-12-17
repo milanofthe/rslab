@@ -46,6 +46,58 @@ pub struct CoarsenCounters {
     pub n_two_hop_fallbacks: u32,
 }
 
+fn sort_by_degree(fine: &Graph, order: &[i32], sorted: &mut Vec<i32>, count: &mut Vec<usize>) {
+    let n = fine.nvtxs as usize;
+    let mut max_deg = 0usize;
+    for v in 0..n {
+        let d = (fine.xadj[v + 1] - fine.xadj[v]) as usize;
+        if d > max_deg {
+            max_deg = d;
+        }
+    }
+    count.clear();
+    count.resize(max_deg + 2, 0);
+    for &v in order {
+        let d = (fine.xadj[v as usize + 1] - fine.xadj[v as usize]) as usize;
+        count[d + 1] += 1;
+    }
+    for i in 1..=max_deg {
+        count[i] += count[i - 1];
+    }
+    sorted.resize(n, 0);
+    for &v in order {
+        let d = (fine.xadj[v as usize + 1] - fine.xadj[v as usize]) as usize;
+        sorted[count[d]] = v;
+        count[d] += 1;
+    }
+}
+
+struct CoarsenScratch {
+    match_: Vec<i32>,
+    order: Vec<i32>,
+    sorted: Vec<i32>,
+    count: Vec<usize>,
+    head: Vec<i32>,
+    next: Vec<i32>,
+    slot: Vec<[i32; 2]>,
+    touched: Vec<i32>,
+}
+
+impl CoarsenScratch {
+    fn new() -> Self {
+        Self {
+            match_: Vec::new(),
+            order: Vec::new(),
+            sorted: Vec::new(),
+            count: Vec::new(),
+            head: Vec::new(),
+            next: Vec::new(),
+            slot: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+}
+
 /// Coarsen a single level. Returns the coarse graph plus a fine-to-
 /// coarse vertex map. Always produces a valid result; when matching
 /// is sparse the coarse graph can be nearly as large as the fine
@@ -57,42 +109,73 @@ pub fn coarsen_level(
     parallel_min_edges: usize,
     counters: &mut CoarsenCounters,
 ) -> CoarseGraph {
+    let mut scratch = CoarsenScratch::new();
+    coarsen_level_with(
+        fine,
+        rng,
+        two_hop_threshold,
+        parallel_min_edges,
+        counters,
+        &mut scratch,
+    )
+}
+
+fn coarsen_level_with(
+    fine: &Graph,
+    rng: &mut SplitMix,
+    two_hop_threshold: f64,
+    parallel_min_edges: usize,
+    counters: &mut CoarsenCounters,
+    sc: &mut CoarsenScratch,
+) -> CoarseGraph {
     let n = fine.nvtxs as usize;
-    let mut match_: Vec<i32> = vec![UNMATCHED; n];
+    sc.match_.clear();
+    sc.match_.resize(n, UNMATCHED);
     let mut cmap: Vec<i32> = vec![-1; n];
 
-    let mut order: Vec<i32> = (0..fine.nvtxs).collect();
-    rng.shuffle(&mut order);
-    order.sort_by_key(|&v| fine.xadj[v as usize + 1] - fine.xadj[v as usize]);
+    sc.order.clear();
+    sc.order.extend(0..fine.nvtxs);
+    rng.shuffle(&mut sc.order);
+    sort_by_degree(fine, &sc.order, &mut sc.sorted, &mut sc.count);
 
+    let unit = fine.adjwgt.is_empty();
     let mut cnvtxs: i32 = 0;
-    for &v in &order {
+    for &v in &sc.sorted {
         let vu = v as usize;
-        if match_[vu] != UNMATCHED {
+        if sc.match_[vu] != UNMATCHED {
             continue;
         }
         let lo = fine.xadj[vu] as usize;
         let hi = fine.xadj[vu + 1] as usize;
         let mut best: i32 = -1;
-        let mut best_w: i32 = -1;
-        for k in lo..hi {
-            let u = fine.adjncy[k];
-            if match_[u as usize] != UNMATCHED {
-                continue;
+        if unit {
+            for &u in &fine.adjncy[lo..hi] {
+                if sc.match_[u as usize] == UNMATCHED {
+                    best = u;
+                    break;
+                }
             }
-            let w = fine.wgt(k);
-            if w > best_w || (w == best_w && (best < 0 || u < best)) {
-                best = u;
-                best_w = w;
+        } else {
+            let mut best_w: i32 = -1;
+            for k in lo..hi {
+                let u = fine.adjncy[k];
+                if sc.match_[u as usize] != UNMATCHED {
+                    continue;
+                }
+                let w = fine.adjwgt[k];
+                if w > best_w || (w == best_w && (best < 0 || u < best)) {
+                    best = u;
+                    best_w = w;
+                }
             }
         }
         if best >= 0 {
-            match_[vu] = best;
-            match_[best as usize] = v;
+            sc.match_[vu] = best;
+            sc.match_[best as usize] = v;
             cmap[vu] = cnvtxs;
             cmap[best as usize] = cnvtxs;
         } else {
-            match_[vu] = v;
+            sc.match_[vu] = v;
             cmap[vu] = cnvtxs;
         }
         cnvtxs += 1;
@@ -101,10 +184,10 @@ pub fn coarsen_level(
     let reduction_ratio = cnvtxs as f64 / fine.nvtxs.max(1) as f64;
     if reduction_ratio > two_hop_threshold && fine.nvtxs >= crate::constants::TWO_HOP_MIN_VERTICES {
         counters.n_two_hop_fallbacks += 1;
-        cnvtxs = two_hop_pass(fine, &mut match_, &mut cmap);
+        cnvtxs = two_hop_pass(fine, &mut sc.match_, &mut cmap);
     }
 
-    let graph = contract(fine, &cmap, cnvtxs, parallel_min_edges);
+    let graph = contract(fine, &cmap, cnvtxs, parallel_min_edges, sc);
     CoarseGraph { graph, cmap }
 }
 
@@ -119,6 +202,7 @@ pub fn coarsen(
     counters: &mut CoarsenCounters,
 ) -> Result<Vec<CoarseGraph>, OrderingError> {
     let mut levels: Vec<CoarseGraph> = Vec::new();
+    let mut sc = CoarsenScratch::new();
     let mut prev_nvtxs = fine.nvtxs;
     loop {
         let cur = levels.last().map_or(fine, |level| &level.graph);
@@ -126,13 +210,14 @@ pub fn coarsen(
         if cur.nvtxs <= opts.coarsen_floor as i32 {
             break;
         }
-        let level = coarsen_level(
+        let level = coarsen_level_with(
             cur,
             rng,
             opts.two_hop_ratio_threshold,
             opts.parallel_min_edges
                 .unwrap_or(crate::constants::PAR_MIN_EDGES),
             counters,
+            &mut sc,
         );
         let new_nvtxs = level.graph.nvtxs;
         if new_nvtxs == 0
@@ -200,20 +285,101 @@ fn two_hop_pass(fine: &Graph, match_: &mut [i32], cmap: &mut [i32]) -> i32 {
     cnvtxs
 }
 
+fn merge_coarse_neighbors(
+    fine: &Graph,
+    cmap: &[i32],
+    next: &[i32],
+    c: i32,
+    mut v: i32,
+    slot: &mut [[i32; 2]],
+    touched: &mut Vec<i32>,
+) {
+    let unit = fine.adjwgt.is_empty();
+    touched.clear();
+    while v >= 0 {
+        let vu = v as usize;
+        let lo = fine.xadj[vu] as usize;
+        let hi = fine.xadj[vu + 1] as usize;
+        for k in lo..hi {
+            let cn2 = cmap[fine.adjncy[k] as usize];
+            if cn2 == c {
+                continue;
+            }
+            let w = if unit { 1 } else { fine.adjwgt[k] };
+            let sl = &mut slot[cn2 as usize];
+            if sl[0] != c {
+                *sl = [c, w];
+                touched.push(cn2);
+            } else {
+                sl[1] = sl[1].saturating_add(w);
+            }
+        }
+        v = next[vu];
+    }
+}
+
 // https://github.com/milanofthe/rslab/issues/291
-fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) -> Graph {
+fn contract(
+    fine: &Graph,
+    cmap: &[i32],
+    cnvtxs: i32,
+    parallel_min_edges: usize,
+    sc: &mut CoarsenScratch,
+) -> Graph {
     let cn = cnvtxs as usize;
     let n = fine.nvtxs as usize;
     let mut vwgt: Vec<i32> = vec![0; cn];
     for v in 0..n {
         vwgt[cmap[v] as usize] = vwgt[cmap[v] as usize].saturating_add(fine.vwgt[v]);
     }
-    let mut head: Vec<i32> = vec![-1; cn];
-    let mut next: Vec<i32> = vec![-1; n];
-    for v in 0..n {
-        let c = cmap[v] as usize;
-        next[v] = head[c];
-        head[c] = v as i32;
+    sc.head.clear();
+    sc.head.resize(cn, -1);
+    sc.next.clear();
+    sc.next.resize(n, -1);
+    for (v, &c) in cmap.iter().enumerate().take(n) {
+        let c = c as usize;
+        sc.next[v] = sc.head[c];
+        sc.head[c] = v as i32;
+    }
+    let head = &sc.head;
+    let next = &sc.next;
+    let blocks = if fine.adjncy.len() >= parallel_min_edges && rspool::threads() > 1 {
+        (crate::constants::FINE_PIECES_PER_WORKER * rspool::threads()).min(cn)
+    } else {
+        1
+    };
+    if blocks <= 1 {
+        sc.slot.clear();
+        sc.slot.resize(cn, [-1i32, 0]);
+        let mut xadj: Vec<i32> = Vec::with_capacity(cn + 1);
+        xadj.push(0);
+        let mut adjncy: Vec<i32> = Vec::with_capacity(fine.adjncy.len());
+        let mut adjwgt: Vec<i32> = Vec::with_capacity(fine.adjncy.len());
+        for (c, &first) in head.iter().enumerate() {
+            merge_coarse_neighbors(
+                fine,
+                cmap,
+                next,
+                c as i32,
+                first,
+                &mut sc.slot,
+                &mut sc.touched,
+            );
+            for &tgt in &sc.touched {
+                adjncy.push(tgt);
+                adjwgt.push(sc.slot[tgt as usize][1]);
+            }
+            xadj.push(adjncy.len() as i32);
+        }
+        adjncy.shrink_to_fit();
+        adjwgt.shrink_to_fit();
+        return Graph {
+            nvtxs: cnvtxs,
+            xadj,
+            adjncy,
+            vwgt,
+            adjwgt,
+        };
     }
     let block = |(slot, touched): &mut (Vec<[i32; 2]>, Vec<i32>),
                  (c0, c1, adj, wgt): &mut (usize, usize, &mut [i32], &mut [i32])| {
@@ -221,28 +387,7 @@ fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) 
         let mut ends = Vec::with_capacity(c1 - c0);
         let mut len = 0;
         for (c, &first) in head.iter().enumerate().take(c1).skip(c0) {
-            touched.clear();
-            let mut v = first;
-            while v >= 0 {
-                let vu = v as usize;
-                let lo = fine.xadj[vu] as usize;
-                let hi = fine.xadj[vu + 1] as usize;
-                for k in lo..hi {
-                    let nbr = fine.adjncy[k];
-                    let cn2 = cmap[nbr as usize];
-                    if cn2 == c as i32 {
-                        continue;
-                    }
-                    let sl = &mut slot[cn2 as usize];
-                    if sl[0] != c as i32 {
-                        *sl = [c as i32, fine.wgt(k)];
-                        touched.push(cn2);
-                    } else {
-                        sl[1] = sl[1].saturating_add(fine.wgt(k));
-                    }
-                }
-                v = next[vu];
-            }
+            merge_coarse_neighbors(fine, cmap, next, c as i32, first, slot, touched);
             for &tgt in touched.iter() {
                 adj[len] = tgt;
                 wgt[len] = slot[tgt as usize][1];
@@ -251,12 +396,6 @@ fn contract(fine: &Graph, cmap: &[i32], cnvtxs: i32, parallel_min_edges: usize) 
             ends.push(len);
         }
         (ends, len)
-    };
-
-    let blocks = if fine.adjncy.len() >= parallel_min_edges && rspool::threads() > 1 {
-        (crate::constants::FINE_PIECES_PER_WORKER * rspool::threads()).min(cn)
-    } else {
-        1
     };
     let first = |b: usize| b * cn / blocks;
     let bounds: Vec<usize> = (0..blocks)
@@ -619,7 +758,8 @@ mod tests {
         let pat = CscPattern::new(n, &cp, &ri).unwrap();
         let fine = Graph::from_csc_pattern(&pat).unwrap();
         let cmap: Vec<i32> = vec![0, 1, 2, 0];
-        let coarse = contract(&fine, &cmap, 3, 200_000);
+        let mut sc = CoarsenScratch::new();
+        let coarse = contract(&fine, &cmap, 3, 200_000, &mut sc);
         let mut got: Vec<(i32, i32)> = Vec::new();
         let lo = coarse.xadj[0] as usize;
         let hi = coarse.xadj[1] as usize;

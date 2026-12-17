@@ -166,11 +166,16 @@ pub(super) fn race(
     let makes_nd_count =
         |px: &Prefix| n > r.nd_min_n && prefix_work(px, RACE_ASSUMED_WORKERS) >= r.nd_min_work;
     let is_amd = |m: &OrderingMethod| *m == OrderingMethod::Amd;
+    let active: &[OrderingMethod] = if n > r.nd_min_n && r.candidates.iter().any(is_amd) {
+        &[OrderingMethod::Amd]
+    } else {
+        &r.candidates
+    };
     let ordering_ns =
         graph.pattern.row_idx.len() as f64 * super::ordering_graph::ORDER_RATE.ns_per_op();
-    let amd = amd.filter(|_| r.candidates.iter().any(is_amd));
+    let amd = amd.filter(|_| active.iter().any(is_amd));
     let seeded = amd.is_some();
-    let k = r.candidates.len() - usize::from(seeded);
+    let k = active.len() - usize::from(seeded);
     let ensemble = RACE_ENSEMBLE_SIZE;
     let parts = Parts::new(k, k + usize::from(seeded), n > r.nd_min_n, ensemble);
     let known = match amd {
@@ -188,12 +193,13 @@ pub(super) fn race(
             None
         }
     };
-    let todo: Vec<OrderingMethod> = (r.candidates.iter())
+    let todo: Vec<OrderingMethod> = (active.iter())
         .filter(|m| !(seeded && is_amd(m)))
         .copied()
         .collect();
     let all = rspool::Work::ns(ordering_ns * todo.len() as f64);
-    let side = all.width(todo.len()) > 1;
+    let side_tasks = todo.len() + usize::from(n > r.nd_min_n);
+    let side = rspool::Work::ns(ordering_ns * side_tasks as f64).width(side_tasks) > 1;
     let speculate = n > r.nd_min_n && side && known.as_ref().is_none_or(makes_nd_count);
     let stop = Arc::new(AtomicBool::new(false));
     let nd: Vec<OnceLock<Option<Prefix>>> = (0..ensemble).map(|_| OnceLock::new()).collect();
@@ -241,7 +247,7 @@ pub(super) fn race(
             None => Vec::new(),
         };
         let (mut known, mut ran) = (known.map(Ok), ran.into_iter());
-        let results = (r.candidates.iter()).filter_map(|m| {
+        let results = (active.iter()).filter_map(|m| {
             if seeded && is_amd(m) {
                 known.take()
             } else {
