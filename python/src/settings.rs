@@ -1,35 +1,18 @@
-//! Factorization settings as Python objects: `Settings` (wrapping the
-//! core's `Settings` of every path), and the `Interrupt` cancellation flag
-//! it can carry.
-//!
-//! Every setting is a keyword argument of the constructor; the same keywords
-//! are accepted by the factor functions (`rslab.ldlt(A, ordering="metis")`),
-//! which build a `Settings` from them. Parsing strings into the core enums
-//! happens here and nowhere else.
+//! Factorization settings as Python objects: `Settings` and `Interrupt`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rslab::{OrderingMethod, ScalingStrategy, Settings, ZeroPivotAction};
 
-/// A caller-owned cancellation flag for a running factorization.
+/// Caller-owned cancellation flag polled by the numeric phase.
 ///
-/// Pass it as ``interrupt=`` to :class:`Settings` (or
-/// as a keyword to the factor functions). The numeric phase polls the flag at
-/// supernode and panel boundaries and stops with ``RuntimeError("interrupted")``
-/// once :meth:`cancel` was called, typically from another thread while the
-/// factorization runs with the GIL released. :meth:`reset` re-arms the flag.
-///
-/// Example
-/// -------
-/// .. code-block:: python
-///
-///     stop = rslab.Interrupt()
-///     threading.Timer(2.0, stop.cancel).start()      # give up after 2 s
-///     f = rslab.lu(A, interrupt=stop)
+/// Pass as ``interrupt=`` to :class:`Settings` or factor functions. Calling
+/// :meth:`cancel` stops the running factorization with ``RuntimeError``;
+/// :meth:`reset` re-arms the flag.
 #[pyclass(name = "Interrupt", module = "rslab")]
 #[derive(Clone)]
 pub struct PyInterrupt {
@@ -45,17 +28,17 @@ impl PyInterrupt {
         }
     }
 
-    /// Request cancellation of the factorization(s) carrying this flag.
+    /// Request cancellation of factorizations carrying this flag.
     fn cancel(&self) {
         self.flag.store(true, Ordering::Relaxed);
     }
 
-    /// Clear the flag so later factorizations run to completion again.
+    /// Clear the flag so later factorizations run to completion.
     fn reset(&self) {
         self.flag.store(false, Ordering::Relaxed);
     }
 
-    /// ``True`` once :meth:`cancel` was called and not yet :meth:`reset`.
+    /// ``True`` after :meth:`cancel` until :meth:`reset`.
     #[getter]
     fn is_set(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
@@ -76,7 +59,7 @@ fn lower(key: &str, v: &Bound<'_, PyAny>) -> PyResult<String> {
         .map_err(|_| bad(key, "a string", v))
 }
 
-pub fn parse_ordering(s: &str) -> PyResult<OrderingMethod> {
+fn parse_ordering(s: &str) -> PyResult<OrderingMethod> {
     Ok(match s {
         "auto" => OrderingMethod::Auto,
         "amd" => OrderingMethod::Amd,
@@ -101,7 +84,7 @@ fn ordering_name(o: &OrderingMethod) -> &'static str {
     }
 }
 
-pub fn parse_scaling(s: &str) -> PyResult<ScalingStrategy> {
+fn parse_scaling(s: &str) -> PyResult<ScalingStrategy> {
     Ok(match s {
         "inf_norm" | "infnorm" | "ruiz" => ScalingStrategy::InfNorm,
         "one_pass" | "one_pass_inf_norm" | "default" => ScalingStrategy::OnePassInfNorm,
@@ -128,95 +111,38 @@ fn scaling_name(s: &ScalingStrategy) -> &'static str {
     }
 }
 
-/// Settings of the KLU, LU and LDL^T paths and of the automatic route
-/// between them.
+/// Settings for KLU, LU, LDL^T and the automatic path.
 ///
-/// Wraps the core's ``Settings``. Construct it from keyword arguments
-/// (``rslab.Settings(ordering="metis", pivot_threshold=0.5)``) and pass it as
-/// ``settings=`` to the factor and analysis functions, or give the same
-/// keywords to those functions directly. Unknown keywords raise
-/// ``TypeError``; invalid values ``ValueError``. An option a path does not
-/// read is reported in ``diagnostics()['warnings']``. :meth:`to_dict` lists
-/// the values.
+/// Construct from keyword arguments and pass as ``settings=``, or supply the
+/// same keywords directly to factor and analysis functions. Unknown keywords
+/// raise ``TypeError`` and invalid values raise ``ValueError``.
 ///
 /// Parameters
 /// ----------
-/// ordering : {'auto', 'amd', 'amf', 'metis', 'rcm'}, optional
-///     Fill-reducing ordering of the supernodal paths. ``'auto'`` (default)
-///     races the orderings on the exact size of their factors: minimum
-///     degree, minimum fill and the band reducer always, nested dissection
-///     on large systems (with a seed ensemble under ``nd_ensemble``). An
-///     explicit value analyzes with exactly that ordering, ``'metis'`` being
-///     one nested-dissection run. KLU orders each block of its block
-///     triangular form by minimum degree (see ``klu_contest``). The ordering
-///     used is reported in ``diagnostics()['decisions']``.
+/// ordering : {'auto', 'amd', 'amf', 'metis', 'rcm'}, default 'auto'
+///     Fill-reducing ordering for the supernodal paths.
 /// nd_ensemble : bool, default False
-///     Keep the best of several nested-dissection seeds on heavy
-///     factorizations: up to a few percent less fill for more dissections in
-///     the analysis. Pays over long sweeps that refactor one analysis.
+///     Race multiple nested-dissection seeds on heavy factorizations.
 /// klu_contest : bool, default False
-///     On the KLU path, order every block with minimum fill as well and keep
-///     per block the order that the first factorization shows the
-///     refactorization to read with fewer memory accesses: a faster
-///     refactorization and solve where minimum fill wins, for a second
-///     ordering in the analysis and a second factorization of these blocks
-///     in the first factorization. Pays over long sweeps that refactor one
-///     analysis.
+///     Contest minimum fill against minimum degree per KLU block.
 /// pivot_threshold : float, optional
-///     Threshold partial pivoting of KLU and of the LU path in ``[0, 1]``:
-///     the diagonal stays the pivot unless it is below ``pivot_threshold``
-///     times the largest entry of its column (``1.0`` is full partial
-///     pivoting). ``None`` (default) takes the path's own, ``1e-3`` on KLU
-///     and ``0.1`` on LU. The LDL^T path pivots by Bunch-Kaufman.
+///     Threshold partial pivoting in ``[0, 1]`` (``1e-3`` on KLU, ``0.1`` on LU).
 /// delayed_pivots : bool, default False
-///     Delayed pivoting of the LU path: a column none of whose fully-summed
-///     rows passes the threshold over the whole column moves to the parent
-///     front, and the analysis matches rows on every column (MC64). Where
-///     the delays would grow the factor past their allowance, the factor is
-///     computed without them and a warning says so.
-///     ``diagnostics()["numeric"]["delayed"]`` and ``["forced"]`` count the
-///     delayed pivots and those that failed the threshold and stayed.
+///     Enable delayed pivoting on the LU path.
 /// scaling : {'one_pass', 'inf_norm', 'mc64', 'row_max', 'identity'} or array, optional
-///     Equilibration before the factorization. ``None`` (default) takes the
-///     path's own, ``'row_max'`` on KLU and ``'one_pass'`` on LU and LDL^T.
-///     KLU divides every row by its largest entry (``'row_max'``) or does
-///     not scale (``'identity'``). LU scales two-sided, ``diag(r) A
-///     diag(c)``, in one step (``'one_pass'``), iterated until every row and
-///     column maximum is one (``'inf_norm'``) or not at all
-///     (``'identity'``), and under its row matching by the matching's own
-///     scaling. LDL^T scales symmetrically, ``diag(s) A diag(s)``, by a
-///     named strategy other than ``'row_max'`` or by a float array ``s`` of
-///     length ``n``.
+///     Equilibration before factorization (``'row_max'`` on KLU, ``'one_pass'`` on LU/LDL^T).
 /// matching : bool, default True
-///     Maximum-product row matching (MC64): on KLU the transversal of the
-///     block triangular form, on LU the row permutation where a diagonal
-///     entry is negligible.
+///     Enable maximum-product row matching (MC64) on KLU and LU.
 /// symmetry_tol : float, default 0
-///     The tolerance of the value-symmetry test with which the automatic
-///     route takes LDL^T: ``|a_ij - a_ji| <= symmetry_tol * max|a|``.
+///     Relative value-symmetry tolerance for the automatic LDL^T route.
 /// preconditioner : float, optional
-///     Static-pivot floor of the supernodal paths: a pivot with magnitude
-///     below it is lifted to it, so the factorization never fails and
-///     produces the factor of a nearby ``A + E``. Recover accuracy with
-///     ``solve(b, refine=k)``, or solve ``A + E`` itself to working accuracy
-///     with ``solve(b, refine=k, system='factored')``. The floor applies to
-///     the equilibrated matrix (entries of order one): ``1e-8`` (about
-///     ``sqrt(eps)``) lifts only pivots that vanish to working precision; a
-///     larger floor also lifts genuine small pivots (those of the charge
-///     block of a saddle system lie at 1e-8 to 1e-6).
-///     ``diagnostics()["numeric"]["min_pivot"]`` shows the smallest one.
+///     Static-pivot floor on equilibrated pivots; lifts smaller pivots instead of failing.
 /// force_accept : bool, default False
-///     In exact mode, accept tiny pivots instead of raising on rank
-///     deficiency. Ignored when ``preconditioner`` is set.
+///     Accept tiny pivots in exact mode instead of raising.
 /// factor_dtype : str or dtype, optional
-///     Store the factor in the lower-precision twin of the matrix's dtype
-///     (``'float32'`` for float64, ``'complex64'`` for complex128): half the
-///     factor memory, single-precision kernels. The handle keeps the matrix
-///     in its own precision, so ``solve(b, refine=k)`` and the Krylov
-///     methods reach its accuracy. LDL^T and LU paths; ``None`` factors in
-///     the matrix's dtype.
+///     Lower-precision twin for storing the factor (``'float32'`` or ``'complex64'``).
 /// interrupt : Interrupt, optional
-///     A cancellation flag polled by the numeric phase.
+///     Cancellation flag polled by the numeric phase.
 #[pyclass(name = "Settings", module = "rslab")]
 #[derive(Clone, Default)]
 pub struct PySettings {
@@ -224,7 +150,6 @@ pub struct PySettings {
     preconditioner: Option<f64>,
     force_accept: bool,
     interrupt: Option<PyInterrupt>,
-    /// The field the factor is stored in, when not the matrix's own.
     pub factor_dtype: Option<String>,
 }
 
@@ -273,16 +198,11 @@ impl PySettings {
                 o.interrupt = Some(flag.flag.clone());
                 self.interrupt = Some(flag);
             }
-            other => {
-                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                    "unknown setting '{other}'"
-                )))
-            }
+            other => return Err(PyTypeError::new_err(format!("unknown setting '{other}'"))),
         }
         Ok(())
     }
 
-    /// The core settings with the exact-mode pivot policy resolved.
     pub fn resolved(&self) -> Settings {
         let mut o = self.inner.clone();
         if self.force_accept && self.preconditioner.is_none() {
@@ -294,23 +214,14 @@ impl PySettings {
 
 #[pymethods]
 impl PySettings {
-    /// Build from a keyword dictionary; `None` values keep the default.
+    /// Build from keyword arguments; ``None`` values keep the default.
     #[new]
     #[pyo3(signature = (**kwargs))]
     pub fn from_kwargs(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut s = Self::default();
-        if let Some(kw) = kwargs {
-            for (k, v) in kw.iter() {
-                let key: String = k.extract()?;
-                if !v.is_none() {
-                    s.apply(&key, &v)?;
-                }
-            }
-        }
-        Ok(s)
+        settings_from(None, kwargs)
     }
 
-    /// The settings as a plain dictionary, one key per keyword argument.
+    /// Settings as a dictionary, one key per keyword argument.
     fn to_dict(&self, py: Python<'_>) -> PyResult<PyObject> {
         let o = &self.inner;
         let d = PyDict::new_bound(py);
@@ -330,20 +241,16 @@ impl PySettings {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        repr(py, "Settings", self.to_dict(py)?)
+        let dict = self.to_dict(py)?;
+        let d = dict.bind(py).downcast::<PyDict>()?;
+        let mut parts = Vec::new();
+        for (k, v) in d.iter() {
+            parts.push(format!("{}={}", k.extract::<String>()?, v.repr()?));
+        }
+        Ok(format!("Settings({})", parts.join(", ")))
     }
 }
 
-fn repr(py: Python<'_>, name: &str, dict: PyObject) -> PyResult<String> {
-    let d = dict.bind(py).downcast::<PyDict>()?;
-    let mut parts = Vec::new();
-    for (k, v) in d.iter() {
-        parts.push(format!("{}={}", k.extract::<String>()?, v.repr()?));
-    }
-    Ok(format!("{name}({})", parts.join(", ")))
-}
-
-/// Resolve `settings=` plus keyword overrides into one `Settings`.
 pub fn settings_from(
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,

@@ -1,6 +1,5 @@
-//! Shared plumbing of the bindings: error mapping, the scalar-field dispatch,
-//! NumPy <-> Rust buffer conversion, and the dict renderings of the core's
-//! report types.
+//! Shared plumbing of the bindings: error mapping, scalar-field dispatch,
+//! NumPy <-> Rust buffer conversion, and dict renderings of core reports.
 
 use crate::constants::{C32_BYTES, C64_BYTES, F32_BYTES, F64_BYTES};
 use num_complex::Complex;
@@ -13,19 +12,12 @@ use rslab::{Diagnostics, MemoryEstimate, RslabError, Scalar};
 pub type C64 = Complex<f64>;
 pub type C32 = Complex<f32>;
 
-/// Run an analysis or factorization without the GIL, then hand the memory the
-/// allocator cached during it back to the system. mimalloc keeps freed pages in
-/// per-thread heaps, which is what makes the per-product buffers of the dense
-/// kernels cheap inside one call; the scoped pool's workers exit afterwards and
-/// leave those heaps holding up to the factor size again until forced.
 pub fn heavy<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
     let out = crate::logging::run(py, f);
     collect();
     out
 }
 
-/// Last field of the objects that own a factor: dropped after the factor
-/// itself, it hands the freed pages back as [`heavy`] does.
 #[derive(Default)]
 pub struct Release;
 
@@ -36,7 +28,7 @@ impl Drop for Release {
 }
 
 fn collect() {
-    // SAFETY: a plain allocator call without preconditions.
+    // SAFETY: plain allocator call without preconditions.
     unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
@@ -48,8 +40,6 @@ pub fn unsupported_dtype() -> PyErr {
     PyValueError::new_err("unsupported dtype: expected float64, float32, complex128, or complex64")
 }
 
-/// The four scalar fields the core supports, by NumPy dtype name: the size
-/// in bytes and whether the field is complex.
 pub fn scalar_kind(dtype: &str) -> PyResult<(usize, bool)> {
     Ok(match dtype {
         "float64" | "f8" | "d" => (F64_BYTES, false),
@@ -64,8 +54,6 @@ pub fn scalar_kind(dtype: &str) -> PyResult<(usize, bool)> {
     })
 }
 
-/// Evaluate `$body` with `$T` bound to the scalar type named by the dtype
-/// string `$dtype`; a `PyResult` of the body's value.
 macro_rules! with_dtype_name {
     ($dtype:expr, |$T:ident| $body:expr) => {{
         match $crate::common::scalar_kind($dtype) {
@@ -91,8 +79,6 @@ macro_rules! with_dtype_name {
 }
 pub(crate) use with_dtype_name;
 
-/// Run `$body` with `$T` bound to the scalar type of the 1-D NumPy array
-/// `$data` (the array itself is not read).
 macro_rules! with_dtype {
     ($data:expr, |$T:ident| $body:block) => {{
         let data: &::pyo3::Bound<'_, ::pyo3::PyAny> = $data;
@@ -121,7 +107,57 @@ macro_rules! with_dtype {
 }
 pub(crate) use with_dtype;
 
-/// A sparsity pattern in CSC form (what a symbolic analysis is a function of).
+trait CscIndex: Element + Copy + Ord {
+    fn to_usize(self) -> Option<usize>;
+    fn from_usize(v: usize) -> Option<Self>;
+}
+
+impl CscIndex for i32 {
+    fn to_usize(self) -> Option<usize> {
+        usize::try_from(self).ok()
+    }
+    fn from_usize(v: usize) -> Option<Self> {
+        i32::try_from(v).ok()
+    }
+}
+
+impl CscIndex for i64 {
+    fn to_usize(self) -> Option<usize> {
+        usize::try_from(self).ok()
+    }
+    fn from_usize(v: usize) -> Option<Self> {
+        i64::try_from(v).ok()
+    }
+}
+
+trait IndexOp {
+    type Out;
+    fn run<I: CscIndex>(self, ip: &[I], ix: &[I]) -> PyResult<Self::Out>;
+}
+
+fn with_csc_indices<Op: IndexOp>(
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
+    prefix: &str,
+    op: Op,
+) -> PyResult<Op::Out> {
+    if let (Ok(ip), Ok(ix)) = (
+        indptr.extract::<PyReadonlyArray1<i32>>(),
+        indices.extract::<PyReadonlyArray1<i32>>(),
+    ) {
+        return op.run(ip.as_slice()?, ix.as_slice()?);
+    }
+    if let (Ok(ip), Ok(ix)) = (
+        indptr.extract::<PyReadonlyArray1<i64>>(),
+        indices.extract::<PyReadonlyArray1<i64>>(),
+    ) {
+        return op.run(ip.as_slice()?, ix.as_slice()?);
+    }
+    Err(PyValueError::new_err(format!(
+        "{prefix}indptr and indices must both be int32 or both int64"
+    )))
+}
+
 #[derive(Clone)]
 pub struct Pattern {
     pub n: usize,
@@ -129,7 +165,6 @@ pub struct Pattern {
     pub row_idx: Vec<usize>,
 }
 
-/// Heap bytes of a CSC matrix's three arrays (their capacities).
 pub fn csc_bytes<T>(col_ptr: &Vec<usize>, row_idx: &Vec<usize>, values: &Vec<T>) -> u64 {
     ((col_ptr.capacity() + row_idx.capacity()) * std::mem::size_of::<usize>()
         + values.capacity() * std::mem::size_of::<T>()) as u64
@@ -164,28 +199,20 @@ impl Pattern {
         indptr: &Bound<'_, PyAny>,
         indices: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        macro_rules! try_index {
-            ($I:ty) => {
-                if let (Ok(ip), Ok(ix)) = (
-                    indptr.extract::<PyReadonlyArray1<$I>>(),
-                    indices.extract::<PyReadonlyArray1<$I>>(),
-                ) {
-                    return Self::from_indices(n, ip.as_slice()?, ix.as_slice()?);
-                }
-            };
+        struct Build(usize);
+        impl IndexOp for Build {
+            type Out = Pattern;
+            fn run<I: CscIndex>(self, ip: &[I], ix: &[I]) -> PyResult<Pattern> {
+                Pattern::from_indices(self.0, ip, ix)
+            }
         }
-        try_index!(i32);
-        try_index!(i64);
-        Err(PyValueError::new_err(
-            "indptr and indices must both be int32 or both int64",
-        ))
+        with_csc_indices(indptr, indices, "", Build(n))
     }
 
     pub fn nnz(&self) -> usize {
         self.row_idx.len()
     }
 
-    /// Check that a value array fits this pattern.
     pub fn check_values(&self, len: usize) -> PyResult<()> {
         if len != self.nnz() {
             return Err(PyValueError::new_err(format!(
@@ -196,8 +223,6 @@ impl Pattern {
         Ok(())
     }
 
-    /// The matrix of `values` on this pattern, unchecked: the core validates
-    /// what it analyzes or factors.
     pub fn csc<T: Scalar>(&self, values: Vec<T>) -> PyResult<rslab::CscMatrix<T>> {
         self.check_values(values.len())?;
         Ok(rslab::CscMatrix {
@@ -208,7 +233,6 @@ impl Pattern {
         })
     }
 
-    /// [`csc`](Self::csc) for a general matrix.
     pub fn general<T: Scalar>(&self, values: Vec<T>) -> PyResult<rslab::GeneralCsc<T>> {
         self.check_values(values.len())?;
         Ok(rslab::GeneralCsc {
@@ -219,8 +243,6 @@ impl Pattern {
         })
     }
 
-    /// A Krylov operator of `values` on this pattern: validated here, since
-    /// the core applies an operator without a check of its own.
     pub fn operator<T: Scalar>(&self, values: Vec<T>) -> PyResult<rslab::GeneralCsc<T>> {
         let m = self.general(values)?;
         m.validate().map_err(map_err)?;
@@ -228,10 +250,6 @@ impl Pattern {
     }
 }
 
-/// The values a factorization reads on the analyzed pattern `(col_ptr,
-/// row_idx)`: a value array in the pattern's order, or a SciPy matrix with
-/// the pattern, sorted and summed like at analysis time and its lower
-/// triangle taken (`lower`) or the whole.
 pub struct Values<'py, 'p> {
     data: Bound<'py, PyAny>,
     index: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
@@ -275,14 +293,10 @@ impl<'py, 'p> Values<'py, 'p> {
         Ok(values)
     }
 
-    /// The value array, whose dtype is the factorization's.
     pub fn data(&self) -> &Bound<'py, PyAny> {
         &self.data
     }
 
-    /// The values in the pattern's order: the value array (its length the
-    /// caller's to check), or the matrix's entries column by column, each
-    /// column checked against the pattern as it is copied (one pass).
     pub fn read<T: Element + Copy>(&self) -> PyResult<Vec<T>> {
         let Some((indptr, indices)) = &self.index else {
             return vector::<T>(&self.data, "data");
@@ -291,28 +305,46 @@ impl<'py, 'p> Values<'py, 'p> {
             .data
             .extract()
             .map_err(|_| PyValueError::new_err("data dtype does not match the factor dtype"))?;
-        let data = data.as_slice()?;
-        let (col_ptr, row_idx, lower) = (self.col_ptr, self.row_idx, self.lower);
-        macro_rules! try_index {
-            ($I:ty) => {
-                if let (Ok(ip), Ok(ix)) = (
-                    indptr.extract::<PyReadonlyArray1<$I>>(),
-                    indices.extract::<PyReadonlyArray1<$I>>(),
-                ) {
-                    let (ip, ix) = (ip.as_slice()?, ix.as_slice()?);
-                    return gather(ip, ix, data, col_ptr, row_idx, lower).ok_or_else(|| {
-                        PyValueError::new_err(
-                            "the matrix has a different sparsity pattern than the one that was analyzed (same positions, any values, are required; re-analyze for a new pattern)",
-                        )
-                    });
-                }
-            };
+        struct Gather<'a, T> {
+            data: &'a [T],
+            col_ptr: &'a [usize],
+            row_idx: &'a [usize],
+            lower: bool,
         }
-        try_index!(i32);
-        try_index!(i64);
-        Err(PyValueError::new_err(
-            "indptr and indices must both be int32 or both int64",
-        ))
+        impl<T: Copy> IndexOp for Gather<'_, T> {
+            type Out = Vec<T>;
+            fn run<I: CscIndex>(self, ip: &[I], ix: &[I]) -> PyResult<Vec<T>> {
+                gather(ip, ix, self.data, self.col_ptr, self.row_idx, self.lower).ok_or_else(|| {
+                    PyValueError::new_err(
+                        "the matrix has a different sparsity pattern than the one that was \
+                         analyzed (same positions, any values, are required; re-analyze for a \
+                         new pattern)",
+                    )
+                })
+            }
+        }
+        with_csc_indices(
+            indptr,
+            indices,
+            "",
+            Gather {
+                data: data.as_slice()?,
+                col_ptr: self.col_ptr,
+                row_idx: self.row_idx,
+                lower: self.lower,
+            },
+        )
+    }
+
+    pub fn read_exact<T: Element + Copy>(&self, expected: usize, what: &str) -> PyResult<Vec<T>> {
+        let d = self.read::<T>()?;
+        if d.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "data length {} does not match {what} nnz {expected}",
+                d.len()
+            )));
+        }
+        Ok(d)
     }
 }
 
@@ -351,8 +383,6 @@ fn gather<I: CscIndex, T: Copy>(
     Some(out)
 }
 
-/// A 1-D right-hand side of the factor's scalar type, copied out (strided
-/// views included).
 pub fn vector<T: Element + Clone>(b: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<T>> {
     let arr: PyReadonlyArray1<T> = b.extract().map_err(|_| {
         PyValueError::new_err(format!("{what} dtype does not match the factor dtype"))
@@ -363,7 +393,6 @@ pub fn vector<T: Element + Clone>(b: &Bound<'_, PyAny>, what: &str) -> PyResult<
     })
 }
 
-/// A 2-D `n x nrhs` block of the factor's scalar type as `(n, nrhs, column-major data)`.
 pub fn block<T: Element + Copy>(
     b: &Bound<'_, PyAny>,
     what: &str,
@@ -380,18 +409,14 @@ pub fn array1<T: Element>(py: Python<'_>, v: Vec<T>) -> PyObject {
     v.into_pyarray_bound(py).into_any().unbind()
 }
 
-/// One value as a NumPy scalar of its dtype.
 pub fn scalar<T: Element>(py: Python<'_>, v: T) -> PyResult<PyObject> {
     Ok(array1(py, vec![v]).bind(py).get_item(0)?.unbind())
 }
 
-/// Indices (a permutation, block boundaries) as an int64 NumPy array.
 pub fn index_array(py: Python<'_>, v: &[usize]) -> PyObject {
     array1(py, v.iter().map(|&i| i as i64).collect::<Vec<i64>>())
 }
 
-/// A square compressed-column matrix as a SciPy `csc_matrix` (int64
-/// indices).
 pub fn csc_matrix<T: Element + Clone>(
     py: Python<'_>,
     m: &rslab::GeneralCsc<T>,
@@ -405,7 +430,6 @@ pub fn csc_matrix<T: Element + Clone>(
     Ok(csc.call1((parts, (m.n, m.n)))?.unbind())
 }
 
-/// A column-major `n x nrhs` block as a row-major NumPy array.
 pub fn array2<T: Element + Copy + Default>(
     py: Python<'_>,
     cm: &[T],
@@ -425,10 +449,6 @@ pub fn array2<T: Element + Copy + Default>(
         .unbind())
 }
 
-/// A memory plan as a dict, with the copies this binding keeps on top of
-/// the core's: the analyzed pattern, the matrix a factor handle holds for
-/// residuals and refinement (copied during the factorization), and the
-/// right-hand sides a solve copies in.
 pub fn memory_plan_dict(
     py: Python<'_>,
     mut p: rslab::MemoryPlan,
@@ -515,29 +535,6 @@ pub fn diagnostics_dict(py: Python<'_>, d: &Diagnostics) -> PyResult<PyObject> {
     Ok(out.into_any().unbind())
 }
 
-trait CscIndex: Element + Copy + Ord {
-    fn to_usize(self) -> Option<usize>;
-    fn from_usize(v: usize) -> Option<Self>;
-}
-
-impl CscIndex for i32 {
-    fn to_usize(self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-    fn from_usize(v: usize) -> Option<Self> {
-        i32::try_from(v).ok()
-    }
-}
-
-impl CscIndex for i64 {
-    fn to_usize(self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-    fn from_usize(v: usize) -> Option<Self> {
-        i64::try_from(v).ok()
-    }
-}
-
 fn lower_suffixes<I: CscIndex, T: Copy>(
     n: usize,
     indptr: &[I],
@@ -576,10 +573,7 @@ fn lower_suffixes<I: CscIndex, T: Copy>(
     Some((out_ptr, out_idx, out_val))
 }
 
-/// Lower triangle of a canonical `n x n` CSC matrix as `(indptr, indices,
-/// data)`, in the index and value types it came in. The fast path of the
-/// Python package's lower-triangle extraction; `_lower_csc` keeps the SciPy
-/// route for matrices that are not in canonical format.
+/// Lower triangle of a canonical `n x n` CSC matrix as `(indptr, indices, data)`.
 #[pyfunction]
 pub fn lower_triangle(
     py: Python<'_>,
@@ -588,44 +582,21 @@ pub fn lower_triangle(
     indices: &Bound<'_, PyAny>,
     data: &Bound<'_, PyAny>,
 ) -> PyResult<(PyObject, PyObject, PyObject)> {
-    fn by_value<I: CscIndex>(
-        py: Python<'_>,
+    struct Extract<'a, 'py> {
+        py: Python<'py>,
         n: usize,
-        ip: &[I],
-        ix: &[I],
-        data: &Bound<'_, PyAny>,
-    ) -> PyResult<(PyObject, PyObject, PyObject)> {
-        macro_rules! try_value {
-            ($T:ty) => {
-                if let Ok(d) = data.extract::<PyReadonlyArray1<$T>>() {
-                    let (p, i, v) = lower_suffixes(n, ip, ix, d.as_slice()?).ok_or_else(|| {
-                        PyValueError::new_err("lower_triangle: malformed CSC arrays")
-                    })?;
-                    return Ok((array1(py, p), array1(py, i), array1(py, v)));
-                }
-            };
+        data: &'a Bound<'py, PyAny>,
+    }
+    impl IndexOp for Extract<'_, '_> {
+        type Out = (PyObject, PyObject, PyObject);
+        fn run<I: CscIndex>(self, ip: &[I], ix: &[I]) -> PyResult<Self::Out> {
+            with_dtype!(self.data, |T| {
+                let d: PyReadonlyArray1<T> = self.data.extract()?;
+                let (p, i, v) = lower_suffixes(self.n, ip, ix, d.as_slice()?)
+                    .ok_or_else(|| PyValueError::new_err("lower_triangle: malformed CSC arrays"))?;
+                Ok((array1(self.py, p), array1(self.py, i), array1(self.py, v)))
+            })
         }
-        try_value!(f64);
-        try_value!(C64);
-        try_value!(f32);
-        try_value!(C32);
-        Err(PyValueError::new_err(
-            "lower_triangle: data must be float32, float64, complex64 or complex128",
-        ))
     }
-    macro_rules! try_index {
-        ($I:ty) => {
-            if let (Ok(ip), Ok(ix)) = (
-                indptr.extract::<PyReadonlyArray1<$I>>(),
-                indices.extract::<PyReadonlyArray1<$I>>(),
-            ) {
-                return by_value::<$I>(py, n, ip.as_slice()?, ix.as_slice()?, data);
-            }
-        };
-    }
-    try_index!(i32);
-    try_index!(i64);
-    Err(PyValueError::new_err(
-        "lower_triangle: indptr and indices must both be int32 or both int64",
-    ))
+    with_csc_indices(indptr, indices, "lower_triangle: ", Extract { py, n, data })
 }
