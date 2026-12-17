@@ -712,7 +712,7 @@ mod tests {
                 );
             }
             let ids: Vec<i32> = (0..g.nvtxs).collect();
-            for (sub, _) in induced_parts(&g, &ids, &members, &[0, na, na + nb]) {
+            for (sub, _) in induced_parts(&g, &ids, &members, &[0, na, na + nb], false) {
                 work.push((sub, depth + 1));
             }
         }
@@ -812,7 +812,7 @@ mod tests {
                     (label, members, start)
                 }
             };
-            let parts = induced_parts(&g, &vtx_map, &members, &start);
+            let parts = induced_parts(&g, &vtx_map, &members, &start, false);
             assert_eq!(parts.len(), start.len() - 1);
             for (p, (sub, map)) in parts.iter().enumerate() {
                 let (want, want_map) = induced_one(&g, &vtx_map, &label, p as i32);

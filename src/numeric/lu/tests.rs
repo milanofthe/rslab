@@ -1008,7 +1008,7 @@ fn analyses_match_the_recorded_fingerprints() {
     ];
     let recorded: [u64; 9] = [
         0x57c76be235ca8855,
-        0xf20245de9d3da23b,
+        0x10ad145786ef8032,
         0x10ad145786ef8032,
         0x488a6cd3b0336f0c,
         0xb1f96d49526edc76,

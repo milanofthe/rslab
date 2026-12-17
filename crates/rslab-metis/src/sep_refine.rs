@@ -422,7 +422,8 @@ mod tests {
         construct_separator(&g, &mut labels);
         let before = separator_weight(&g, &labels);
         let mut ws = Workspace::new(g.nvtxs as usize);
-        let after = refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
+        let after =
+            refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
         (g, labels, before - after)
     }
 
@@ -434,7 +435,13 @@ mod tests {
             let mut labels2 = labels.clone();
             let mut rng = SplitMix::new(99);
             let mut ws = Workspace::new(g.nvtxs as usize);
-            let w = refine_node_separator(&g, &mut labels2, &MetisOptions::default(), &mut rng, &mut ws);
+            let w = refine_node_separator(
+                &g,
+                &mut labels2,
+                &MetisOptions::default(),
+                &mut rng,
+                &mut ws,
+            );
             assert_eq!(w, separator_weight(&g, &labels2), "bookkeeping");
             assert!(is_valid_separator(&g, &labels2));
         }
@@ -462,7 +469,8 @@ mod tests {
         assert_eq!(before, 24);
         let mut rng = SplitMix::new(3);
         let mut ws = Workspace::new(g.nvtxs as usize);
-        let after = refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
+        let after =
+            refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
         assert!(is_valid_separator(&g, &labels));
         assert_eq!(after, separator_weight(&g, &labels), "bookkeeping");
         assert!(
@@ -513,7 +521,8 @@ mod tests {
             let mut labels = initial_bisect_ggp(&g, &mut rng, total / 2);
             construct_separator(&g, &mut labels);
             let mut ws = Workspace::new(g.nvtxs as usize);
-            let w = refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
+            let w =
+                refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
             (labels, w)
         };
         let (l1, w1) = mk();
@@ -527,7 +536,8 @@ mod tests {
         let g = grid(4, 4);
         let mut labels = vec![PART_A; 16];
         let mut rng = SplitMix::new(1);
-        let w = refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng);
+        let mut ws = Workspace::new(g.nvtxs as usize);
+        let w = refine_node_separator(&g, &mut labels, &MetisOptions::default(), &mut rng, &mut ws);
         assert_eq!(w, 0);
         assert_eq!(labels, vec![PART_A; 16]);
         let mut ws = Workspace::new(g.nvtxs as usize);

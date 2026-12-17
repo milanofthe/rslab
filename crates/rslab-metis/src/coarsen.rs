@@ -759,7 +759,8 @@ mod tests {
         let pat = CscPattern::new(n, &cp, &ri).unwrap();
         let fine = Graph::from_csc_pattern(&pat).unwrap();
         let cmap: Vec<i32> = vec![0, 1, 2, 0];
-        let coarse = contract(&fine, &cmap, 3, 200_000);
+        let mut sc = CoarsenScratch::new();
+        let coarse = contract(&fine, &cmap, 3, 200_000, &mut sc);
         let mut got: Vec<(i32, i32)> = Vec::new();
         let lo = coarse.xadj[0] as usize;
         let hi = coarse.xadj[1] as usize;
