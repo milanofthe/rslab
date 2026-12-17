@@ -470,7 +470,7 @@ impl LdltSymbolic {
             works: Default::default(),
             plan,
             factored: true,
-            pools: super::bunch_kaufman::BkPools::new(),
+            pools,
         })
     }
 

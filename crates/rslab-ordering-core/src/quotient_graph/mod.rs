@@ -94,8 +94,32 @@ pub fn order<M: Metric>(
     aggressive: bool,
     progress: Option<&Progress>,
 ) -> Result<(Vec<i32>, OrderDiagnostics), OrderingError> {
-    let n_buckets = M::n_buckets(pattern.n);
-    let mut ws = Workspace::new_with_n_buckets(pattern, opts, n_buckets)?;
+    order_weighted::<M>(pattern, None, opts, aggressive, progress)
+}
+
+/// Run [`order`] on a vertex-weighted compressed graph, where `weights[i]`
+/// (at least 1) is the number of indistinguishable original variables
+/// represented by vertex `i`. Passing `None` is bit-identical to [`order`].
+pub fn order_weighted<M: Metric>(
+    pattern: &CscPattern<'_>,
+    weights: Option<&[i32]>,
+    opts: &WorkspaceOptions,
+    aggressive: bool,
+    progress: Option<&Progress>,
+) -> Result<(Vec<i32>, OrderDiagnostics), OrderingError> {
+    let n_total = match weights {
+        Some(w) => {
+            if w.len() != pattern.n || w.iter().any(|&x| x < 1) {
+                return Err(OrderingError::MalformedInput);
+            }
+            w.iter()
+                .try_fold(0usize, |acc, &x| acc.checked_add(x as usize))
+                .ok_or(OrderingError::IndexOverflow)?
+        }
+        None => pattern.n,
+    };
+    let n_buckets = M::n_buckets(n_total);
+    let mut ws = Workspace::new_with_weights(pattern, weights, opts, n_buckets)?;
     let flops = run_elimination::<M>(&mut ws, aggressive, progress)?;
     let diag = OrderDiagnostics {
         ncmpa: ws.ncmpa,

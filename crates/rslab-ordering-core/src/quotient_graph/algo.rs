@@ -56,7 +56,7 @@ impl StepFlops {
 ///
 /// Reference: faer `amd.rs:220-235`.
 pub fn select_pivot(ws: &mut Workspace) -> Option<usize> {
-    let n = ws.n;
+    let n_total = ws.n_total;
     let nbuck = ws.head.len();
     let mut deg = ws.mindeg;
     while deg < nbuck && ws.head[deg] == NONE {
@@ -69,7 +69,7 @@ pub fn select_pivot(ws: &mut Workspace) -> Option<usize> {
     let head_me = ws.head[deg] as usize;
 
     let me;
-    if deg > n {
+    if deg > n_total {
         let mut best = head_me;
         let mut best_score = ws.wf[best];
         let mut j = ws.next[best];
@@ -531,7 +531,7 @@ pub fn finalize_step<M: Metric>(
     }
 
     let mut p_write = pme1;
-    let nleft = ws.n - ws.nel;
+    let nleft = ws.n_total - ws.nel;
     for pme in pme1..pme2_excl {
         let i = ws.iw[pme] as usize;
         let nvi = -ws.nv[i];
@@ -605,9 +605,9 @@ pub fn run_elimination<M: Metric>(
     progress: Option<&Progress>,
 ) -> Result<StepFlops, OrderingError> {
     let mut flops = StepFlops::default();
-    let eliminated = Counter::new(progress, ws.n);
+    let eliminated = Counter::new(progress, ws.n_total);
     eliminated.add(ws.nel);
-    while ws.nel < ws.n {
+    while ws.nel < ws.n_total {
         let me = match select_pivot(ws) {
             Some(m) => m,
             None => break,
@@ -704,13 +704,32 @@ pub fn finalize_permutation(ws: &mut Workspace) -> Vec<i32> {
         *x = NONE;
     }
     let mut nel: i32 = 0;
-    for &e in ws.head.iter() {
-        if e == NONE {
-            break;
+    if ws.n_total == n {
+        for &e in ws.head.iter() {
+            if e == NONE {
+                break;
+            }
+            let eu = e as usize;
+            ws.next[eu] = nel;
+            nel += ws.nv[eu];
         }
-        let eu = e as usize;
-        ws.next[eu] = nel;
-        nel += ws.nv[eu];
+    } else {
+        let mut cnt = vec![0i32; n];
+        for i in 0..n {
+            if ws.nv[i] > 0 {
+                cnt[i] += 1;
+            } else if ws.pe[i] != NONE {
+                cnt[ws.pe[i] as usize] += 1;
+            }
+        }
+        for &e in ws.head.iter() {
+            if e == NONE {
+                break;
+            }
+            let eu = e as usize;
+            ws.next[eu] = nel;
+            nel += cnt[eu];
+        }
     }
 
     for i in 0..n {

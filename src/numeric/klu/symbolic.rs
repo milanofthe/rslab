@@ -249,7 +249,7 @@ impl KluSymbolic {
         } else {
             price(fill.seq_arrays)
         };
-        let supernode_layout = (idx + std::mem::size_of::<bool>() as u64) * n;
+        let supernode_layout = (2 * idx + std::mem::size_of::<bool>() as u64) * n;
         let row_scaling = std::mem::size_of::<f64>() as u64 * n;
         let row_perm_and_input_columns = word * (2 * n + 1);
         let col_perm = word * n;

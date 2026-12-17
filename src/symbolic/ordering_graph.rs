@@ -129,7 +129,11 @@ fn ordered(
                 progress: progress.clone(),
                 ..Default::default()
             };
-            rslab_ordering_core::amd_order_opts(&pat, &opts).map(|(perm, _)| perm)
+            match weights {
+                Some(w) => rslab_ordering_core::amd_order_weighted(&pat, w, &opts),
+                None => rslab_ordering_core::amd_order_opts(&pat, &opts),
+            }
+            .map(|(perm, _)| perm)
         }
         OrderingMethod::Amf => {
             let _s = rsprobe::scope!(DEBUG, "amf");
@@ -138,7 +142,11 @@ fn ordered(
                 progress: progress.clone(),
                 ..Default::default()
             };
-            rslab_ordering_core::amf_order_opts(&pat, &opts).map(|(perm, _)| perm)
+            match weights {
+                Some(w) => rslab_ordering_core::amf_order_weighted(&pat, w, &opts),
+                None => rslab_ordering_core::amf_order_opts(&pat, &opts),
+            }
+            .map(|(perm, _)| perm)
         }
         OrderingMethod::MetisND => {
             let _s = rsprobe::scope!(DEBUG, "nested dissection");
@@ -258,5 +266,93 @@ fn checked(order: &[i32], n: usize) -> Result<Vec<usize>, RslabError> {
         _ => Err(RslabError::InvalidInput(
             "ordering is not a permutation".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbolic::column_counts::total_factor_nnz;
+
+    fn expanded_grid_pattern(m: usize, weights: &[usize]) -> CscPattern<i32> {
+        let ng = m * m;
+        assert_eq!(weights.len(), ng);
+        let mut start = Vec::with_capacity(ng + 1);
+        start.push(0usize);
+        for &w in weights {
+            start.push(start[start.len() - 1] + w);
+        }
+        let n = start[ng];
+        let mut cols: Vec<Vec<i32>> = vec![Vec::new(); n];
+        for r in 0..m {
+            for c in 0..m {
+                let g = r * m + c;
+                let mut nbrs = vec![g];
+                if r > 0 {
+                    nbrs.push((r - 1) * m + c);
+                }
+                if r + 1 < m {
+                    nbrs.push((r + 1) * m + c);
+                }
+                if c > 0 {
+                    nbrs.push(r * m + (c - 1));
+                }
+                if c + 1 < m {
+                    nbrs.push(r * m + (c + 1));
+                }
+                for u in start[g]..start[g + 1] {
+                    for &h in &nbrs {
+                        for v in start[h]..start[h + 1] {
+                            cols[u].push(v as i32);
+                        }
+                    }
+                    cols[u].sort_unstable();
+                    cols[u].dedup();
+                }
+            }
+        }
+        let mut col_ptr = Vec::with_capacity(n + 1);
+        let mut row_idx = Vec::new();
+        col_ptr.push(0i32);
+        for col in &cols {
+            row_idx.extend_from_slice(col);
+            col_ptr.push(row_idx.len() as i32);
+        }
+        CscPattern {
+            n,
+            col_ptr,
+            row_idx,
+        }
+    }
+
+    #[test]
+    fn compressed_weighted_amd_amf_metis_agree_with_exact_structure() {
+        let m = 10usize;
+        let weights: Vec<usize> = (0..m * m)
+            .map(|k| {
+                if (k / m + k % m).is_multiple_of(3) {
+                    6
+                } else {
+                    2
+                }
+            })
+            .collect();
+        let pat = expanded_grid_pattern(m, &weights);
+        let og = OrderingGraph::new(&pat);
+        assert!(og.compressed().is_some(), "multi-DOF grid must compress");
+        let reports = Reports::default();
+        for method in [
+            OrderingMethod::Amd,
+            OrderingMethod::Amf,
+            OrderingMethod::MetisND,
+        ] {
+            let s = og
+                .order(method, rslab_metis::constants::SEED, None, &reports)
+                .unwrap();
+            let exact = structure(&pat, s.perm.clone(), None);
+            assert_eq!(s.etree.parent, exact.etree.parent, "{method:?} etree");
+            assert_eq!(s.col_counts, exact.col_counts, "{method:?} col_counts");
+            assert!(total_factor_nnz(&s.col_counts) > pat.n);
+        }
     }
 }

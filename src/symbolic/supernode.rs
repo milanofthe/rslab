@@ -191,8 +191,7 @@ pub fn find_supernodes(
 
             // https://github.com/milanofthe/rslab/issues/291
             let relaxed = relax_width.is_some_and(|w| {
-                let child_last = s_first + s_ncol - 1;
-                let extra = col_counts[child_last].saturating_sub(1 + col_counts[p_first]);
+                let extra = (snode_nrow[root_p] + child_ncol).saturating_sub(snode_nrow[root_s]);
                 merged_ncol <= w && extra <= relax_rows
             });
 
@@ -544,5 +543,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn relaxed_amalgamation_bounds_added_zero_rows() {
+        let n = RELAX_MIN_N;
+        let mut parent = vec![None; n];
+        for j in 0..n - 1 {
+            parent[j] = Some(j + 1);
+        }
+        let etree = EliminationTree { n, parent };
+        let mut counts = vec![2usize; n];
+        counts[n - 1] = 1;
+        let p = 20;
+        for k in 0..12 {
+            counts[p + k] = 12 - k;
+        }
+        for c in &mut counts[p + 12..n - 1] {
+            *c = 2;
+        }
+        let tight = Amalgamation {
+            nemin: 1,
+            relax: Some(RelaxAmalgamation {
+                max_width: 64,
+                max_extra_rows: 5,
+            }),
+            strategy: AmalgamationStrategy::Adjacency,
+        };
+        let loose = Amalgamation {
+            nemin: 1,
+            relax: Some(RelaxAmalgamation {
+                max_width: 64,
+                max_extra_rows: 15,
+            }),
+            strategy: AmalgamationStrategy::Adjacency,
+        };
+        let s_tight = find_supernodes(&etree, &counts, &tight);
+        let s_loose = find_supernodes(&etree, &counts, &loose);
+        let owner = |snodes: &[Supernode], col: usize| {
+            snodes
+                .iter()
+                .position(|s| col >= s.first_col && col < s.first_col + s.ncol)
+                .unwrap()
+        };
+        assert_ne!(
+            owner(&s_tight, p - 1),
+            owner(&s_tight, p),
+            "10 added zero rows must not merge under max_extra_rows = 5"
+        );
+        assert_eq!(
+            owner(&s_loose, p - 1),
+            owner(&s_loose, p),
+            "10 added zero rows must merge under max_extra_rows = 15"
+        );
     }
 }

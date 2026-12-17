@@ -40,8 +40,8 @@
 //! inputs were made.
 
 use super::{
-    chunk_align, chunk_rows, sub_assign, tile_chunk_rows, NodeView, PlanWork, Shared, SolvePlan,
-    NONE,
+    chunk_align, chunk_rows, gather_rows, sub_indexed, tile_chunk_rows, NodeView, PlanWork, Shared,
+    SolvePlan, NONE,
 };
 use crate::constants::PANEL_BLOCK;
 use crate::scalar::Scalar;
@@ -236,7 +236,7 @@ impl<T: Scalar> Fwd<'_, T> {
         fwd_node(self.plan, self.dag, self.nr, ti)
     }
 
-    fn take(&self, ti: usize, j0: usize, yc: &mut [T]) {
+    fn take(&self, ti: usize, j0: usize, single_tile: bool, yc: &mut [T]) {
         let (p, nr) = (self.plan, self.nr);
         let nsub = p.subtrees.len();
         let (lo_r, hi_r) = (j0 as u32, (j0 + yc.len() / nr) as u32);
@@ -248,8 +248,14 @@ impl<T: Scalar> Fwd<'_, T> {
                 let d = p.top[src - nsub] as usize;
                 &p.rows[p.row_ptr[d] + lo..p.row_ptr[d] + hi]
             };
-            let a = list.partition_point(|&r| r < lo_r);
-            let b = list.partition_point(|&r| r < hi_r);
+            let (a, b) = if single_tile {
+                (0, list.len())
+            } else {
+                (
+                    list.partition_point(|&r| r < lo_r),
+                    list.partition_point(|&r| r < hi_r),
+                )
+            };
             if a == b {
                 continue;
             }
@@ -261,10 +267,7 @@ impl<T: Scalar> Fwd<'_, T> {
                 // task writes its accumulator any more.
                 unsafe { std::slice::from_raw_parts(self.acc.ptr().add(o), (b - a) * nr) }
             };
-            for (k, &r) in list[a..b].iter().enumerate() {
-                let i = (r - lo_r) as usize;
-                sub_assign(&mut yc[i * nr..(i + 1) * nr], &from[k * nr..(k + 1) * nr]);
-            }
+            sub_indexed(yc, from, &list[a..b], lo_r, nr);
         }
     }
 
@@ -342,7 +345,7 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
                 let yc = unsafe { std::slice::from_raw_parts_mut(yn.add(j0 * nr), (j1 - j0) * nr) };
                 {
                     let _s = rsprobe::scope!(TRACE, "take");
-                    self.take(ti, nd.c0 + j0, yc);
+                    self.take(ti, nd.c0 + j0, nd.nb == 1, yc);
                 }
                 if b == 0 {
                     ready.push(FwdTask::Tri(ti as u32, 0));
@@ -507,16 +510,10 @@ impl<T: Scalar> Dag for Bwd<'_, T> {
             BwdTask::Start(_) => {
                 {
                     let _s = rsprobe::scope!(TRACE, "take");
-                    for (k, &r) in plan.rows[view.r0..view.r0 + view.m].iter().enumerate() {
-                        // SAFETY: the rows below lie in complete ancestors.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                self.x.ptr().add(r as usize * nr),
-                                g.add(k * nr),
-                                nr,
-                            )
-                        }
-                    }
+                    // SAFETY: the rows below lie in complete ancestors; `g` is this task's alone.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(g, view.m * nr) };
+                    let src = unsafe { std::slice::from_raw_parts(self.x.ptr(), self.x.1) };
+                    gather_rows(dst, src, &plan.rows[view.r0..view.r0 + view.m], nr);
                 }
                 if view.m == 0 {
                     return ready.push(BwdTask::Tri(ti as u32, nb as u32 - 1));

@@ -22,7 +22,7 @@ use crate::initial_partition::{
     initial_bisect_bfs_into, initial_bisect_ggp_into, InitScratch, PART_A, PART_B,
 };
 use crate::rng::SplitMix;
-use crate::sep_refine::{balance_node_separator, refine_node_separator, Workspace};
+use crate::sep_refine::{balance_and_refine_separator, refine_node_separator, Workspace};
 use crate::separator::construct_separator;
 use crate::{MetisOptions, MetisStats};
 use rslab_ordering_core::{Counter, CscPattern, OrderingError, Progress};
@@ -246,6 +246,7 @@ fn multilevel_node_bisection(
     let mut init_sc = InitScratch::new(coarsest);
     let mut fm_ws = FmWorkspace::new(coarsest.nvtxs as usize);
     let mut best_cut: i32 = i32::MAX;
+    let mut best_diff: i64 = i64::MAX;
     for trial in 0..opts.niparts {
         if trial % 2 == 0 {
             initial_bisect_ggp_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
@@ -260,8 +261,11 @@ fn multilevel_node_bisection(
             &mut fm_ws,
         );
         stats.n_fm_passes += opts.fm_passes;
-        if cut < best_cut {
+        let a_w = crate::initial_partition::part_weight(coarsest, &trial_labels, PART_A);
+        let diff = (2 * a_w - total).abs();
+        if cut < best_cut || (cut == best_cut && diff < best_diff) {
             best_cut = cut;
+            best_diff = diff;
             std::mem::swap(&mut best_labels, &mut trial_labels);
         }
     }
@@ -280,8 +284,7 @@ fn multilevel_node_bisection(
         proj.clear();
         proj.extend((0..prev_n).map(|v| labels[cg.cmap[v] as usize]));
         std::mem::swap(&mut labels, &mut proj);
-        balance_node_separator(prev_graph, &mut labels, opts.max_imbalance, rng, &mut ws);
-        refine_node_separator(prev_graph, &mut labels, opts, rng, &mut ws);
+        balance_and_refine_separator(prev_graph, &mut labels, opts, rng, &mut ws);
         stats.n_fm_passes += opts.fm_passes;
     }
 
@@ -309,7 +312,16 @@ fn amd_leaf(
     }
     let (col_ptr, row_idx) = graph_to_csc_pattern(subgraph);
     let pattern = CscPattern::new(n, &col_ptr, &row_idx).ok_or(OrderingError::MalformedInput)?;
-    let perm_local = rslab_ordering_core::amd_order(&pattern)?;
+    let perm_local = if subgraph.vwgt.iter().any(|&w| w > 1) {
+        rslab_ordering_core::amd_order_weighted(
+            &pattern,
+            &subgraph.vwgt,
+            &rslab_ordering_core::OrderOptions::default(),
+        )
+        .map(|(p, _)| p)?
+    } else {
+        rslab_ordering_core::amd_order(&pattern)?
+    };
     debug_assert_eq!(perm_local.len(), n);
     for (new_pos, &local_id) in perm_local.iter().enumerate() {
         let orig = vtx_map[local_id as usize];
@@ -474,8 +486,6 @@ fn induced(graph: &Graph, verts: &[i32], at: &[i32], first: i32) -> Graph {
         }
         xadj.push(adjncy.len() as i32);
     }
-    adjncy.shrink_to_fit();
-    adjwgt.shrink_to_fit();
     Graph {
         nvtxs: verts.len() as i32,
         xadj,

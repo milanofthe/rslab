@@ -28,14 +28,6 @@ fn far_weight(graph: &Graph, labels: &[u8], v: usize, s: usize) -> i64 {
     w
 }
 
-fn class_weights(graph: &Graph, labels: &[u8]) -> [i64; 3] {
-    let mut w = [0i64; crate::constants::LABEL_CLASSES];
-    for v in 0..graph.nvtxs as usize {
-        w[labels[v] as usize] += graph.vwgt[v] as i64;
-    }
-    w
-}
-
 #[inline]
 fn gain(graph: &Graph, labels: &[u8], v: usize, into: usize) -> i64 {
     graph.vwgt[v] as i64 - far_weight(graph, labels, v, 1 - into)
@@ -90,38 +82,47 @@ impl GainHeap {
     }
 
     fn sift_up(&mut self, mut i: usize) {
+        let v = self.heap[i];
         while i > 0 {
             let p = (i - 1) / 2;
-            if self.before(self.heap[i], self.heap[p]) {
-                self.heap.swap(i, p);
-                self.pos[self.heap[i] as usize] = i as u32;
-                self.pos[self.heap[p] as usize] = p as u32;
+            let pv = self.heap[p];
+            if self.before(v, pv) {
+                self.heap[i] = pv;
+                self.pos[pv as usize] = i as u32;
                 i = p;
             } else {
                 break;
             }
         }
+        self.heap[i] = v;
+        self.pos[v as usize] = i as u32;
     }
 
     fn sift_down(&mut self, mut i: usize) {
         let n = self.heap.len();
+        let v = self.heap[i];
         loop {
-            let (l, r) = (2 * i + 1, 2 * i + 2);
-            let mut best = i;
-            if l < n && self.before(self.heap[l], self.heap[best]) {
-                best = l;
-            }
-            if r < n && self.before(self.heap[r], self.heap[best]) {
-                best = r;
-            }
-            if best == i {
+            let l = 2 * i + 1;
+            if l >= n {
                 break;
             }
-            self.heap.swap(i, best);
-            self.pos[self.heap[i] as usize] = i as u32;
-            self.pos[self.heap[best] as usize] = best as u32;
-            i = best;
+            let r = l + 1;
+            let best = if r < n && self.before(self.heap[r], self.heap[l]) {
+                r
+            } else {
+                l
+            };
+            let bv = self.heap[best];
+            if self.before(bv, v) {
+                self.heap[i] = bv;
+                self.pos[bv as usize] = i as u32;
+                i = best;
+            } else {
+                break;
+            }
         }
+        self.heap[i] = v;
+        self.pos[v as usize] = i as u32;
     }
 
     pub fn push(&mut self, v: usize, key: i64) {
@@ -176,6 +177,7 @@ struct Transition {
 pub(crate) struct Workspace {
     heap: GainHeap,
     journal: Vec<Transition>,
+    sep: Vec<u32>,
     order: Vec<u32>,
 }
 
@@ -184,6 +186,7 @@ impl Workspace {
         Self {
             heap: GainHeap::new(n),
             journal: Vec::new(),
+            sep: Vec::new(),
             order: Vec::new(),
         }
     }
@@ -191,8 +194,21 @@ impl Workspace {
     pub fn prepare(&mut self, n: usize) {
         self.heap.prepare(n);
         self.journal.clear();
+        self.sep.clear();
         self.order.clear();
     }
+}
+
+fn scan_classes(graph: &Graph, labels: &[u8], sep: &mut Vec<u32>) -> [i64; 3] {
+    let mut w = [0i64; crate::constants::LABEL_CLASSES];
+    sep.clear();
+    for (v, &l) in labels.iter().enumerate().take(graph.nvtxs as usize) {
+        w[l as usize] += graph.vwgt[v] as i64;
+        if l == PART_SEP {
+            sep.push(v as u32);
+        }
+    }
+    w
 }
 
 fn apply_move(
@@ -202,6 +218,7 @@ fn apply_move(
     ws: &mut Workspace,
     v: usize,
     into: usize,
+    side_cap: i64,
 ) -> i64 {
     let from_side = 1 - into;
     let from_u8 = from_side as u8;
@@ -243,12 +260,14 @@ fn apply_move(
                     let key = ws.heap.key[t] + wu;
                     debug_assert_eq!(key, gain(graph, labels, t, into));
                     ws.heap.update(t, key);
-                } else {
+                } else if class_w[into] + graph.vwgt[t] as i64 <= side_cap {
                     ws.heap.push(t, gain(graph, labels, t, into));
                 }
             }
         }
-        ws.heap.push_with_tie(u, wu - far, u_tie);
+        if class_w[into] + wu <= side_cap {
+            ws.heap.push_with_tie(u, wu - far, u_tie);
+        }
     }
     delta
 }
@@ -272,11 +291,26 @@ fn unwind(
     }
 }
 
+fn update_sep_from_journal(labels: &[u8], ws: &mut Workspace, keep: usize) {
+    if keep == 0 {
+        return;
+    }
+    ws.sep.retain(|&v| labels[v as usize] == PART_SEP);
+    for t in &ws.journal[..keep] {
+        if t.old_label != PART_SEP && labels[t.vertex as usize] == PART_SEP {
+            ws.sep.push(t.vertex);
+        }
+    }
+    debug_assert_eq!(
+        ws.sep.len(),
+        labels.iter().filter(|&&l| l == PART_SEP).count()
+    );
+}
+
 fn seed_heap(graph: &Graph, labels: &[u8], ws: &mut Workspace, rng: &mut SplitMix, into: usize) {
     ws.heap.clear();
     ws.order.clear();
-    ws.order
-        .extend((0..graph.nvtxs as u32).filter(|&v| labels[v as usize] == PART_SEP));
+    ws.order.extend_from_slice(&ws.sep);
     rng.shuffle(&mut ws.order);
     for i in 0..ws.order.len() {
         let v = ws.order[i] as usize;
@@ -293,22 +327,31 @@ fn side_pass(
     rng: &mut SplitMix,
     ws: &mut Workspace,
 ) -> i64 {
+    if class_w[into] >= side_cap {
+        return class_w[PART_SEP as usize];
+    }
     seed_heap(graph, labels, ws, rng, into);
     ws.journal.clear();
 
     let mut sep_w = class_w[PART_SEP as usize];
     let mut best_w = sep_w;
+    let mut best_diff = (class_w[PART_A as usize] - class_w[PART_B as usize]).abs();
     let mut best_len = 0usize;
     let mut since_best = 0usize;
 
     while let Some(v) = ws.heap.pop() {
         debug_assert_eq!(labels[v], PART_SEP);
+        if class_w[into] >= side_cap {
+            break;
+        }
         if class_w[into] + graph.vwgt[v] as i64 > side_cap {
             continue;
         }
-        sep_w += apply_move(graph, labels, class_w, ws, v, into);
-        if sep_w < best_w {
+        sep_w += apply_move(graph, labels, class_w, ws, v, into, side_cap);
+        let diff = (class_w[PART_A as usize] - class_w[PART_B as usize]).abs();
+        if sep_w < best_w || (sep_w == best_w && diff < best_diff) {
             best_w = sep_w;
+            best_diff = diff;
             best_len = ws.journal.len();
             since_best = 0;
         } else {
@@ -323,26 +366,26 @@ fn side_pass(
     }
 
     unwind(graph, labels, class_w, ws, best_len);
+    update_sep_from_journal(labels, ws, best_len);
     debug_assert_eq!(class_w[PART_SEP as usize], best_w);
     best_w
 }
 
-pub(crate) fn refine_node_separator(
+fn refine_with(
     graph: &Graph,
     labels: &mut [u8],
+    class_w: &mut [i64; 3],
     opts: &MetisOptions,
     rng: &mut SplitMix,
     ws: &mut Workspace,
 ) -> i64 {
     let (max_imbalance, max_rounds) = (opts.max_imbalance, opts.fm_passes);
-    let mut class_w = class_weights(graph, labels);
     let mut sep_w = class_w[PART_SEP as usize];
     if sep_w == 0 {
         return 0;
     }
     let total = class_w[0] + class_w[1] + class_w[2];
     let side_cap = ((1.0 + max_imbalance) * total as f64 / 2.0).ceil() as i64;
-    ws.prepare(graph.nvtxs as usize);
 
     for _round in 0..max_rounds {
         let first = if class_w[PART_A as usize] <= class_w[PART_B as usize] {
@@ -350,24 +393,8 @@ pub(crate) fn refine_node_separator(
         } else {
             PART_B as usize
         };
-        let after_first = side_pass(
-            graph,
-            labels,
-            &mut class_w,
-            (first, side_cap),
-            opts,
-            rng,
-            ws,
-        );
-        let after_second = side_pass(
-            graph,
-            labels,
-            &mut class_w,
-            (1 - first, side_cap),
-            opts,
-            rng,
-            ws,
-        );
+        let after_first = side_pass(graph, labels, class_w, (first, side_cap), opts, rng, ws);
+        let after_second = side_pass(graph, labels, class_w, (1 - first, side_cap), opts, rng, ws);
         let round_end = after_first.min(after_second);
         if round_end >= sep_w {
             sep_w = round_end;
@@ -378,14 +405,14 @@ pub(crate) fn refine_node_separator(
     sep_w
 }
 
-pub(crate) fn balance_node_separator(
+fn balance_with(
     graph: &Graph,
     labels: &mut [u8],
+    class_w: &mut [i64; 3],
     max_imbalance: f64,
     rng: &mut SplitMix,
     ws: &mut Workspace,
 ) {
-    let mut class_w = class_weights(graph, labels);
     let a = class_w[PART_A as usize];
     let b = class_w[PART_B as usize];
     let tolerance = ((a + b) as f64 * max_imbalance / 2.0).ceil() as i64;
@@ -399,17 +426,61 @@ pub(crate) fn balance_node_separator(
     };
     let heavy = 1 - into;
 
-    ws.prepare(graph.nvtxs as usize);
     seed_heap(graph, labels, ws, rng, into);
+    ws.journal.clear();
     while let Some(v) = ws.heap.pop() {
+        if class_w[into] >= class_w[heavy] {
+            break;
+        }
         if class_w[into] + graph.vwgt[v] as i64 > class_w[heavy] {
             continue;
         }
-        apply_move(graph, labels, &mut class_w, ws, v, into);
+        let cap = class_w[heavy];
+        apply_move(graph, labels, class_w, ws, v, into, cap);
         if (class_w[PART_A as usize] - class_w[PART_B as usize]).abs() <= tolerance.max(1) {
             break;
         }
     }
+    let keep = ws.journal.len();
+    update_sep_from_journal(labels, ws, keep);
+}
+
+pub(crate) fn refine_node_separator(
+    graph: &Graph,
+    labels: &mut [u8],
+    opts: &MetisOptions,
+    rng: &mut SplitMix,
+    ws: &mut Workspace,
+) -> i64 {
+    ws.prepare(graph.nvtxs as usize);
+    let mut class_w = scan_classes(graph, labels, &mut ws.sep);
+    refine_with(graph, labels, &mut class_w, opts, rng, ws)
+}
+
+pub(crate) fn balance_and_refine_separator(
+    graph: &Graph,
+    labels: &mut [u8],
+    opts: &MetisOptions,
+    rng: &mut SplitMix,
+    ws: &mut Workspace,
+) -> i64 {
+    ws.prepare(graph.nvtxs as usize);
+    let mut class_w = scan_classes(graph, labels, &mut ws.sep);
+    balance_with(graph, labels, &mut class_w, opts.max_imbalance, rng, ws);
+    refine_with(graph, labels, &mut class_w, opts, rng, ws)
+}
+
+#[cfg(test)]
+pub(crate) fn balance_node_separator(
+    graph: &Graph,
+    labels: &mut [u8],
+    max_imbalance: f64,
+    rng: &mut SplitMix,
+    ws: &mut Workspace,
+) {
+    ws.prepare(graph.nvtxs as usize);
+    let mut class_w = scan_classes(graph, labels, &mut ws.sep);
+    balance_with(graph, labels, &mut class_w, max_imbalance, rng, ws);
 }
 
 #[cfg(test)]

@@ -691,9 +691,7 @@ impl<T: Scalar> SolvePlan<T> {
             mark(parent[t as usize], true, &mut on_path);
             let r0 = row_ptr[t as usize];
             for e in r0..row_ptr[t as usize + 1] {
-                if on_path[sn_of[rows[e] as usize] as usize] {
-                    ext_slot[e] = (e - r0) as u32 | FIRST_WRITE;
-                } else {
+                if !on_path[sn_of[rows[e] as usize] as usize] {
                     degenerate = true;
                 }
             }
@@ -993,60 +991,72 @@ impl<T: Scalar> SolvePlan<T> {
         t: &mut Vec<T>,
     ) {
         let nd = self.view(s);
-        self.fwd_node_core(s, nr, &mut y[nd.c0 * nr..(nd.c0 + nd.w) * nr], par, t);
+        self.fwd_node_view(&nd, nr, &mut y[nd.c0 * nr..(nd.c0 + nd.w) * nr], par, t);
         if nd.m == 0 {
             return;
         }
         let rows = &self.rows[nd.r0..nd.r0 + nd.m];
         let slots = &self.ext_slot[nd.r0..nd.r0 + nd.m];
         let _s = rsprobe::scope!(TRACE, "scatter");
-        for (i, ti) in t[..nd.m * nr].chunks_exact(nr).enumerate() {
-            let sl = slots[i];
-            if sl == NONE {
-                let r = rows[i] as usize;
-                sub_assign(&mut y[r * nr..(r + 1) * nr], ti);
-            } else {
-                let a = (sl & !FIRST_WRITE) as usize;
-                let to = &mut acc[a * nr..(a + 1) * nr];
-                if sl & FIRST_WRITE != 0 {
-                    to.copy_from_slice(ti);
-                } else {
-                    add_assign(to, ti);
-                }
-            }
-        }
+        scatter_rows(y, acc, &t[..nd.m * nr], rows, slots, nr);
     }
 
     pub(super) fn fwd_node_core(&self, s: u32, nr: usize, yb: &mut [T], par: bool, t: &mut Vec<T>) {
-        let nd = self.view(s);
+        self.fwd_node_view(&self.view(s), nr, yb, par, t);
+    }
+
+    fn fwd_node_view(
+        &self,
+        nd: &NodeView<'_, T>,
+        nr: usize,
+        yb: &mut [T],
+        par: bool,
+        t: &mut Vec<T>,
+    ) {
         for blk @ (jb, je, _, _) in nd.lay.blocks() {
             nd.tri_block::<false>(&mut yb[jb * nr..je * nr], blk, nr);
-            let own = self.node_chunks(par, nd.w - je, je - jb, nr);
-            let yp = Shared(yb.as_mut_ptr(), yb.len());
-            run_chunks(own, |i| {
-                let r = chunk_rows(i, own, nd.w - je, nr);
-                // SAFETY: a chunk writes its own rows of `yb` (below `je`); the
-                // block's solved rows `jb..je` and the panel are only read.
-                unsafe { nd.fwd_own(yp.ptr(), blk, je + r.start..je + r.end, nr) }
-            });
+            if je < nd.w {
+                if par {
+                    let own = self.node_chunks(true, nd.w - je, je - jb, nr);
+                    let yp = Shared(yb.as_mut_ptr(), yb.len());
+                    run_chunks(own, |i| {
+                        let r = chunk_rows(i, own, nd.w - je, nr);
+                        // SAFETY: a chunk writes its own rows of `yb` (below `je`); the
+                        // block's solved rows `jb..je` and the panel are only read.
+                        unsafe { nd.fwd_own(yp.ptr(), blk, je + r.start..je + r.end, nr) }
+                    });
+                } else {
+                    let _s = rsprobe::scope!(TRACE, "product");
+                    // SAFETY: writes rows `je..nd.w`, reads `jb..je`.
+                    unsafe { nd.fwd_own(yb.as_mut_ptr(), blk, je..nd.w, nr) };
+                }
+            }
         }
         if nd.m == 0 {
             return;
         }
         grow(t, nd.m * nr);
-        let below = self.node_chunks(par, nd.m, nd.w, nr);
-        let (yp, tp) = (
-            Shared(yb.as_mut_ptr(), yb.len()),
-            Shared(t.as_mut_ptr(), t.len()),
-        );
-        run_chunks(below, |i| {
-            let r = chunk_rows(i, below, nd.m, nr);
+        if par {
+            let below = self.node_chunks(true, nd.m, nd.w, nr);
+            let (yp, tp) = (
+                Shared(yb.as_mut_ptr(), yb.len()),
+                Shared(t.as_mut_ptr(), t.len()),
+            );
+            run_chunks(below, |i| {
+                let r = chunk_rows(i, below, nd.m, nr);
+                for (b, (jb, je, _, _)) in nd.lay.blocks().enumerate() {
+                    // SAFETY: a chunk writes its own rows of `t`; the solved rows of `yb`
+                    // and the panel are only read.
+                    unsafe { nd.fwd_below(tp.ptr(), yp.ptr(), jb, je, r.clone(), nr, b > 0) }
+                }
+            });
+        } else {
+            let _s = rsprobe::scope!(TRACE, "product");
             for (b, (jb, je, _, _)) in nd.lay.blocks().enumerate() {
-                // SAFETY: a chunk writes its own rows of `t`; the solved rows of `yb`
-                // and the panel are only read.
-                unsafe { nd.fwd_below(tp.ptr(), yp.ptr(), jb, je, r.clone(), nr, b > 0) }
+                // SAFETY: writes `t[..nd.m * nr]`, reads `yb` and `panel`.
+                unsafe { nd.fwd_below(t.as_mut_ptr(), yb.as_ptr(), jb, je, 0..nd.m, nr, b > 0) };
             }
-        });
+        }
     }
 
     fn bwd_node_gemm(&self, s: u32, nr: usize, x: &mut [T], par: bool, g: &mut Vec<T>) {
@@ -1054,38 +1064,41 @@ impl<T: Scalar> SolvePlan<T> {
         if nd.m > 0 {
             let _s = rsprobe::scope!(TRACE, "gather");
             grow(g, nd.m * nr);
-            let rows = &self.rows[nd.r0..nd.r0 + nd.m];
-            if nr == 1 {
-                for (gi, &r) in g[..nd.m].iter_mut().zip(rows) {
-                    *gi = x[r as usize];
-                }
-            } else {
-                for (dst, &r) in g[..nd.m * nr].chunks_exact_mut(nr).zip(rows) {
-                    let r = r as usize * nr;
-                    dst.copy_from_slice(&x[r..r + nr]);
-                }
-            }
+            gather_rows(&mut g[..nd.m * nr], x, &self.rows[nd.r0..nd.r0 + nd.m], nr);
         }
         let xb = &mut x[nd.c0 * nr..(nd.c0 + nd.w) * nr];
-        let xp = Shared(xb.as_mut_ptr(), xb.len());
         if nd.m > 0 {
-            let count = self.node_chunks(par, nd.w, nd.m, nr);
-            run_chunks(count, |q| {
-                let r = chunk_rows(q, count, nd.w, nr);
-                // SAFETY: the chunk writes its own rows of the node; the panel and
-                // the gathered rows are only read.
-                unsafe { nd.bwd_off(xp.ptr(), g.as_ptr(), r, nr) }
-            });
+            if par {
+                let xp = Shared(xb.as_mut_ptr(), xb.len());
+                let count = self.node_chunks(true, nd.w, nd.m, nr);
+                run_chunks(count, |q| {
+                    let r = chunk_rows(q, count, nd.w, nr);
+                    // SAFETY: the chunk writes its own rows of the node; the panel and
+                    // the gathered rows are only read.
+                    unsafe { nd.bwd_off(xp.ptr(), g.as_ptr(), r, nr) }
+                });
+            } else {
+                let _s = rsprobe::scope!(TRACE, "product");
+                // SAFETY: writes `xb`, reads `g` and `panel`.
+                unsafe { nd.bwd_off(xb.as_mut_ptr(), g.as_ptr(), 0..nd.w, nr) };
+            }
         }
         for blk @ (jb, je, _, _) in nd.lay.blocks().rev() {
             if je < nd.w {
-                let count = self.node_chunks(par, je - jb, nd.w - je, nr);
-                run_chunks(count, |q| {
-                    let rows = tile_chunk_rows(q, count, jb, je, nr);
-                    // SAFETY: the chunk writes its own rows of `jb..je`, rows `je..w`
-                    // are read: disjoint.
-                    unsafe { nd.bwd_in(xp.ptr(), blk, rows, nr) }
-                });
+                if par {
+                    let xp = Shared(xb.as_mut_ptr(), xb.len());
+                    let count = self.node_chunks(true, je - jb, nd.w - je, nr);
+                    run_chunks(count, |q| {
+                        let rows = tile_chunk_rows(q, count, jb, je, nr);
+                        // SAFETY: the chunk writes its own rows of `jb..je`, rows `je..w`
+                        // are read: disjoint.
+                        unsafe { nd.bwd_in(xp.ptr(), blk, rows, nr) }
+                    });
+                } else {
+                    let _s = rsprobe::scope!(TRACE, "product");
+                    // SAFETY: writes rows `jb..je`, reads `je..nd.w`.
+                    unsafe { nd.bwd_in(xb.as_mut_ptr(), blk, jb..je, nr) };
+                }
             }
             nd.tri_block::<true>(&mut xb[jb * nr..je * nr], blk, nr);
         }
@@ -1138,28 +1151,12 @@ impl<T: Scalar> SolvePlan<T> {
                 {
                     let _s = rsprobe::scope!(DEBUG, "reduce");
                     for (st, sc) in self.subtrees.iter().zip(&work.subtrees) {
-                        for (i, &c) in st.ext.iter().enumerate() {
-                            let yr = &mut y[c as usize * nr..(c as usize + 1) * nr];
-                            sub_assign(yr, &sc.acc[i * nr..(i + 1) * nr]);
-                        }
+                        sub_indexed(y, &sc.acc[..st.ext.len() * nr], &st.ext, 0, nr);
                     }
                 }
                 let _s = rsprobe::scope!(DEBUG, "ancestors");
                 for &s in &self.top {
-                    let nd = self.view(s);
-                    self.fwd_node_core(
-                        s,
-                        nr,
-                        &mut y[nd.c0 * nr..(nd.c0 + nd.w) * nr],
-                        false,
-                        &mut work.top_acc,
-                    );
-                    for (i, &r) in self.rows[nd.r0..nd.r0 + nd.m].iter().enumerate() {
-                        sub_assign(
-                            &mut y[r as usize * nr..(r as usize + 1) * nr],
-                            &work.top_acc[i * nr..(i + 1) * nr],
-                        );
-                    }
+                    self.fwd_node_gemm(s, nr, y, &mut [], false, &mut work.top_acc);
                 }
             }
         }
@@ -1320,17 +1317,137 @@ impl<'a, T: Scalar> NodeView<'a, T> {
 
 #[inline(always)]
 fn sub_assign<T: Scalar>(y: &mut [T], x: &[T]) {
-    let n = y.len().min(x.len());
-    for (yi, &xi) in y[..n].iter_mut().zip(&x[..n]) {
+    for (yi, &xi) in y.iter_mut().zip(x) {
         *yi = *yi - xi;
     }
 }
 
 #[inline(always)]
 fn add_assign<T: Scalar>(y: &mut [T], x: &[T]) {
-    let n = y.len().min(x.len());
-    for (yi, &xi) in y[..n].iter_mut().zip(&x[..n]) {
+    for (yi, &xi) in y.iter_mut().zip(x) {
         *yi = *yi + xi;
+    }
+}
+
+#[inline(always)]
+fn gather_fixed<T: Scalar, const W: usize>(dst: &mut [T], src: &[T], rows: &[u32]) {
+    for (d, &r) in dst.as_chunks_mut::<W>().0.iter_mut().zip(rows) {
+        let base = r as usize * W;
+        d.copy_from_slice(&src[base..base + W]);
+    }
+}
+
+#[inline(always)]
+pub(super) fn gather_rows<T: Scalar>(dst: &mut [T], src: &[T], rows: &[u32], nr: usize) {
+    match nr {
+        1 => {
+            for (d, &r) in dst.iter_mut().zip(rows) {
+                *d = src[r as usize];
+            }
+        }
+        2 => gather_fixed::<T, 2>(dst, src, rows),
+        4 => gather_fixed::<T, 4>(dst, src, rows),
+        8 => gather_fixed::<T, 8>(dst, src, rows),
+        _ => {
+            for (d, &r) in dst.chunks_exact_mut(nr).zip(rows) {
+                let base = r as usize * nr;
+                d.copy_from_slice(&src[base..base + nr]);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn sub_indexed_fixed<T: Scalar, const W: usize>(y: &mut [T], src: &[T], rows: &[u32], base_r: u32) {
+    for (s, &r) in src.as_chunks::<W>().0.iter().zip(rows) {
+        let i = (r - base_r) as usize * W;
+        let dst = &mut y[i..i + W];
+        for c in 0..W {
+            dst[c] = dst[c] - s[c];
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn sub_indexed<T: Scalar>(y: &mut [T], src: &[T], rows: &[u32], base_r: u32, nr: usize) {
+    match nr {
+        1 => {
+            for (&s, &r) in src.iter().zip(rows) {
+                let i = (r - base_r) as usize;
+                y[i] = y[i] - s;
+            }
+        }
+        2 => sub_indexed_fixed::<T, 2>(y, src, rows, base_r),
+        4 => sub_indexed_fixed::<T, 4>(y, src, rows, base_r),
+        8 => sub_indexed_fixed::<T, 8>(y, src, rows, base_r),
+        _ => {
+            for (s, &r) in src.chunks_exact(nr).zip(rows) {
+                let i = (r - base_r) as usize * nr;
+                sub_assign(&mut y[i..i + nr], s);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn scatter_fixed<T: Scalar, const W: usize>(
+    y: &mut [T],
+    acc: &mut [T],
+    t: &[T],
+    rows: &[u32],
+    slots: &[u32],
+) {
+    for ((ti, &row), &sl) in t.as_chunks::<W>().0.iter().zip(rows).zip(slots) {
+        if sl == NONE {
+            let r = row as usize * W;
+            let dst = &mut y[r..r + W];
+            for c in 0..W {
+                dst[c] = dst[c] - ti[c];
+            }
+        } else {
+            let a = (sl & !FIRST_WRITE) as usize * W;
+            let to = &mut acc[a..a + W];
+            if sl & FIRST_WRITE != 0 {
+                to.copy_from_slice(ti);
+            } else {
+                for c in 0..W {
+                    to[c] = to[c] + ti[c];
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn scatter_rows<T: Scalar>(
+    y: &mut [T],
+    acc: &mut [T],
+    t: &[T],
+    rows: &[u32],
+    slots: &[u32],
+    nr: usize,
+) {
+    match nr {
+        1 => scatter_fixed::<T, 1>(y, acc, t, rows, slots),
+        2 => scatter_fixed::<T, 2>(y, acc, t, rows, slots),
+        4 => scatter_fixed::<T, 4>(y, acc, t, rows, slots),
+        8 => scatter_fixed::<T, 8>(y, acc, t, rows, slots),
+        _ => {
+            for ((ti, &row), &sl) in t.chunks_exact(nr).zip(rows).zip(slots) {
+                if sl == NONE {
+                    let r = row as usize * nr;
+                    sub_assign(&mut y[r..r + nr], ti);
+                } else {
+                    let a = (sl & !FIRST_WRITE) as usize * nr;
+                    let to = &mut acc[a..a + nr];
+                    if sl & FIRST_WRITE != 0 {
+                        to.copy_from_slice(ti);
+                    } else {
+                        add_assign(to, ti);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1351,6 +1468,43 @@ fn tri_step<T: Scalar, const UPPER: bool, const W: usize>(
     }
 }
 
+#[inline(always)]
+fn tile_cols<T>(
+    panel: &[T],
+    ld: usize,
+    k: usize,
+    rows: std::ops::Range<usize>,
+) -> [&[T]; TILE_ROWS] {
+    std::array::from_fn(|r| &panel[(k + r) * ld + rows.start..(k + r) * ld + rows.end])
+}
+
+#[inline(always)]
+fn load_tile<T: Scalar, const W: usize>(
+    v: &[T],
+    row: usize,
+    nr: usize,
+    c0: usize,
+) -> [[T; W]; TILE_ROWS] {
+    let mut x = [[T::zero(); W]; TILE_ROWS];
+    for r in 0..TILE_ROWS {
+        x[r].copy_from_slice(&v[(row + r) * nr + c0..(row + r) * nr + c0 + W]);
+    }
+    x
+}
+
+#[inline(always)]
+fn store_tile<T: Scalar, const W: usize>(
+    v: &mut [T],
+    row: usize,
+    nr: usize,
+    c0: usize,
+    x: &[[T; W]; TILE_ROWS],
+) {
+    for r in 0..TILE_ROWS {
+        v[(row + r) * nr + c0..(row + r) * nr + c0 + W].copy_from_slice(&x[r]);
+    }
+}
+
 // https://github.com/milanofthe/rslab/issues/289
 #[inline(always)]
 pub(super) fn tri_block<T: Scalar, const UPPER: bool>(
@@ -1362,10 +1516,17 @@ pub(super) fn tri_block<T: Scalar, const UPPER: bool>(
     k: usize,
 ) {
     let _s = rsprobe::scope!(TRACE, "triangle");
+    let wide = 2 * SOLVE_RHS_TILE;
     let mut c0 = 0;
     while c0 < nr {
-        let w = (nr - c0).min(SOLVE_RHS_TILE);
+        let rem = nr - c0;
+        let w = if !T::COMPLEX && rem >= wide {
+            wide
+        } else {
+            rem.min(SOLVE_RHS_TILE)
+        };
         match w {
+            8 => tri_step::<T, UPPER, 8>(v, panel, diag_inv, ld, nr, c0, k),
             4 => tri_step::<T, UPPER, 4>(v, panel, diag_inv, ld, nr, c0, k),
             3 => tri_step::<T, UPPER, 3>(v, panel, diag_inv, ld, nr, c0, k),
             2 => tri_step::<T, UPPER, 2>(v, panel, diag_inv, ld, nr, c0, k),
@@ -1385,40 +1546,61 @@ fn tri_tile<T: Scalar, const W: usize>(
     c0: usize,
     n: usize,
 ) {
-    let mut i = 0;
-    while i < n {
-        let rn = TILE_ROWS.min(n - i);
-        let mut acc = [[T::zero(); W]; TILE_ROWS];
-        for r in 0..rn {
-            acc[r].copy_from_slice(&v[(i + r) * nr + c0..(i + r) * nr + c0 + W]);
-        }
-        for k in 0..i {
-            let vk = &v[k * nr + c0..k * nr + c0 + W];
-            let col = &panel[k * ld + i..k * ld + i + rn];
-            for (ar, &l) in acc.iter_mut().zip(col) {
-                for (a, &x) in ar.iter_mut().zip(vk) {
-                    *a = *a - l * x;
+    let has_diag = !diag_inv.is_empty();
+    let mut k = 0;
+    while k + TILE_ROWS <= n {
+        let mut x = load_tile::<T, W>(v, k, nr, c0);
+        for r in 0..TILE_ROWS {
+            if has_diag {
+                let d = diag_inv[k + r];
+                x[r].iter_mut().for_each(|a| *a = *a * d);
+            }
+            let col = &panel[(k + r) * ld..];
+            let xr = x[r];
+            for j in r + 1..TILE_ROWS {
+                let l = col[k + j];
+                for (a, &b) in x[j].iter_mut().zip(&xr) {
+                    *a = *a - l * b;
                 }
             }
         }
-        for r in 0..rn {
-            for k in i..i + r {
-                let l = panel[k * ld + i + r];
-                let xk = acc[k - i];
-                for (a, x) in acc[r].iter_mut().zip(xk) {
-                    *a = *a - l * x;
-                }
+        store_tile(v, k, nr, c0, &x);
+        let start = k + TILE_ROWS;
+        let [c0p, c1p, c2p, c3p] = tile_cols(panel, ld, k, start..n);
+        let [x0, x1, x2, x3] = x;
+        if W == 1 && nr == 1 {
+            let (s0, s1, s2, s3) = (x0[0], x1[0], x2[0], x3[0]);
+            for (q, dst) in v[start..n].iter_mut().enumerate() {
+                *dst = *dst - c0p[q] * s0 - c1p[q] * s1 - c2p[q] * s2 - c3p[q] * s3;
             }
-            if let Some(&d) = diag_inv.get(i + r) {
-                for a in acc[r].iter_mut() {
-                    *a = *a * d;
+        } else {
+            for (q, row) in v[start * nr..n * nr].chunks_exact_mut(nr).enumerate() {
+                let (l0, l1, l2, l3) = (c0p[q], c1p[q], c2p[q], c3p[q]);
+                let vi = &mut row[c0..c0 + W];
+                for c in 0..W {
+                    vi[c] = vi[c] - l0 * x0[c] - l1 * x1[c] - l2 * x2[c] - l3 * x3[c];
                 }
             }
         }
-        for r in 0..rn {
-            v[(i + r) * nr + c0..(i + r) * nr + c0 + W].copy_from_slice(&acc[r]);
+        k = start;
+    }
+    while k < n {
+        let mut xk = [T::zero(); W];
+        xk.copy_from_slice(&v[k * nr + c0..k * nr + c0 + W]);
+        if has_diag {
+            let d = diag_inv[k];
+            xk.iter_mut().for_each(|a| *a = *a * d);
         }
-        i += rn;
+        v[k * nr + c0..k * nr + c0 + W].copy_from_slice(&xk);
+        let col = &panel[k * ld..];
+        for i in k + 1..n {
+            let l = col[i];
+            let vi = &mut v[i * nr + c0..i * nr + c0 + W];
+            for (a, &b) in vi.iter_mut().zip(&xk) {
+                *a = *a - l * b;
+            }
+        }
+        k += 1;
     }
 }
 
@@ -1432,7 +1614,41 @@ fn tri_up_tile<T: Scalar, const W: usize>(
     c0: usize,
     n: usize,
 ) {
-    for k in (0..n).rev() {
+    let has_diag = !diag_inv.is_empty();
+    let mut end = n;
+    while end >= TILE_ROWS {
+        let k0 = end - TILE_ROWS;
+        let [mut a0, mut a1, mut a2, mut a3] = load_tile::<T, W>(v, k0, nr, c0);
+        let [c0p, c1p, c2p, c3p] = tile_cols(block, ld, k0, end..n);
+        for (q, row) in v[end * nr..n * nr].chunks_exact(nr).enumerate() {
+            let vi = &row[c0..c0 + W];
+            let (l0, l1, l2, l3) = (c0p[q], c1p[q], c2p[q], c3p[q]);
+            for (c, &x) in vi.iter().enumerate() {
+                a0[c] = a0[c] - l0 * x;
+                a1[c] = a1[c] - l1 * x;
+                a2[c] = a2[c] - l2 * x;
+                a3[c] = a3[c] - l3 * x;
+            }
+        }
+        let mut acc = [a0, a1, a2, a3];
+        for r in (0..TILE_ROWS).rev() {
+            let col = &block[(k0 + r) * ld..];
+            for i in r + 1..TILE_ROWS {
+                let l = col[k0 + i];
+                let xi = acc[i];
+                for (a, &b) in acc[r].iter_mut().zip(&xi) {
+                    *a = *a - l * b;
+                }
+            }
+            if has_diag {
+                let d = diag_inv[k0 + r];
+                acc[r].iter_mut().for_each(|a| *a = *a * d);
+            }
+        }
+        store_tile(v, k0, nr, c0, &acc);
+        end = k0;
+    }
+    for k in (0..end).rev() {
         let mut acc = [T::zero(); W];
         acc.copy_from_slice(&v[k * nr + c0..k * nr + c0 + W]);
         let col = &block[k * ld..];
@@ -1443,10 +1659,9 @@ fn tri_up_tile<T: Scalar, const W: usize>(
                 *a = *a - l * x;
             }
         }
-        if let Some(&d) = diag_inv.get(k) {
-            for a in acc.iter_mut() {
-                *a = *a * d;
-            }
+        if has_diag {
+            let d = diag_inv[k];
+            acc.iter_mut().for_each(|a| *a = *a * d);
         }
         v[k * nr + c0..k * nr + c0 + W].copy_from_slice(&acc);
     }
@@ -1582,6 +1797,27 @@ fn solve_diagonal<T: Scalar>(
 ) -> Result<(), RslabError> {
     if f.singular {
         return Err(RslabError::NumericallyRankDeficient);
+    }
+    if nr == 1 {
+        let mut k = cols.start;
+        while k < cols.end {
+            let row = k - cols.start;
+            if f.two_by_two[k] {
+                debug_assert!(
+                    k + 1 < cols.end,
+                    "2x2 pivot at column {k} crosses the range end"
+                );
+                let (i11, i21, i22) = (f.d_inv_diag[k], f.d_inv_subdiag[k], f.d_inv_diag[k + 1]);
+                let (z0, z1) = (y[row], y[row + 1]);
+                y[row] = i11 * z0 + i21 * z1;
+                y[row + 1] = i21 * z0 + i22 * z1;
+                k += 2;
+            } else {
+                y[row] = y[row] * f.d_inv_diag[k];
+                k += 1;
+            }
+        }
+        return Ok(());
     }
     let mut k = cols.start;
     while k < cols.end {

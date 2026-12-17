@@ -59,6 +59,8 @@ pub fn clear_flag(wflg: i32, wbig: i32, w: &mut [i32]) -> i32 {
 #[derive(Debug)]
 pub struct Workspace {
     pub n: usize,
+    /// Total weight of all variables (equals `n` for unit weights).
+    pub n_total: usize,
     pub iwlen: usize,
     pub pfree: usize,
     pub iw: Vec<i32>,
@@ -143,10 +145,38 @@ impl Workspace {
         opts: &WorkspaceOptions,
         n_buckets: usize,
     ) -> Result<Workspace, OrderingError> {
-        let n = pattern.n;
-        debug_assert!(n_buckets >= n, "n_buckets must cover deg in [0, n)");
+        Self::new_with_weights(pattern, None, opts, n_buckets)
+    }
 
-        if n >= i32::MAX as usize {
+    /// Variant of [`Workspace::new_with_n_buckets`] for a vertex-weighted
+    /// compressed graph. When `weights` is `Some(w)`, vertex `i` starts as
+    /// a supervariable of size `nv[i] = w[i]` (at least 1) with initial
+    /// external degree equal to the sum of neighbor weights, and
+    /// `n_buckets` must cover `0..n_total` where `n_total = sum(w)`.
+    pub fn new_with_weights(
+        pattern: &CscPattern<'_>,
+        weights: Option<&[i32]>,
+        opts: &WorkspaceOptions,
+        n_buckets: usize,
+    ) -> Result<Workspace, OrderingError> {
+        let n = pattern.n;
+        let n_total = match weights {
+            Some(w) => {
+                if w.len() != n || w.iter().any(|&x| x < 1) {
+                    return Err(OrderingError::MalformedInput);
+                }
+                w.iter()
+                    .try_fold(0usize, |acc, &x| acc.checked_add(x as usize))
+                    .ok_or(OrderingError::IndexOverflow)?
+            }
+            None => n,
+        };
+        debug_assert!(
+            n_buckets >= n_total,
+            "n_buckets must cover deg in [0, n_total)"
+        );
+
+        if n_total >= i32::MAX as usize {
             return Err(OrderingError::IndexOverflow);
         }
 
@@ -194,22 +224,46 @@ impl Workspace {
         debug_assert_eq!(pfree, nzaat);
 
         let dense = if opts.dense_alpha < 0.0 {
-            n.saturating_sub(2)
+            n_total.saturating_sub(2)
         } else {
-            (opts.dense_alpha * (n as f64).sqrt()) as usize
+            (opts.dense_alpha * (n_total as f64).sqrt()) as usize
         };
-        let dense = dense.max(crate::constants::DENSE_DEGREE_MIN).min(n);
+        let dense = dense.max(crate::constants::DENSE_DEGREE_MIN).min(n_total);
 
-        let mut nv: Vec<i32> = vec![1; n];
+        let mut nv: Vec<i32> = match weights {
+            Some(w) => w.to_vec(),
+            None => vec![1; n],
+        };
         let mut elen: Vec<i32> = vec![0; n];
         let mut w: Vec<i32> = vec![1; n];
-        let degree: Vec<i32> = len.clone();
+        let degree: Vec<i32> = match weights {
+            None => len.clone(),
+            Some(wt) => {
+                let mut deg = vec![0i32; n];
+                for (j, deg_j) in deg.iter_mut().enumerate() {
+                    let j_i32 = j as i32;
+                    let start = pattern.col_ptr[j] as usize;
+                    let end = pattern.col_ptr[j + 1] as usize;
+                    let mut sum: usize = 0;
+                    for &r in &pattern.row_idx[start..end] {
+                        if r != j_i32 {
+                            sum += wt[r as usize] as usize;
+                        }
+                    }
+                    if sum >= n_total {
+                        return Err(OrderingError::MalformedInput);
+                    }
+                    *deg_j = sum as i32;
+                }
+                deg
+            }
+        };
         let mut head: Vec<i32> = vec![NONE; n_buckets];
         let mut next: Vec<i32> = vec![NONE; n];
         let mut last: Vec<i32> = vec![NONE; n];
         let mut wf: Vec<i64> = vec![0; n];
 
-        let wbig = i32::MAX - n as i32;
+        let wbig = i32::MAX - n_total as i32;
         let wflg = 0;
 
         let mut nel: usize = 0;
@@ -217,17 +271,18 @@ impl Workspace {
 
         for i in 0..n {
             let deg = degree[i] as usize;
+            let nvi = nv[i];
             if deg == 0 {
-                elen[i] = flip(1);
-                nel += 1;
+                elen[i] = flip(nvi);
+                nel += nvi as usize;
                 pe[i] = NONE;
                 w[i] = 0;
             } else if deg > dense {
-                ndense += 1;
+                ndense += nvi;
                 nv[i] = 0;
                 elen[i] = NONE;
                 pe[i] = NONE;
-                nel += 1;
+                nel += nvi as usize;
             } else {
                 let inext = head[deg];
                 if inext != NONE {
@@ -241,6 +296,7 @@ impl Workspace {
 
         Ok(Workspace {
             n,
+            n_total,
             iwlen,
             pfree,
             iw,

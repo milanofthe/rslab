@@ -43,13 +43,25 @@ impl SplitMix {
     }
 
     /// Fisher-Yates shuffle in place. Deterministic given the seed.
+    /// Uses Lemire's nearly-divisionless multiply-high interval mapping to
+    /// avoid 64-bit divisions in the inner loop.
     pub fn shuffle<T>(&mut self, slice: &mut [T]) {
         let n = slice.len();
         if n < 2 {
             return;
         }
         for i in (1..n).rev() {
-            let j = self.gen_range((i + 1) as u64) as usize;
+            let bound = (i + 1) as u64;
+            let mut m = (self.next_u64() as u128) * (bound as u128);
+            let mut lo = m as u64;
+            if lo < bound {
+                let thresh = bound.wrapping_neg() % bound;
+                while lo < thresh {
+                    m = (self.next_u64() as u128) * (bound as u128);
+                    lo = m as u64;
+                }
+            }
+            let j = (m >> 64) as usize;
             slice.swap(i, j);
         }
     }

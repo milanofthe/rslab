@@ -71,6 +71,31 @@ pub const PIPE_RUN: usize = 1;
 /// Contract: timing.
 pub const KLU_FACTOR_NS_PER_ENTRY: f32 = 25.0;
 
+/// ns per stored factor entry of one KLU triangular solve (ns per entry).
+/// Used by: `KluSolver` (whether a multi-RHS or block solve enters the pool).
+/// Why: measured at 1.37 ns per factor entry on `convdiff2d-klu 192`
+/// (1.94M entries in 2.66 ms on Ryzen 9 9900X) and 1.6 to 2.2 ns on the
+/// SuiteSparse circuit corpus.
+/// Contract: timing.
+pub const KLU_SOLVE_NS_PER_ENTRY: f32 = 1.5;
+
+/// Stored `L + U` entries in a BTF block from which `KluSolver` builds a
+/// subtree-parallel solve plan for that block (entries).
+/// Used by: `klu::solve_plan::SolveTree::build_all`.
+/// Why: measured on Ryzen 9 9900X: below 2^20 entries (`convdiff2d-klu 128`,
+/// 650k entries, 0.37 ms) the tree overhead matches the parallel gain, while
+/// at 1.94M entries (`convdiff2d-klu 192`) single-RHS solve drops from
+/// 2.35 ms to 1.45 ms and refine from 8.7 ms to 4.5 ms.
+/// Contract: timing.
+pub const KLU_SOLVE_TREE_MIN_NNZ: usize = 1 << 20;
+
+/// Prior ns per replay work unit (fmadd) of a KLU refactorization.
+/// Used by: `KluSolver::refactor` to choose parallel ways from the first call.
+/// Why: measured at 0.17 ns per work unit on `convdiff2d-klu 192` and 0.15 to
+/// 0.5 ns on the SuiteSparse circuit corpus.
+/// Contract: timing.
+pub const KLU_REPLAY_NS_PER_WORK: f32 = 0.25;
+
 /// KLU's diagonal-preference pivot threshold (1): the diagonal is the pivot
 /// while `|a_jj| >= KLU_PIVOT_THRESHOLD * max_i |a_ij|`. Not the LU path's
 /// [`LU_PIVOT_THRESHOLD`](super::LU_PIVOT_THRESHOLD): KLU keeps the

@@ -18,7 +18,8 @@
 //! 2. Repeat up to `max_iter` times:
 //!    a. For each row `i`, compute `max_i = max_j |d[i]*a[i,j]*d[j]|`.
 //!    b. Update `d[i] /= sqrt(max_i)` for every row whose `max_i > 0`.
-//!    c. Stop when `max_i |1 - max_i|` falls below `tol`.
+//!    c. Stop when `max_i |ln(max_i)| <= ln(1 + tol)` (every positive row
+//!    maximum within a factor `1 + tol` of 1, matching two-sided Ruiz).
 
 use crate::scaling::ScalingInfo;
 use crate::sparse::csc::CscMatrix;
@@ -34,14 +35,12 @@ pub fn compute_infnorm(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
     let mut d = vec![1.0f64; n];
 
     let max_iter = crate::constants::INFNORM_MAX_ITER;
-    let tol = crate::constants::INFNORM_TOL;
+    let ln_tol = crate::constants::INFNORM_TOL.ln_1p();
 
     let mut row_max = vec![0.0f64; n];
 
     for _ in 0..max_iter {
-        for r in row_max.iter_mut() {
-            *r = 0.0;
-        }
+        row_max.fill(0.0);
 
         for j in 0..n {
             let col_start = matrix.col_ptr[j];
@@ -63,20 +62,19 @@ pub fn compute_infnorm(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
             row_max[j] = col_max;
         }
 
-        let mut max_dev = 0.0f64;
-        for i in 0..n {
-            let m = row_max[i];
-            if m > 0.0 {
-                d[i] = crate::scaling::kr_guarded_update(d[i], m);
-                let dev = (m - 1.0).abs();
-                if dev > max_dev {
-                    max_dev = dev;
-                }
+        let mut log_deviation = 0.0f64;
+        for &m in &row_max {
+            if m > 0.0 && m.is_finite() {
+                log_deviation = log_deviation.max(m.ln().abs());
             }
         }
-
-        if max_dev < tol {
+        if log_deviation <= ln_tol {
             break;
+        }
+        for (di, &m) in d.iter_mut().zip(&row_max) {
+            if m > 0.0 {
+                *di = crate::scaling::kr_guarded_update(*di, m);
+            }
         }
     }
 
@@ -225,6 +223,13 @@ mod tests {
                 "row {} max = {}, expected 1",
                 i,
                 row_max
+            );
+            assert!(
+                row_max.ln().abs() <= INFNORM_TOL.ln_1p(),
+                "row {} log deviation {} > {}",
+                i,
+                row_max.ln().abs(),
+                INFNORM_TOL.ln_1p()
             );
         }
     }

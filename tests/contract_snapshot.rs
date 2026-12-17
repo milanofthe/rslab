@@ -97,7 +97,7 @@ fn metis_contract_constants() {
     assert_eq!(c::MAX_IMBALANCE.to_bits(), 0x3fc999999999999a);
     assert_eq!(c::FM_PASSES, 10);
     assert_eq!(c::MOVE_LIMIT, 1_048_576);
-    assert_eq!(c::MAX_OVERSHOOT.to_bits(), 0x4010000000000000);
+    assert_eq!(c::MAX_OVERSHOOT.to_bits(), 0x3fd0000000000000);
     assert_eq!(c::TWO_HOP_MIN_VERTICES, 4);
     assert_eq!(c::COARSEN_STALL_RATIO.to_bits(), 0x3fee666666666666);
     assert_eq!(c::FM_NO_IMPROVE_MAX, 50);
