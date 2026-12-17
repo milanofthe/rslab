@@ -99,6 +99,10 @@ pub struct Settings {
     /// refactorization observes it too. Re-arming after an interrupt is the
     /// caller's `store(false)`. Default `None`.
     pub interrupt: Option<Arc<AtomicBool>>,
+    /// Run factorizations, refactorizations, and solves strictly on the calling
+    /// thread without entering `rspool`. Use this when calling rslab inside
+    /// your own parallel section. Default `false`.
+    pub serial: bool,
     #[doc(hidden)]
     pub tuning: Tuning,
 }
@@ -335,6 +339,7 @@ impl Default for Settings {
             matching: true,
             symmetry_tol: AUTO_SYMMETRY_TOL,
             interrupt: None,
+            serial: false,
             tuning: Tuning::default(),
         }
     }
@@ -425,6 +430,13 @@ impl Settings {
         self
     }
 
+    /// Run strictly on the calling thread without entering `rspool` (see
+    /// [`serial`](Self::serial)).
+    pub fn with_serial(mut self, on: bool) -> Self {
+        self.serial = on;
+        self
+    }
+
     #[doc(hidden)]
     pub fn tuned(mut self, tune: impl FnOnce(&mut Tuning)) -> Self {
         tune(&mut self.tuning);
@@ -467,7 +479,7 @@ impl Settings {
             },
             pivot_threshold: self.threshold(FactorPath::Lu),
             interrupt: self.interrupt.as_deref(),
-            workers: rspool::threads(),
+            workers: if self.serial { 1 } else { rspool::threads() },
         }
     }
 

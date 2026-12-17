@@ -144,20 +144,45 @@ pub(super) fn factor_csc<T: Scalar>(
     }
 }
 
+pub(super) trait RowIndex: Copy {
+    fn as_usize(self) -> usize;
+}
+
+impl RowIndex for usize {
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self
+    }
+}
+
+impl RowIndex for Ki {
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
 pub(super) fn row_scale_inv<T: Scalar>(a: &GeneralCsc<T>, enabled: bool) -> Vec<f64> {
     let mut rs = Vec::new();
-    row_scale_inv_into(a, enabled, &mut rs);
+    row_scale_inv_raw(a.n, &a.row_idx, &a.values, enabled, &mut rs);
     rs
 }
 
-pub(super) fn row_scale_inv_into<T: Scalar>(a: &GeneralCsc<T>, enabled: bool, rs: &mut Vec<f64>) {
+pub(super) fn row_scale_inv_raw<T: Scalar, R: RowIndex>(
+    n: usize,
+    row_idx: &[R],
+    values: &[T],
+    enabled: bool,
+    rs: &mut Vec<f64>,
+) {
     rs.clear();
-    rs.resize(a.n, 0.0);
+    rs.resize(n, 0.0);
     if enabled {
         let mut fallback = !T::COMPLEX;
         if T::COMPLEX {
-            for (k, &i) in a.row_idx.iter().enumerate() {
-                let m = a.values[k].magnitude_sq();
+            for (k, &ri) in row_idx.iter().enumerate() {
+                let i = ri.as_usize();
+                let m = values[k].magnitude_sq();
                 if !m.is_finite() {
                     fallback = true;
                     break;
@@ -173,8 +198,9 @@ pub(super) fn row_scale_inv_into<T: Scalar>(a: &GeneralCsc<T>, enabled: bool, rs
             }
         }
         if fallback {
-            for (k, &i) in a.row_idx.iter().enumerate() {
-                let m = a.values[k].magnitude();
+            for (k, &ri) in row_idx.iter().enumerate() {
+                let i = ri.as_usize();
+                let m = values[k].magnitude();
                 if m > rs[i] {
                     rs[i] = m;
                 }
@@ -743,7 +769,7 @@ pub(super) fn factor_impl<T: Scalar>(
     };
 
     let nblocks = sym.block_ptr.len() - 1;
-    let parallel = sym.parallel_blocks::<T>();
+    let parallel = !settings.serial && sym.parallel_blocks::<T>();
     let max_bn = sym.max_block_size();
     let rate = FACTOR_RATE.of::<T>();
     let entries = sym.nnz as f64;
@@ -973,6 +999,7 @@ pub(super) fn factor_impl<T: Scalar>(
 
     let factors = KluFactors {
         interrupt: settings.interrupt.clone(),
+        serial: settings.serial,
         n,
         block_ptr: sym.block_ptr.clone(),
         row_perm,

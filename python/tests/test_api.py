@@ -549,3 +549,123 @@ def test_set_threads():
     rslab.set_threads(before)
     for x in xs:
         assert backward_error(A, x, b) <= solve_backward_error(300, U64)
+
+
+def _oscillator(n, seed=11):
+    rng = np.random.default_rng(seed)
+    d = sp.diags([rng.uniform(3.0, 5.0, n)], [0])
+    off = sp.random(n, n, density=min(1.0, 3.0 / n), format="csc", random_state=rng) * 0.2
+    return (d + off).tocsc()
+
+
+def test_settings_serial_and_auto_dense_route():
+    assert rslab.Settings().to_dict()["serial"] is False
+    assert rslab.Settings(serial=True).to_dict()["serial"] is True
+
+    A_small = _oscillator(8)
+    sym = rslab.analyze(A_small, serial=True)
+    assert isinstance(sym, rslab.AutoSymbolic) and sym.route == "dense"
+    f = sym.factor(A_small)
+    assert f.backend == "dense"
+    b = np.arange(1, 9, dtype=np.float64)
+    bound = solve_backward_error(8, U64)
+    assert backward_error(A_small, f.solve(b), b) <= bound
+    assert backward_error(A_small.T, f.solve_transpose(b), b) <= bound
+
+
+@pytest.mark.parametrize("factory,n,expected_backend", [
+    (rslab.klu, 2, None),
+    (rslab.klu, 30, None),
+    (rslab.auto, 2, "dense"),
+    (rslab.auto, 8, "dense"),
+    (rslab.auto, 30, "klu"),
+])
+def test_bound_solve_1d_and_2d_and_pivot_recovery(factory, n, expected_backend):
+    rng = np.random.default_rng(11 + n)
+    A = _oscillator(n, seed=11 + n)
+    f = factory(A, serial=True)
+    if expected_backend is not None:
+        assert f.backend == expected_backend
+    bound = solve_backward_error(n, U64)
+
+    vals = A.data.copy()
+    rhs = rng.standard_normal(n)
+    out = np.empty(n, dtype=np.float64)
+    step = f.bind(vals, rhs, out)
+    assert step.n == n and step.nrhs == 1 and "BoundSolve(" in repr(step)
+
+    assert step() is True
+    assert backward_error(A, out, rhs) <= bound
+
+    vals[:] = A.data * 2.5
+    A2 = sp.csc_matrix((vals.copy(), A.indices.copy(), A.indptr.copy()), shape=A.shape)
+    assert step.refactor_solve() is True
+    assert backward_error(A2, out, rhs) <= bound
+    assert step.refactor_solve_transpose() is True
+    assert backward_error(A2.T, out, rhs) <= bound
+
+    rhs2 = rng.standard_normal(n)
+    rhs[:] = rhs2
+    step.solve()
+    assert backward_error(A2, out, rhs2) <= bound
+    step.solve_transpose()
+    assert backward_error(A2.T, out, rhs2) <= bound
+
+    vals[:] = 0.0
+    assert step.refactor_solve() is False
+    vals[:] = np.nan
+    assert step.refactor_solve_transpose() is False
+    vals[:] = A.data
+    assert step.refactor_solve() is True
+    assert backward_error(A, out, rhs2) <= bound
+
+    alias = rhs.copy()
+    alias_step = f.bind(memoryview(vals), memoryview(alias), memoryview(alias))
+    assert alias_step.refactor_solve() is True
+    assert backward_error(A, alias, rhs2) <= bound
+
+    nrhs = 3
+    rhs_m = np.ascontiguousarray(rng.standard_normal((n, nrhs)))
+    out_m = np.empty((n, nrhs), dtype=np.float64)
+    step_m = f.bind(vals, rhs_m, out_m)
+    assert step_m.nrhs == nrhs
+    assert step_m.refactor_solve() is True
+    for c in range(nrhs):
+        assert backward_error(A, out_m[:, c], rhs_m[:, c]) <= bound
+    assert step_m.refactor_solve_transpose() is True
+    for c in range(nrhs):
+        assert backward_error(A.T, out_m[:, c], rhs_m[:, c]) <= bound
+    step_m.solve()
+    for c in range(nrhs):
+        assert backward_error(A, out_m[:, c], rhs_m[:, c]) <= bound
+    step_m.solve_transpose()
+    for c in range(nrhs):
+        assert backward_error(A.T, out_m[:, c], rhs_m[:, c]) <= bound
+
+
+def test_bound_solve_validation_errors():
+    A = _circuit(6)
+    f = rslab.auto(A, serial=True)
+    vals = A.data.copy()
+    rhs = np.ones(6, dtype=np.float64)
+    out = np.empty(6, dtype=np.float64)
+
+    with pytest.raises(ValueError):
+        f.bind(vals[:-1], rhs, out)
+    with pytest.raises(ValueError):
+        f.bind(vals, rhs[:-1], out)
+    with pytest.raises(ValueError):
+        f.bind(vals, rhs, np.empty((6, 2), dtype=np.float64))
+    with pytest.raises((TypeError, ValueError)):
+        f.bind(vals.astype(np.float32), rhs, out)
+    ro = np.empty(6, dtype=np.float64)
+    ro.setflags(write=False)
+    with pytest.raises(ValueError):
+        f.bind(vals, rhs, ro)
+    f_non_contig = np.empty((6, 2), dtype=np.float64, order="F")
+    with pytest.raises(ValueError):
+        f.bind(vals, f_non_contig, np.empty((6, 2), dtype=np.float64))
+
+    f32 = rslab.auto(A.astype(np.float32), serial=True)
+    with pytest.raises(ValueError):
+        f32.bind(vals, rhs, out)

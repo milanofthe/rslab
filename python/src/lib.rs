@@ -29,6 +29,7 @@ fn _rslab(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<factor::Lu>()?;
     m.add_class::<factor::Klu>()?;
     m.add_class::<factor::Auto>()?;
+    m.add_class::<factor::BoundSolve>()?;
     m.add_class::<factor::PyRecycle>()?;
     m.add_class::<symbolic::PyLdltSymbolic>()?;
     m.add_class::<symbolic::PyLuSymbolic>()?;

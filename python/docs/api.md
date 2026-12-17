@@ -70,13 +70,25 @@ from `rslab.auto` or `AutoSymbolic.factor`.
 
 **Attributes**
 
-- `backend`: Path taken by the last factorization: ``'klu'``, ``'ldlt'`` or ``'lu'``.
+- `backend`: Path taken by the last factorization: ``'dense'``, ``'klu'``, ``'ldlt'`` or ``'lu'``.
 - `dtype`: NumPy dtype name of the matrix (``'float64'``, ``'float32'``, ``'complex128'`` or ``'complex64'``).
 - `factor_dtype`: NumPy dtype name the factor is stored in (may be lower precision than :attr:`dtype`).
 - `factor_nnz`: Stored factor entries (the fill).
 - `heap_bytes`: Heap bytes held on the Rust side (factor plus kept matrix copy).
 - `n`: Matrix dimension ``n``.
 - `n_perturbed`: Statically perturbed pivots (nonzero only in preconditioner mode).
+
+#### `Auto.bind(values, rhs, out)`
+
+Bind C-contiguous `float64` buffers `(values, rhs, out)` for zero-argument
+Newton-step calls without per-call conversions or allocations.
+
+Returns a `BoundSolve` whose `__call__()` and `refactor_solve()`
+refactor from `values` and solve `A x = rhs` into `out`,
+`refactor_solve_transpose()` refactors and solves `A^T x = rhs`, and
+`solve()` / `solve_transpose()` reuse the current factor. The
+refactor-and-solve methods return `True` on success and `False` on a
+zero or non-finite pivot.
 
 #### `Auto.cocg(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
@@ -289,6 +301,18 @@ from `rslab.klu` or `KluSymbolic.factor`.
 - `perm_r`: Row permutation ``perm_r``; see :attr:`L`.
 - `row_scale`: Row scaling factors applied before factorization; see :attr:`L`.
 
+#### `Klu.bind(values, rhs, out)`
+
+Bind C-contiguous `float64` buffers `(values, rhs, out)` for zero-argument
+Newton-step calls without per-call conversions or allocations.
+
+Returns a `BoundSolve` whose `__call__()` and `refactor_solve()`
+refactor from `values` and solve `A x = rhs` into `out`,
+`refactor_solve_transpose()` refactors and solves `A^T x = rhs`, and
+`solve()` / `solve_transpose()` reuse the current factor. The
+refactor-and-solve methods return `True` on success and `False` on a
+zero or non-finite pivot.
+
 #### `Klu.cocg(b, tol=1e-08, maxit=400, x0=None, operator=None)`
 
 Preconditioned COCG for complex-symmetric and real symmetric operators.
@@ -363,7 +387,7 @@ Pattern analyzed for the automatic path, from `rslab.analyze` with `path='auto'`
 
 - `heap_bytes`: Heap bytes held on the Rust side, including the stored pattern.
 - `n`: Matrix dimension ``n``.
-- `route`: Path family selected by predicted work: ``'klu'`` or ``'supernodal'``.
+- `route`: Path family selected by predicted work: ``'dense'``, ``'klu'`` or ``'supernodal'``.
 
 #### `AutoSymbolic.factor(data)`
 
@@ -475,6 +499,7 @@ raise `TypeError` and invalid values raise `ValueError`.
 - `force_accept` (bool, default False): Accept tiny pivots in exact mode instead of raising.
 - `factor_dtype` (str or dtype, optional): Lower-precision twin for storing the factor (`'float32'` or `'complex64'`).
 - `interrupt` (Interrupt, optional): Cancellation flag polled by the numeric phase.
+- `serial` (bool, default False): Run factorizations and solves strictly on the calling thread without entering the pool.
 
 #### `Settings.to_dict()`
 

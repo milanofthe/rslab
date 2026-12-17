@@ -41,6 +41,9 @@ use crate::sparse::layout::CscLayout;
 /// The path a factorization of the automatic path took.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AutoBackend {
+    /// Unblocked or fixed-size dense LU with partial pivoting on small or dense
+    /// patterns.
+    Dense,
     Klu,
     Ldlt,
     Lu,
@@ -121,7 +124,31 @@ impl LdltCandidate {
     }
 }
 
+struct DenseRoute {
+    slots: Vec<usize>,
+    full: bool,
+}
+
+impl DenseRoute {
+    fn build(layout: &CscLayout) -> Self {
+        let (n, cp, ri) = (layout.n(), layout.col_ptr(), layout.row_idx());
+        let mut slots = Vec::with_capacity(ri.len());
+        for j in 0..n {
+            for &r in &ri[cp[j]..cp[j + 1]] {
+                slots.push(j * n + r);
+            }
+        }
+        let full = slots.len() == n * n && slots.iter().enumerate().all(|(k, &s)| k == s);
+        Self { slots, full }
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        crate::memory::vec_bytes(&self.slots)
+    }
+}
+
 enum Route {
+    Dense(DenseRoute),
     Klu(Box<KluSymbolic>),
     Supernodal {
         ldlt: Option<Box<LdltCandidate>>,
@@ -187,6 +214,12 @@ impl AutoSymbolic {
         self.layout.n()
     }
 
+    /// Whether the pattern routed to the dense LU path; `None` before its
+    /// analysis.
+    pub fn is_dense(&self) -> Option<bool> {
+        self.route.get().map(|r| matches!(r, Route::Dense(_)))
+    }
+
     /// Whether the pattern routed to the supernodal paths; `None` before its
     /// analysis.
     pub fn is_supernodal(&self) -> Option<bool> {
@@ -200,6 +233,7 @@ impl AutoSymbolic {
         self.layout.heap_bytes()
             + match self.route.get() {
                 None => 0,
+                Some(Route::Dense(d)) => d.heap_bytes(),
                 Some(Route::Klu(k)) => k.heap_bytes(),
                 Some(Route::Supernodal { ldlt, lu, amd }) => {
                     ldlt.as_ref().map_or(0, |c| c.heap_bytes())
@@ -221,6 +255,21 @@ impl AutoSymbolic {
         nrhs: usize,
     ) -> Option<crate::MemoryPlan> {
         match self.route.get()? {
+            Route::Dense(_) => {
+                let n = self.layout.n() as u64;
+                let factor_bytes = n * n * std::mem::size_of::<T>() as u64
+                    + n * std::mem::size_of::<usize>() as u64;
+                Some(crate::MemoryPlan {
+                    threads: 1,
+                    nrhs,
+                    analysis_bytes: self.heap_bytes(),
+                    analysis_growth_bytes: 0,
+                    factor_bytes,
+                    factor_peak_bytes: factor_bytes,
+                    solve_bytes: 0,
+                    kept_bytes: 0,
+                })
+            }
             Route::Klu(k) => Some(k.memory_plan::<T>(settings, nrhs)),
             Route::Supernodal { ldlt, lu, .. } => {
                 let opts = settings;
@@ -254,8 +303,30 @@ impl AutoSymbolic {
         settings: &Settings,
         eager: bool,
     ) -> Result<Route, RslabError> {
+        let n = a.n;
+        let exact_pivots = settings.pivoting.on_zero_pivot == crate::ZeroPivotAction::Fail;
+        let n2 = (n as f64) * (n as f64);
+        if exact_pivots
+            && (n <= crate::constants::AUTO_DENSE_ALWAYS_MAX_N
+                || (n <= crate::constants::AUTO_DENSE_MAX_N
+                    && a.nnz() as f64 >= crate::constants::AUTO_DENSE_MIN_DENSITY * n2))
+        {
+            rsprobe::trace!("auto: n={n} nnz={} -> dense", a.nnz());
+            return Ok(Route::Dense(DenseRoute::build(&self.layout)));
+        }
         let ordering = KluOrdering::amd(a, settings)?;
         let predicted = ordering.estimate();
+        if exact_pivots
+            && n <= crate::constants::AUTO_DENSE_MAX_N
+            && predicted.factor_nnz as f64 >= crate::constants::AUTO_DENSE_FILL_FRACTION * n2
+        {
+            rsprobe::trace!(
+                "auto: n={n} nnz={} pred_nnz={} -> dense",
+                a.nnz(),
+                predicted.factor_nnz
+            );
+            return Ok(Route::Dense(DenseRoute::build(&self.layout)));
+        }
         let per_entry = predicted.flops as f64 / predicted.factor_nnz.max(1) as f64;
         let supernodal = per_entry >= crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY
             || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
@@ -312,7 +383,53 @@ fn in_place<S>(
     }
 }
 
+#[derive(Clone)]
+struct DenseFactor<T> {
+    n: usize,
+    packed: Vec<T>,
+    pivots: Vec<usize>,
+}
+
+impl<T: Scalar> DenseFactor<T> {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            packed: vec![T::zero(); n * n],
+            pivots: vec![0; n],
+        }
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        crate::memory::vec_bytes(&self.packed) + crate::memory::vec_bytes(&self.pivots)
+    }
+
+    fn diagnostics(&self, nnz_a: usize) -> crate::Diagnostics {
+        let n = self.n;
+        let factor_nnz = (n * n) as u64;
+        let mut d = crate::Diagnostics {
+            threads: 1,
+            n,
+            nnz_a: nnz_a as u64,
+            factor_nnz,
+            factor_bytes: self.heap_bytes(),
+            decisions: crate::Decisions {
+                method: "Dense".to_string(),
+                scaling: "Identity".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.numeric.min_pivot = (n > 0).then(|| {
+            (0..n)
+                .map(|k| self.packed[k * n + k].magnitude())
+                .fold(f64::MAX, f64::min)
+        });
+        d
+    }
+}
+
 enum ActiveFactor<'a, T> {
+    Dense(&'a DenseFactor<T>),
     Klu(&'a KluSolver<T>),
     Ldlt(&'a LdltSolver<T>),
     Lu(&'a LuSolver<T>),
@@ -340,6 +457,7 @@ pub struct AutoSolver<'s, T> {
     sym: Analysis<'s>,
     csc: GeneralCsc<T>,
     lower: Option<CscMatrix<T>>,
+    dense: Option<DenseFactor<T>>,
     klu: Option<KluSolver<T>>,
     ldlt: Option<LdltSolver<T>>,
     lu: Option<LuSolver<T>>,
@@ -379,6 +497,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
             sym,
             csc,
             lower: None,
+            dense: None,
             klu: None,
             ldlt: None,
             lu: None,
@@ -416,6 +535,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
 
     fn active_factor(&self) -> Option<ActiveFactor<'_, T>> {
         match self.active? {
+            AutoBackend::Dense => self.dense.as_ref().map(ActiveFactor::Dense),
             AutoBackend::Klu => self
                 .own
                 .as_ref()
@@ -486,6 +606,23 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         self.active
     }
 
+    /// Copy `values` (one per CSC slot of the layout) and factor in place.
+    pub fn refactor_values(
+        &mut self,
+        values: &[T],
+        settings: &Settings,
+    ) -> Result<AutoBackend, RslabError> {
+        let expected = self.csc.values.len();
+        if values.len() != expected {
+            return Err(RslabError::DimensionMismatch {
+                expected,
+                got: values.len(),
+            });
+        }
+        self.values_mut().copy_from_slice(values);
+        self.refactor(settings)
+    }
+
     /// Factor the loaded values, in place of the last factor of the path
     /// they take. A value set equal to the last factored one keeps its
     /// factor; after an error no factor is held.
@@ -521,9 +658,23 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
         };
         let csc = &self.csc;
         match route {
+            Route::Dense(d) => {
+                settings.interrupted()?;
+                let df = self.dense.get_or_insert_with(|| DenseFactor::new(csc.n));
+                if d.full {
+                    df.packed.copy_from_slice(&csc.values);
+                } else {
+                    df.packed.fill(T::zero());
+                    for (&v, &slot) in csc.values.iter().zip(&d.slots) {
+                        df.packed[slot] = v;
+                    }
+                }
+                crate::dense::lu::factor_cm_raw(df.n, &mut df.packed, &mut df.pivots)?;
+                Ok(AutoBackend::Dense)
+            }
             Route::Klu(ks) => {
                 if let Some(s) = &mut self.klu {
-                    if s.refactor(csc).is_ok() {
+                    if s.refactor_values(&csc.values).is_ok() {
                         self.own = None;
                         return Ok(AutoBackend::Klu);
                     }
@@ -579,6 +730,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
     /// Stored entries of the active factor; `0` without one.
     pub fn factor_nnz(&self) -> usize {
         match self.active_factor() {
+            Some(ActiveFactor::Dense(df)) => df.n * df.n,
             Some(ActiveFactor::Klu(s)) => s.factor_nnz(),
             Some(ActiveFactor::Ldlt(s)) => s.factor_nnz(),
             Some(ActiveFactor::Lu(s)) => s.factor_nnz(),
@@ -590,6 +742,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
     /// solver's solve accounts; empty without a factor.
     pub fn diagnostics(&self) -> crate::Diagnostics {
         let mut d = match self.active_factor() {
+            Some(ActiveFactor::Dense(df)) => df.diagnostics(self.csc.values.len()),
             Some(ActiveFactor::Klu(s)) => s.diagnostics(),
             Some(ActiveFactor::Ldlt(s)) => s.diagnostics(),
             Some(ActiveFactor::Lu(s)) => s.diagnostics(),
@@ -615,6 +768,7 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
             + self.lower.as_ref().map_or(0, |m| {
                 vec_bytes(&m.col_ptr) + vec_bytes(&m.row_idx) + vec_bytes(&m.values)
             })
+            + self.dense.as_ref().map_or(0, DenseFactor::heap_bytes)
             + self.klu.as_ref().map_or(0, |s| s.heap_bytes())
             + self.own.as_ref().map_or(0, |s| s.heap_bytes())
             + self.ldlt.as_ref().map_or(0, |s| s.heap_bytes())
@@ -638,6 +792,11 @@ impl<T: Scalar> SolveCore<T> for AutoSolver<'_, T> {
         work: &mut SolveWork<T>,
     ) -> Result<(), RslabError> {
         match self.active_factor() {
+            Some(ActiveFactor::Dense(df)) => {
+                x.copy_from_slice(b);
+                crate::dense::lu::solve_cm_raw(df.n, &df.packed, &df.pivots, x, nrhs, transpose);
+                Ok(())
+            }
             Some(ActiveFactor::Klu(s)) => s.solve_raw_into(b, nrhs, transpose, x, work),
             Some(ActiveFactor::Ldlt(s)) => s.solve_raw_into(b, nrhs, transpose, x, work),
             Some(ActiveFactor::Lu(s)) => s.solve_raw_into(b, nrhs, transpose, x, work),
@@ -654,6 +813,7 @@ impl<T: Scalar> SolveCore<T> for AutoSolver<'_, T> {
 
     fn perturbations(&self) -> &[crate::PivotFloor<T>] {
         match self.active_factor() {
+            Some(ActiveFactor::Dense(_)) => &[],
             Some(ActiveFactor::Klu(s)) => s.perturbations(),
             Some(ActiveFactor::Ldlt(s)) => s.perturbations(),
             Some(ActiveFactor::Lu(s)) => s.perturbations(),
@@ -663,6 +823,9 @@ impl<T: Scalar> SolveCore<T> for AutoSolver<'_, T> {
 
     fn log_det_raw(&self) -> Result<crate::numeric::direct::LogDet<T>, RslabError> {
         match self.active_factor() {
+            Some(ActiveFactor::Dense(df)) => {
+                Ok(crate::dense::lu::log_det_cm(df.n, &df.packed, &df.pivots))
+            }
             Some(ActiveFactor::Klu(s)) => s.log_det_raw(),
             Some(ActiveFactor::Ldlt(s)) => s.log_det_raw(),
             Some(ActiveFactor::Lu(s)) => s.log_det_raw(),
@@ -715,7 +878,7 @@ mod tests {
         let sym = layout(2, &[0, 0, 0, 1], &[0, 0, 1, 1]);
         let mut f = sym.factorizer::<f64>();
         f.assemble(&[1.5, 0.5, 1.0, 3.0]);
-        assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Klu);
+        assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Dense);
         assert!(close(&f.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
         assert!(close(&f.solve_transpose(&[2.0, 7.0]).unwrap(), &[1.0, 2.0]));
         let (mut x, mut w) = ([0.0; 4], SolveWork::new());
@@ -727,7 +890,7 @@ mod tests {
         let sym2 = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
         let mut g = sym2.factorizer::<f64>();
         g.assemble(&[2.0, 1.0, 0.0, 3.0]);
-        g.refactor(&s).unwrap();
+        assert_eq!(g.refactor(&s).unwrap(), AutoBackend::Dense);
         assert!(close(&g.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
         g.assemble(&[1.0, 2.0, 2.0, 4.0]);
         assert!(g.refactor(&s).is_err() && g.backend().is_none() && g.solve(&[1.0, 1.0]).is_err());
@@ -738,36 +901,54 @@ mod tests {
             Err(RslabError::StructurallySingular)
         ));
 
-        let b = [1.0, 2.0];
-        let mut origin = sym2.factorizer::<f64>();
-        origin.assemble(&[4.0, 1.0, 1.0, 3.0]);
-        origin.refactor(&s).unwrap();
+        let kn = 24;
+        let (mut krows, mut kcols) = (Vec::new(), Vec::new());
+        for i in 0..kn {
+            krows.push(i);
+            kcols.push(i);
+            if i + 1 < kn {
+                krows.extend([i, i + 1]);
+                kcols.extend([i + 1, i]);
+            }
+        }
+        let ksym = layout(kn, &krows, &kcols);
+        let mut kvals = laplacian(&krows, &kcols);
+        let kb: Vec<f64> = (0..kn).map(|i| 1.0 + i as f64).collect();
+        let mut origin = ksym.factorizer::<f64>();
+        origin.assemble(&kvals);
+        assert_eq!(origin.refactor(&s).unwrap(), AutoBackend::Klu);
         let mut a = origin.fork();
-        a.assemble(&[0.0, 1.0, 1.0, 3.0]);
-        a.refactor(&s).unwrap();
-        assert!(a.own.is_some() && close(&a.solve(&[1.0, 3.0]).unwrap(), &[0.0, 1.0]));
-        let point = [2.0, 1.0, 1.0, 3.0];
-        a.assemble(&point);
+        let mut zero_diag = kvals.clone();
+        zero_diag[0] = 0.0;
+        a.assemble(&zero_diag);
+        assert_eq!(a.refactor(&s).unwrap(), AutoBackend::Klu);
+        assert!(a.own.is_some());
+        kvals[0] = 2.0;
+        a.assemble(&kvals);
         a.refactor(&s).unwrap();
         let mut fresh = origin.fork();
-        fresh.assemble(&point);
+        fresh.assemble(&kvals);
         fresh.refactor(&s).unwrap();
-        assert_eq!(bits(&a.solve(&b).unwrap()), bits(&fresh.solve(&b).unwrap()));
+        assert_eq!(
+            bits(&a.solve(&kb).unwrap()),
+            bits(&fresh.solve(&kb).unwrap())
+        );
 
-        let mut failed = sym2.factorizer::<f64>();
-        failed.assemble(&[0.0; 4]);
+        let mut failed = ksym.factorizer::<f64>();
+        failed.assemble(&vec![0.0; krows.len()]);
         assert!(failed.refactor(&s).is_err());
-        let p2 = [1e-5, 1.0, 1.0, 3.0];
-        let (mut fa, mut fb, mut own) = (failed.fork(), failed.fork(), sym2.factorizer::<f64>());
-        fa.assemble(&[4.0, 1.0, 1.0, 3.0]);
+        let mut p2 = laplacian(&krows, &kcols);
+        p2[0] = 1e-5;
+        let (mut fa, mut fb, mut own) = (failed.fork(), failed.fork(), ksym.factorizer::<f64>());
+        fa.assemble(&laplacian(&krows, &kcols));
         fa.refactor(&s).unwrap();
         for solver in [&mut fa, &mut fb, &mut own] {
             solver.assemble(&p2);
             solver.refactor(&s).unwrap();
         }
-        let xo = bits(&own.solve(&b).unwrap());
+        let xo = bits(&own.solve(&kb).unwrap());
         assert_eq!(
-            (bits(&fa.solve(&b).unwrap()), bits(&fb.solve(&b).unwrap())),
+            (bits(&fa.solve(&kb).unwrap()), bits(&fb.solve(&kb).unwrap())),
             (xo.clone(), xo)
         );
 
@@ -776,10 +957,10 @@ mod tests {
         let u_sym = layout(2, &[0, 1], &[0, 1]);
         let mut u = u_sym.factorizer::<f64>();
         u.assemble(&[2.0, 4.0]);
-        u.refactor(&si).unwrap();
+        assert_eq!(u.refactor(&si).unwrap(), AutoBackend::Dense);
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         u.assemble(&[2.0, 4.0]);
-        assert_eq!(u.refactor(&si).unwrap(), AutoBackend::Klu);
+        assert_eq!(u.refactor(&si).unwrap(), AutoBackend::Dense);
         assert!(close(&u.solve(&[2.0, 4.0]).unwrap(), &[1.0, 1.0]));
         u.assemble(&[2.0, 5.0]);
         assert!(u.refactor(&si).is_err());

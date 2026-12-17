@@ -433,7 +433,7 @@ macro_rules! direct_solver {
         impl<$($lt,)? T: $crate::scalar::Scalar> $solver<$($lt,)? T> {
             /// Solve `A x = b`.
             pub fn solve(&self, b: &[T]) -> Result<Vec<T>, $crate::RslabError> {
-                $crate::numeric::direct::solve(self, b, 1, false)
+                self.solve_many(b, 1)
             }
 
             /// Solve `A X = B` for a column-major `n x nrhs` block (`b[c * n + i]`
@@ -446,7 +446,17 @@ macro_rules! direct_solver {
             /// Solve `A^T x = b` on the same factors (the plain transpose; for
             /// the adjoint `A^H x = b` conjugate `b` before and `x` after).
             pub fn solve_transpose(&self, b: &[T]) -> Result<Vec<T>, $crate::RslabError> {
-                $crate::numeric::direct::solve(self, b, 1, true)
+                self.solve_many_transpose(b, 1)
+            }
+
+            /// Solve `A^T X = B` for a column-major `n x nrhs` block on the
+            /// same factors (the plain transpose).
+            pub fn solve_many_transpose(
+                &self,
+                b: &[T],
+                nrhs: usize,
+            ) -> Result<Vec<T>, $crate::RslabError> {
+                $crate::numeric::direct::solve(self, b, nrhs, true)
             }
 
             /// [`solve`](Self::solve) into `x`, working in `work`: no
@@ -458,7 +468,7 @@ macro_rules! direct_solver {
                 x: &mut [T],
                 work: &mut $crate::SolveWork<T>,
             ) -> Result<(), $crate::RslabError> {
-                $crate::numeric::direct::solve_into(self, b, 1, false, x, work)
+                self.solve_many_into(b, 1, x, work)
             }
 
             /// [`solve_many`](Self::solve_many) into the column-major `x`,
@@ -481,7 +491,19 @@ macro_rules! direct_solver {
                 x: &mut [T],
                 work: &mut $crate::SolveWork<T>,
             ) -> Result<(), $crate::RslabError> {
-                $crate::numeric::direct::solve_into(self, b, 1, true, x, work)
+                self.solve_many_transpose_into(b, 1, x, work)
+            }
+
+            /// [`solve_many_transpose`](Self::solve_many_transpose) into the
+            /// column-major `x`, working in `work`.
+            pub fn solve_many_transpose_into(
+                &self,
+                b: &[T],
+                nrhs: usize,
+                x: &mut [T],
+                work: &mut $crate::SolveWork<T>,
+            ) -> Result<(), $crate::RslabError> {
+                $crate::numeric::direct::solve_into(self, b, nrhs, true, x, work)
             }
 
             /// Solve `A x = b` with iterative refinement against `a`, the matrix

@@ -216,3 +216,148 @@ fn block_arnoldi_steps_allocate_nothing() {
     });
     assert_eq!(steps, 0, "allocations in 20 steps");
 }
+
+#[test]
+fn dense_lu_and_batch_allocate_nothing() {
+    use rslab::dense::{
+        solve_batch_into, solve_batch_scratch_len, solve_dense_many_into, solve_dense_scratch_len,
+        DenseLu,
+    };
+
+    for n in [1, 2, 4, 8, 16, 32, 64] {
+        let mut a = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                a[i * n + j] = ((i * 3 + j * 5) % 7) as f64 * 0.1;
+            }
+            a[i * n + i] += (n as f64) + 2.0;
+        }
+        let b: Vec<f64> = (0..n * 3).map(|i| 1.0 + (i % 5) as f64).collect();
+        let mut out = vec![0.0; n * 3];
+        let mut packed = vec![0.0; DenseLu::<f64>::storage_len(n)];
+        let mut pivots = vec![0usize; DenseLu::<f64>::pivots_len(n)];
+        let mut scratch = vec![0.0; solve_dense_scratch_len(n, 3)];
+
+        let lu_allocs = allocs(Level::INFO, || {
+            let lu = DenseLu::factor_row_major(n, &a, &mut packed, &mut pivots).unwrap();
+            lu.solve_into(&b[..n], &mut out[..n]).unwrap();
+            lu.solve_transpose_into(&b[..n], &mut out[..n]).unwrap();
+            lu.solve_many_into(&b, 3, &mut out).unwrap();
+            lu.solve_many_transpose_into(&b, 3, &mut out).unwrap();
+        });
+        assert_eq!(lu_allocs, 0, "DenseLu n={n} allocates {lu_allocs}");
+
+        let one_shot = allocs(Level::INFO, || {
+            solve_dense_many_into(&a, &b, n, 3, &mut out, &mut scratch).unwrap();
+        });
+        assert_eq!(
+            one_shot, 0,
+            "solve_dense_many_into n={n} allocates {one_shot}"
+        );
+
+        let singular = vec![0.0f64; n * n];
+        let fail_allocs = allocs(Level::INFO, || {
+            assert!(DenseLu::factor_row_major(n, &singular, &mut packed, &mut pivots).is_err());
+        });
+        assert_eq!(
+            fail_allocs, 0,
+            "DenseLu singular n={n} allocates {fail_allocs}"
+        );
+
+        if n <= 16 {
+            let count = 12;
+            let ba: Vec<f64> = a.iter().copied().cycle().take(count * n * n).collect();
+            let bb: Vec<f64> = b[..n * 2]
+                .iter()
+                .copied()
+                .cycle()
+                .take(count * n * 2)
+                .collect();
+            let mut bout = vec![0.0; count * n * 2];
+            let mut bscratch = vec![0.0; solve_batch_scratch_len(n, 2)];
+            let batch_allocs = allocs(Level::INFO, || {
+                solve_batch_into(&ba, &bb, n, 2, count, &mut bout, &mut bscratch).unwrap();
+            });
+            assert_eq!(
+                batch_allocs, 0,
+                "solve_batch_into n={n} allocates {batch_allocs}"
+            );
+        }
+    }
+}
+
+#[test]
+fn klu_refactor_values_failure_and_auto_dense_allocate_nothing() {
+    let opts = Settings::default().with_serial(true);
+
+    let (n, r, c, v) = five_point_grid(10, false);
+    let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
+    let mut klu = KluSolver::factor(&a, &opts).unwrap();
+    let mut bad_vals = a.values.clone();
+    bad_vals.fill(0.0);
+    let b: Vec<f64> = (0..n * 2).map(|i| 1.0 + (i % 7) as f64).collect();
+    let mut x = vec![0.0; n * 2];
+    let mut work = SolveWork::new();
+
+    let klu_allocs = allocs(Level::INFO, || {
+        klu.refactor_values(&a.values).unwrap();
+        klu.solve_into(&b[..n], &mut x[..n], &mut work).unwrap();
+        klu.solve_many_transpose_into(&b, 2, &mut x, &mut work)
+            .unwrap();
+        assert!(matches!(
+            klu.refactor_values(&bad_vals),
+            Err(RslabError::SingularBasis { .. })
+        ));
+        klu.refactor_values(&a.values).unwrap();
+    });
+    assert_eq!(
+        klu_allocs, 0,
+        "KLU refactor_values + failure allocates {klu_allocs}"
+    );
+
+    for (m, want_backend) in [
+        (3, rslab::AutoBackend::Dense),
+        (10, rslab::AutoBackend::Klu),
+    ] {
+        let (n, r, c, v) = five_point_grid(m, false);
+        let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
+        let mut auto = rslab::AutoSolver::factor(&a, &opts).unwrap();
+        assert_eq!(auto.backend(), Some(want_backend));
+        let mut vals_a = a.values.clone();
+        let mut vals_b = a.values.clone();
+        vals_b[0] += 0.25;
+        let b: Vec<f64> = (0..n * 2).map(|i| 1.0 + (i % 5) as f64).collect();
+        let mut x = vec![0.0; n * 2];
+        let mut work = SolveWork::new();
+        let mut toggle = false;
+        let auto_allocs = allocs(Level::INFO, || {
+            toggle = !toggle;
+            let src = if toggle { &vals_a } else { &vals_b };
+            auto.values_mut().copy_from_slice(src);
+            auto.refactor(&opts).unwrap();
+            auto.solve_into(&b[..n], &mut x[..n], &mut work).unwrap();
+            auto.solve_transpose_into(&b[..n], &mut x[..n], &mut work)
+                .unwrap();
+            auto.solve_many_into(&b, 2, &mut x, &mut work).unwrap();
+            auto.solve_many_transpose_into(&b, 2, &mut x, &mut work)
+                .unwrap();
+        });
+        assert_eq!(
+            auto_allocs, 0,
+            "AutoSolver ({want_backend:?}, n={n}) allocates {auto_allocs}"
+        );
+        vals_a.fill(0.0);
+        if want_backend == rslab::AutoBackend::Dense {
+            let dense_fail = allocs(Level::INFO, || {
+                auto.values_mut().copy_from_slice(&vals_a);
+                assert!(auto.refactor(&opts).is_err());
+                auto.values_mut().copy_from_slice(&vals_b);
+                auto.refactor(&opts).unwrap();
+            });
+            assert_eq!(
+                dense_fail, 0,
+                "AutoSolver Dense singular allocates {dense_fail}"
+            );
+        }
+    }
+}

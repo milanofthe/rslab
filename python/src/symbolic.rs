@@ -660,10 +660,12 @@ impl PyAutoSymbolic {
     fn n(&self) -> usize {
         self.sym.n()
     }
-    /// Path family selected by predicted work: ``'klu'`` or ``'supernodal'``.
+    /// Path family selected by predicted work: ``'dense'``, ``'klu'`` or ``'supernodal'``.
     #[getter]
     fn route(&self) -> &'static str {
-        if self.sym.is_supernodal() == Some(true) {
+        if self.sym.is_dense() == Some(true) {
+            "dense"
+        } else if self.sym.is_supernodal() == Some(true) {
             "supernodal"
         } else {
             "klu"

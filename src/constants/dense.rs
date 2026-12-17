@@ -18,6 +18,40 @@ pub const JACOBI_SWEEPS: usize = 60;
 /// Contract: rounding (scalar multiply-add against the FMA of the GEMM).
 pub const DENSE_LU_BLOCK: usize = 16;
 
+/// Order up to which the `f64` dense LU runs unblocked SIMD column elimination
+/// before switching to recursive GEMM-blocked elimination (rows).
+/// Used by: `dense::lu`.
+/// Why: a `64 x 64` column-major `f64` matrix takes 32 KiB and stays in L1
+/// cache, where contiguous SIMD FMA column updates outpace GEMM packing;
+/// above 64 the recursive split into `gemm` wins.
+/// Contract: rounding (unblocked SIMD FMA against GEMM blocking).
+pub const DENSE_LU_UNBLOCKED_MAX: usize = 64;
+
+/// Maximum system order vectorized across systems in `dense::solve_batch_into`
+/// (rows).
+/// Used by: `dense::batch_lu`.
+/// Why: matches [`DENSE_LU_BLOCK`]; systems up to 16 fit their transposed
+/// SIMD-lane workspace in L1 cache and registers, while larger systems gain
+/// more from within-system SIMD and GEMM blocking.
+/// Contract: timing.
+pub const DENSE_BATCH_MAX_N: usize = 16;
+
+/// Right-hand sides handled per pass in the cross-system SIMD batch kernel
+/// (right-hand sides).
+/// Used by: `dense::batch_lu`.
+/// Why: four right-hand side columns per lane group keep the stack workspace
+/// small while amortizing the LU factorization over every right-hand side.
+/// Contract: timing.
+pub const DENSE_BATCH_MAX_K: usize = 4;
+
+/// Maximum `f64` SIMD lane width supported for stack lane staging buffers
+/// (lanes).
+/// Used by: `dense::batch_lu`.
+/// Why: AVX-512 holds 8 `f64` lanes per 512-bit register; AVX2 holds 4 and
+/// SSE2/NEON hold 2.
+/// Contract: timing.
+pub const DENSE_MAX_SIMD_LANES: usize = 8;
+
 /// Scalars of the entries of a block over those of the factors of its sum
 /// of updates below which the sum is held dense (1).
 /// Used by: `hmatrix::sum`.

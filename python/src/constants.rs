@@ -35,3 +35,12 @@ pub const C32_BYTES: usize = std::mem::size_of::<num_complex::Complex<f32>>();
 /// Contract: timing (the results do not depend on the thread count beyond
 /// rounding).
 pub const DEFAULT_THREADS: usize = 4;
+
+/// Factor entries from which a bound solve releases the GIL and lends the
+/// worker pool; below this threshold the refactorization and solve run
+/// directly on the calling thread (entries).
+/// Used by: `factor::BoundSolve`.
+/// Why: releasing and retaking the GIL plus installing the pool costs about
+/// 1 us, which outweighs small Newton steps up to a few hundred unknowns.
+/// Contract: timing.
+pub const BOUND_DETACH_NNZ: usize = 4096;
