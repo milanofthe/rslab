@@ -472,14 +472,13 @@ impl LuSymbolic {
             ns * LU_NODE_CELL_BYTES + LU_NODE_CELL_BYTES_PER_COL * n + IDX32_BYTES * passing;
         let slots =
             WORD_BYTES * (0..ns).map(|s| st.rows_l(s).len()).sum::<usize>() + IDX32_BYTES * rows;
-        let scratch: Vec<(u64, usize, usize)> = (0..ns)
+        let scratch: Vec<u64> = (0..ns)
             .map(|s| super::node::lu_node_scratch::<T>(s, sym, sched, st, &k, threads))
             .collect();
-        let mut planes: Vec<(usize, usize)> = scratch.iter().map(|&(_, p, c)| (p, c)).collect();
-        let (workers, kept) = crate::memory::worker_bytes::<T>(n, 2, threads, &mut planes);
-        let largest = scratch.iter().map(|&(b, _, _)| b).max().unwrap_or(0);
+        let (workers, kept) = crate::memory::worker_bytes(n, 2, threads);
+        let largest = scratch.iter().copied().max().unwrap_or(0);
         let pooled = crate::memory::pooled_bytes(LU_SCRATCH_POOLS, threads, largest);
-        let nodes = crate::memory::concurrent_peak(sym, threads, |s| scratch[s].0);
+        let nodes = crate::memory::concurrent_peak(sym, threads, |s| scratch[s]);
         let during = (LU_INPUT_SCALING_BYTES_PER_COL * n + vb * panels + cells + slots) as u64
             + workers
             + pooled

@@ -16,12 +16,9 @@ fn rslab_contract_constants() {
     assert_eq!(c::FORK_MIN_FLOPS, 100_000_000);
     assert_eq!(c::SCHUR_TILE, 256);
     assert_eq!(c::TRAILING_BLOCK, 16);
-    assert_eq!(c::COMPLEX_SPLIT_MIN_RATIO, 64);
-    assert_eq!(c::COMPLEX_SPLIT_TILE, 256);
     assert_eq!(c::WIDE_PANEL_MIN_NCOL, 512);
     assert_eq!(c::WIDE_PANEL_NB, 128);
     assert_eq!(c::LU_PANEL_NB, 32);
-    assert_eq!(c::SPLIT_PLANES, 3);
     assert_eq!(c::KLU_PIVOT_THRESHOLD.to_bits(), 0x3f50624dd2f1a9fc);
     assert_eq!(c::KRYLOV_TOL.to_bits(), 0x3e45798ee2308c3a);
     assert_eq!(c::KRYLOV_MAX_ITER, 400);

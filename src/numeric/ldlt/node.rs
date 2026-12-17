@@ -57,6 +57,39 @@ fn times_d<T: Scalar>(
     }
 }
 
+unsafe fn scatter_lower<T: Scalar>(
+    base: *mut T,
+    lay: Layout,
+    u_buf: &[T],
+    mrows: usize,
+    ok: &[crate::numeric::supernodal::Li],
+    gloc: &crate::numeric::supernodal::Gloc<'_>,
+    first: usize,
+    (q0, q1): (usize, usize),
+    (a, b): (usize, usize),
+    row_map: &mut Vec<u32>,
+) {
+    row_map.clear();
+    row_map.extend(ok[a..b].iter().map(|&g| gloc[g as usize]));
+    let split = row_map.partition_point(|&loc| (loc as usize) < lay.w);
+    let npk = q1 - q0;
+    for c in 0..npk {
+        let tcol = ok[q0 + c] as usize - first;
+        let col = lay.col(tcol);
+        let ucol = &u_buf[c * mrows..c * mrows + mrows];
+        let start = (q0 + c).saturating_sub(a);
+        let diag_end = split.max(start);
+        for idx in start..diag_end {
+            let dst = base.add(col.diag + row_map[idx] as usize);
+            *dst = *dst - ucol[idx];
+        }
+        for idx in diag_end..mrows {
+            let dst = base.add(col.rect + row_map[idx] as usize);
+            *dst = *dst - ucol[idx];
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ll_factor_node<T: Scalar>(
     s: usize,
@@ -74,10 +107,14 @@ pub(super) fn ll_factor_node<T: Scalar>(
     let (first, ncol) = (snode.first_col, snode.ncol);
     let nrow = sched.rows(s).len();
     let n = sym.n;
+    let lay = Layout::new(ncol, nrow - ncol);
     // SAFETY: this task owns supernode `s`; nobody reads its slot before the
     // node is done (its ancestors start after it).
-    let panel: &mut [T] = unsafe { emit.arena.slot_mut(s) };
-    let lay = Layout::new(ncol, nrow - ncol);
+    let panel: &mut [T] = unsafe {
+        emit.arena
+            .claim(s, lay.len(), nrow - ncol)
+            .expect("fixed slot")
+    };
     debug_assert_eq!(panel.len(), lay.len());
 
     // https://github.com/milanofthe/rslab/issues/288
@@ -190,7 +227,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
             let unit = |u: usize| {
                 let (ca, ce, rb0, rb1) = units[u];
                 let mut bufs = pools.cmod.take();
-                let (_, vd_buf, u_buf) = &mut *bufs;
+                let (_, vd_buf, u_buf, row_map) = &mut *bufs;
                 let mut ups: Vec<(u32, u32, u32)> = landing[by_cb[ca]..by_cb[ce]]
                     .iter()
                     .map(|e| (e.1, e.2, e.3))
@@ -266,17 +303,21 @@ pub(super) fn ll_factor_node<T: Scalar>(
                             )
                         }
                     };
-                    for c in 0..npk {
-                        let tcol = ok[q0 + c] as usize - first;
-                        let (ucol, col) = (&u_buf[c * mrows..c * mrows + mrows], lay.col(tcol));
-                        for r in a.max(q0 + c)..b {
-                            // SAFETY: an entry of this unit's columns and rows,
-                            // on or below the diagonal.
-                            unsafe {
-                                let dst = base.get().add(col.at(gloc_ref[ok[r] as usize] as usize));
-                                *dst = *dst - ucol[r - a];
-                            }
-                        }
+                    // SAFETY: entries belong to this unit's columns and rows,
+                    // on or below the diagonal.
+                    unsafe {
+                        scatter_lower(
+                            base.get(),
+                            lay,
+                            u_buf,
+                            mrows,
+                            ok,
+                            gloc_ref,
+                            first,
+                            (q0, q1),
+                            (a, b),
+                            row_map,
+                        );
                     }
                 }
             };
@@ -284,7 +325,7 @@ pub(super) fn ll_factor_node<T: Scalar>(
         }
 
         let mut bufs = pools.cmod.take();
-        let (vc, vd_buf, u_buf) = &mut *bufs;
+        let (vc, vd_buf, u_buf, row_map) = &mut *bufs;
         for &Span {
             k: kk, l: (p0, p1), ..
         } in spans.iter().filter(|_| !tiled)
@@ -351,13 +392,20 @@ pub(super) fn ll_factor_node<T: Scalar>(
                         usize::MAX,
                     )
                 };
-                for c in 0..npk {
-                    let tcol = ok[p0 + c] as usize - first;
-                    let (ucol, col) = (&u_buf[c * mrows..c * mrows + mrows], lay.col(tcol));
-                    for r in (p0 + c)..nok {
-                        let dst = col.at(gloc[ok[r] as usize] as usize);
-                        panel[dst] = panel[dst] - ucol[r - p0];
-                    }
+                // SAFETY: `panel` is uniquely owned by this supernode task.
+                unsafe {
+                    scatter_lower(
+                        panel.as_mut_ptr(),
+                        lay,
+                        u_buf,
+                        mrows,
+                        ok,
+                        &gloc,
+                        first,
+                        (p0, p1),
+                        (p0, nok),
+                        row_map,
+                    );
                 }
             }
         }
@@ -372,13 +420,11 @@ pub(super) fn ll_node_scratch<T: Scalar>(
     sched: &LlSchedule,
     k: &crate::Kernels,
     workers: usize,
-) -> (u64, usize, usize) {
-    use super::gemm::lower_tile_planes;
+) -> u64 {
     use crate::memory::grown;
     let vb = std::mem::size_of::<T>();
     let ncol = sym.supernodes[s].ncol;
-    let (cdiv, mut planes, cdiv_copies) =
-        super::bunch_kaufman::ll_cdiv_scratch::<T>(ncol, sched.rows(s).len(), k, workers);
+    let cdiv = super::bunch_kaufman::ll_cdiv_scratch::<T>(ncol, sched.rows(s).len(), k, workers);
     let plan = crate::numeric::supernodal::CmodPlan::new(
         sym,
         s,
@@ -396,24 +442,15 @@ pub(super) fn ll_node_scratch<T: Scalar>(
     };
     if plan.forks {
         let nb = ((SCHUR_TILE / PANEL_BLOCK).max(1) * PANEL_BLOCK).min(ncol.max(1));
-        let (mut vd, mut u, mut slab_planes) = (0, 0, 0);
+        let (mut vd, mut u) = (0, 0);
         for sp in &plan.spans {
             let (nck, ok) = updater(sp.k);
             let rows = ok.len() - sp.l.0;
             vd = grown(vd, nb * nck);
             u = grown(u, rows * nb);
-            if T::COMPLEX {
-                slab_planes = slab_planes.max(lower_tile_planes(rows, nb, nck, usize::MAX));
-            }
         }
         let at_once = workers.max(1);
-        let copies = if slab_planes > 0 {
-            at_once.max(cdiv_copies)
-        } else {
-            cdiv_copies
-        };
-        let bytes = (((vd + u) * at_once * vb) as u64).max(cdiv);
-        (bytes, planes.max(slab_planes), copies)
+        (((vd + u) * at_once * vb) as u64).max(cdiv)
     } else {
         let (mut vc, mut vd, mut u) = (0, 0, 0);
         for sp in &plan.spans {
@@ -425,11 +462,8 @@ pub(super) fn ll_node_scratch<T: Scalar>(
             } else {
                 vd = grown(vd, npk * nck);
                 u = grown(u, (ok.len() - p0) * npk);
-                if T::COMPLEX {
-                    planes = planes.max(lower_tile_planes(ok.len() - p0, npk, nck, usize::MAX));
-                }
             }
         }
-        (((vc + vd + u) * vb) as u64 + cdiv, planes, cdiv_copies)
+        ((vc + vd + u) * vb) as u64 + cdiv
     }
 }

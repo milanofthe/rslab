@@ -1,11 +1,9 @@
 //! Memory accounting: what scratch is kept, and the fixed terms of the
 //! memory plan.
 
-/// The most heap one scratch object, and one worker's buffer of split
-/// planes, keep between the kernels that borrow them; larger ones are freed
-/// when given back (bytes).
-/// Used by: `supernodal::store`, `dense::gemm_backend`, `memory::worker_bytes`,
-/// `memory::pooled_bytes`.
+/// The most heap one scratch object keeps between the kernels that borrow it;
+/// larger ones are freed when given back (bytes).
+/// Used by: `supernodal::store`, `memory::pooled_bytes`.
 /// Why: small factorizations (Newton loops up to some thousand unknowns)
 /// keep all their scratch and refactor without allocating; on large ones a
 /// node that needs more allocates its own, which its flops dwarf, and what

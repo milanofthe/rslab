@@ -4,21 +4,6 @@
 use crate::constants::SCHUR_TILE;
 use crate::scalar::Scalar;
 
-pub(super) fn lower_tile_planes(m: usize, ncols: usize, k: usize, par_cdiv: usize) -> usize {
-    let mut worst = 0;
-    let mut c0 = 0;
-    while c0 < ncols {
-        let tw = SCHUR_TILE.min(ncols - c0);
-        let mrows = m - c0;
-        let par = (mrows as u128) * (tw as u128) * (k as u128) >= par_cdiv as u128;
-        worst = worst.max(crate::dense::gemm_backend::split_plane_entries(
-            mrows, tw, k, par,
-        ));
-        c0 += tw;
-    }
-    worst
-}
-
 // https://github.com/milanofthe/rslab/issues/288
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn lower_tile_gemm<T: Scalar>(
@@ -66,25 +51,4 @@ pub(super) unsafe fn lower_tile_gemm<T: Scalar>(
         );
         c0 += tw;
     }
-}
-
-pub(super) fn schur_tile_planes(
-    mt: usize,
-    (c0, c1): (usize, usize),
-    pw: usize,
-    (tw, rb): (usize, usize),
-) -> (usize, usize) {
-    use crate::dense::gemm_backend::split_plane_entries;
-    let (tw, rb) = (tw.max(1), rb.max(1));
-    let (mut worst, mut pieces) = (0, 0);
-    let mut a = c0;
-    while a < c1 {
-        let b = (a + tw).min(c1);
-        worst = worst
-            .max(split_plane_entries(b - a, b - a, pw, false))
-            .max(split_plane_entries(rb.min(mt - b), b - a, pw, false));
-        pieces += 1 + (mt - b).div_ceil(rb);
-        a = b;
-    }
-    (worst, pieces)
 }

@@ -77,26 +77,6 @@ pub const LU_DEEP_ROWS: usize = 256;
 /// Contract: rounding.
 pub const TRAILING_BLOCK: usize = 16;
 
-/// A complex product runs as real products on split planes when its flops
-/// `m n k` are at least this many times its plane copies `m k + k n + m n`
-/// (1); thin products lose on the copies.
-/// Used by: `dense::gemm_backend`.
-/// Why: the split saves a quarter of the kernel time and its copies are
-/// memory traffic, so a thin product (one short dimension: the rank-`k`
-/// panel updates, or the narrow updates of a left-looking LU) loses. On a
-/// Ryzen 9900X a MoM LU factorization took 20% longer at 8 workers with
-/// every product above 8k flops split, and the same as direct at `64`.
-/// Contract: rounding.
-pub const COMPLEX_SPLIT_MIN_RATIO: usize = 64;
-
-/// Tile edge of the complex split, which bounds its scratch (entries): the
-/// planes of one tile of the product (`3 (2 tile k + tile^2)` reals) are the
-/// whole scratch.
-/// Used by: `dense::gemm_backend`.
-/// Why: tuned default.
-/// Contract: rounding.
-pub const COMPLEX_SPLIT_TILE: usize = 256;
-
 /// Nodes with at least this many columns take wide cdiv panels of at least
 /// [`WIDE_PANEL_NB`] columns, LDL^T and LU alike (columns).
 /// Used by: `numeric::gemm_tuning::panel_width`.
@@ -127,15 +107,6 @@ pub const LU_PANEL_NB: usize = 32;
 /// Why: tuned default; the rows are independent.
 /// Contract: timing (each row is solved alike in any blocking).
 pub const TRSM_ROWS: usize = 256;
-
-/// Real planes per complex operand of a split product: the real part, the
-/// imaginary part and their sum, the three products of the 3M method
-/// (planes).
-/// Used by: `dense::gemm_backend::complex_gemm_3m`,
-/// `dense::gemm_backend::split_plane_entries`.
-/// Why: the method's definition.
-/// Contract: definition.
-pub const SPLIT_PLANES: usize = 3;
 
 /// Row-length buffers of the LDL^T panel kernel: the two pivot columns and
 /// their lookahead twins (buffers).

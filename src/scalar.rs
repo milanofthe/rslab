@@ -35,8 +35,7 @@ pub trait Scalar:
     + Div<Output = Self>
     + Neg<Output = Self>
 {
-    /// Complex field: its GEMMs may run on split real planes (see
-    /// `dense::gemm_backend`), which the memory plan counts.
+    /// Complex field marker.
     const COMPLEX: bool = false;
     /// The unit roundoff of the working precision (`f64::EPSILON` for the
     /// double types, `f32::EPSILON` for the single ones), as an `f64`.
@@ -262,7 +261,7 @@ macro_rules! complex_methods {
             conj_rhs: bool,
             mode: gemm::Parallelism,
         ) {
-            crate::dense::gemm_backend::complex_gemm(
+            gemm::gemm(
                 m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs,
                 alpha, beta, conj_dst, conj_lhs, conj_rhs, mode,
             )

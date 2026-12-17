@@ -224,8 +224,7 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
         unsafe {
             if is_diagonal_block {
                 let mut diag = pool.take();
-                diag.clear();
-                diag.resize(w * w, T::zero());
+                crate::memory::grow(&mut diag, w * w);
                 gemm(
                     w,
                     w,
