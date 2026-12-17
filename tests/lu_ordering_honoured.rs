@@ -1,34 +1,16 @@
-//! `LuSolver::factor(a, opts)` must analyze with the caller's settings: the ordering
-//! method in `opts` decides the fill. (Regression: the one-shot factor path called the
-//! default analysis and silently factored every matrix with AMD, whatever `opts` said.)
-use num_complex::Complex;
-use rslab::{GeneralCsc, LuSolver, OrderingMethod, Settings};
+//! `LuSolver::factor(a, opts)` and `LdltSolver::factor(a, opts)` must analyze
+//! with the caller's ordering setting rather than silently defaulting to AMD.
 
-fn grid(k: usize) -> GeneralCsc<Complex<f64>> {
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(Complex::new(4.0, 0.1));
-            for (di, dj) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
-                let (ii, jj) = (i as i64 + di, j as i64 + dj);
-                if ii >= 0 && jj >= 0 && (ii as usize) < k && (jj as usize) < k {
-                    rows.push(p);
-                    cols.push(ii as usize * k + jj as usize);
-                    vals.push(Complex::new(-1.0, 0.0));
-                }
-            }
-        }
-    }
-    GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap()
-}
+pub mod common;
+
+use common::grid::{grid2d_general, grid2d_lower};
+use num_complex::Complex;
+use rslab::{LdltSolver, LuSolver, OrderingMethod, Settings};
 
 #[test]
 fn factor_honours_the_ordering_in_the_settings() {
-    let a = grid(60);
+    let off = Complex::new(-1.0, 0.0);
+    let a = grid2d_general(60, Complex::new(4.0, 0.1), off, off, off, off);
     let fill = |m: OrderingMethod| {
         LuSolver::factor(&a, &Settings::exact().with_ordering(m))
             .unwrap()
@@ -42,42 +24,19 @@ fn factor_honours_the_ordering_in_the_settings() {
     // https://github.com/milanofthe/rslab/issues/294
     assert!(
         rcm > amd * 3 / 2 && rcm > nd * 3 / 2,
-        "the band ordering RCM does not fill far above AMD and ND on a 2D grid, so the ordering is ignored: amd {amd} nd {nd} rcm {rcm}"
+        "RCM should fill far above AMD and ND: amd {amd} nd {nd} rcm {rcm}"
     );
-    assert_ne!(amd, rcm, "the ordering setting is ignored");
-}
+    assert_ne!(amd, rcm);
 
-#[test]
-fn ldlt_factor_with_honours_the_ordering_in_the_settings() {
-    use rslab::{CscMatrix, LdltSolver};
-    let k = 60usize;
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(4.0f64);
-            for (di, dj) in [(1usize, 0usize), (0, 1)] {
-                let (ii, jj) = (i + di, j + dj);
-                if ii < k && jj < k {
-                    rows.push(ii * k + jj);
-                    cols.push(p);
-                    vals.push(-1.0);
-                }
-            }
-        }
-    }
-    let a = CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap();
-    let fill = |m: OrderingMethod| {
-        LdltSolver::factor(&a, &Settings::exact().with_ordering(m))
+    let sym = grid2d_lower(60, 4.0f64, -1.0);
+    let sym_fill = |m: OrderingMethod| {
+        LdltSolver::factor(&sym, &Settings::exact().with_ordering(m))
             .unwrap()
             .factor_nnz()
     };
-    let (amd, rcm) = (fill(OrderingMethod::Amd), fill(OrderingMethod::Rcm));
+    let (amd, rcm) = (sym_fill(OrderingMethod::Amd), sym_fill(OrderingMethod::Rcm));
     assert!(
         rcm > amd * 3 / 2,
-        "the band ordering RCM does not fill far above AMD on a 2D grid, so the ordering is ignored: amd {amd} rcm {rcm}"
+        "RCM should fill far above AMD on LDLT: amd {amd} rcm {rcm}"
     );
 }

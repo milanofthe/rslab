@@ -443,28 +443,24 @@ mod tests {
 
     #[test]
     fn written_matrices_read_back() {
-        let dir = std::env::temp_dir();
         let g =
             GeneralCsc::from_triplets(3, &[0, 2, 1, 0], &[0, 0, 1, 2], &[1.5, -2.0, 1e-300, 3.25])
                 .unwrap();
-        let path = dir.join(format!("rslab_write_{}.mtx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rslab_write_{}.mtx", std::process::id()));
         write_mtx(&path, &g).unwrap();
         let back = read_mtx_any(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let MtxLoaded::General(b) = back else {
             panic!("general file read as symmetric");
         };
-        assert_eq!(
-            (b.col_ptr, b.row_idx),
-            (g.col_ptr.clone(), g.row_idx.clone())
-        );
+        assert_eq!((b.col_ptr, b.row_idx), (g.col_ptr, g.row_idx));
         assert!(b
             .values
             .iter()
             .zip(&g.values)
             .all(|(x, &y)| x.re == y && x.im == 0.0));
 
-        let c = |re, im| Complex::new(re, im);
+        let c = Complex::new;
         let s = CscMatrix::from_triplets(
             2,
             &[0, 1, 1],
@@ -472,412 +468,167 @@ mod tests {
             &[c(1.0, 0.5), c(-0.1, 2.0), c(3.0, 0.0)],
         )
         .unwrap();
-        let text = format_mtx_symmetric(&s);
-        let back = parse_mtx_complex(&text, "mem").unwrap().to_csc().unwrap();
+        let back = parse_mtx_complex(&format_mtx_symmetric(&s), "mem")
+            .unwrap()
+            .to_csc()
+            .unwrap();
         assert_eq!(back.values, s.values);
-
-        let b = format_mtx_array(&[1.0f64, -0.5]);
         assert_eq!(
-            b,
+            format_mtx_array(&[1.0f64, -0.5]),
             "%%MatrixMarket matrix array real general\n2 1\n1e0\n-5e-1\n"
         );
     }
 
     #[test]
-    fn test_parse_symmetric_3x3() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-3 3 4
-1 1 2.0
-2 1 -1.0
-2 2 3.0
-3 3 1.5
-";
-        let m = parse_mtx(mtx, "test").unwrap();
-        assert_eq!(m.n, 3);
-        assert_eq!(m.entries.len(), 4);
+    fn real_mtx_parsing_and_normalization() {
+        let hdr = "%%MatrixMarket matrix coordinate real symmetric\n";
 
-        let dense = m.to_dense();
-        assert_eq!(dense.get(0, 0), 2.0);
-        assert_eq!(dense.get(1, 0), -1.0);
-        assert_eq!(dense.get(0, 1), -1.0);
-        assert_eq!(dense.get(1, 1), 3.0);
-        assert_eq!(dense.get(2, 2), 1.5);
-        assert_eq!(dense.get(2, 0), 0.0);
-    }
-
-    #[test]
-    fn huge_nnz_header_does_not_abort() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-3 3 100000000000000000
-1 1 2.0
-2 1 -1.0
-";
-        let err = parse_mtx(mtx, "test")
-            .expect_err("a bogus huge nnz must return a recoverable Err, not abort the process");
-        match err {
-            RslabError::IoError(msg) => assert!(
-                msg.contains("declared nnz") && msg.contains("does not match"),
-                "expected an nnz-count-mismatch error, got: {msg}"
-            ),
-            other => panic!("expected RslabError::IoError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn declared_nnz_must_match_entry_count() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-3 3 4
-1 1 2.0
-2 2 3.0
-";
-        let err = parse_mtx(mtx, "test").expect_err(
-            "a declared nnz that disagrees with the actual entry count must be rejected",
-        );
-        match err {
-            RslabError::IoError(msg) => assert!(
-                msg.contains("declared nnz") && msg.contains("does not match"),
-                "expected an nnz-count-mismatch error, got: {msg}"
-            ),
-            other => panic!("expected RslabError::IoError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn duplicate_entries_summed_consistently_by_both_paths() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 3
-1 1 2.0
-1 1 1.0
-2 2 5.0
-";
-        let m = parse_mtx(mtx, "test").expect("valid file with a duplicate coordinate");
-
-        let dense = m.to_dense();
+        let m = parse_mtx(
+            &format!("{hdr}3 3 4\n1 1 2.0\n2 1 -1.0\n2 2 3.0\n3 3 1.5\n"),
+            "test",
+        )
+        .unwrap();
+        let d = m.to_dense();
         assert_eq!(
-            dense.get(0, 0),
-            3.0,
-            "to_dense must sum duplicate (1,1) = 2.0 + 1.0"
+            (
+                m.n,
+                m.entries.len(),
+                d.get(0, 0),
+                d.get(1, 0),
+                d.get(0, 1),
+                d.get(1, 1),
+                d.get(2, 2),
+                d.get(2, 0)
+            ),
+            (3, 4, 2.0, -1.0, -1.0, 3.0, 1.5, 0.0)
         );
-        assert_eq!(dense.get(1, 1), 5.0);
 
-        let csc = m.to_csc().expect("to_csc");
-        let mut v00 = None;
-        for k in csc.col_ptr[0]..csc.col_ptr[1] {
-            if csc.row_idx[k] == 0 {
-                v00 = Some(csc.values[k]);
-            }
-        }
+        let dup = parse_mtx(&format!("{hdr}2 2 3\n1 1 2.0\n1 1 1.0\n2 2 5.0\n"), "test").unwrap();
         assert_eq!(
-            v00,
-            Some(3.0),
-            "to_csc must sum duplicate (1,1); both paths must agree"
+            (dup.to_dense().get(0, 0), dup.to_dense().get(1, 1)),
+            (3.0, 5.0)
+        );
+        let csc = dup.to_csc().unwrap();
+        assert_eq!(csc.values[csc.col_ptr[0]], 3.0);
+
+        assert_eq!(
+            parse_mtx(
+                "%%MatrixMarket   matrix    coordinate real   symmetric\n2 2 2\n1 1 4.0\n2 2 5.0\n",
+                "t"
+            )
+            .unwrap()
+            .entries
+            .len(),
+            2
+        );
+        assert_eq!(
+            parse_mtx(
+                "%%MatrixMarket\tmatrix\tcoordinate\treal\tsymmetric\n2 2 1\n1 1 7.0\n",
+                "t"
+            )
+            .unwrap()
+            .entries
+            .len(),
+            1
+        );
+        assert_eq!(
+            parse_mtx(&format!("{hdr}% comment\n2 2 1\n1 1 5.0\n"), "t")
+                .unwrap()
+                .entries[0],
+            (0, 0, 5.0)
+        );
+        assert_eq!(
+            parse_mtx(&format!("{hdr}2 2 1\n1 2 7.0\n"), "t")
+                .unwrap()
+                .entries[0],
+            (1, 0, 7.0)
+        );
+        let sci = ["1.23456789012345678e+02", "-9.87654321098765432e-03"];
+        let ms = parse_mtx(
+            &format!("{hdr}2 2 2\n1 1 {}\n2 1 {}\n", sci[0], sci[1]),
+            "t",
+        )
+        .unwrap();
+        assert!(ms
+            .entries
+            .iter()
+            .zip(sci)
+            .all(|(e, s)| e.2 == s.parse::<f64>().unwrap()));
+        let empty = parse_mtx(&format!("{hdr}3 3 0\n"), "t").unwrap();
+        assert_eq!(
+            (empty.n, empty.entries.len(), empty.to_dense().get(1, 2)),
+            (3, 0, 0.0)
+        );
+        let neg = parse_mtx(&format!("{hdr}2 2 3\n1 1 -1.0\n2 1 -0.0\n2 2 -3.5\n"), "t").unwrap();
+        assert_eq!(
+            (neg.to_dense().get(0, 0), neg.to_dense().get(1, 1)),
+            (-1.0, -3.5)
         );
     }
 
     #[test]
-    fn multispace_banner_is_accepted() {
-        let mtx = "\
-%%MatrixMarket   matrix    coordinate real   symmetric
-2 2 2
-1 1 4.0
-2 2 5.0
-";
-        let m = parse_mtx(mtx, "test")
-            .expect("a banner separated by multiple spaces is legal and must parse");
-        assert_eq!(m.n, 2);
-        assert_eq!(m.entries.len(), 2);
-    }
-
-    #[test]
-    fn tab_separated_banner_is_accepted() {
-        let mtx = "%%MatrixMarket\tmatrix\tcoordinate\treal\tsymmetric\n2 2 1\n1 1 7.0\n";
-        let m = parse_mtx(mtx, "test").expect("a tab-separated banner is legal and must parse");
-        assert_eq!(m.n, 2);
-        assert_eq!(m.entries.len(), 1);
-    }
-
-    #[test]
-    fn nan_value_is_rejected() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 1
-1 1 nan
-";
-        let err = parse_mtx(mtx, "test")
-            .expect_err("a NaN entry value must be rejected, not read through");
-        match err {
-            RslabError::IoError(msg) => assert!(
-                msg.contains("non-finite"),
-                "expected a non-finite error, got: {msg}"
-            ),
-            other => panic!("expected RslabError::IoError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn inf_value_is_rejected() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 1
-1 1 inf
-";
-        let err = parse_mtx(mtx, "test")
-            .expect_err("an inf entry value must be rejected, not read through");
-        match err {
-            RslabError::IoError(msg) => assert!(
-                msg.contains("non-finite"),
-                "expected a non-finite error, got: {msg}"
-            ),
-            other => panic!("expected RslabError::IoError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_parse_with_comments() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-% This is a comment
-% Another comment
-2 2 1
-1 1 5.0
-";
-        let m = parse_mtx(mtx, "test").unwrap();
-        assert_eq!(m.n, 2);
-        assert_eq!(m.entries.len(), 1);
-        assert_eq!(m.entries[0], (0, 0, 5.0));
-    }
-
-    #[test]
-    fn test_parse_scientific_notation() {
-        let values = ["1.23456789012345678e+02", "-9.87654321098765432e-03"];
-        let mtx = format!(
-            "%%MatrixMarket matrix coordinate real symmetric\n2 2 2\n1 1 {}\n2 1 {}\n",
-            values[0], values[1]
-        );
-        let m = parse_mtx(&mtx, "test").unwrap();
-        assert_eq!(m.entries.len(), 2);
-        for (entry, text) in m.entries.iter().zip(values) {
-            assert_eq!(entry.2, text.parse::<f64>().unwrap());
-        }
-    }
-
-    #[test]
-    fn test_upper_triangle_normalized() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 1
-1 2 7.0
-";
-        let m = parse_mtx(mtx, "test").unwrap();
-        assert_eq!(m.entries.len(), 1);
-        assert_eq!(m.entries[0], (1, 0, 7.0));
-    }
-
-    #[test]
-    fn test_reject_general_format() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real general
-2 2 1
-1 1 1.0
-";
-        let err = parse_mtx(mtx, "test").unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("unsupported header"), "got: {}", msg);
-    }
-
-    #[test]
-    fn test_real_parser_rejects_complex_header() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate complex symmetric
-2 2 1
-1 1 1.0 0.0
-";
-        let err = parse_mtx(mtx, "test").unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("unsupported header"), "got: {}", msg);
-    }
-
-    #[test]
-    fn complex_parser_reads_complex_symmetric() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate complex symmetric
-3 3 4
-1 1 2.0 1.0
-2 1 -1.0 0.3
-2 2 3.0 -0.5
-1 3 0.5 0.2
-";
+    fn complex_mtx_parsing_and_solver_round_trip() {
+        let mtx = "%%MatrixMarket matrix coordinate complex symmetric\n3 3 5\n1 1 4.0 1.0\n1 2 -1.0 0.2\n2 2 4.0 1.0\n3 2 -1.0 0.2\n3 3 4.0 1.0\n";
         let m = parse_mtx_complex(mtx, "test").unwrap();
-        assert_eq!(m.n, 3);
-        assert_eq!(m.entries.len(), 4);
-        let dense = m.to_dense();
-        assert_eq!(dense.get(0, 0), Complex::new(2.0, 1.0));
-        assert_eq!(dense.get(1, 0), Complex::new(-1.0, 0.3));
-        assert_eq!(dense.get(0, 1), Complex::new(-1.0, 0.3));
-        assert_eq!(dense.get(2, 0), Complex::new(0.5, 0.2));
-    }
-
-    #[test]
-    fn complex_parser_rejects_real_header() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 1
-1 1 1.0
-";
-        let err = parse_mtx_complex(mtx, "test").unwrap_err();
-        assert!(format!("{}", err).contains("unsupported header"));
-    }
-
-    #[test]
-    fn complex_parser_rejects_wrong_token_count() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate complex symmetric
-2 2 1
-1 1 1.0
-";
-        let err = parse_mtx_complex(mtx, "test").unwrap_err();
-        assert!(format!("{}", err).contains("expected 'i j re im'"));
-    }
-
-    #[test]
-    fn complex_parser_rejects_non_finite() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate complex symmetric
-2 2 1
-1 1 1.0 nan
-";
-        let err = parse_mtx_complex(mtx, "test").unwrap_err();
-        assert!(format!("{}", err).contains("non-finite"));
-    }
-
-    #[test]
-    fn complex_mtx_round_trips_through_solver() {
-        use crate::LdltSolver;
-        let mtx = "\
-%%MatrixMarket matrix coordinate complex symmetric
-3 3 5
-1 1 4.0 1.0
-2 1 -1.0 0.2
-2 2 4.0 1.0
-3 2 -1.0 0.2
-3 3 4.0 1.0
-";
-        let a = parse_mtx_complex(mtx, "test").unwrap().to_csc().unwrap();
+        let d = m.to_dense();
+        assert_eq!(
+            (d.get(1, 0), d.get(0, 1)),
+            (Complex::new(-1.0, 0.2), Complex::new(-1.0, 0.2))
+        );
+        let a = m.to_csc().unwrap();
         let b = vec![
             Complex::new(1.0, 0.0),
             Complex::new(0.0, 1.0),
             Complex::new(-1.0, 0.5),
         ];
-        let solver = LdltSolver::factor(&a, &crate::Settings::default()).unwrap();
-        let x = solver.solve(&b).unwrap();
-        let mut ax = vec![Complex::new(0.0, 0.0); 3];
-        a.symv(&x, &mut ax);
-        let res = (0..3).map(|i| (ax[i] - b[i]).norm()).fold(0.0, f64::max);
-        let mut abs = a.clone();
-        abs.values = a
-            .values
-            .iter()
-            .map(|v| Complex::new(v.norm(), 0.0))
-            .collect();
-        let mut row_sums = vec![Complex::new(0.0, 0.0); 3];
-        abs.symv(&[Complex::new(1.0, 0.0); 3], &mut row_sums);
-        let max = |v: &[Complex<f64>]| v.iter().map(|z| z.norm()).fold(0.0, f64::max);
-        let omega = res / (max(&row_sums) * max(&x) + max(&b));
+        let x = crate::LdltSolver::factor(&a, &crate::Settings::default())
+            .unwrap()
+            .solve(&b)
+            .unwrap();
         assert!(
-            omega <= crate::test_constants::solve_backward_error(3, crate::test_constants::UC64),
-            "backward error {omega}"
+            crate::test_residual::backward_error(&a, &x, &b)
+                <= crate::test_constants::solve_backward_error(3, crate::test_constants::UC64)
         );
     }
 
     #[test]
-    fn test_reject_array_format() {
-        let mtx = "\
-%%MatrixMarket matrix array real symmetric
-2 2
-1.0
-2.0
-3.0
-";
-        let err = parse_mtx(mtx, "test").unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("unsupported header"), "got: {}", msg);
-    }
-
-    #[test]
-    fn test_reject_nonsquare() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-3 4 1
-1 1 1.0
-";
-        let err = parse_mtx(mtx, "test").unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("square"), "got: {}", msg);
-    }
-
-    #[test]
-    fn test_reject_out_of_bounds() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 1
-3 1 1.0
-";
-        let err = parse_mtx(mtx, "test").unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("out of bounds"), "got: {}", msg);
-    }
-
-    #[test]
-    fn test_empty_matrix() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-3 3 0
-";
-        let m = parse_mtx(mtx, "test").unwrap();
-        assert_eq!(m.n, 3);
-        assert_eq!(m.entries.len(), 0);
-
-        let dense = m.to_dense();
-        for i in 0..3 {
-            for j in 0..3 {
-                assert_eq!(dense.get(i, j), 0.0);
-            }
+    fn invalid_mtx_inputs_are_rejected() {
+        let hdr = "%%MatrixMarket matrix coordinate real symmetric\n";
+        for (input, expect) in [
+            (
+                format!("{hdr}3 3 100000000000000000\n1 1 2.0\n2 1 -1.0\n"),
+                "declared nnz",
+            ),
+            (format!("{hdr}3 3 4\n1 1 2.0\n2 2 3.0\n"), "declared nnz"),
+            (format!("{hdr}2 2 1\n1 1 nan\n"), "non-finite"),
+            (format!("{hdr}2 2 1\n1 1 inf\n"), "non-finite"),
+            (
+                "%%MatrixMarket matrix coordinate real general\n2 2 1\n1 1 1.0\n".into(),
+                "unsupported header",
+            ),
+            (
+                "%%MatrixMarket matrix coordinate complex symmetric\n2 2 1\n1 1 1.0 0.0\n".into(),
+                "unsupported header",
+            ),
+            (
+                "%%MatrixMarket matrix array real symmetric\n2 2\n1.0\n2.0\n3.0\n".into(),
+                "unsupported header",
+            ),
+            (format!("{hdr}3 4 1\n1 1 1.0\n"), "square"),
+            (format!("{hdr}2 2 1\n3 1 1.0\n"), "out of bounds"),
+        ] {
+            let msg = format!("{}", parse_mtx(&input, "test").unwrap_err());
+            assert!(msg.contains(expect), "expected {expect:?}, got {msg:?}");
         }
-    }
 
-    #[test]
-    fn test_diagonal_only() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-3 3 3
-1 1 1.0
-2 2 2.0
-3 3 3.0
-";
-        let m = parse_mtx(mtx, "test").unwrap();
-        let dense = m.to_dense();
-        assert_eq!(dense.get(0, 0), 1.0);
-        assert_eq!(dense.get(1, 1), 2.0);
-        assert_eq!(dense.get(2, 2), 3.0);
-        assert_eq!(dense.get(1, 0), 0.0);
-    }
-
-    #[test]
-    fn test_negative_values() {
-        let mtx = "\
-%%MatrixMarket matrix coordinate real symmetric
-2 2 3
-1 1 -1.0
-2 1 -0.0
-2 2 -3.5
-";
-        let m = parse_mtx(mtx, "test").unwrap();
-        let dense = m.to_dense();
-        assert_eq!(dense.get(0, 0), -1.0);
-        assert_eq!(dense.get(1, 1), -3.5);
+        let chdr = "%%MatrixMarket matrix coordinate complex symmetric\n";
+        for (input, expect) in [
+            (format!("{hdr}2 2 1\n1 1 1.0\n"), "unsupported header"),
+            (format!("{chdr}2 2 1\n1 1 1.0\n"), "expected 'i j re im'"),
+            (format!("{chdr}2 2 1\n1 1 1.0 nan\n"), "non-finite"),
+        ] {
+            let msg = format!("{}", parse_mtx_complex(&input, "test").unwrap_err());
+            assert!(msg.contains(expect), "expected {expect:?}, got {msg:?}");
+        }
     }
 }

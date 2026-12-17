@@ -4,6 +4,7 @@
 pub mod common;
 
 use common::constants::{gamma, recomputed_residual, U64};
+use common::grid::{tridiag_general, tridiag_lower};
 use num_complex::Complex64 as Z;
 use rslab::prelude::*;
 use rslab::{
@@ -56,18 +57,7 @@ fn normwise_certifies_what_componentwise_rejects() {
 #[test]
 fn default_policy_stops_at_the_target() {
     let n = 60;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..n {
-        rows.push(i);
-        cols.push(i);
-        vals.push(4.0);
-        if i + 1 < n {
-            rows.push(i + 1);
-            cols.push(i);
-            vals.push(-1.0);
-        }
-    }
-    let a = CscMatrix::<f64>::from_triplets(n, &rows, &cols, &vals).unwrap();
+    let a = tridiag_lower(n, 4.0, -1.0);
     let b: Vec<f64> = (0..n).map(|i| 1.0 + i as f64).collect();
     let f = LdltSolver::factor(&a, &Settings::default()).unwrap();
 
@@ -134,21 +124,7 @@ fn entry_points_agree_bitwise() {
 #[test]
 fn lu_and_klu_report_the_same_way() {
     let n = 30;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..n {
-        rows.push(i);
-        cols.push(i);
-        vals.push(5.0);
-        if i + 1 < n {
-            rows.push(i + 1);
-            cols.push(i);
-            vals.push(-1.0);
-            rows.push(i);
-            cols.push(i + 1);
-            vals.push(-2.0);
-        }
-    }
-    let a = GeneralCsc::<f64>::from_triplets(n, &rows, &cols, &vals).unwrap();
+    let a = tridiag_general(n, 5.0, -1.0, -2.0);
     let b: Vec<f64> = (0..n).map(|i| 1.0 + (i % 3) as f64).collect();
 
     let lu = LuSolver::factor(&a, &Settings::default()).unwrap();

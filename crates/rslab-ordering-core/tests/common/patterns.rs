@@ -17,28 +17,22 @@ pub fn csc_from_triples(n: usize, triples: &[(usize, usize)]) -> (Vec<i32>, Vec<
     col_ptr.push(0);
     let mut row_idx: Vec<i32> = Vec::new();
     for col in &cols {
-        for &r in col {
-            row_idx.push(r);
-        }
+        row_idx.extend_from_slice(col);
         col_ptr.push(row_idx.len() as i32);
     }
     (col_ptr, row_idx)
 }
 
 pub fn arrow(n: usize) -> (Vec<i32>, Vec<i32>) {
-    let mut t = Vec::new();
-    for i in 0..n {
-        t.push((i, i));
-    }
-    for i in 1..n {
-        t.push((0, i));
-    }
+    let t: Vec<(usize, usize)> = (0..n)
+        .map(|i| (i, i))
+        .chain((1..n).map(|i| (0, i)))
+        .collect();
     csc_from_triples(n, &t)
 }
 
-pub fn grid_2d(m: usize, n: usize) -> (Vec<i32>, Vec<i32>) {
+pub fn grid_triples(m: usize, n: usize) -> Vec<(usize, usize)> {
     let idx = |r: usize, c: usize| r * n + c;
-    let total = m * n;
     let mut t = Vec::new();
     for r in 0..m {
         for c in 0..n {
@@ -52,5 +46,9 @@ pub fn grid_2d(m: usize, n: usize) -> (Vec<i32>, Vec<i32>) {
             }
         }
     }
-    csc_from_triples(total, &t)
+    t
+}
+
+pub fn grid_2d(m: usize, n: usize) -> (Vec<i32>, Vec<i32>) {
+    csc_from_triples(m * n, &grid_triples(m, n))
 }

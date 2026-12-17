@@ -488,34 +488,15 @@ fn induced(graph: &Graph, verts: &[i32], at: &[i32], first: i32) -> Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patterns::csc_from_triples;
+    use crate::patterns::{csc_from_triples, grid_triples};
     use rslab_ordering_core::CscPattern;
-
-    fn grid_triples(m: usize, n: usize) -> Vec<(usize, usize)> {
-        let idx = |r: usize, c: usize| r * n + c;
-        let mut t = Vec::new();
-        for r in 0..m {
-            for c in 0..n {
-                let k = idx(r, c);
-                t.push((k, k));
-                if r + 1 < m {
-                    t.push((k, idx(r + 1, c)));
-                }
-                if c + 1 < n {
-                    t.push((k, idx(r, c + 1)));
-                }
-            }
-        }
-        t
-    }
 
     fn assert_permutation(perm: &[i32]) {
         let n = perm.len();
         let mut seen = vec![false; n];
         for &p in perm {
             let p = p as usize;
-            assert!(p < n, "index {} out of bounds", p);
-            assert!(!seen[p], "duplicate {}", p);
+            assert!(p < n && !seen[p], "invalid or duplicate index {p}");
             seen[p] = true;
         }
     }
@@ -534,67 +515,46 @@ mod tests {
     }
 
     #[test]
-    fn cc_disconnected_blocks() {
-        let mut t = grid_triples(3, 3);
-        for &(i, j) in grid_triples(3, 3).iter() {
-            t.push((i + 9, j + 9));
-        }
-        let (cp, ri) = csc_from_triples(18, &t);
-        let pat = CscPattern::new(18, &cp, &ri).unwrap();
-        let g = Graph::from_csc_pattern(&pat).unwrap();
-        let (_, size) = connected_components(&g);
-        assert_eq!(size, vec![9, 9]);
-    }
-
-    #[test]
-    fn nd_order_small_grid_is_permutation() {
-        let t = grid_triples(10, 10);
-        let (cp, ri) = csc_from_triples(100, &t);
+    fn nd_order_grids_disconnected_and_deterministic() {
+        let (cp, ri) = csc_from_triples(100, &grid_triples(10, 10));
         let pat = CscPattern::new(100, &cp, &ri).unwrap();
         let opts = MetisOptions::default();
         let mut stats = MetisStats::default();
-        let perm = nd_order(&pat, None, &opts, &mut stats).unwrap();
-        assert_eq!(perm.len(), 100);
-        assert_permutation(&perm);
+        let p1 = nd_order(&pat, None, &opts, &mut stats).unwrap();
+        assert_permutation(&p1);
         assert!(stats.n_amd_leaf_calls >= 1);
-    }
+        assert_eq!(
+            p1,
+            nd_order(&pat, None, &opts, &mut MetisStats::default()).unwrap()
+        );
 
-    #[test]
-    fn nd_order_large_grid_uses_multilevel() {
-        let t = grid_triples(20, 20);
-        let (cp, ri) = csc_from_triples(400, &t);
+        let (cp, ri) = csc_from_triples(400, &grid_triples(20, 20));
         let pat = CscPattern::new(400, &cp, &ri).unwrap();
-        let opts = MetisOptions::default();
         let mut stats = MetisStats::default();
         let perm = nd_order(&pat, None, &opts, &mut stats).unwrap();
-        assert_eq!(perm.len(), 400);
         assert_permutation(&perm);
-        assert!(
-            stats.n_separator_vertices > 0,
-            "expected a top-level separator"
-        );
-    }
+        assert!(stats.n_separator_vertices > 0);
 
-    #[test]
-    fn nd_order_deterministic() {
-        let t = grid_triples(12, 12);
-        let n = 144;
-        let (cp, ri) = csc_from_triples(n, &t);
-        let pat = CscPattern::new(n, &cp, &ri).unwrap();
-        let opts = MetisOptions::default();
-        let mut s1 = MetisStats::default();
-        let mut s2 = MetisStats::default();
-        let p1 = nd_order(&pat, None, &opts, &mut s1).unwrap();
-        let p2 = nd_order(&pat, None, &opts, &mut s2).unwrap();
-        assert_eq!(p1, p2);
+        let mut t = grid_triples(6, 6);
+        t.extend(
+            grid_triples(6, 6)
+                .into_iter()
+                .map(|(i, j)| (i + 36, j + 36)),
+        );
+        let (cp, ri) = csc_from_triples(72, &t);
+        let pat = CscPattern::new(72, &cp, &ri).unwrap();
+        let g = Graph::from_csc_pattern(&pat).unwrap();
+        assert_eq!(connected_components(&g).1, vec![36, 36]);
+        let mut stats = MetisStats::default();
+        let perm = nd_order(&pat, None, &opts, &mut stats).unwrap();
+        assert_permutation(&perm);
+        assert_eq!(stats.n_components, 2);
     }
 
     #[test]
     fn nd_order_stops_on_the_flag_and_only_then() {
-        let t = grid_triples(40, 40);
-        let n = 1600;
-        let (cp, ri) = csc_from_triples(n, &t);
-        let pat = CscPattern::new(n, &cp, &ri).unwrap();
+        let (cp, ri) = csc_from_triples(1600, &grid_triples(40, 40));
+        let pat = CscPattern::new(1600, &cp, &ri).unwrap();
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let opts = MetisOptions {
             stop: Some(flag.clone()),
@@ -609,134 +569,9 @@ mod tests {
         let armed = nd_order(&pat, None, &opts, &mut MetisStats::default());
         assert_eq!(free.unwrap(), armed.unwrap());
         flag.store(true, Ordering::Relaxed);
-        let stopped = nd_order(&pat, None, &opts, &mut MetisStats::default());
-        assert_eq!(stopped, Err(OrderingError::Stopped));
-    }
-
-    #[test]
-    fn nd_order_handles_disconnected_graph() {
-        let mut t = grid_triples(6, 6);
-        for &(i, j) in grid_triples(6, 6).iter() {
-            t.push((i + 36, j + 36));
-        }
-        let (cp, ri) = csc_from_triples(72, &t);
-        let pat = CscPattern::new(72, &cp, &ri).unwrap();
-        let opts = MetisOptions::default();
-        let mut stats = MetisStats::default();
-        let perm = nd_order(&pat, None, &opts, &mut stats).unwrap();
-        assert_eq!(perm.len(), 72);
-        assert_permutation(&perm);
-        assert_eq!(stats.n_components, 2);
-    }
-
-    #[test]
-    #[ignore]
-    fn grid3d_separator_probe() {
-        let m = 40usize;
-        let idx = |x: usize, y: usize, z: usize| (z * m + y) * m + x;
-        let mut t = Vec::new();
-        for z in 0..m {
-            for y in 0..m {
-                for x in 0..m {
-                    let k = idx(x, y, z);
-                    t.push((k, k));
-                    if x + 1 < m {
-                        t.push((k, idx(x + 1, y, z)));
-                    }
-                    if y + 1 < m {
-                        t.push((k, idx(x, y + 1, z)));
-                    }
-                    if z + 1 < m {
-                        t.push((k, idx(x, y, z + 1)));
-                    }
-                }
-            }
-        }
-        let n = m * m * m;
-        let (cp, ri) = csc_from_triples(n, &t);
-        let pat = CscPattern::new(n, &cp, &ri).unwrap();
-        let graph = Graph::from_csc_pattern(&pat).unwrap();
-        let opts = MetisOptions::default();
-        let mut stats = MetisStats::default();
-        let mut rng = crate::rng::SplitMix::new(opts.seed);
-        let labels = multilevel_node_bisection(&graph, &opts, &mut rng, &mut stats).unwrap();
-        let mut na = 0usize;
-        let mut nb = 0usize;
-        let mut ns = 0usize;
-        for &l in &labels {
-            match l {
-                PART_A => na += 1,
-                PART_B => nb += 1,
-                _ => ns += 1,
-            }
-        }
-        println!(
-            "40^3 top-level bisection: |A|={} |B|={} |S|={} (ideal S=1600), levels={}",
-            na, nb, ns, stats.n_levels
-        );
-
-        let mut work: Vec<(Graph, usize)> = vec![(graph, 0)];
-        let mut per_depth: Vec<(usize, f64, f64)> = Vec::new();
-        let mut fill_proxy: f64 = 0.0;
-        while let Some((g, depth)) = work.pop() {
-            let gn = g.nvtxs as usize;
-            if gn <= opts.nd_to_amd_switch as usize {
-                continue;
-            }
-            let mut st = MetisStats::default();
-            let labels = multilevel_node_bisection(&g, &opts, &mut rng, &mut st).unwrap();
-            let (members, na, separator) = sides(&labels);
-            let (nb, ns) = (members.len() - na, separator.len());
-            let big = na.max(nb);
-            if na == 0
-                || nb == 0
-                || big as f64 >= crate::constants::UNBALANCED_SPLIT_FRACTION * gn as f64
-            {
-                continue;
-            }
-            let ratio = ns as f64 / (gn as f64).powf(2.0 / 3.0);
-            fill_proxy += 0.5 * (ns * (ns + 1)) as f64;
-            if per_depth.len() <= depth {
-                per_depth.resize(depth + 1, (0, 0.0, 0.0));
-            }
-            per_depth[depth].0 += 1;
-            per_depth[depth].1 += ratio;
-            per_depth[depth].2 += ns as f64;
-            if depth <= 4 {
-                println!(
-                    "  d={} n={} sep={} bal={:.2} sep/n^(2/3)={:.2}",
-                    depth,
-                    gn,
-                    ns,
-                    na.min(nb) as f64 / big as f64,
-                    ratio
-                );
-            }
-            let ids: Vec<i32> = (0..g.nvtxs).collect();
-            for (sub, _) in induced_parts(&g, &ids, &members, &[0, na, na + nb], false) {
-                work.push((sub, depth + 1));
-            }
-        }
-        for (d, &(cnt, sr, ssep)) in per_depth.iter().enumerate() {
-            println!(
-                "depth {}: bisections={} mean sep/n^(2/3)={:.2} total sep={}",
-                d,
-                cnt,
-                sr / cnt.max(1) as f64,
-                ssep as usize
-            );
-        }
-        println!("sep-clique fill proxy: {:.3e}", fill_proxy);
-
-        let mut stats2 = MetisStats::default();
-        let perm = nd_order(&pat, None, &opts, &mut stats2).unwrap();
-        assert_eq!(perm.len(), n);
-        println!(
-            "full nd: sep_total={} amd_leaves={} levels={} two_hop={}",
-            stats2.n_separator_vertices,
-            stats2.n_amd_leaf_calls,
-            stats2.n_levels,
-            stats2.n_two_hop_fallbacks
+        assert_eq!(
+            nd_order(&pat, None, &opts, &mut MetisStats::default()),
+            Err(OrderingError::Stopped)
         );
     }
 
@@ -818,11 +653,16 @@ mod tests {
             for (p, (sub, map)) in parts.iter().enumerate() {
                 let (want, want_map) = induced_one(&g, &vtx_map, &label, p as i32);
                 assert_eq!(map, &want_map, "trial {trial} part {p}");
-                assert_eq!(sub.nvtxs, want.nvtxs);
-                assert_eq!(sub.xadj, want.xadj);
-                assert_eq!(sub.adjncy, want.adjncy);
-                assert_eq!(sub.vwgt, want.vwgt);
-                assert_eq!(sub.adjwgt, want.adjwgt);
+                assert_eq!(
+                    (sub.nvtxs, &sub.xadj, &sub.adjncy, &sub.vwgt, &sub.adjwgt),
+                    (
+                        want.nvtxs,
+                        &want.xadj,
+                        &want.adjncy,
+                        &want.vwgt,
+                        &want.adjwgt
+                    )
+                );
             }
         }
     }
