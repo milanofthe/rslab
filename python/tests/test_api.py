@@ -69,9 +69,11 @@ def test_lu_equilibration_setting():
     assert it.diagnostics()["decisions"]["scaling"] == "TwoSidedRuiz"
     assert not it.diagnostics()["warnings"]
     assert it.n_perturbed <= one.n_perturbed
-    x = it.solve(b)
+    bound = solve_backward_error(400, U64)
+    assert backward_error(S, it.solve(b), b) <= bound
+    x = it.solve(b, refine=1)
     omega = np.max(np.abs(S @ x - b) / (abs(S) @ np.abs(x) + np.abs(b)))
-    assert omega <= solve_backward_error(400, U64)
+    assert omega <= bound
     assert rslab.lu(S, scaling="identity").diagnostics()["decisions"]["scaling"] == "Identity"
     assert rslab.lu(S, scaling="mc64").diagnostics()["warnings"]
 
