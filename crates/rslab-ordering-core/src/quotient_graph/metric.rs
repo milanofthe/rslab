@@ -98,12 +98,12 @@ impl Metric for MinFill {
 
     #[inline(always)]
     fn bucket(ws: &Workspace, i: usize) -> usize {
-        amf_bucket_of(ws.wf[i], ws.n)
+        amf_bucket_of(ws.wf[i], ws.n_total)
     }
 
     #[inline(always)]
     fn rescore(ws: &mut Workspace, i: usize, degme: i32, nvi: i32, nleft: usize) -> usize {
-        let n = ws.n;
+        let n = ws.n_total;
         let dummy_f = AMF_DUMMY_I32 as f64;
         let n_f = if n == 0 { 1.0 } else { n as f64 };
         let deg_i = ws.degree[i];

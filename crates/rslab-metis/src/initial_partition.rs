@@ -146,20 +146,14 @@ pub(crate) fn initial_bisect_ggp_into(
         let mut best_g: i64 = i64::MIN;
         for (i, &v) in sc.boundary.iter().enumerate() {
             let vu = v as usize;
-            if labels[vu] != PART_B {
-                continue;
-            }
+            debug_assert_eq!(labels[vu], PART_B);
             let g = 2 * sc.weight_to_a[vu] as i64 - sc.incident_weight[vu] as i64;
             if g > best_g {
                 best_g = g;
                 best_i = i;
             }
         }
-        let v = sc.boundary.swap_remove(best_i);
-        let vu = v as usize;
-        if labels[vu] != PART_B {
-            continue;
-        }
+        let vu = sc.boundary.swap_remove(best_i) as usize;
         labels[vu] = PART_A;
         sc.in_boundary[vu] = false;
         a_weight += graph.vwgt[vu] as i64;

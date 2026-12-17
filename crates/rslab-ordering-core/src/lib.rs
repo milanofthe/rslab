@@ -221,14 +221,20 @@ pub struct OrderStats {
 
 fn order_metric<M: quotient_graph::Metric>(
     pattern: &CscPattern<'_>,
+    weights: Option<&[i32]>,
     opts: &OrderOptions,
     aggressive: bool,
 ) -> Result<(Vec<i32>, OrderStats), OrderingError> {
     let ws_opts = quotient_graph::WorkspaceOptions {
         dense_alpha: opts.dense_alpha,
     };
-    let (perm, diag) =
-        quotient_graph::order::<M>(pattern, &ws_opts, aggressive, opts.progress.as_ref())?;
+    let (perm, diag) = quotient_graph::order_weighted::<M>(
+        pattern,
+        weights,
+        &ws_opts,
+        aggressive,
+        opts.progress.as_ref(),
+    )?;
     let stats = OrderStats {
         ncmpa: diag.ncmpa,
         n_clear_flag: 0,
@@ -252,7 +258,17 @@ pub fn amd_order_opts(
     pattern: &CscPattern<'_>,
     opts: &OrderOptions,
 ) -> Result<(Vec<i32>, OrderStats), OrderingError> {
-    order_metric::<quotient_graph::MinDegree>(pattern, opts, opts.aggressive)
+    order_metric::<quotient_graph::MinDegree>(pattern, None, opts, opts.aggressive)
+}
+
+/// Compute an AMD ordering on a vertex-weighted compressed graph, where
+/// `weights[i]` (at least 1) is the size of supervariable group `i`.
+pub fn amd_order_weighted(
+    pattern: &CscPattern<'_>,
+    weights: &[i32],
+    opts: &OrderOptions,
+) -> Result<(Vec<i32>, OrderStats), OrderingError> {
+    order_metric::<quotient_graph::MinDegree>(pattern, Some(weights), opts, opts.aggressive)
 }
 
 /// Compute a fill-reducing Approximate Minimum Fill (AMF / HAMF4) ordering.
@@ -265,7 +281,17 @@ pub fn amf_order_opts(
     pattern: &CscPattern<'_>,
     opts: &OrderOptions,
 ) -> Result<(Vec<i32>, OrderStats), OrderingError> {
-    order_metric::<quotient_graph::MinFill>(pattern, opts, true)
+    order_metric::<quotient_graph::MinFill>(pattern, None, opts, true)
+}
+
+/// Compute an AMF ordering on a vertex-weighted compressed graph, where
+/// `weights[i]` (at least 1) is the size of supervariable group `i`.
+pub fn amf_order_weighted(
+    pattern: &CscPattern<'_>,
+    weights: &[i32],
+    opts: &OrderOptions,
+) -> Result<(Vec<i32>, OrderStats), OrderingError> {
+    order_metric::<quotient_graph::MinFill>(pattern, Some(weights), opts, true)
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@ pub const PART_SEP: u8 = 2;
 pub(crate) struct FmWorkspace {
     gain: Vec<i32>,
     locked: Vec<bool>,
-    heap: BinaryHeap<(i32, Reverse<i32>, i32)>,
+    heap: BinaryHeap<(i32, Reverse<i32>)>,
     moves: Vec<i32>,
 }
 
@@ -87,9 +87,12 @@ pub(crate) fn refine_bisection_with(
         locked[..n].fill(false);
         heap.clear();
         // https://github.com/milanofthe/rslab/issues/291
-        for (v, &g) in gain.iter().enumerate().take(n) {
-            heap.push((g, Reverse(v as i32), g));
-        }
+        heap.extend(
+            gain.iter()
+                .enumerate()
+                .take(n)
+                .map(|(v, &g)| (g, Reverse(v as i32))),
+        );
 
         let mut cur_cut = pass_cut;
         moves.clear();
@@ -103,12 +106,9 @@ pub(crate) fn refine_bisection_with(
         let mut best_b_w = b_w;
         let mut no_improve: u32 = 0;
 
-        while let Some((_, Reverse(v), stamp)) = heap.pop() {
+        while let Some((stamp, Reverse(v))) = heap.pop() {
             let vu = v as usize;
-            if locked[vu] {
-                continue;
-            }
-            if stamp != gain[vu] {
+            if locked[vu] || stamp != gain[vu] {
                 continue;
             }
             let from = labels[vu];
@@ -139,12 +139,17 @@ pub(crate) fn refine_bisection_with(
                 } else {
                     gain[u] -= 2 * w;
                 }
-                heap.push((gain[u], Reverse(u as i32), gain[u]));
+                heap.push((gain[u], Reverse(u as i32)));
             }
 
             if side_max <= max_side {
                 let is_first_balanced = best_prefix.is_none();
-                if is_first_balanced || cur_cut < best_cut {
+                let diff = (a_w - b_w).abs();
+                let best_diff = (best_a_w - best_b_w).abs();
+                if is_first_balanced
+                    || cur_cut < best_cut
+                    || (cur_cut == best_cut && diff < best_diff)
+                {
                     best_cut = cur_cut;
                     best_prefix = Some(moves.len());
                     best_a_w = a_w;

@@ -49,16 +49,25 @@ pub struct CoarsenCounters {
 fn sort_by_degree(fine: &Graph, order: &[i32], sorted: &mut Vec<i32>, count: &mut Vec<usize>) {
     let n = fine.nvtxs as usize;
     let mut max_deg = 0usize;
+    let mut min_deg = usize::MAX;
     for v in 0..n {
         let d = (fine.xadj[v + 1] - fine.xadj[v]) as usize;
         if d > max_deg {
             max_deg = d;
         }
+        if d < min_deg {
+            min_deg = d;
+        }
+    }
+    if min_deg == max_deg {
+        sorted.clear();
+        sorted.extend_from_slice(order);
+        return;
     }
     count.clear();
     count.resize(max_deg + 2, 0);
-    for &v in order {
-        let d = (fine.xadj[v as usize + 1] - fine.xadj[v as usize]) as usize;
+    for v in 0..n {
+        let d = (fine.xadj[v + 1] - fine.xadj[v]) as usize;
         count[d + 1] += 1;
     }
     for i in 1..=max_deg {
@@ -294,27 +303,48 @@ fn merge_coarse_neighbors(
     slot: &mut [[i32; 2]],
     touched: &mut Vec<i32>,
 ) {
-    let unit = fine.adjwgt.is_empty();
     touched.clear();
-    while v >= 0 {
-        let vu = v as usize;
-        let lo = fine.xadj[vu] as usize;
-        let hi = fine.xadj[vu + 1] as usize;
-        for k in lo..hi {
-            let cn2 = cmap[fine.adjncy[k] as usize];
-            if cn2 == c {
-                continue;
+    if fine.adjwgt.is_empty() {
+        while v >= 0 {
+            let vu = v as usize;
+            let lo = fine.xadj[vu] as usize;
+            let hi = fine.xadj[vu + 1] as usize;
+            for &nbr in &fine.adjncy[lo..hi] {
+                let cn2 = cmap[nbr as usize];
+                if cn2 == c {
+                    continue;
+                }
+                let sl = &mut slot[cn2 as usize];
+                if sl[0] != c {
+                    *sl = [c, 1];
+                    touched.push(cn2);
+                } else {
+                    sl[1] = sl[1].saturating_add(1);
+                }
             }
-            let w = if unit { 1 } else { fine.adjwgt[k] };
-            let sl = &mut slot[cn2 as usize];
-            if sl[0] != c {
-                *sl = [c, w];
-                touched.push(cn2);
-            } else {
-                sl[1] = sl[1].saturating_add(w);
-            }
+            v = next[vu];
         }
-        v = next[vu];
+    } else {
+        while v >= 0 {
+            let vu = v as usize;
+            let lo = fine.xadj[vu] as usize;
+            let hi = fine.xadj[vu + 1] as usize;
+            for k in lo..hi {
+                let cn2 = cmap[fine.adjncy[k] as usize];
+                if cn2 == c {
+                    continue;
+                }
+                let w = fine.adjwgt[k];
+                let sl = &mut slot[cn2 as usize];
+                if sl[0] != c {
+                    *sl = [c, w];
+                    touched.push(cn2);
+                } else {
+                    sl[1] = sl[1].saturating_add(w);
+                }
+            }
+            v = next[vu];
+        }
     }
 }
 
@@ -371,8 +401,6 @@ fn contract(
             }
             xadj.push(adjncy.len() as i32);
         }
-        adjncy.shrink_to_fit();
-        adjwgt.shrink_to_fit();
         return Graph {
             nvtxs: cnvtxs,
             xadj,
@@ -441,10 +469,8 @@ fn contract(
         len += count;
         src += bound;
     }
-    for v in [&mut adjncy, &mut adjwgt] {
-        v.truncate(len);
-        v.shrink_to_fit();
-    }
+    adjncy.truncate(len);
+    adjwgt.truncate(len);
     Graph {
         nvtxs: cnvtxs,
         xadj,

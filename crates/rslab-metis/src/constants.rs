@@ -62,9 +62,10 @@ pub const MOVE_LIMIT: usize = 1 << 20;
 /// A refinement pass also stops when the separator has grown to this
 /// multiple of the best one seen (1).
 /// Used by: `MetisOptions::max_overshoot`.
-/// Why: tuned default.
+/// Why: measured on 40^3 and 500^2 grids; 0.25 matches or beats 4.0 in fill
+/// and flops while cutting wasted non-improving separator refinement.
 /// Contract: results.
-pub const MAX_OVERSHOOT: f64 = 4.0;
+pub const MAX_OVERSHOOT: f64 = 0.25;
 
 /// Subproblems with at least this many vertices order their two sides in
 /// parallel (vertices).
@@ -130,7 +131,7 @@ pub const CHILD_SEED_OFFSET: u64 = 7;
 pub const UNBALANCED_SPLIT_FRACTION: f64 = 0.9;
 
 /// The label classes of a node separation, `[A, B, SEP]` (classes).
-/// Used by: `sep_refine::class_weights`.
+/// Used by: `sep_refine::scan_classes`.
 /// Why: two sides and the separator.
 /// Contract: results.
 pub const LABEL_CLASSES: usize = 3;
