@@ -39,26 +39,8 @@ fn counted(threshold: Level, warm: usize, runs: usize, mut f: impl FnMut()) -> u
 }
 
 fn five_point_grid(m: usize, lower_only: bool) -> (usize, Vec<usize>, Vec<usize>, Vec<f64>) {
-    let n = m * m;
-    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..n {
-        r.push(i);
-        c.push(i);
-        v.push(4.5 + (i % 3) as f64 * 0.1);
-        let right = (i % m + 1 < m).then_some(i + 1);
-        let down = (i / m + 1 < m).then_some(i + m);
-        for j in right.into_iter().chain(down) {
-            r.push(j);
-            c.push(i);
-            v.push(-1.0);
-            if !lower_only {
-                r.push(i);
-                c.push(j);
-                v.push(-0.8);
-            }
-        }
-    }
-    (n, r, c, v)
+    let (r, c, v) = common::grid::grid2d_shifted(m, 0.0, lower_only);
+    (m * m, r, c, v)
 }
 
 macro_rules! check_solves {

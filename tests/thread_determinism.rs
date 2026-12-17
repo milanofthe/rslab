@@ -18,6 +18,7 @@ pub mod common;
 
 use common::backward_error;
 use common::constants::{gamma, DIAGONALLY_DOMINANT_GROWTH, U64};
+use common::grid::{grid3d_conv, grid3d_lower, unsymmetric_holes};
 
 const THREADS: [usize; 3] = [1, 2, 8];
 
@@ -48,69 +49,7 @@ fn check<T: Scalar>(what: &str, a: &dyn RefineOperator<T>, b: &[T], solve: impl 
 }
 
 fn grid3d(k: usize) -> CscMatrix<f64> {
-    let n = k * k * k;
-    let idx = |x: usize, y: usize, z: usize| (z * k + y) * k + x;
-    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for z in 0..k {
-        for y in 0..k {
-            for x in 0..k {
-                let p = idx(x, y, z);
-                r.push(p);
-                c.push(p);
-                v.push(6.0);
-                let mut nb = |q: usize| {
-                    let (hi, lo) = if p >= q { (p, q) } else { (q, p) };
-                    r.push(hi);
-                    c.push(lo);
-                    v.push(-1.0);
-                };
-                if x + 1 < k {
-                    nb(idx(x + 1, y, z));
-                }
-                if y + 1 < k {
-                    nb(idx(x, y + 1, z));
-                }
-                if z + 1 < k {
-                    nb(idx(x, y, z + 1));
-                }
-            }
-        }
-    }
-    CscMatrix::from_triplets(n, &r, &c, &v).unwrap()
-}
-
-fn grid3d_conv(k: usize) -> GeneralCsc<f64> {
-    let n = k * k * k;
-    let idx = |x: usize, y: usize, z: usize| (z * k + y) * k + x;
-    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for z in 0..k {
-        for y in 0..k {
-            for x in 0..k {
-                let p = idx(x, y, z);
-                r.push(p);
-                c.push(p);
-                v.push(6.0);
-                let mut nb = |q: usize, down: f64, up: f64| {
-                    r.push(q);
-                    c.push(p);
-                    v.push(down);
-                    r.push(p);
-                    c.push(q);
-                    v.push(up);
-                };
-                if x + 1 < k {
-                    nb(idx(x + 1, y, z), -1.3, -0.7);
-                }
-                if y + 1 < k {
-                    nb(idx(x, y + 1, z), -1.2, -0.8);
-                }
-                if z + 1 < k {
-                    nb(idx(x, y, z + 1), -1.1, -0.9);
-                }
-            }
-        }
-    }
-    GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
+    grid3d_lower(k, 6.0)
 }
 
 // https://github.com/milanofthe/rslab/issues/294
@@ -183,29 +122,7 @@ fn complex_lu_meets_the_bound_at_every_thread_count() {
 }
 
 fn unsymmetric(n: usize, holes: bool) -> GeneralCsc<f64> {
-    let mut rng = rslab::matgen::Rng::new(0);
-    let mut next = move || rng.next_u64();
-    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for j in 0..n {
-        if holes && j % 7 == 0 && j + 1 < n {
-            r.extend([j + 1, j]);
-            c.extend([j, j + 1]);
-            v.extend([4.0, 4.0]);
-        } else {
-            r.push(j);
-            c.push(j);
-            v.push(4.0 + (j % 3) as f64);
-        }
-        for _ in 0..3 {
-            let i = (next() % n as u64) as usize;
-            if i != j {
-                r.push(i);
-                c.push(j);
-                v.push(((next() % 200) as f64) / 100.0 - 1.0);
-            }
-        }
-    }
-    GeneralCsc::from_triplets(n, &r, &c, &v).unwrap()
+    unsymmetric_holes(n, 3, 0, holes)
 }
 
 #[test]

@@ -1,7 +1,4 @@
-//! The core's events from Python: a threshold and a sink. Every call into
-//! the core runs without the GIL in the module's rsprobe context ([`run`]),
-//! built at the threshold; the events it collects reach the sink on the
-//! calling thread once the call returns.
+//! Core log events from Python: threshold, sink, and GIL-free execution context.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -48,8 +45,6 @@ fn name(level: Option<Level>) -> &'static str {
     }
 }
 
-/// `f` without the GIL, on the module's workers, in the module's context, then
-/// its events to the sink (or to stderr without one).
 pub fn run<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
     let (ctx, buffer) = state(|s| {
         if s.ctx.is_none() {
@@ -83,17 +78,7 @@ pub fn run<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
     out
 }
 
-/// Set the log level of the solver core.
-///
-/// Parameters
-/// ----------
-/// level : str
-///     ``'trace'``, ``'debug'``, ``'info'``, ``'warning'`` (default),
-///     ``'error'`` or ``'off'``.
-///
-/// Returns
-/// -------
-/// None
+/// Set the log level: ``'trace'``, ``'debug'``, ``'info'``, ``'warning'`` (default), ``'error'``, or ``'off'``.
 #[pyfunction]
 pub fn set_log_level(level: &str) -> PyResult<()> {
     let Some(l) = parse(level) else {
@@ -108,36 +93,13 @@ pub fn set_log_level(level: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// The current log level of the solver core.
-///
-/// Returns
-/// -------
-/// str
-///     The level name in lowercase.
+/// Current log level of the solver core in lowercase.
 #[pyfunction]
 pub fn log_level() -> String {
     state(|s| name(s.level).to_string())
 }
 
-/// Route the core's log messages to ``sink(level, message)`` instead of
-/// stderr; ``None`` restores stderr. The sink receives the lowercase level
-/// name and the message, prefixed with the solver phase it was emitted in
-/// (``factor: ...``), so a ``logging.Logger`` fits directly::
-///
-///     log = logging.getLogger("rslab")
-///     rslab.set_log_sink(lambda level, msg: log.log(logging.getLevelName(level.upper()), msg))
-///
-/// The sink is called on the calling thread once the call into the solver
-/// returns.
-///
-/// Parameters
-/// ----------
-/// sink : callable or None
-///     ``sink(level, message)``; ``None`` restores stderr.
-///
-/// Returns
-/// -------
-/// None
+/// Route core log messages to ``sink(level, message)`` on the calling thread; ``None`` restores stderr.
 #[pyfunction]
 #[pyo3(signature = (sink))]
 pub fn set_log_sink(sink: Option<PyObject>) {

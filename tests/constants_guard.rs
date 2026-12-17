@@ -259,16 +259,24 @@ impl Scan<'_> {
         });
     }
 
-    fn check_lit(&mut self, lit: &syn::Lit) {
+    fn check_lit(&mut self, lit: &syn::Lit, line: Option<usize>) {
         match lit {
             syn::Lit::Int(i) => {
                 let trivial = matches!(i.base10_parse::<u128>(), Ok(0..=2));
-                self.check(i.to_string(), trivial, i.span().start().line);
+                self.check(
+                    i.to_string(),
+                    trivial,
+                    line.unwrap_or_else(|| i.span().start().line),
+                );
             }
             syn::Lit::Float(f) => {
                 let trivial =
                     matches!(f.base10_parse::<f64>(), Ok(v) if [0.0, 0.5, 1.0, 2.0].contains(&v));
-                self.check(f.to_string(), trivial, f.span().start().line);
+                self.check(
+                    f.to_string(),
+                    trivial,
+                    line.unwrap_or_else(|| f.span().start().line),
+                );
             }
             _ => {}
         }
@@ -280,18 +288,7 @@ impl Scan<'_> {
                 TokenTree::Group(g) => self.check_tokens(g.stream()),
                 TokenTree::Literal(l) => {
                     if let Ok(lit) = syn::parse_str::<syn::Lit>(&l.to_string()) {
-                        let line = l.span().start().line;
-                        match lit {
-                            syn::Lit::Int(i) => {
-                                let trivial = matches!(i.base10_parse::<u128>(), Ok(0..=2));
-                                self.check(i.to_string(), trivial, line);
-                            }
-                            syn::Lit::Float(f) => {
-                                let trivial = matches!(f.base10_parse::<f64>(), Ok(v) if [0.0, 0.5, 1.0, 2.0].contains(&v));
-                                self.check(f.to_string(), trivial, line);
-                            }
-                            _ => {}
-                        }
+                        self.check_lit(&lit, Some(l.span().start().line));
                     }
                 }
                 _ => {}
@@ -424,7 +421,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_generic_argument(&mut self, _: &'ast syn::GenericArgument) {}
 
     fn visit_lit(&mut self, l: &'ast syn::Lit) {
-        self.check_lit(l);
+        self.check_lit(l, None);
     }
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {

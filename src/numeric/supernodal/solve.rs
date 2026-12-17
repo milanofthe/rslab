@@ -1613,59 +1613,38 @@ fn solve_diagonal<T: Scalar>(
 #[cfg(test)]
 mod tests {
     use crate::test_constants::{solve_backward_error, U64};
+    use crate::test_grid::{grid2d_general, grid2d_lower, grid3d_lower};
     use crate::test_residual::backward_error;
-    use crate::{CscMatrix, LdltSolver, Settings};
+    use crate::{
+        CscMatrix, GeneralCsc, LdltSolver, LuSolver, LuSymbolic, OrderingMethod, Settings,
+    };
 
-    fn grid(m: usize, shift: f64) -> CscMatrix<f64> {
-        let n = m * m;
-        let (mut col_ptr, mut row_idx, mut values) = (vec![0usize], Vec::new(), Vec::new());
-        for j in 0..n {
-            let (x, y) = (j % m, j / m);
-            row_idx.push(j);
-            values.push(4.0 - shift + 0.1 * ((j * 7919) % 13) as f64);
-            if x + 1 < m {
-                row_idx.push(j + 1);
-                values.push(-1.0);
+    fn jitter_diag(col_ptr: &[usize], row_idx: &[usize], values: &mut [f64], scale: f64) {
+        for j in 0..col_ptr.len() - 1 {
+            for e in col_ptr[j]..col_ptr[j + 1] {
+                if row_idx[e] == j {
+                    values[e] += scale * ((j * 7919) % 13) as f64;
+                }
             }
-            if y + 1 < m {
-                row_idx.push(j + m);
-                values.push(-1.0);
-            }
-            col_ptr.push(row_idx.len());
-        }
-        CscMatrix {
-            n,
-            col_ptr,
-            row_idx,
-            values,
         }
     }
 
+    fn grid(m: usize, shift: f64) -> CscMatrix<f64> {
+        let mut a = grid2d_lower(m, 4.0 - shift, -1.0);
+        jitter_diag(&a.col_ptr, &a.row_idx, &mut a.values, 0.1);
+        a
+    }
+
     fn grid3d(m: usize) -> CscMatrix<f64> {
-        let n = m * m * m;
-        let (mut col_ptr, mut row_idx, mut values) = (vec![0usize], Vec::new(), Vec::new());
-        for j in 0..n {
-            let (x, y, z) = (j % m, (j / m) % m, j / (m * m));
-            row_idx.push(j);
-            values.push(6.0 + 0.01 * ((j * 7919) % 13) as f64);
-            for (cond, nb) in [
-                (x + 1 < m, j + 1),
-                (y + 1 < m, j + m),
-                (z + 1 < m, j + m * m),
-            ] {
-                if cond {
-                    row_idx.push(nb);
-                    values.push(-1.0);
-                }
-            }
-            col_ptr.push(row_idx.len());
-        }
-        CscMatrix {
-            n,
-            col_ptr,
-            row_idx,
-            values,
-        }
+        let mut a = grid3d_lower(m, 6.0);
+        jitter_diag(&a.col_ptr, &a.row_idx, &mut a.values, 0.01);
+        a
+    }
+
+    fn convdiff(m: usize) -> GeneralCsc<f64> {
+        let mut a = grid2d_general(m, 4.0, -1.4, -0.6, -1.0, -1.0);
+        jitter_diag(&a.col_ptr, &a.row_idx, &mut a.values, 0.05);
+        a
     }
 
     fn dominant_solve_bound(n: usize) -> f64 {
@@ -1675,7 +1654,7 @@ mod tests {
 
     #[test]
     fn plan_solve_matches_scalar_kernel_and_solves_alike_on_every_pool() {
-        let cases: Vec<(&str, CscMatrix<f64>, bool)> = vec![
+        let cases = [
             ("grid 7", grid(7, 0.0), true),
             ("grid 40", grid(40, 0.0), true),
             ("grid 40 indefinite", grid(40, 3.7), false),
@@ -1683,56 +1662,51 @@ mod tests {
         ];
         for (name, a, dominant) in &cases {
             let n = a.n;
-            let within = |x: &[f64], b: &[f64], what: &str| {
-                let eta = backward_error(a, x, b);
-                assert!(
-                    !dominant || eta <= dominant_solve_bound(n),
-                    "{name} {what}: backward error {eta:e} over {:e}",
-                    dominant_solve_bound(n)
-                );
-            };
-            let opts = Settings::default().with_ordering(crate::OrderingMethod::MetisND);
+            let opts = Settings::default().with_ordering(OrderingMethod::MetisND);
             let s = LdltSolver::factor(a, &opts).unwrap();
             let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
             let x1 = s.solve(&b).unwrap();
-            within(&x1, &b, "one thread");
+            assert!(
+                !dominant || backward_error(a, &x1, &b) <= dominant_solve_bound(n),
+                "{name}"
+            );
             let nrhs = 3;
             let bb: Vec<f64> = (0..n * nrhs)
                 .map(|k| ((k * 13) % 11) as f64 - 5.0)
                 .collect();
             let xb = s.solve_many(&bb, nrhs).unwrap();
             for c in 0..nrhs {
-                let bc: Vec<f64> = (0..n).map(|i| bb[c * n + i]).collect();
-                let xc = s.solve(&bc).unwrap();
-                let omega = backward_error(a, &xb[c * n..(c + 1) * n], &bc)
-                    .max(backward_error(a, &xc, &bc));
+                let bc = &bb[c * n..(c + 1) * n];
+                let omega = backward_error(a, &xb[c * n..(c + 1) * n], bc).max(backward_error(
+                    a,
+                    &s.solve(bc).unwrap(),
+                    bc,
+                ));
                 assert!(
                     omega <= solve_backward_error(n, U64),
-                    "{name} column {c}: backward error {omega:e}"
+                    "{name} col {c}: {omega:e}"
                 );
             }
             for threads in [1usize, 2, 5] {
                 let st = crate::test_pool::on(threads, || LdltSolver::factor(a, &opts).unwrap());
-                let xs = st.solve(&b).unwrap();
-                within(&xs, &b, &format!("{threads} threads"));
-                let xt = crate::test_pool::on(threads, || s.solve(&b).unwrap());
-                assert_eq!(xt, x1, "solve on {threads} threads");
-                let xbt = crate::test_pool::on(threads, || s.solve_many(&bb, nrhs).unwrap());
-                assert_eq!(xbt, xb, "block solve on {threads} threads");
+                assert!(
+                    !dominant
+                        || backward_error(a, &st.solve(&b).unwrap(), &b) <= dominant_solve_bound(n)
+                );
+                assert_eq!(crate::test_pool::on(threads, || s.solve(&b).unwrap()), x1);
+                assert_eq!(
+                    crate::test_pool::on(threads, || s.solve_many(&bb, nrhs).unwrap()),
+                    xb
+                );
             }
         }
     }
 
     #[test]
-    fn plan_cuts_the_tree() {
-        let a = grid(60, 0.0);
-        let s = LdltSolver::factor(&a, &Settings::default()).unwrap();
-        assert!(s.plan.subtrees.len() > 1);
-        assert!(!s.plan.top.is_empty());
-    }
+    fn plan_cuts_the_tree_and_falls_back_off_tree() {
+        let s = LdltSolver::factor(&grid(60, 0.0), &Settings::default()).unwrap();
+        assert!(s.plan.subtrees.len() > 1 && !s.plan.top.is_empty());
 
-    #[test]
-    fn plan_falls_back_on_a_structure_off_the_tree() {
         use super::super::panel::PanelFactor;
         use super::{PlanWork, SolvePlan};
         let factor = PanelFactor {
@@ -1745,7 +1719,7 @@ mod tests {
         };
         let plan =
             SolvePlan::from_panels(factor, &[2, 2, usize::MAX], true, crate::Sweeps::default());
-        assert!(plan.subtrees.is_empty(), "solved as one sequential chain");
+        assert!(plan.subtrees.is_empty());
         let mut work = PlanWork::default();
         let mut y = vec![1.0, 2.5, -0.75];
         plan.sweep(&mut work, 1, |w| plan.forward_block(1, &mut y, w));
@@ -1755,55 +1729,9 @@ mod tests {
         assert_eq!(y, [1.0, 2.0, 3.0]);
     }
 
-    fn convdiff(m: usize) -> crate::GeneralCsc<f64> {
-        let n = m * m;
-        let (mut col_ptr, mut row_idx, mut values) = (vec![0usize], Vec::new(), Vec::new());
-        for j in 0..n {
-            let (x, y) = (j % m, j / m);
-            if y > 0 {
-                row_idx.push(j - m);
-                values.push(-1.0);
-            }
-            if x > 0 {
-                row_idx.push(j - 1);
-                values.push(-1.0 - 0.4);
-            }
-            row_idx.push(j);
-            values.push(4.0 + 0.05 * ((j * 7919) % 13) as f64);
-            if x + 1 < m {
-                row_idx.push(j + 1);
-                values.push(-1.0 + 0.4);
-            }
-            if y + 1 < m {
-                row_idx.push(j + m);
-                values.push(-1.0);
-            }
-            col_ptr.push(row_idx.len());
-        }
-        crate::GeneralCsc {
-            n,
-            col_ptr,
-            row_idx,
-            values,
-        }
-    }
-
-    fn general_backward_error(a: &crate::GeneralCsc<f64>, x: &[f64], b: &[f64]) -> f64 {
-        let n = a.n;
-        let (mut r, mut rows) = (b.to_vec(), vec![0.0; n]);
-        for j in 0..n {
-            for e in a.col_ptr[j]..a.col_ptr[j + 1] {
-                r[a.row_idx[e]] -= a.values[e] * x[j];
-                rows[a.row_idx[e]] += a.values[e].abs();
-            }
-        }
-        let inf = |v: &[f64]| v.iter().map(|z| z.abs()).fold(0.0, f64::max);
-        inf(&r) / (inf(&rows) * inf(x) + inf(b))
-    }
-
     #[test]
     fn ancestor_tasks_solve_as_the_levels_do() {
-        use crate::{LuSolver, OrderingMethod};
+        use super::SolvePlan;
         let opts = Settings::default()
             .tuned(|t| {
                 t.solve = crate::Sweeps {
@@ -1814,12 +1742,10 @@ mod tests {
             .with_ordering(OrderingMethod::MetisND);
         let nrhs = 64;
         let a = convdiff(80);
-        let n = a.n;
-        let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
-        let bb: Vec<f64> = (0..n * nrhs)
+        let b: Vec<f64> = (0..a.n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
+        let bb: Vec<f64> = (0..a.n * nrhs)
             .map(|k| ((k * 13) % 11) as f64 - 5.0)
             .collect();
-        use super::SolvePlan;
         let chunked = |p: &SolvePlan<f64>| {
             p.top.iter().any(|&s| {
                 let (_, w, _, m, _, _) = p.node(s);
@@ -1827,105 +1753,79 @@ mod tests {
             })
         };
         let lu = LuSolver::factor(&a, &opts).unwrap();
-        assert!(
-            !lu.plan_l.top.is_empty() && !lu.plan_l.chain,
-            "a tree above the cut"
-        );
-        assert!(chunked(&lu.plan_l), "LU products in chunks");
+        assert!(!lu.plan_l.top.is_empty() && !lu.plan_l.chain && chunked(&lu.plan_l));
         let (x1, xb1) = (lu.solve(&b).unwrap(), lu.solve_many(&bb, nrhs).unwrap());
+
         let g = grid3d(14);
         let gb: Vec<f64> = (0..g.n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
         let gbb: Vec<f64> = (0..g.n * nrhs)
             .map(|k| ((k * 5) % 9) as f64 - 4.0)
             .collect();
         let ld = LdltSolver::factor(&g, &opts).unwrap();
-        assert!(
-            !ld.plan.top.is_empty() && !ld.plan.chain,
-            "a tree above the cut"
-        );
-        assert!(chunked(&ld.plan), "LDL^T products in chunks");
-        let tiled =
-            (ld.plan.top.iter()).any(|&s| ld.plan.node(s).1 > 2 * crate::constants::PANEL_BLOCK);
-        assert!(tiled, "an ancestor of three tiles or more");
+        assert!(!ld.plan.top.is_empty() && !ld.plan.chain && chunked(&ld.plan));
+        assert!(ld
+            .plan
+            .top
+            .iter()
+            .any(|&s| ld.plan.node(s).1 > 2 * crate::constants::PANEL_BLOCK));
         let (g1, gb1) = (ld.solve(&gb).unwrap(), ld.solve_many(&gbb, nrhs).unwrap());
+
         for t in [2usize, 5, 8] {
             crate::test_pool::on(t, || {
                 for _ in 0..3 {
-                    assert_eq!(lu.solve(&b).unwrap(), x1, "LU threads={t}");
-                    let xb = lu.solve_many(&bb, nrhs).unwrap();
-                    assert_eq!(xb, xb1, "LU block threads={t}");
-                    assert_eq!(ld.solve(&gb).unwrap(), g1, "LDLT threads={t}");
-                    let gb = ld.solve_many(&gbb, nrhs).unwrap();
-                    assert_eq!(gb, gb1, "LDLT block threads={t}");
+                    assert_eq!(lu.solve(&b).unwrap(), x1);
+                    assert_eq!(lu.solve_many(&bb, nrhs).unwrap(), xb1);
+                    assert_eq!(ld.solve(&gb).unwrap(), g1);
+                    assert_eq!(ld.solve_many(&gbb, nrhs).unwrap(), gb1);
                 }
             });
             for plan in [&lu.plan_l, &ld.plan] {
                 let ways: Vec<usize> = plan.timed.lock().iter().map(|f| f.ways()).collect();
-                assert_eq!(ways, [2, 0, 0, 2], "the pool is tried at {t} threads");
+                assert_eq!(ways, [2, 0, 0, 2]);
             }
         }
     }
 
     #[test]
-    fn lu_plans_solve_and_are_thread_invariant() {
-        use crate::{LuSolver, OrderingMethod};
+    fn lu_plans_solve_thread_invariant_and_refactor_keeps_schedule() {
+        let opts = Settings::default().with_ordering(OrderingMethod::MetisND);
         for m in [30usize, 60] {
             let a = convdiff(m);
             let n = a.n;
-            let opts = Settings::default().with_ordering(OrderingMethod::MetisND);
             let s = LuSolver::factor(&a, &opts).unwrap();
             let b: Vec<f64> = (0..n).map(|i| ((i * 31) % 17) as f64 - 8.0).collect();
             let x1 = s.solve(&b).unwrap();
-            assert!(
-                general_backward_error(&a, &x1, &b) <= solve_backward_error(n, U64),
-                "backward error m={m}"
-            );
+            assert!(backward_error(&a, &x1, &b) <= solve_backward_error(n, U64));
             let nrhs = 3;
             let bb: Vec<f64> = (0..n * nrhs)
                 .map(|k| ((k * 13) % 11) as f64 - 5.0)
                 .collect();
             let xb = s.solve_many(&bb, nrhs).unwrap();
             for c in 0..nrhs {
-                let bc: Vec<f64> = (0..n).map(|i| bb[c * n + i]).collect();
-                let xc = s.solve(&bc).unwrap();
-                let omega = general_backward_error(&a, &xb[c * n..(c + 1) * n], &bc)
-                    .max(general_backward_error(&a, &xc, &bc));
-                assert!(
-                    omega <= solve_backward_error(n, U64),
-                    "m={m} column {c}: backward error {omega:e}"
-                );
+                let bc = &bb[c * n..(c + 1) * n];
+                let omega = backward_error(&a, &xb[c * n..(c + 1) * n], bc).max(backward_error(
+                    &a,
+                    &s.solve(bc).unwrap(),
+                    bc,
+                ));
+                assert!(omega <= solve_backward_error(n, U64));
             }
             let (xr, out) = s
                 .solve_refined(&a, &b, &crate::RefinePolicy::steps(2))
                 .unwrap();
-            assert!(out.steps <= 2);
-            assert!(general_backward_error(&a, &xr, &b) <= solve_backward_error(n, U64));
+            assert!(out.steps <= 2 && backward_error(&a, &xr, &b) <= solve_backward_error(n, U64));
             for threads in [1usize, 2, 5] {
-                let st = LuSolver::factor(&a, &opts.clone()).unwrap();
-                assert_eq!(st.solve(&b).unwrap(), x1, "threads={threads}");
+                assert_eq!(crate::test_pool::on(threads, || s.solve(&b).unwrap()), x1);
                 assert_eq!(
-                    st.solve_many(&bb, nrhs).unwrap(),
-                    xb,
-                    "block threads={threads}"
+                    crate::test_pool::on(threads, || s.solve_many(&bb, nrhs).unwrap()),
+                    xb
                 );
-                let xt_same = crate::test_pool::on(threads, || s.solve(&b).unwrap());
-                assert_eq!(xt_same, x1, "solve on {threads} threads");
-                let xbt_same = crate::test_pool::on(threads, || s.solve_many(&bb, nrhs).unwrap());
-                assert_eq!(xbt_same, xb, "block solve on {threads} threads");
                 let sa = crate::test_pool::on(threads, || LuSolver::factor(&a, &opts).unwrap());
                 let xt = crate::test_pool::on(threads, || sa.solve(&b).unwrap());
-                assert!(
-                    general_backward_error(&a, &xt, &b) <= solve_backward_error(n, U64),
-                    "factor on {threads} threads"
-                );
+                assert!(backward_error(&a, &xt, &b) <= solve_backward_error(n, U64));
             }
         }
-    }
 
-    #[test]
-    fn a_refactorization_that_moves_pivots_keeps_the_schedule_and_the_sweep_times() {
-        use crate::{LuSymbolic, OrderingMethod};
-        let opts = Settings::default().with_ordering(OrderingMethod::MetisND);
         let a = convdiff(60);
         let mut moved = a.clone();
         for j in (0..a.n).step_by(3) {
@@ -1945,15 +1845,15 @@ mod tests {
             lu.solve(&b).unwrap();
             let (rows, shape) = (lu.plan_l.rows.clone(), lu.plan_l.top_parent.as_ptr());
             sym.refactor(&moved, &opts, &mut lu).unwrap();
-            assert_ne!(lu.plan_l.rows, rows, "pivoting moved rows of L");
-            assert_eq!(lu.plan_l.top_parent.as_ptr(), shape, "the shape stays");
+            assert_ne!(lu.plan_l.rows, rows);
+            assert_eq!(lu.plan_l.top_parent.as_ptr(), shape);
             for (kept, new) in [(&lu.plan_l, &fresh.plan_l), (&lu.plan_u, &fresh.plan_u)] {
-                assert!(kept.same_schedule(new), "the schedule of a new plan");
-                assert_eq!(kept.timed.next(1, threads), 1, "the next sweep on the pool");
+                assert!(kept.same_schedule(new));
+                assert_eq!(kept.timed.next(1, threads), 1);
             }
-            assert_eq!(lu.solve(&b).unwrap(), x, "the bits of a new plan");
+            assert_eq!(lu.solve(&b).unwrap(), x);
             let ways: Vec<usize> = lu.plan_l.timed.lock().iter().map(|f| f.ways()).collect();
-            assert_eq!(ways, [2, 0, 0, 0], "both sweeps timed");
+            assert_eq!(ways, [2, 0, 0, 0]);
         });
     }
 }

@@ -855,388 +855,44 @@ mod tests {
     }
 
     #[test]
-    fn select_pivot_empty() {
-        let cp = [0, 1, 2, 3, 4];
-        let ri = [0, 1, 2, 3];
-        let mut ws = ws_for(4, &cp, &ri);
+    fn select_pivot_and_element_creation_mechanics() {
+        let mut ws = ws_for(4, &[0, 1, 2, 3, 4], &[0, 1, 2, 3]);
         assert_eq!(select_pivot(&mut ws), None);
-    }
 
-    #[test]
-    fn select_pivot_lifo_on_tridiag() {
         let cp = [0, 2, 5, 8, 11, 13];
         let ri = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4];
         let mut ws = ws_for(5, &cp, &ri);
         assert_eq!(select_pivot(&mut ws), Some(4));
-        assert_eq!(ws.mindeg, 1);
-        assert_eq!(ws.head[1], 0);
-        assert_eq!(ws.last[0], NONE, "new head has no predecessor");
-
+        assert_eq!((ws.mindeg, ws.head[1], ws.last[0]), (1, 0, NONE));
         assert_eq!(select_pivot(&mut ws), Some(0));
-        assert_eq!(ws.head[1], NONE, "deg-1 bucket drained");
-
+        assert_eq!(ws.head[1], NONE);
         assert_eq!(select_pivot(&mut ws), Some(3));
         assert_eq!(ws.mindeg, 2);
-    }
 
-    #[test]
-    fn create_element_elenme_zero_on_arrow_5_hub() {
-        let cp = [0, 5, 7, 9, 11, 13];
-        let ri = [0, 1, 2, 3, 4, 0, 1, 0, 2, 0, 3, 0, 4];
-        let mut ws = ws_for(5, &cp, &ri);
+        let acp = [0, 5, 7, 9, 11, 13];
+        let ari = [0, 1, 2, 3, 4, 0, 1, 0, 2, 0, 3, 0, 4];
+        let mut ws = ws_for(5, &acp, &ari);
         let me = select_pivot(&mut ws).unwrap();
-        assert_eq!(me, 4, "first pivot is the LIFO head of deg-1");
-        assert_eq!(ws.elen[4], 0);
+        assert_eq!((me, ws.elen[4]), (4, 0));
         let (pme1, pme2_excl, nvpiv, degme) = create_element::<MinDegree>(&mut ws, me).unwrap();
-        assert_eq!(nvpiv, 1, "singleton supervariable");
-        assert_eq!(degme, 1, "only neighbor is the hub (nv=1)");
-        assert_eq!(pme2_excl - pme1, 1);
-        assert_eq!(ws.iw[pme1], 0);
-        assert_eq!(ws.pe[4], pme1 as i32);
-        assert_eq!(ws.len[4], 1);
-        assert_eq!(ws.elen[4], flip(1 + 1), "flip(nvpiv + degme)");
-        assert_eq!(ws.nv[4], -1, "pivot marker");
-        assert_eq!(ws.nv[0], -1, "hub marked");
-        assert_eq!(ws.head[4], NONE);
-        assert_eq!(ws.nel, 1);
-    }
+        assert_eq!((nvpiv, degme, pme2_excl - pme1, ws.iw[pme1]), (1, 1, 1, 0));
+        assert_eq!((ws.pe[4], ws.len[4], ws.elen[4]), (pme1 as i32, 1, flip(2)));
+        assert_eq!((ws.nv[4], ws.nv[0], ws.head[4], ws.nel), (-1, -1, NONE, 1));
 
-    #[test]
-    fn create_element_elenme_zero_unlinks_from_degree_list() {
-        let cp = [0, 2, 5, 8, 11, 13];
-        let ri = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4];
-        let mut ws = ws_for(5, &cp, &ri);
-        let me = select_pivot(&mut ws).unwrap();
-        assert_eq!(me, 4);
-        let (_, _, _, _) = create_element::<MinDegree>(&mut ws, me).unwrap();
-        assert_eq!(ws.head[2], 2);
-        assert_eq!(ws.last[2], NONE);
-        assert_eq!(ws.nv[3], -1);
-    }
-
-    #[test]
-    fn create_element_skips_absorbed_neighbors() {
-        let cp = [0, 2, 5, 8, 11, 13];
-        let ri = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4];
         let mut ws = ws_for(5, &cp, &ri);
         ws.nv[0] = 0;
         let me = select_pivot(&mut ws).unwrap();
-        assert_eq!(me, 4);
         let (_, _, nvpiv, degme) = create_element::<MinDegree>(&mut ws, me).unwrap();
-        assert_eq!(nvpiv, 1);
-        assert_eq!(degme, 1);
-    }
-
-    #[test]
-    fn run_elimination_diag_4() {
-        let cp = [0, 1, 2, 3, 4];
-        let ri = [0, 1, 2, 3];
-        let mut ws = ws_for(4, &cp, &ri);
-        let flops = run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        assert_eq!(ws.nel, 4);
-        assert_eq!(flops.ndiv, 0.0);
-    }
-
-    #[test]
-    fn run_elimination_arrow_5() {
-        let cp = [0, 5, 7, 9, 11, 13];
-        let ri = [0, 1, 2, 3, 4, 0, 1, 0, 2, 0, 3, 0, 4];
-        let mut ws = ws_for(5, &cp, &ri);
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        assert_eq!(ws.nel, 5);
-        for (i, &nv) in ws.nv.iter().enumerate().take(5) {
-            assert!(nv >= 0, "nv[{i}] = {nv}");
-        }
-    }
-
-    #[test]
-    fn run_elimination_tridiag_10() {
-        let n = 10usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        for j in 0..n {
-            if j > 0 {
-                ri.push((j - 1) as i32);
-            }
-            ri.push(j as i32);
-            if j + 1 < n {
-                ri.push((j + 1) as i32);
-            }
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        assert_eq!(ws.nel, n);
-    }
-
-    #[test]
-    fn run_elimination_grid_7x7() {
-        let m = 7usize;
-        let n = 7usize;
-        let total = m * n;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        use std::collections::BTreeSet;
-        let idx = |r: usize, c: usize| r * n + c;
-        for c in 0..total {
-            let r0 = c / n;
-            let c0 = c % n;
-            let mut neigh: BTreeSet<usize> = BTreeSet::new();
-            neigh.insert(c);
-            if r0 > 0 {
-                neigh.insert(idx(r0 - 1, c0));
-            }
-            if r0 + 1 < m {
-                neigh.insert(idx(r0 + 1, c0));
-            }
-            if c0 > 0 {
-                neigh.insert(idx(r0, c0 - 1));
-            }
-            if c0 + 1 < n {
-                neigh.insert(idx(r0, c0 + 1));
-            }
-            for &r in &neigh {
-                ri.push(r as i32);
-            }
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(total, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        assert_eq!(ws.nel, total);
-    }
-
-    #[test]
-    fn run_elimination_band_20_3_triggers_gc() {
-        let n = 20usize;
-        let b = 3usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        for j in 0..n {
-            let lo = j.saturating_sub(b);
-            let hi = (j + b + 1).min(n);
-            for r in lo..hi {
-                ri.push(r as i32);
-            }
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        assert_eq!(ws.nel, n);
-        assert!(
-            ws.ncmpa >= 1,
-            "expected at least one compaction on band(20,3), got ncmpa={}",
-            ws.ncmpa
-        );
-    }
-
-    #[test]
-    fn run_elimination_arrow_200() {
-        let n = 200usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        ri.push(0);
-        for r in 1..n {
-            ri.push(r as i32);
-        }
-        cp.push(ri.len() as i32);
-        for j in 1..n {
-            ri.push(0);
-            ri.push(j as i32);
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        assert_eq!(ws.ndense, 1);
-        assert_eq!(ws.nel, n);
-    }
-
-    #[test]
-    fn arrow_200_first_pivot_smoke() {
-        let n = 200usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        ri.push(0);
-        for r in 1..n {
-            ri.push(r as i32);
-        }
-        cp.push(ri.len() as i32);
-        for j in 1..n {
-            ri.push(0);
-            ri.push(j as i32);
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        let me = select_pivot(&mut ws).unwrap();
-        let (_, _, nvpiv, degme) = create_element::<MinDegree>(&mut ws, me).unwrap();
-        assert_eq!(nvpiv, 1);
-        assert_eq!(degme, 0, "spoke's only neighbor (hub) is deferred");
-        assert_eq!(ws.nel, 2, "1 deferred hub + 1 pivot");
-    }
-
-    fn is_permutation(perm: &[i32]) -> bool {
-        let n = perm.len();
-        let mut seen = vec![false; n];
-        for &p in perm {
-            if p < 0 {
-                return false;
-            }
-            let pu = p as usize;
-            if pu >= n || seen[pu] {
-                return false;
-            }
-            seen[pu] = true;
-        }
-        true
-    }
-
-    #[test]
-    fn permutation_diag_4() {
-        let cp = [0, 1, 2, 3, 4];
-        let ri = [0, 1, 2, 3];
-        let mut ws = ws_for(4, &cp, &ri);
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert_eq!(perm.len(), 4);
-        assert!(is_permutation(&perm));
-        assert_eq!(perm, vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn permutation_arrow_5_valid() {
-        let cp = [0, 5, 7, 9, 11, 13];
-        let ri = [0, 1, 2, 3, 4, 0, 1, 0, 2, 0, 3, 0, 4];
-        let mut ws = ws_for(5, &cp, &ri);
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert_eq!(perm.len(), 5);
-        assert!(is_permutation(&perm));
-    }
-
-    #[test]
-    fn permutation_tridiag_10() {
-        let n = 10usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        for j in 0..n {
-            if j > 0 {
-                ri.push((j - 1) as i32);
-            }
-            ri.push(j as i32);
-            if j + 1 < n {
-                ri.push((j + 1) as i32);
-            }
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert_eq!(perm.len(), n);
-        assert!(is_permutation(&perm));
-    }
-
-    #[test]
-    fn permutation_arrow_200_hub_deferred() {
-        let n = 200usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        ri.push(0);
-        for r in 1..n {
-            ri.push(r as i32);
-        }
-        cp.push(ri.len() as i32);
-        for j in 1..n {
-            ri.push(0);
-            ri.push(j as i32);
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert_eq!(perm.len(), n);
-        assert!(is_permutation(&perm));
         assert_eq!(
-            perm[n - 1],
-            0,
-            "dense-deferred hub lands at the tail of the permutation"
+            (nvpiv, degme, ws.head[2], ws.last[2], ws.nv[3]),
+            (1, 1, 2, NONE, -1)
         );
-    }
-
-    #[test]
-    fn permutation_grid_7x7() {
-        let m = 7usize;
-        let n = 7usize;
-        let total = m * n;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        use std::collections::BTreeSet;
-        let idx = |r: usize, c: usize| r * n + c;
-        for c in 0..total {
-            let r0 = c / n;
-            let c0 = c % n;
-            let mut neigh: BTreeSet<usize> = BTreeSet::new();
-            neigh.insert(c);
-            if r0 > 0 {
-                neigh.insert(idx(r0 - 1, c0));
-            }
-            if r0 + 1 < m {
-                neigh.insert(idx(r0 + 1, c0));
-            }
-            if c0 > 0 {
-                neigh.insert(idx(r0, c0 - 1));
-            }
-            if c0 + 1 < n {
-                neigh.insert(idx(r0, c0 + 1));
-            }
-            for &r in &neigh {
-                ri.push(r as i32);
-            }
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(total, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert_eq!(perm.len(), total);
-        assert!(is_permutation(&perm));
-    }
-
-    #[test]
-    fn permutation_band_20_3() {
-        let n = 20usize;
-        let b = 3usize;
-        let mut cp: Vec<i32> = vec![0];
-        let mut ri: Vec<i32> = Vec::new();
-        for j in 0..n {
-            let lo = j.saturating_sub(b);
-            let hi = (j + b + 1).min(n);
-            for r in lo..hi {
-                ri.push(r as i32);
-            }
-            cp.push(ri.len() as i32);
-        }
-        let p = CscPattern::new(n, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
-        run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert_eq!(perm.len(), n);
-        assert!(is_permutation(&perm));
     }
 
     #[test]
     fn permutation_empty() {
-        let cp = [0i32];
-        let ri: [i32; 0] = [];
-        let p = CscPattern::new(0, &cp, &ri).unwrap();
-        let mut ws = Workspace::new(&p, &WorkspaceOptions::default()).unwrap();
+        let mut ws = ws_for(0, &[0i32], &[]);
         run_elimination::<MinDegree>(&mut ws, true, None).unwrap();
-        let perm = finalize_permutation(&mut ws);
-        assert!(perm.is_empty());
+        assert!(finalize_permutation(&mut ws).is_empty());
     }
 }

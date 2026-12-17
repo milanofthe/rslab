@@ -12,7 +12,6 @@ klu_realworld --features matgen-download` and renders:
 
 Usage: ``python benches/klu_realworld_plot.py [bench_out/klu_realworld.jsonl]``
 """
-import json
 import sys
 from pathlib import Path
 
@@ -30,9 +29,8 @@ OUT = HERE / "bench_out"
 
 
 def load(path):
-    rows = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
     by = {}
-    for r in rows:
+    for r in st.load_jsonl(path):
         by.setdefault((r["group"], r["name"]), {})[r["solver"]] = r
     pairs = {k: v for k, v in by.items() if "rslab" in v and "ss-klu" in v}
     return dict(sorted(pairs.items(), key=lambda kv: kv[1]["rslab"]["n"]))
@@ -42,32 +40,37 @@ def knum(n):
     return f"{n / 1e6:.1f}M" if n >= 1e6 else (f"{n / 1e3:.0f}k" if n >= 1e3 else str(n))
 
 
-def two_panel_bars(data):
-    st.setup()
-    fig, (ax_fac, ax_sweep) = st.two_panel()
+def _draw_bars(ax, data, key, ylabel, title, label_fs=7):
     names = [f"{name} ({knum(v['rslab']['n'])})" for (_, name), v in data.items()]
     xs = np.arange(len(data))
     w = 0.38
+    rs = [v["rslab"][key] * 1e3 for v in data.values()]
+    ss = [v["ss-klu"][key] * 1e3 for v in data.values()]
+    ax.bar(xs - w / 2, rs, w, color=RSLAB_KLU_COLOR, label="RSLAB KLU (pure Rust)")
+    ax.bar(xs + w / 2, ss, w, color=SS_KLU_COLOR, label="SuiteSparse KLU (C)")
+    for x, a, b in zip(xs, rs, ss):
+        r = b / a
+        ax.text(x, max(a, b) * 1.12, f"{r:.1f}x" if r >= 1 else f"{r:.2f}x",
+                ha="center", va="bottom", fontsize=label_fs,
+                color=RSLAB_KLU_COLOR if r >= 1 else SS_KLU_COLOR)
+    ax.set_yscale("log")
+    ax.set_xticks(xs)
+    ax.set_xticklabels(names, fontsize=7, rotation=50, ha="right")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontsize=10)
+    ax.grid(axis="y", alpha=0.3, linewidth=0.5)
+    ax.set_ylim(top=max(max(rs), max(ss)) * 3)
+    return rs, ss
+
+
+def two_panel_bars(data):
+    st.setup()
+    fig, (ax_fac, ax_sweep) = st.two_panel()
     for ax, key, title in (
         (ax_fac, "fac_s", "factor (one pivoting factorization)"),
         (ax_sweep, "sweep_s", "20-point sweep (refactor + solve)"),
     ):
-        rs = [v["rslab"][key] * 1e3 for v in data.values()]
-        ss = [v["ss-klu"][key] * 1e3 for v in data.values()]
-        ax.bar(xs - w / 2, rs, w, color=RSLAB_KLU_COLOR, label="RSLAB KLU (pure Rust)")
-        ax.bar(xs + w / 2, ss, w, color=SS_KLU_COLOR, label="SuiteSparse KLU (C)")
-        for x, (a, b) in zip(xs, zip(rs, ss)):
-            r = b / a
-            ax.text(x, max(a, b) * 1.12, f"{r:.1f}x" if r >= 1 else f"{r:.2f}x",
-                    ha="center", va="bottom", fontsize=7,
-                    color=RSLAB_KLU_COLOR if r >= 1 else SS_KLU_COLOR)
-        ax.set_yscale("log")
-        ax.set_xticks(xs)
-        ax.set_xticklabels(names, fontsize=7, rotation=50, ha="right")
-        ax.set_ylabel("wall time [ms]")
-        ax.set_title(title, fontsize=10)
-        ax.grid(axis="y", alpha=0.3, linewidth=0.5)
-        ax.set_ylim(top=max(max(rs), max(ss)) * 3)
+        _draw_bars(ax, data, key, "wall time [ms]", title)
     st.legend_below(fig, ax=ax_fac)
     return st.save(fig, OUT / "h2h_klu_realworld.png")
 
@@ -77,33 +80,17 @@ def social_card(data):
     (same grouped wall-time bars, no speedup axis), on an opaque background
     so it renders on any feed."""
     st.setup()
-
-    names = [f"{name} ({knum(v['rslab']['n'])})" for (_, name), v in data.items()]
-    xs = np.arange(len(data))
-    w = 0.38
-    rs = [v["rslab"]["fac_s"] * 1e3 for v in data.values()]
-    ss = [v["ss-klu"]["fac_s"] * 1e3 for v in data.values()]
-    gm = float(np.exp(np.mean([np.log(b / a) for a, b in zip(rs, ss)])))
-
+    gm = st.geomean(v["ss-klu"]["fac_s"] / v["rslab"]["fac_s"] for v in data.values())
     fig, ax = plt.subplots(figsize=(9.0, 4.8))
-    ax.bar(xs - w / 2, rs, w, color=RSLAB_KLU_COLOR, label="RSLAB KLU (pure Rust)")
-    ax.bar(xs + w / 2, ss, w, color=SS_KLU_COLOR, label="SuiteSparse KLU (C)")
-    for x, (a, b) in zip(xs, zip(rs, ss)):
-        r = b / a
-        ax.text(x, max(a, b) * 1.12, f"{r:.1f}x" if r >= 1 else f"{r:.2f}x",
-                ha="center", va="bottom", fontsize=7.5,
-                color=RSLAB_KLU_COLOR if r >= 1 else SS_KLU_COLOR)
-    ax.set_yscale("log")
-    ax.set_xticks(xs)
-    ax.set_xticklabels(names, fontsize=7, rotation=50, ha="right")
-    ax.set_ylabel("factor wall time [ms]")
-    ax.set_title(
+    _draw_bars(
+        ax,
+        data,
+        "fac_s",
+        "factor wall time [ms]",
         "RSLAB KLU (pure Rust) vs SuiteSparse KLU (C) - real circuit matrices, "
         f"SuiteSparse collection - geomean {gm:.2f}x",
-        fontsize=10,
+        label_fs=7.5,
     )
-    ax.grid(axis="y", alpha=0.3, linewidth=0.5)
-    ax.set_ylim(top=max(max(rs), max(ss)) * 3)
     st.legend_below(fig, ax=ax)
     return st.card(fig, OUT / "klu_social.png")
 

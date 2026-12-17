@@ -9,11 +9,6 @@ use faer::{c32, c64};
 use num_complex::Complex;
 use rslab::Scalar;
 
-fn random(n: usize, seed: u64) -> impl FnMut() -> f64 {
-    let mut rng = rslab::matgen::Rng::new(seed ^ n as u64);
-    move || rng.range(-1.0, 1.0)
-}
-
 fn best(runs: usize, mut f: impl FnMut()) -> f64 {
     (0..runs)
         .map(|_| {
@@ -40,18 +35,57 @@ fn ours<T: Scalar>(a: &[T], n: usize) -> Vec<Complex<f64>> {
     rslab::dense::eigenvalues(a, n).unwrap()
 }
 
-fn case<T: Scalar>(name: &str, n: usize, a: &[T], faer_eigs: impl Fn() -> Vec<Complex<f64>>) {
+fn faer_hessenberg<F: faer::traits::ComplexField>(m: &faer::Mat<F>) -> f64 {
+    let n = m.nrows();
+    let bs = faer::linalg::qr::no_pivoting::factor::recommended_block_size::<F>(n - 1, n - 1);
+    let par = faer::get_global_parallelism();
+    let req = faer::linalg::evd::hessenberg::hessenberg_in_place_scratch::<F>(
+        n,
+        bs,
+        par,
+        Default::default(),
+    );
+    best(3, || {
+        let mut a = m.clone();
+        let mut hh = faer::Mat::<F>::zeros(bs, n - 1);
+        let mut mem = faer::dyn_stack::MemBuffer::new(req);
+        faer::linalg::evd::hessenberg::hessenberg_in_place(
+            a.as_mut(),
+            hh.as_mut(),
+            par,
+            faer::dyn_stack::MemStack::new(&mut mem),
+            Default::default(),
+        );
+        std::hint::black_box(&a);
+    })
+}
+
+fn bench_type<T: Scalar, F: faer::traits::ComplexField>(
+    name: &str,
+    n: usize,
+    a: &[T],
+    to_faer: impl Fn(T) -> F,
+    faer_eigs: impl Fn(&faer::Mat<F>) -> Vec<Complex<f64>>,
+) {
+    let fa = faer::Mat::<F>::from_fn(n, n, |i, j| to_faer(a[i * n + j]));
+    let probe = std::env::var("EIG_PROBE").is_ok();
+    if probe {
+        println!(
+            "    faer hessenberg {name} {:.3} ms",
+            faer_hessenberg(&fa) * 1e3
+        );
+    }
     let runs = if n <= 160 { 7 } else { 3 };
-    let theirs = faer_eigs();
+    let theirs = faer_eigs(&fa);
     let mine = ours(a, n);
-    let scale = (a.iter().map(|x| x.magnitude_sq()).sum::<f64>()).sqrt();
+    let scale = a.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt();
     let t_faer = best(runs, || {
-        std::hint::black_box(faer_eigs());
+        std::hint::black_box(faer_eigs(&fa));
     });
     let t_ours = best(runs, || {
         std::hint::black_box(ours(a, n));
     });
-    if std::env::var("EIG_PROBE").is_ok() {
+    if probe {
         let ctx = rsprobe::Context::new();
         {
             let _on = ctx.enter();
@@ -81,31 +115,6 @@ fn case<T: Scalar>(name: &str, n: usize, a: &[T], faer_eigs: impl Fn() -> Vec<Co
     );
 }
 
-fn faer_hessenberg<F: faer::traits::ComplexField>(m: &faer::Mat<F>) -> f64 {
-    let n = m.nrows();
-    let bs = faer::linalg::qr::no_pivoting::factor::recommended_block_size::<F>(n - 1, n - 1);
-    let par = faer::get_global_parallelism();
-    let req = faer::linalg::evd::hessenberg::hessenberg_in_place_scratch::<F>(
-        n,
-        bs,
-        par,
-        Default::default(),
-    );
-    best(3, || {
-        let mut a = m.clone();
-        let mut hh = faer::Mat::<F>::zeros(bs, n - 1);
-        let mut mem = faer::dyn_stack::MemBuffer::new(req);
-        faer::linalg::evd::hessenberg::hessenberg_in_place(
-            a.as_mut(),
-            hh.as_mut(),
-            par,
-            faer::dyn_stack::MemStack::new(&mut mem),
-            Default::default(),
-        );
-        std::hint::black_box(&a);
-    })
-}
-
 fn widen(z: &Complex<f32>) -> Complex<f64> {
     Complex::new(z.re as f64, z.im as f64)
 }
@@ -126,56 +135,42 @@ fn main() {
     let workers = std::sync::Arc::new(rspool::Workers::new(threads).unwrap());
     rspool::install(workers, || {
         for &n in &sizes {
-            let mut r = random(n, 7);
-            let re: Vec<f64> = (0..n * n).map(|_| r()).collect();
-            let im: Vec<f64> = (0..n * n).map(|_| r()).collect();
-            let at = |k: usize| Complex::new(re[k], im[k]);
-
-            let fa = faer::Mat::<f64>::from_fn(n, n, |i, j| re[i * n + j]);
-            if std::env::var("EIG_PROBE").is_ok() {
-                println!(
-                    "    faer hessenberg f64 {:.3} ms",
-                    faer_hessenberg(&fa) * 1e3
-                );
-            }
-            case("f64", n, &re, || fa.eigenvalues().unwrap());
-
-            let c: Vec<Complex<f64>> = (0..n * n).map(at).collect();
-            let fa = faer::Mat::<c64>::from_fn(n, n, |i, j| c[i * n + j]);
-            if std::env::var("EIG_PROBE").is_ok() {
-                println!(
-                    "    faer hessenberg c64 {:.3} ms",
-                    faer_hessenberg(&fa) * 1e3
-                );
-            }
-            case("c64", n, &c, || fa.eigenvalues().unwrap());
-
+            let mut rng = rslab::matgen::Rng::new(7 ^ n as u64);
+            let re: Vec<f64> = (0..n * n).map(|_| rng.range(-1.0, 1.0)).collect();
+            let im: Vec<f64> = (0..n * n).map(|_| rng.range(-1.0, 1.0)).collect();
+            let c: Vec<Complex<f64>> = re
+                .iter()
+                .zip(&im)
+                .map(|(&r, &i)| Complex::new(r, i))
+                .collect();
             let s: Vec<f32> = re.iter().map(|&x| x as f32).collect();
-            let fa = faer::Mat::<f32>::from_fn(n, n, |i, j| s[i * n + j]);
-            if std::env::var("EIG_PROBE").is_ok() {
-                println!(
-                    "    faer hessenberg f32 {:.3} ms",
-                    faer_hessenberg(&fa) * 1e3
-                );
-            }
-            case("f32", n, &s, || {
-                fa.eigenvalues().unwrap().iter().map(widen).collect()
-            });
-
             let cs: Vec<Complex<f32>> = c
                 .iter()
                 .map(|z| Complex::new(z.re as f32, z.im as f32))
                 .collect();
-            let fa = faer::Mat::<c32>::from_fn(n, n, |i, j| cs[i * n + j]);
-            if std::env::var("EIG_PROBE").is_ok() {
-                println!(
-                    "    faer hessenberg c32 {:.3} ms",
-                    faer_hessenberg(&fa) * 1e3
-                );
-            }
-            case("c32", n, &cs, || {
-                fa.eigenvalues().unwrap().iter().map(widen).collect()
-            });
+
+            bench_type("f64", n, &re, |x| x, |fa| fa.eigenvalues().unwrap());
+            bench_type(
+                "c64",
+                n,
+                &c,
+                |z| c64::new(z.re, z.im),
+                |fa| fa.eigenvalues().unwrap(),
+            );
+            bench_type(
+                "f32",
+                n,
+                &s,
+                |x| x,
+                |fa| fa.eigenvalues().unwrap().iter().map(widen).collect(),
+            );
+            bench_type(
+                "c32",
+                n,
+                &cs,
+                |z| c32::new(z.re, z.im),
+                |fa| fa.eigenvalues().unwrap().iter().map(widen).collect(),
+            );
         }
     });
 }

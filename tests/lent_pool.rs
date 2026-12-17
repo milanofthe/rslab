@@ -6,6 +6,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+pub mod common;
+
+use common::grid::{grid3d_conv, grid3d_lower};
 use num_complex::Complex;
 use rslab::{CscMatrix, GeneralCsc, KluSolver, LdltSolver, LuSolver, Settings};
 use rspool::{install, Dispatch, Pool};
@@ -63,49 +66,8 @@ fn pools() -> Vec<(&'static str, Arc<dyn Pool>)> {
     ]
 }
 
-type Triplets = (Vec<usize>, Vec<usize>, Vec<f64>);
-
-fn grid3d_triplets(k: usize, coef: [(f64, f64); 3], lower: bool) -> Triplets {
-    let idx = |x: usize, y: usize, z: usize| (z * k + y) * k + x;
-    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for z in 0..k {
-        for y in 0..k {
-            for x in 0..k {
-                let p = idx(x, y, z);
-                r.push(p);
-                c.push(p);
-                v.push(6.0);
-                for (q, ok, (down, up)) in [
-                    (idx((x + 1) % k, y, z), x + 1 < k, coef[0]),
-                    (idx(x, (y + 1) % k, z), y + 1 < k, coef[1]),
-                    (idx(x, y, (z + 1) % k), z + 1 < k, coef[2]),
-                ] {
-                    if ok {
-                        r.push(q);
-                        c.push(p);
-                        v.push(down);
-                        if !lower {
-                            r.push(p);
-                            c.push(q);
-                            v.push(up);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (r, c, v)
-}
-
 fn grid3d(k: usize) -> CscMatrix<f64> {
-    let (r, c, v) = grid3d_triplets(k, [(-1.0, -1.0); 3], true);
-    CscMatrix::from_triplets(k * k * k, &r, &c, &v).unwrap()
-}
-
-fn grid3d_conv(k: usize) -> GeneralCsc<f64> {
-    let coef = [(-1.3, -0.7), (-1.2, -0.8), (-1.1, -0.9)];
-    let (r, c, v) = grid3d_triplets(k, coef, false);
-    GeneralCsc::from_triplets(k * k * k, &r, &c, &v).unwrap()
+    grid3d_lower(k, 6.0)
 }
 
 fn bits<T: Copy>(x: &[T]) -> Vec<u8> {

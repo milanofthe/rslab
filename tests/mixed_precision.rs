@@ -7,49 +7,12 @@ pub mod common;
 
 use common::backward_error;
 use common::constants::{recomputed_residual, solve_backward_error, U64};
+use common::grid::{grid2d_general, grid2d_lower};
 use num_complex::Complex64;
 use rslab::{
-    gmres_block, BackwardError, CscMatrix, Factorization, GeneralCsc, KrylovSettings, LdltSymbolic,
-    LuSymbolic, MixedPrecision, Preconditioner, RefineOperator, RefinePolicy, Scalar, Settings,
+    gmres_block, BackwardError, Factorization, KrylovSettings, LdltSymbolic, LuSymbolic,
+    MixedPrecision, Preconditioner, RefineOperator, RefinePolicy, Scalar, Settings,
 };
-
-fn grid<T: Scalar>(
-    k: usize,
-    sym: bool,
-    diag: T,
-    off: T,
-) -> (usize, Vec<usize>, Vec<usize>, Vec<T>) {
-    let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            r.push(p);
-            c.push(p);
-            v.push(diag);
-            for (di, dj) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
-                let (ii, jj) = (i as i64 + di, j as i64 + dj);
-                if ii < 0 || jj < 0 || ii as usize >= k || jj as usize >= k {
-                    continue;
-                }
-                let q = ii as usize * k + jj as usize;
-                if !sym {
-                    r.push(p);
-                    c.push(q);
-                    v.push(if di + dj > 0 {
-                        off
-                    } else {
-                        off * T::from_real(0.9)
-                    });
-                } else if q > p {
-                    r.push(q);
-                    c.push(p);
-                    v.push(off);
-                }
-            }
-        }
-    }
-    (k * k, r, c, v)
-}
 
 fn residual<T: Scalar>(a: &dyn RefineOperator<T>, x: &[T], b: &[T]) -> (f64, f64) {
     let mut ax = vec![T::zero(); b.len()];
@@ -72,8 +35,9 @@ fn residual<T: Scalar>(a: &dyn RefineOperator<T>, x: &[T], b: &[T]) -> (f64, f64
 #[test]
 fn block_gmres_with_a_single_precision_lu_reaches_double_accuracy() {
     let c = Complex64::new;
-    let (n, r, cc, v) = grid(40, false, c(4.0, 0.5), c(-1.0, 0.1));
-    let a = GeneralCsc::from_triplets(n, &r, &cc, &v).unwrap();
+    let off = c(-1.0, 0.1);
+    let a = grid2d_general(40, c(4.0, 0.5), off, off * 0.9, off, off * 0.9);
+    let n = a.n;
     let opts = Settings::default();
     let sym = LuSymbolic::analyze(&a, &opts).unwrap();
     let m = MixedPrecision::new(sym.factor(&a.demoted(), &opts).unwrap());
@@ -95,10 +59,7 @@ fn block_gmres_with_a_single_precision_lu_reaches_double_accuracy() {
     let settings = KrylovSettings::default().with_tol(1e-10);
     let res = gmres_block(&a, &b, nrhs, &m, &settings, None, None).unwrap();
     assert!(res.converged);
-    let row_len = (0..n)
-        .map(|i| r.iter().filter(|&&ri| ri == i).count())
-        .max()
-        .unwrap();
+    let row_len = 5;
     for col in 0..nrhs {
         let (x, bc) = (&res.x[col * n..(col + 1) * n], &b[col * n..(col + 1) * n]);
         let (rn, abs_norm) = residual(&a, x, bc);
@@ -119,22 +80,14 @@ fn refinement_against_the_double_matrix_recovers_double_accuracy() {
         measure: BackwardError::Normwise,
         ..Default::default()
     };
-    let (n, r, c, v) = grid(40, true, 4.5f64, -1.0);
-    let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
+    let a = grid2d_lower(40, 4.5f64, -1.0);
+    let n = a.n;
     let sym = LdltSymbolic::analyze(&a, &Settings::default()).unwrap();
     let m = MixedPrecision::new(sym.factor(&a.demoted(), &Settings::default()).unwrap());
     let b: Vec<f64> = (0..n).map(|i| (i % 5) as f64 - 2.0).collect();
     let once = Factorization::solve(&m, &b).unwrap();
     let (x, outcome) = m.solve_refined(&a, &b, &policy).unwrap();
-    let row_len = (0..n)
-        .map(|i| {
-            r.iter()
-                .zip(&c)
-                .filter(|&(&ri, &ci)| ri == i || ci == i)
-                .count()
-        })
-        .max()
-        .unwrap();
+    let row_len = 5;
     assert!(
         backward_error(&a, &once, &b) > solve_backward_error(n, U64),
         "one single-precision solve"

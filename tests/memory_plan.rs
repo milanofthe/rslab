@@ -1,45 +1,12 @@
 //! The memory plan predicts, before any numeric work, the heap the factor
 //! will hold and what the first factorization adds to the analysis; both are
-//! checked here against the heap the built objects report. (The transient
-//! peaks are validated against a counting allocator by
-//! `benches/memory_peak.py`.)
+//! checked here against the heap the built objects report.
 
 use num_complex::Complex64;
-use rslab::{
-    CscMatrix, GeneralCsc, KluSymbolic, LdltSymbolic, LuSymbolic, MemoryPlan, Scalar, Settings,
-};
+use rslab::{KluSymbolic, LdltSymbolic, LuSymbolic, MemoryPlan, Scalar, Settings};
 
 pub mod common;
-
-fn grid<T: Scalar>(k: usize, full: bool) -> (usize, Vec<usize>, Vec<usize>, Vec<T>) {
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(T::from_real(4.5));
-            for (di, dj) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
-                let (ii, jj) = (i as i64 + di, j as i64 + dj);
-                if ii < 0 || jj < 0 || ii as usize >= k || jj as usize >= k {
-                    continue;
-                }
-                let q = ii as usize * k + jj as usize;
-                if full {
-                    rows.push(p);
-                    cols.push(q);
-                    vals.push(T::from_real(if di + dj > 0 { -1.0 } else { -0.9 }));
-                } else if q > p {
-                    rows.push(q);
-                    cols.push(p);
-                    vals.push(T::from_real(-1.0));
-                }
-            }
-        }
-    }
-    (n, rows, cols, vals)
-}
+use common::grid::{grid2d_general, grid2d_lower};
 
 fn close(what: &str, predicted: u64, actual: u64, tol: f64) {
     assert!(
@@ -48,75 +15,71 @@ fn close(what: &str, predicted: u64, actual: u64, tol: f64) {
     );
 }
 
-fn opts() -> Settings {
-    Settings::default()
-}
-
-fn check_ldlt<T: Scalar>() {
-    let (n, r, c, v) = grid::<T>(60, false);
-    let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = LdltSymbolic::analyze(&a, &opts()).unwrap();
-    let plan: MemoryPlan = sym.memory_plan::<T>(&opts(), 3);
-    let f = sym.factor(&a, &opts()).unwrap();
-    close("ldlt factor", plan.factor_bytes, f.heap_bytes(), 0.01);
+fn check_plan(what: &str, plan: &MemoryPlan, factor_bytes: u64, sym_bytes: u64) {
     close(
-        "ldlt analysis",
-        plan.analysis_bytes + plan.analysis_growth_bytes,
-        sym.heap_bytes(),
+        &format!("{what} factor"),
+        plan.factor_bytes,
+        factor_bytes,
         0.01,
     );
+    close(
+        &format!("{what} analysis"),
+        plan.analysis_bytes + plan.analysis_growth_bytes,
+        sym_bytes,
+        0.01,
+    );
+}
+
+fn check_all<T: Scalar>() {
+    let opts = Settings::default();
+    let sym_a = grid2d_lower::<T>(60, T::from_real(4.5), T::from_real(-1.0));
+    let sym = LdltSymbolic::analyze(&sym_a, &opts).unwrap();
+    let plan = sym.memory_plan::<T>(&opts, 3);
+    let f = sym.factor(&sym_a, &opts).unwrap();
+    check_plan("ldlt", &plan, f.heap_bytes(), sym.heap_bytes());
     assert!(plan.peak_bytes() >= plan.resident_bytes() + plan.solve_bytes);
     assert_eq!((plan.threads, plan.nrhs), (4, 3));
-    assert_eq!(
-        sym.memory_plan::<T>(&opts(), 1).analysis_growth_bytes,
-        0,
-        "the analysis still grows after it was factored once"
-    );
-}
+    assert_eq!(sym.memory_plan::<T>(&opts, 1).analysis_growth_bytes, 0);
 
-fn check_lu<T: Scalar>() {
-    let (n, r, c, v) = grid::<T>(60, true);
-    let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = LuSymbolic::analyze(&a, &opts()).unwrap();
-    let plan = sym.memory_plan::<T>(&opts(), 1);
-    let f = sym.factor(&a, &opts()).unwrap();
-    close("lu factor", plan.factor_bytes, f.heap_bytes(), 0.01);
+    let full_a = grid2d_general::<T>(
+        60,
+        T::from_real(4.5),
+        T::from_real(-1.0),
+        T::from_real(-0.9),
+        T::from_real(-1.0),
+        T::from_real(-0.9),
+    );
+    let lu_sym = LuSymbolic::analyze(&full_a, &opts).unwrap();
+    let lu_plan = lu_sym.memory_plan::<T>(&opts, 1);
+    let lu_f = lu_sym.factor(&full_a, &opts).unwrap();
+    check_plan("lu", &lu_plan, lu_f.heap_bytes(), lu_sym.heap_bytes());
+
+    let klu_sym = KluSymbolic::analyze(&full_a, &opts).unwrap();
+    let klu_plan = klu_sym.memory_plan::<T>(&opts, 1);
+    let klu_f = klu_sym.factor(&full_a, &opts).unwrap();
     close(
-        "lu analysis",
-        plan.analysis_bytes + plan.analysis_growth_bytes,
-        sym.heap_bytes(),
+        "klu factor",
+        klu_plan.factor_bytes,
+        klu_f.heap_bytes(),
         0.01,
     );
-}
-
-fn check_klu<T: Scalar>() {
-    let (n, r, c, v) = grid::<T>(60, true);
-    let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = KluSymbolic::analyze(&a, &Settings::default()).unwrap();
-    let plan = sym.memory_plan::<T>(&Settings::default(), 1);
-    let f = sym.factor(&a, &Settings::default()).unwrap();
-    close("klu factor", plan.factor_bytes, f.heap_bytes(), 0.01);
-    assert_eq!(plan.analysis_bytes, sym.heap_bytes());
+    assert_eq!(klu_plan.analysis_bytes, klu_sym.heap_bytes());
 }
 
 #[test]
 fn plans_match_the_built_factors() {
     common::on(4, || {
-        check_ldlt::<f64>();
-        check_ldlt::<Complex64>();
-        check_lu::<f64>();
-        check_lu::<Complex64>();
-        check_klu::<f64>();
-        check_klu::<Complex64>();
+        check_all::<f64>();
+        check_all::<Complex64>();
     });
 }
 
 #[test]
 fn scratch_grows_with_the_workers() {
-    let (n, r, c, v) = grid::<f64>(60, false);
-    let a = CscMatrix::from_triplets(n, &r, &c, &v).unwrap();
-    let sym = LdltSymbolic::analyze(&a, &opts()).unwrap();
-    let at = |t: usize| common::on(t, || sym.memory_plan::<f64>(&opts(), 1));
+    let opts = Settings::default();
+    let a = grid2d_lower::<f64>(60, 4.5, -1.0);
+    let sym = LdltSymbolic::analyze(&a, &opts).unwrap();
+    let at = |t: usize| common::on(t, || sym.memory_plan::<f64>(&opts, 1));
     let (one, many) = (at(1), at(16));
     assert!(many.factor_peak_bytes > one.factor_peak_bytes);
     assert_eq!(many.factor_bytes, one.factor_bytes);

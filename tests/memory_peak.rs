@@ -1,16 +1,11 @@
 //! The memory plan bounds the heap peak of the first factorization of the
-//! KLU path, on matrices with contested blocks, whose first factorization
-//! holds the factors of both of their orders at once. The peak is the
-//! `peak` of an rsprobe scope around the factorization (`rsprobe::Alloc`,
-//! feature `rsprobe/alloc`), which counts the calling thread, so the
-//! factorizations run on one worker.
+//! KLU path, on matrices with contested blocks.
 
-use rslab::{GeneralCsc, KluSymbolic, Settings};
+use rslab::{KluSymbolic, Settings};
 use rsprobe::Context;
 
 pub mod common;
-#[path = "common/grid.rs"]
-mod grid;
+use common::grid::grid2d_general;
 
 #[global_allocator]
 static ALLOC: rsprobe::Alloc = rsprobe::Alloc::new();
@@ -20,15 +15,7 @@ fn klu_plan_bounds_the_first_factorization() {
     let s = Settings::default().with_klu_contest(true);
     common::on(1, || {
         for m in [30, 60] {
-            let (rows, cols) = grid::grid(m);
-            let vals: Vec<f64> = (rows.iter().zip(&cols))
-                .map(|(&r, &c)| match r.cmp(&c) {
-                    std::cmp::Ordering::Equal => 4.5,
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Greater => -0.9,
-                })
-                .collect();
-            let a = GeneralCsc::from_triplets(m * m, &rows, &cols, &vals).unwrap();
+            let a = grid2d_general(m, 4.5, -1.0, -0.9, -1.0, -0.9);
             let ctx = Context::builder().build();
             let _on = ctx.enter();
             let sym = KluSymbolic::analyze(&a, &s).unwrap();

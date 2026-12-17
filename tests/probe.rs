@@ -9,27 +9,10 @@ use rslab::{
 use rsprobe::{Buffer, Context, Kind, Level};
 
 pub mod common;
+use common::grid::{grid2d_general, grid2d_lower};
 
 fn grid_lower(k: usize) -> CscMatrix<f64> {
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(4.5);
-            for (ii, jj) in [(i + 1, j), (i, j + 1)] {
-                if ii < k && jj < k {
-                    let q = ii * k + jj;
-                    rows.push(q.max(p));
-                    cols.push(q.min(p));
-                    vals.push(-1.0);
-                }
-            }
-        }
-    }
-    CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap()
+    grid2d_lower(k, 4.5, -1.0)
 }
 
 #[test]
@@ -221,25 +204,7 @@ fn f_supernodes(a: &CscMatrix<f64>) -> u64 {
 }
 
 fn grid_unsym(k: usize) -> GeneralCsc<f64> {
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(4.5);
-            for (ii, jj, v) in [(i + 1, j, -1.3), (i, j + 1, -0.7)] {
-                if ii < k && jj < k {
-                    let q = ii * k + jj;
-                    rows.extend([q, p]);
-                    cols.extend([p, q]);
-                    vals.extend([v, -2.0 - v]);
-                }
-            }
-        }
-    }
-    GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap()
+    grid2d_general(k, 4.5, -1.3, -0.7, -0.7, -1.3)
 }
 
 #[test]

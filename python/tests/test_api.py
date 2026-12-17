@@ -348,11 +348,11 @@ def test_log_sink_and_level():
     rslab.set_log_sink(lambda level, msg: seen.append((level, msg)))
     old = rslab.log_level()
     try:
-        rslab.set_log_level("debug")
-        assert rslab.log_level() == "debug"
+        rslab.set_log_level("trace")
+        assert rslab.log_level() == "trace"
         rslab.lu(_general(200))
-        assert seen, "no log messages reached the sink at debug level"
-        assert all(lvl in ("debug", "info", "warning", "error") for lvl, _ in seen)
+        assert seen, "no log messages reached the sink at trace level"
+        assert all(lvl in ("trace", "debug", "info", "warning", "error") for lvl, _ in seen)
         assert any(msg.startswith("factor  ") for _, msg in seen), seen
     finally:
         rslab.set_log_level(old)
@@ -368,10 +368,12 @@ def test_python_logging_bridge():
     handler.emit = records.append
     log.addHandler(handler)
     log.setLevel(logging.DEBUG)
-    rslab.set_log_sink(lambda level, msg: log.log(logging.getLevelName(level.upper()), msg))
+    rslab.set_log_sink(
+        lambda level, msg: log.log(getattr(logging, level.upper(), logging.DEBUG), msg)
+    )
     old = rslab.log_level()
     try:
-        rslab.set_log_level("debug")
+        rslab.set_log_level("trace")
         rslab.klu(_circuit(300))
     finally:
         rslab.set_log_level(old)

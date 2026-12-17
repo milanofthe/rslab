@@ -2,54 +2,20 @@
 //! solve accumulators), and a setting the chosen path does not read is
 //! reported instead of silently ignored.
 
+pub mod common;
+
+use common::grid::{grid2d_general, grid2d_lower};
 use rslab::{
     CscMatrix, GeneralCsc, KluSolver, LdltSolver, LuSolver, OrderingMethod, ScalingStrategy,
     Settings,
 };
 
 fn grid_lower(k: usize) -> CscMatrix<f64> {
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(4.5);
-            for (di, dj) in [(1usize, 0usize), (0, 1)] {
-                let (ii, jj) = (i + di, j + dj);
-                if ii < k && jj < k {
-                    let q = ii * k + jj;
-                    rows.push(q.max(p));
-                    cols.push(q.min(p));
-                    vals.push(-1.0);
-                }
-            }
-        }
-    }
-    CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap()
+    grid2d_lower(k, 4.5, -1.0)
 }
 
 fn grid_full(k: usize) -> GeneralCsc<f64> {
-    let n = k * k;
-    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..k {
-        for j in 0..k {
-            let p = i * k + j;
-            rows.push(p);
-            cols.push(p);
-            vals.push(4.5);
-            for (di, dj) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
-                let (ii, jj) = (i as i64 + di, j as i64 + dj);
-                if ii >= 0 && jj >= 0 && (ii as usize) < k && (jj as usize) < k {
-                    rows.push(p);
-                    cols.push(ii as usize * k + jj as usize);
-                    vals.push(if di + dj > 0 { -1.0 } else { -0.9 });
-                }
-            }
-        }
-    }
-    GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap()
+    grid2d_general(k, 4.5, -1.0, -0.9, -1.0, -0.9)
 }
 
 #[test]

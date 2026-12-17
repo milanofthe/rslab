@@ -10,7 +10,6 @@ from the fit so a solver that silently fails does not distort its trend.
 
 Run:  python benches/fit_scaling.py [corpus.jsonl]
 """
-import json
 import sys
 from pathlib import Path
 
@@ -18,6 +17,7 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 
 import bench_style
 from bench_style import GRAY, SOLVERS
@@ -76,6 +76,22 @@ def plot_metric(recs, metric, value_key, ylabel, title, out=None, order=ORDER, a
     return present
 
 
+def plot_two_panel(recs, title, suptitle, out_path, order=ORDER):
+    """House-style two-panel figure: factor time (left) and peak memory (right) vs nnz."""
+    print(f"== {title} ==")
+    fig, (ax_wct, ax_mem) = bench_style.two_panel()
+    print("  factor time ~ nnz^alpha:")
+    present = plot_metric(recs, "time", "fac_ms", "factor time [ms]", None,
+                          order=order, ax=ax_wct)
+    print("  peak memory ~ nnz^alpha:")
+    plot_metric(recs, "mem", "mem_mb", "peak memory [MB]", None, order=order, ax=ax_mem)
+    fig.suptitle(suptitle, color=GRAY)
+    handles = [Line2D([], [], color=c, marker=mk, ls="", label=lbl)
+               for _, lbl, c, mk in present]
+    bench_style.legend_below(fig, handles=handles, labels=[h.get_label() for h in handles])
+    bench_style.save(fig, out_path)
+
+
 def plot_residual(recs, out, order=ORDER):
     """Per-solver accuracy: relative residual vs problem size over the corpus."""
     rows = [r for r in recs if r.get("metric") == "time"]
@@ -86,10 +102,8 @@ def plot_residual(recs, out, order=ORDER):
         if not pts:
             continue
         label, color, marker = SOLVERS[s]
-        x = [p[0] for p in pts]
-        y = [p[1] for p in pts]
-        ax.scatter(x, y, s=42, c=color, marker=marker, alpha=0.8, edgecolors="none",
-                   label=f"{label} (n={len(pts)})")
+        ax.scatter([p[0] for p in pts], [p[1] for p in pts], s=42, c=color, marker=marker,
+                   alpha=0.8, edgecolors="none", label=f"{label} (n={len(pts)})")
     ax.axhline(1e-8, color=GRAY, ls="--", lw=1.2, alpha=0.7)
     ax.text(0.01, 1.3e-8, "accuracy target 1e-8", color=GRAY, fontsize=8,
             va="bottom", ha="left", transform=ax.get_yaxis_transform())
@@ -105,7 +119,7 @@ def plot_residual(recs, out, order=ORDER):
 
 def main():
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("benches/bench_out/corpus.jsonl")
-    recs = [json.loads(l) for l in open(path) if l.strip()]
+    recs = bench_style.load_jsonl(path)
     bench_style.setup()
     print("factor time ~ nnz^alpha:")
     plot_metric(recs, "time", "fac_ms", "factor time [ms]",

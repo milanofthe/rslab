@@ -49,28 +49,34 @@ fn to_c<T: Scalar>(v: T) -> C {
 }
 
 fn reference_log_det<T: Scalar>(n: usize, a: &[T]) -> (C, f64) {
-    let mut m: Vec<C> = a.iter().map(|&v| to_c(v)).collect();
-    let (mut phase, mut log_abs) = (C::new(1.0, 0.0), 0.0);
-    for k in 0..n {
-        let p = (k..n)
-            .max_by(|&x, &y| m[x * n + k].norm().total_cmp(&m[y * n + k].norm()))
-            .unwrap();
-        if p != k {
-            for j in 0..n {
-                m.swap(k * n + j, p * n + j);
+    let mat = faer::Mat::from_fn(n, n, |i, j| to_c(a[i * n + j]));
+    let lu = mat.partial_piv_lu();
+    let u = lu.U();
+    let (fwd, _) = lu.P().arrays();
+    let mut seen = vec![false; n];
+    let mut swaps = 0usize;
+    for i in 0..n {
+        if !seen[i] {
+            let mut cur = i;
+            let mut len = 0;
+            while !seen[cur] {
+                seen[cur] = true;
+                cur = fwd[cur];
+                len += 1;
             }
-            phase = -phase;
+            swaps += len - 1;
         }
-        let piv = m[k * n + k];
+    }
+    let mut phase = if swaps.is_multiple_of(2) {
+        C::new(1.0, 0.0)
+    } else {
+        C::new(-1.0, 0.0)
+    };
+    let mut log_abs = 0.0;
+    for k in 0..n {
+        let piv = u[(k, k)];
         phase *= piv / piv.norm();
         log_abs += piv.norm().ln();
-        for i in k + 1..n {
-            let l = m[i * n + k] / piv;
-            for j in k + 1..n {
-                let u = m[k * n + j];
-                m[i * n + j] -= l * u;
-            }
-        }
     }
     (phase, log_abs)
 }

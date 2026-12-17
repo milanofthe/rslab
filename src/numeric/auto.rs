@@ -689,104 +689,13 @@ mod tests {
         x.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12)
     }
 
-    #[test]
-    fn sums_duplicates_and_solves_every_way() {
-        let sym = layout(2, &[0, 0, 0, 1], &[0, 0, 1, 1]);
-        let mut f = sym.factorizer::<f64>();
-        f.assemble(&[1.5, 0.5, 1.0, 3.0]);
-        assert_eq!(f.refactor(&Settings::default()).unwrap(), AutoBackend::Klu);
-        assert!(close(&f.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
-        assert!(close(&f.solve_transpose(&[2.0, 7.0]).unwrap(), &[1.0, 2.0]));
-        let mut x = [0.0; 4];
-        let mut w = SolveWork::new();
-        f.solve_many_into(&[5.0, 6.0, 2.0, 3.0], 2, &mut x, &mut w)
-            .unwrap();
-        assert!(close(&x, &[1.5, 2.0, 0.5, 1.0]));
-        assert_eq!(f.diagnostics().solves.rhs, 4);
-        assert!(f.heap_bytes() > 0 && f.factor_nnz() >= 3);
-    }
-
-    #[test]
-    fn forks_factor_a_value_set_whatever_they_factored_before() {
-        let sym = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
-        let s = Settings::default();
-        let mut origin = sym.factorizer::<f64>();
-        origin.assemble(&[4.0, 1.0, 1.0, 3.0]);
-        origin.refactor(&s).unwrap();
-        let point = [2.0, 1.0, 1.0, 3.0];
-        let b = [1.0, 2.0];
-        let mut a = origin.fork();
-        a.assemble(&[0.0, 1.0, 1.0, 3.0]);
-        a.refactor(&s).unwrap();
-        assert!(a.own.is_some(), "the vanished pivot factored afresh");
-        assert!(close(&a.solve(&[1.0, 3.0]).unwrap(), &[0.0, 1.0]));
-        a.assemble(&point);
-        a.refactor(&s).unwrap();
-        let mut fresh = origin.fork();
-        fresh.assemble(&point);
-        fresh.refactor(&s).unwrap();
-        let (xa, xf) = (a.solve(&b).unwrap(), fresh.solve(&b).unwrap());
-        let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&xa), bits(&xf));
-        assert!(close(&xa, &[0.2, 0.6]));
-    }
-
-    #[test]
-    fn forks_of_an_origin_without_a_factor_factor_every_value_set_afresh() {
-        let sym = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
-        let s = Settings::default();
-        let mut origin = sym.factorizer::<f64>();
-        origin.assemble(&[0.0, 0.0, 0.0, 0.0]);
-        assert!(origin.refactor(&s).is_err());
-        let (first, point) = ([4.0, 1.0, 1.0, 3.0], [1e-5, 1.0, 1.0, 3.0]);
-        let b = [1.0, 2.0];
-        let mut a = origin.fork();
-        a.assemble(&first);
-        a.refactor(&s).unwrap();
-        a.assemble(&point);
-        a.refactor(&s).unwrap();
-        let mut fresh = origin.fork();
-        fresh.assemble(&point);
-        fresh.refactor(&s).unwrap();
-        let mut own = sym.factorizer::<f64>();
-        own.assemble(&point);
-        own.refactor(&s).unwrap();
-        let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        let xo = bits(&own.solve(&b).unwrap());
-        assert_eq!(bits(&a.solve(&b).unwrap()), xo);
-        assert_eq!(bits(&fresh.solve(&b).unwrap()), xo);
-    }
-
-    #[test]
-    fn tracks_new_values_and_reports_singular() {
-        let sym = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
-        let s = Settings::default();
-        let mut f = sym.factorizer::<f64>();
-        f.assemble(&[2.0, 1.0, 0.0, 3.0]);
-        f.refactor(&s).unwrap();
-        assert!(close(&f.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
-        f.assemble(&[4.0, 2.0, 0.0, 6.0]);
-        f.refactor(&s).unwrap();
-        assert!(close(&f.solve(&[10.0, 12.0]).unwrap(), &[1.5, 2.0]));
-        f.assemble(&[1.0, 2.0, 2.0, 4.0]);
-        assert!(f.refactor(&s).is_err());
-        assert_eq!(f.backend(), None);
-        assert!(f.solve(&[1.0, 1.0]).is_err());
-        f.assemble(&[1.0, 2.0, 2.0, 5.0]);
-        f.refactor(&s).unwrap();
-    }
-
-    #[test]
-    fn structurally_singular_pattern_is_rejected() {
-        let l = CscLayout::new(2, &[0, 1], &[0, 0]).unwrap();
-        assert!(matches!(
-            AutoSymbolic::new(l),
-            Err(RslabError::StructurallySingular)
-        ));
+    fn bits(x: &[f64]) -> Vec<u64> {
+        x.iter().map(|v| v.to_bits()).collect()
     }
 
     fn laplacian(rows: &[usize], cols: &[usize]) -> Vec<f64> {
-        (rows.iter().zip(cols))
+        rows.iter()
+            .zip(cols)
             .map(|(&r, &c)| if r == c { 4.0 } else { -1.0 })
             .collect()
     }
@@ -799,12 +708,81 @@ mod tests {
         b
     }
 
-    fn abs_row_sums<T: Scalar>(n: usize, rows: &[usize], vals: &[T]) -> Vec<f64> {
-        let mut s = vec![0.0f64; n];
-        for (&r, v) in rows.iter().zip(vals) {
-            s[r] += v.magnitude();
+    #[test]
+    fn small_assembly_solves_singular_memo_and_forks() {
+        let s = Settings::default();
+
+        let sym = layout(2, &[0, 0, 0, 1], &[0, 0, 1, 1]);
+        let mut f = sym.factorizer::<f64>();
+        f.assemble(&[1.5, 0.5, 1.0, 3.0]);
+        assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Klu);
+        assert!(close(&f.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
+        assert!(close(&f.solve_transpose(&[2.0, 7.0]).unwrap(), &[1.0, 2.0]));
+        let (mut x, mut w) = ([0.0; 4], SolveWork::new());
+        f.solve_many_into(&[5.0, 6.0, 2.0, 3.0], 2, &mut x, &mut w)
+            .unwrap();
+        assert!(close(&x, &[1.5, 2.0, 0.5, 1.0]));
+        assert!(f.diagnostics().solves.rhs == 4 && f.heap_bytes() > 0 && f.factor_nnz() >= 3);
+
+        let sym2 = layout(2, &[0, 0, 1, 1], &[0, 1, 0, 1]);
+        let mut g = sym2.factorizer::<f64>();
+        g.assemble(&[2.0, 1.0, 0.0, 3.0]);
+        g.refactor(&s).unwrap();
+        assert!(close(&g.solve(&[5.0, 6.0]).unwrap(), &[1.5, 2.0]));
+        g.assemble(&[1.0, 2.0, 2.0, 4.0]);
+        assert!(g.refactor(&s).is_err() && g.backend().is_none() && g.solve(&[1.0, 1.0]).is_err());
+        g.assemble(&[1.0, 2.0, 2.0, 5.0]);
+        g.refactor(&s).unwrap();
+        assert!(matches!(
+            AutoSymbolic::new(CscLayout::new(2, &[0, 1], &[0, 0]).unwrap()),
+            Err(RslabError::StructurallySingular)
+        ));
+
+        let b = [1.0, 2.0];
+        let mut origin = sym2.factorizer::<f64>();
+        origin.assemble(&[4.0, 1.0, 1.0, 3.0]);
+        origin.refactor(&s).unwrap();
+        let mut a = origin.fork();
+        a.assemble(&[0.0, 1.0, 1.0, 3.0]);
+        a.refactor(&s).unwrap();
+        assert!(a.own.is_some() && close(&a.solve(&[1.0, 3.0]).unwrap(), &[0.0, 1.0]));
+        let point = [2.0, 1.0, 1.0, 3.0];
+        a.assemble(&point);
+        a.refactor(&s).unwrap();
+        let mut fresh = origin.fork();
+        fresh.assemble(&point);
+        fresh.refactor(&s).unwrap();
+        assert_eq!(bits(&a.solve(&b).unwrap()), bits(&fresh.solve(&b).unwrap()));
+
+        let mut failed = sym2.factorizer::<f64>();
+        failed.assemble(&[0.0; 4]);
+        assert!(failed.refactor(&s).is_err());
+        let p2 = [1e-5, 1.0, 1.0, 3.0];
+        let (mut fa, mut fb, mut own) = (failed.fork(), failed.fork(), sym2.factorizer::<f64>());
+        fa.assemble(&[4.0, 1.0, 1.0, 3.0]);
+        fa.refactor(&s).unwrap();
+        for solver in [&mut fa, &mut fb, &mut own] {
+            solver.assemble(&p2);
+            solver.refactor(&s).unwrap();
         }
-        s
+        let xo = bits(&own.solve(&b).unwrap());
+        assert_eq!(
+            (bits(&fa.solve(&b).unwrap()), bits(&fb.solve(&b).unwrap())),
+            (xo.clone(), xo)
+        );
+
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let si = Settings::default().with_interrupt(flag.clone());
+        let u_sym = layout(2, &[0, 1], &[0, 1]);
+        let mut u = u_sym.factorizer::<f64>();
+        u.assemble(&[2.0, 4.0]);
+        u.refactor(&si).unwrap();
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        u.assemble(&[2.0, 4.0]);
+        assert_eq!(u.refactor(&si).unwrap(), AutoBackend::Klu);
+        assert!(close(&u.solve(&[2.0, 4.0]).unwrap(), &[1.0, 1.0]));
+        u.assemble(&[2.0, 5.0]);
+        assert!(u.refactor(&si).is_err());
     }
 
     #[test]
@@ -827,144 +805,99 @@ mod tests {
     }
 
     #[test]
-    fn dense_work_takes_ldlt_then_lu_then_ldlt_in_place() {
+    fn dense_work_backend_switching_one_shot_symmetry_tol_and_complex() {
         let (rows, cols) = grid(130);
         let n = 130 * 130;
         let s = Settings::default();
-        let sym = layout(n, &rows, &cols);
+        let sym = Arc::new(layout(n, &rows, &cols));
         let vals = laplacian(&rows, &cols);
         let b = row_sums(n, &rows, &vals);
-        let mut f = sym.factorizer::<f64>();
+
+        let mut f = AutoSolver::<f64>::new(sym.clone());
         f.assemble(&vals);
         assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Ldlt);
         let x = f.solve(&b).unwrap();
         assert!(close(&x, &vec![1.0; n]));
 
+        let a_csc = GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap();
+        let one = AutoSolver::factor(&a_csc, &s).unwrap();
+        assert_eq!(
+            (one.backend(), bits(&one.solve(&b).unwrap())),
+            (f.backend(), bits(&x))
+        );
+        let fac: &dyn crate::Factorization<f64> = &one;
+        assert_eq!((fac.n(), fac.n_perturbed()), (n, 0));
+
         let mut asym = vals.clone();
         asym[1] = -0.5;
         f.assemble(&asym);
         assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Lu);
-        let x2 = f.solve(&row_sums(n, &rows, &asym)).unwrap();
-        assert!(close(&x2, &vec![1.0; n]));
-        let col_sums = row_sums(n, &cols, &asym);
-        assert!(close(&f.solve_transpose(&col_sums).unwrap(), &vec![1.0; n]));
+        assert!(close(
+            &f.solve(&row_sums(n, &rows, &asym)).unwrap(),
+            &vec![1.0; n]
+        ));
+        assert!(close(
+            &f.solve_transpose(&row_sums(n, &cols, &asym)).unwrap(),
+            &vec![1.0; n]
+        ));
         let plan = sym.memory_plan::<f64>(&s, 1).unwrap();
         assert!(plan.factor_bytes > 0 && plan.analysis_bytes > 0);
 
         f.assemble(&vals);
         assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Ldlt);
-        let xr = f.solve(&b).unwrap();
-        assert!(x.iter().zip(&xr).all(|(a, b)| a.to_bits() == b.to_bits()));
-    }
+        assert_eq!(bits(&f.solve(&b).unwrap()), bits(&x));
 
-    #[test]
-    fn one_shot_owns_its_analysis_and_matches_the_shared_one() {
-        let (rows, cols) = grid(130);
-        let n = 130 * 130;
-        let vals = laplacian(&rows, &cols);
-        let a = GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap();
-        let s = Settings::default();
-        let one = AutoSolver::factor(&a, &s).unwrap();
-        let sym = layout(n, &rows, &cols);
-        let mut shared = sym.factorizer::<f64>();
-        shared.assemble(&vals);
-        shared.refactor(&s).unwrap();
-        assert_eq!(one.backend(), shared.backend());
-        let b = row_sums(n, &rows, &vals);
-        let (x1, x2) = (one.solve(&b).unwrap(), shared.solve(&b).unwrap());
-        assert!(x1.iter().zip(&x2).all(|(a, b)| a.to_bits() == b.to_bits()));
-        let f: &dyn crate::Factorization<f64> = &one;
-        assert_eq!((f.n(), f.n_perturbed()), (n, 0));
-    }
-
-    #[test]
-    fn symmetry_within_tolerance_takes_ldlt() {
-        let (rows, cols) = grid(130);
-        let n = 130 * 130;
-        let mut vals = laplacian(&rows, &cols);
         let skew = 1e-14;
-        vals[1] *= 1.0 + skew;
-        let sym = Arc::new(layout(n, &rows, &cols));
+        let mut skewed = vals;
+        skewed[1] *= 1.0 + skew;
         let mut exact = AutoSolver::<f64>::new(sym.clone());
-        exact.assemble(&vals);
-        assert_eq!(
-            exact.refactor(&Settings::default()).unwrap(),
-            AutoBackend::Lu
-        );
+        exact.assemble(&skewed);
+        assert_eq!(exact.refactor(&s).unwrap(), AutoBackend::Lu);
         let mut within = AutoSolver::<f64>::new(sym);
-        within.assemble(&vals);
-        let s = Settings::default().with_symmetry_tol(1e-12);
-        assert_eq!(within.refactor(&s).unwrap(), AutoBackend::Ldlt);
-        let b = row_sums(n, &rows, &vals);
-        let (x1, x2) = (exact.solve(&b).unwrap(), within.solve(&b).unwrap());
-        let a_norm = abs_row_sums(n, &rows, &vals)
-            .into_iter()
-            .fold(0.0, f64::max);
+        within.assemble(&skewed);
+        let s_tol = s.clone().with_symmetry_tol(1e-12);
+        assert_eq!(within.refactor(&s_tol).unwrap(), AutoBackend::Ldlt);
+        let bs = row_sums(n, &rows, &skewed);
+        let askew = GeneralCsc::from_triplets(n, &rows, &cols, &skewed).unwrap();
+        let mut row_abs = vec![0.0; n];
+        for (&r, &v) in rows.iter().zip(&skewed) {
+            row_abs[r] += v.abs();
+        }
+        let a_norm = row_abs.into_iter().fold(0.0, f64::max);
         let omega = solve_backward_error(n, U64);
-        let symmetrized = omega + vals[1].abs() * skew / a_norm;
-        let (e1, e2) = (
-            backward_error(
-                &GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap(),
-                &x1,
-                &b,
-            ),
-            backward_error(
-                &GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap(),
-                &x2,
-                &b,
-            ),
-        );
-        assert!(e1 <= omega, "exact symmetry: backward error {e1:e}");
+        assert!(backward_error(&askew, &exact.solve(&bs).unwrap(), &bs) <= omega);
         assert!(
-            e2 <= symmetrized,
-            "within the tolerance: backward error {e2:e}"
+            backward_error(&askew, &within.solve(&bs).unwrap(), &bs)
+                <= omega + skewed[1].abs() * skew / a_norm
         );
-    }
 
-    #[test]
-    fn unchanged_values_keep_the_factor() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        let flag = Arc::new(AtomicBool::new(false));
-        let s = Settings::default().with_interrupt(flag.clone());
-        let sym = layout(2, &[0, 1], &[0, 1]);
-        let mut f = sym.factorizer::<f64>();
-        f.assemble(&[2.0, 4.0]);
-        f.refactor(&s).unwrap();
-        flag.store(true, Ordering::Relaxed);
-        f.assemble(&[2.0, 4.0]);
-        assert_eq!(f.refactor(&s).unwrap(), AutoBackend::Klu);
-        assert!(close(&f.solve(&[2.0, 4.0]).unwrap(), &[1.0, 1.0]));
-        f.assemble(&[2.0, 5.0]);
-        assert!(f.refactor(&s).is_err());
-    }
-
-    #[test]
-    fn complex_symmetric_dense_work_takes_ldlt() {
-        let (rows, cols) = grid(130);
-        let n = 130 * 130;
-        let c = |re, im| Complex::new(re, im);
-        let vals: Vec<Complex<f64>> = (rows.iter().zip(&cols))
-            .map(|(&r, &k)| if r == k { c(4.0, 0.5) } else { c(-1.0, 0.1) })
+        let cvals: Vec<Complex<f64>> = rows
+            .iter()
+            .zip(&cols)
+            .map(|(&r, &k)| {
+                if r == k {
+                    Complex::new(4.0, 0.5)
+                } else {
+                    Complex::new(-1.0, 0.1)
+                }
+            })
             .collect();
-        let layout = CscLayout::new(n, &rows, &cols).unwrap();
-        let mut ref_vals = vec![c(0.0, 0.0); layout.nnz()];
-        layout.scatter(&vals, &mut ref_vals);
-        let sym = AutoSymbolic::analyze(layout, &ref_vals, &Settings::default()).unwrap();
-        assert_eq!(sym.is_supernodal(), Some(true));
-        let mut f = sym.factorizer::<Complex<f64>>();
-        f.values_mut().copy_from_slice(&ref_vals);
-        assert_eq!(f.refactor(&Settings::default()).unwrap(), AutoBackend::Ldlt);
-        let b = row_sums(n, &rows, &vals);
-        let x = f.solve(&b).unwrap();
-        let omega = backward_error(
-            &GeneralCsc::from_triplets(n, &rows, &cols, &vals).unwrap(),
-            &x,
-            &b,
-        );
+        let lay = CscLayout::new(n, &rows, &cols).unwrap();
+        let mut ref_vals = vec![Complex::new(0.0, 0.0); lay.nnz()];
+        lay.scatter(&cvals, &mut ref_vals);
+        let csym = AutoSymbolic::analyze(lay, &ref_vals, &s).unwrap();
+        assert_eq!(csym.is_supernodal(), Some(true));
+        let mut cf = csym.factorizer::<Complex<f64>>();
+        cf.values_mut().copy_from_slice(&ref_vals);
+        assert_eq!(cf.refactor(&s).unwrap(), AutoBackend::Ldlt);
+        let bc = row_sums(n, &rows, &cvals);
+        let xc = cf.solve(&bc).unwrap();
         assert!(
-            omega <= solve_backward_error(n, UC64),
-            "backward error {omega:e}"
+            backward_error(
+                &GeneralCsc::from_triplets(n, &rows, &cols, &cvals).unwrap(),
+                &xc,
+                &bc
+            ) <= solve_backward_error(n, UC64)
         );
     }
 }

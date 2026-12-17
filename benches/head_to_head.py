@@ -14,34 +14,24 @@ closes is visible.
 
 Run: python benches/head_to_head.py <sym.jsonl> <unsym.jsonl>
 """
-import json
 import sys
 from pathlib import Path
 
-from matplotlib.lines import Line2D
-
 import bench_style
-from fit_scaling import plot_metric
+from fit_scaling import plot_two_panel
 
 ORDER = ["default", "auto", "faer", "pardiso"]
 
 
 def run(path, title, slug, mtype):
-    recs = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
-    out = path.parent
-    print(f"== {title} ==")
-    fig, (ax_wct, ax_mem) = bench_style.two_panel()
-    print("  factor time ~ nnz^alpha:")
-    present = plot_metric(recs, "time", "fac_ms", "factor time [ms]", None,
-                          order=ORDER, ax=ax_wct)
-    print("  peak memory ~ nnz^alpha:")
-    plot_metric(recs, "mem", "mem_mb", "peak memory [MB]", None, order=ORDER, ax=ax_mem)
-    fig.suptitle(f"{title}: factor time & peak memory (mtype {mtype})",
-                 color=bench_style.GRAY)
-    handles = [Line2D([], [], color=c, marker=mk, ls="", label=lbl)
-               for _, lbl, c, mk in present]
-    bench_style.legend_below(fig, handles=handles, labels=[h.get_label() for h in handles])
-    bench_style.save(fig, out / f"h2h_{slug}.png")
+    recs = bench_style.load_jsonl(path)
+    plot_two_panel(
+        recs,
+        title,
+        f"{title}: factor time & peak memory (mtype {mtype})",
+        path.parent / f"h2h_{slug}.png",
+        order=ORDER,
+    )
 
 
 def main():
