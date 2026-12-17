@@ -273,6 +273,15 @@ pub(super) struct KluScratch<T> {
 }
 
 impl<T: Scalar> KluScratch<T> {
+    pub(super) const fn bytes_per_col() -> u64 {
+        (std::mem::size_of::<[Ki; 2]>()
+            + std::mem::size_of::<[Ki; 5]>()
+            + std::mem::size_of::<[usize; 2]>()
+            + std::mem::size_of::<bool>()
+            + std::mem::size_of::<T>()
+            + std::mem::size_of::<(Ki, T)>()) as u64
+    }
+
     fn new(max_bn: usize) -> Self {
         Self {
             mark: vec![[0, KI_UNSET]; max_bn],

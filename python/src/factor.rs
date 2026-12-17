@@ -215,8 +215,12 @@ pub trait Direct<T: Field>: Factorization<T> + Send + Sync + Sized {
     /// The matrix the solver factors: the default Krylov operator and the
     /// reference of the iterative refinement.
     type Matrix: LinearOperator<T> + RefineOperator<T> + Send + Sync;
-    /// Heap bytes of the factor and of the matrix copy `a` the handle keeps.
-    fn held_bytes(&self, a: &Self::Matrix) -> u64;
+    /// Matrix storage kept next to the solver (empty when the solver owns it).
+    type Store: Send + Sync;
+    /// Borrow the matrix used for refinement and as the default Krylov operator.
+    fn matrix<'a>(&'a self, store: &'a Self::Store) -> &'a Self::Matrix;
+    /// Heap bytes of the factor and of any matrix copy the handle keeps.
+    fn held_bytes(&self, store: &Self::Store) -> u64;
     /// The field the factor is stored in.
     fn factor_dtype(&self) -> &'static str {
         T::DTYPE
@@ -227,7 +231,11 @@ macro_rules! direct {
     ($solver:ident, $matrix:ident) => {
         impl<T: Field> Direct<T> for $solver<T> {
             type Matrix = $matrix<T>;
-            fn held_bytes(&self, a: &Self::Matrix) -> u64 {
+            type Store = $matrix<T>;
+            fn matrix<'a>(&'a self, a: &'a Self::Store) -> &'a Self::Matrix {
+                a
+            }
+            fn held_bytes(&self, a: &Self::Store) -> u64 {
                 self.heap_bytes() + crate::common::csc_bytes(&a.col_ptr, &a.row_idx, &a.values)
             }
         }
@@ -239,7 +247,17 @@ direct!(KluSolver, GeneralCsc);
 
 /// The automatic path's factor, holding (a share of) its analysis.
 pub type AutoFactor<T> = rslab::AutoSolver<'static, T>;
-direct!(AutoFactor, GeneralCsc);
+
+impl<T: Field> Direct<T> for AutoFactor<T> {
+    type Matrix = GeneralCsc<T>;
+    type Store = ();
+    fn matrix<'a>(&'a self, _: &'a ()) -> &'a GeneralCsc<T> {
+        AutoFactor::matrix(self)
+    }
+    fn held_bytes(&self, _: &()) -> u64 {
+        self.heap_bytes()
+    }
+}
 
 /// A factor in the lower-precision twin under a full-precision handle: the
 /// handle keeps the full-precision matrix, so refinement and the Krylov
@@ -252,7 +270,11 @@ macro_rules! mixed_direct {
             T::Low: Field,
         {
             type Matrix = $matrix<T>;
-            fn held_bytes(&self, a: &Self::Matrix) -> u64 {
+            type Store = $matrix<T>;
+            fn matrix<'a>(&'a self, a: &'a Self::Store) -> &'a Self::Matrix {
+                a
+            }
+            fn held_bytes(&self, a: &Self::Store) -> u64 {
                 self.inner().heap_bytes()
                     + crate::common::csc_bytes(&a.col_ptr, &a.row_idx, &a.values)
             }
@@ -269,7 +291,7 @@ mixed_direct!(LuSolver, GeneralCsc);
 /// refinement and as the default Krylov operator).
 pub struct Pair<T: Field, S: Direct<T>> {
     pub s: S,
-    pub a: S::Matrix,
+    pub a: S::Store,
     _t: PhantomData<T>,
     _release: Release,
 }
@@ -307,7 +329,7 @@ pub fn refine_policy(
 }
 
 impl<T: Field, S: Direct<T>> Pair<T, S> {
-    pub fn new(s: S, a: S::Matrix) -> Self {
+    pub fn new(s: S, a: S::Store) -> Self {
         Self {
             s,
             a,
@@ -353,40 +375,50 @@ impl<T: Field, S: Direct<T>> Pair<T, S> {
         Direct::<T>::held_bytes(&self.s, &self.a)
     }
 
-    pub fn solve(
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_rhs(
         &self,
         py: Python<'_>,
         b: &Bound<'_, PyAny>,
+        many: bool,
         refine: usize,
         target: Option<f64>,
         measure: &str,
         system: &str,
     ) -> PyResult<PyObject> {
-        let bvec = vector::<T>(b, "rhs")?;
         let policy = refine_policy(refine, target, measure, system)?;
-        let x = crate::logging::run(py, || {
-            if policy.max_steps > 0 {
-                self.s
-                    .solve_refined(&self.a, &bvec, &policy)
-                    .map(|(x, _)| x)
-            } else {
-                self.s.solve(&bvec)
-            }
-        })
-        .map_err(map_err)?;
-        Ok(array1(py, x))
+        let a = self.s.matrix(&self.a);
+        if many {
+            let (n, nrhs, cm) = block::<T>(b, "rhs")?;
+            let x = crate::logging::run(py, || {
+                if policy.max_steps > 0 {
+                    self.s
+                        .solve_refined_many(a, &cm, nrhs, &policy)
+                        .map(|(x, _)| x)
+                } else {
+                    self.s.solve_many(&cm, nrhs)
+                }
+            })
+            .map_err(map_err)?;
+            array2(py, &x, n, nrhs)
+        } else {
+            let bvec = vector::<T>(b, "rhs")?;
+            let x = crate::logging::run(py, || {
+                if policy.max_steps > 0 {
+                    self.s.solve_refined(a, &bvec, &policy).map(|(x, _)| x)
+                } else {
+                    self.s.solve(&bvec)
+                }
+            })
+            .map_err(map_err)?;
+            Ok(array1(py, x))
+        }
     }
 
     pub fn solve_transpose(&self, py: Python<'_>, b: &Bound<'_, PyAny>) -> PyResult<PyObject> {
         let bvec = vector::<T>(b, "rhs")?;
         let x = crate::logging::run(py, || self.s.solve_transpose(&bvec)).map_err(map_err)?;
         Ok(array1(py, x))
-    }
-
-    pub fn solve_many(&self, py: Python<'_>, b: &Bound<'_, PyAny>) -> PyResult<PyObject> {
-        let (n, nrhs, cm) = block::<T>(b, "rhs")?;
-        let x = crate::logging::run(py, || self.s.solve_many(&cm, nrhs)).map_err(map_err)?;
-        array2(py, &x, n, nrhs)
     }
 
     pub fn log_det(&self, py: Python<'_>) -> PyResult<(PyObject, f64)> {
@@ -405,83 +437,22 @@ impl<T: Field, S: Direct<T>> Pair<T, S> {
         array2(py, &x, n, n)
     }
 
-    fn on_operator<R>(
+    pub fn krylov<R>(
         &self,
         operator: Option<Operator<'_>>,
-        f: impl FnOnce(&(dyn LinearOperator<T> + Sync)) -> PyResult<R>,
+        f: impl FnOnce(&(dyn LinearOperator<T> + Sync), &S) -> PyResult<R>,
     ) -> PyResult<R> {
         let ext = match operator {
             None => None,
             Some((n, indptr, indices, data)) => {
-                let pat = Pattern::from_py(n, &indptr, &indices)?;
+                let pat = Pattern::from_any(n, &indptr, &indices)?;
                 Some(pat.operator(vector::<T>(&data, "operator data")?)?)
             }
         };
         match &ext {
-            Some(g) => f(g),
-            None => f(&self.a),
+            Some(g) => f(g, &self.s),
+            None => f(self.s.matrix(&self.a), &self.s),
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn gmres(
-        &self,
-        py: Python<'_>,
-        b: &Bound<'_, PyAny>,
-        tol: f64,
-        maxit: usize,
-        restart: Option<usize>,
-        x0: Option<&Bound<'_, PyAny>>,
-        recycle: Option<&Bound<'_, PyRecycle>>,
-        operator: Option<Operator<'_>>,
-    ) -> PyResult<PyObject> {
-        self.on_operator(operator, |op| {
-            krylov::gmres(py, op, &self.s, b, tol, maxit, restart, x0, recycle)
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn gmres_block(
-        &self,
-        py: Python<'_>,
-        b: &Bound<'_, PyAny>,
-        tol: f64,
-        maxit: usize,
-        restart: Option<usize>,
-        x0: Option<&Bound<'_, PyAny>>,
-        operator: Option<Operator<'_>>,
-    ) -> PyResult<PyObject> {
-        self.on_operator(operator, |op| {
-            krylov::gmres_block(py, op, &self.s, b, tol, maxit, restart, x0)
-        })
-    }
-
-    pub fn cocg(
-        &self,
-        py: Python<'_>,
-        b: &Bound<'_, PyAny>,
-        tol: f64,
-        maxit: usize,
-        x0: Option<&Bound<'_, PyAny>>,
-        operator: Option<Operator<'_>>,
-    ) -> PyResult<PyObject> {
-        self.on_operator(operator, |op| {
-            krylov::cocg(py, op, &self.s, b, tol, maxit, x0)
-        })
-    }
-
-    pub fn cocr(
-        &self,
-        py: Python<'_>,
-        b: &Bound<'_, PyAny>,
-        tol: f64,
-        maxit: usize,
-        x0: Option<&Bound<'_, PyAny>>,
-        operator: Option<Operator<'_>>,
-    ) -> PyResult<PyObject> {
-        self.on_operator(operator, |op| {
-            krylov::cocr(py, op, &self.s, b, tol, maxit, x0)
-        })
     }
 
     pub fn recycle(&self, k: usize) -> PyRecycle {
@@ -534,16 +505,16 @@ impl<T: Field> Pair<T, AutoFactor<T>> {
         data: &Bound<'_, PyAny>,
         settings: &rslab::Settings,
     ) -> PyResult<()> {
-        let a = &self.a;
+        let a = self.s.matrix();
+        let nnz = a.values.len();
         let d = Values::of(py, data, &a.col_ptr, &a.row_idx, false)?.read::<T>()?;
-        if d.len() != self.a.values.len() {
+        if d.len() != nnz {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "data length {} does not match the factored pattern nnz {}",
                 d.len(),
-                self.a.values.len()
+                nnz
             )));
         }
-        self.a.values.copy_from_slice(&d);
         self.s.values_mut().copy_from_slice(&d);
         let s = &mut self.s;
         crate::logging::run(py, || s.refactor(settings)).map_err(map_err)?;
@@ -689,7 +660,7 @@ macro_rules! handle {
                 measure: &str,
                 system: &str,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.solve(py, b, refine, target, measure, system))
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.solve_rhs(py, b, false, refine, target, measure, system))
             }
 
             /// Solve ``A^T y = b`` on the same factors (plain transpose, not the
@@ -720,8 +691,17 @@ macro_rules! handle {
             /// -------
             /// ndarray, shape (n, nrhs)
             ///     The solutions, one column per right-hand side.
-            fn solve_many(&self, py: Python<'_>, b: &Bound<'_, PyAny>) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.solve_many(py, b))
+            #[pyo3(signature = (b, refine = 0, *, target = None, measure = "componentwise", system = "matrix"))]
+            fn solve_many(
+                &self,
+                py: Python<'_>,
+                b: &Bound<'_, PyAny>,
+                refine: usize,
+                target: Option<f64>,
+                measure: &str,
+                system: &str,
+            ) -> PyResult<PyObject> {
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.solve_rhs(py, b, true, refine, target, measure, system))
             }
 
             /// The determinant of ``A`` in log form.
@@ -798,8 +778,9 @@ macro_rules! handle {
                 recycle: Option<Bound<'_, PyRecycle>>,
                 operator: Option<Operator<'_>>,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.gmres(
-                    py, b, tol, maxit, restart, x0.as_ref(), recycle.as_ref(), operator
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.krylov(
+                    operator,
+                    |op, pc| krylov::gmres(py, op, pc, b, tol, maxit, restart, x0.as_ref(), recycle.as_ref()),
                 ))
             }
 
@@ -841,8 +822,9 @@ macro_rules! handle {
                 x0: Option<Bound<'_, PyAny>>,
                 operator: Option<Operator<'_>>,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.gmres_block(
-                    py, b, tol, maxit, restart, x0.as_ref(), operator
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.krylov(
+                    operator,
+                    |op, pc| krylov::gmres_block(py, op, pc, b, tol, maxit, restart, x0.as_ref()),
                 ))
             }
 
@@ -880,8 +862,9 @@ macro_rules! handle {
                 x0: Option<Bound<'_, PyAny>>,
                 operator: Option<Operator<'_>>,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.cocg(
-                    py, b, tol, maxit, x0.as_ref(), operator
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.krylov(
+                    operator,
+                    |op, pc| krylov::cocg(py, op, pc, b, tol, maxit, x0.as_ref()),
                 ))
             }
 
@@ -919,8 +902,9 @@ macro_rules! handle {
                 x0: Option<Bound<'_, PyAny>>,
                 operator: Option<Operator<'_>>,
             ) -> PyResult<PyObject> {
-                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.cocr(
-                    py, b, tol, maxit, x0.as_ref(), operator
+                dispatch!($any [F64, F32, C64, C32 $(, $mixed)*], &self.inner, |p| p.krylov(
+                    operator,
+                    |op, pc| krylov::cocr(py, op, pc, b, tol, maxit, x0.as_ref()),
                 ))
             }
 

@@ -1078,7 +1078,7 @@ pub(super) fn lu_node_scratch<T: Scalar>(
     let cols_u = st.cols_u(s);
     let (nrow_l, cn_u) = (st.rows_l(s).len(), cols_u.len() - ncol);
     let nb = panel_width(LU_PANEL_NB, ncol);
-    let lists = (nrow_l + cols_u.len()) * crate::constants::IDX32_BYTES;
+    let lists = (nrow_l + cols_u.len()) * std::mem::size_of::<Li>();
     let tile = PANEL_BLOCK.max(SCHUR_TILE).min(ncol);
     let cdiv = (nrow_l + (nrow_l + cols_u.len()) * nb + tile * tile * workers.max(1)) * vb + lists;
     let plan = crate::numeric::supernodal::CmodPlan::new::<T>(

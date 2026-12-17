@@ -208,7 +208,7 @@ impl<T: Scalar> PanelFactor<T> {
 
     /// Bytes of the panel storage (values plus row indices).
     pub fn bytes(&self) -> usize {
-        self.vals.len() * std::mem::size_of::<T>() + self.rows.len() * crate::constants::IDX32_BYTES
+        self.vals.len() * std::mem::size_of::<T>() + self.rows.len() * std::mem::size_of::<u32>()
     }
 }
 
@@ -271,6 +271,12 @@ pub(crate) struct PanelArena<T> {
 unsafe impl<T: Send> Sync for PanelArena<T> {}
 
 impl<T: Scalar> PanelArena<T> {
+    pub(crate) const fn node_overhead() -> usize {
+        std::mem::size_of::<(usize, usize)>()
+            + std::mem::size_of::<usize>()
+            + std::mem::size_of::<Vec<u32>>()
+    }
+
     /// Allocate the slots of the given sizes `(values, rows)`, one per
     /// supernode (see [`slot_sizes`]). The values are zero-initialized, so a
     /// slot starts as the zero panel the assembly expects.

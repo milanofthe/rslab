@@ -35,9 +35,7 @@
 //! parallel on the workers the caller lends; the results are bit-identical across runs and
 //! thread counts.
 
-use crate::constants::{
-    IDX32_BYTES, KLU_FACTOR_ARRAYS, KLU_L_RESERVE, KLU_U_RESERVE, VEC_MIN_CAP, WORD_BYTES,
-};
+use crate::constants::{KLU_FACTOR_ARRAYS, KLU_L_RESERVE, KLU_U_RESERVE, VEC_MIN_CAP};
 use crate::error::RslabError;
 use crate::numeric::supernodal::PanelPtr;
 use crate::ordering::btf;
@@ -132,11 +130,12 @@ impl BlockCaps {
     }
 
     fn bytes(&self) -> (u64, u64) {
+        let (idx, word) = (std::mem::size_of::<Ki>(), std::mem::size_of::<usize>());
         let vals = self.l + self.u + self.f + self.diag;
-        let other = IDX32_BYTES * (self.l + self.u + 2 * self.f)
-            + WORD_BYTES * self.prog
-            + (2 * IDX32_BYTES + 1) * self.per_column
-            + WORD_BYTES * self.colptr.iter().sum::<usize>();
+        let other = idx * (self.l + self.u + 2 * self.f)
+            + word * self.prog
+            + (2 * idx + std::mem::size_of::<bool>()) * self.per_column
+            + word * self.colptr.iter().sum::<usize>();
         (vals as u64, other as u64)
     }
 }

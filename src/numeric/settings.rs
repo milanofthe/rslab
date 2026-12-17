@@ -256,16 +256,6 @@ pub struct Kernels {
     pub fork_min_flops: usize,
 }
 
-impl Kernels {
-    pub(crate) fn cdiv_par(&self, nrow: usize, ncol: usize) -> usize {
-        if nrow * ncol * ncol >= self.fork_min_flops {
-            self.par_cdiv
-        } else {
-            usize::MAX
-        }
-    }
-}
-
 impl Default for Kernels {
     fn default() -> Self {
         Self {

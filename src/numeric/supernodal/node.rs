@@ -256,6 +256,28 @@ pub(crate) fn perturb_pivot<T: Scalar>(d: T, abs_floor: f64) -> T {
     }
 }
 
+pub(crate) fn schur_tile_dims<T: Scalar>(
+    mt: usize,
+    pw: usize,
+    c0: usize,
+    c1: usize,
+    allow_par: bool,
+) -> (bool, usize, usize) {
+    use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
+    let est_flops =
+        (c1.saturating_sub(c0) as f64) * (mt.saturating_sub((c0 + c1) / 2) as f64) * (pw as f64);
+    let work = crate::dense::gemm_backend::gemm_work::<T>(est_flops);
+    let est_pieces =
+        (c1.saturating_sub(c0).div_ceil(PANEL_BLOCK) * mt.div_ceil(PANEL_BLOCK)).max(1);
+    let par = allow_par && work.width(est_pieces) > 1;
+    let (tw, rb) = if par {
+        (PANEL_BLOCK, PANEL_BLOCK)
+    } else {
+        (SCHUR_TILE, mt)
+    };
+    (par, tw.max(1), rb.max(1))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn schur_tiles<T: Scalar>(
     base: *mut T,
@@ -269,22 +291,14 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
     allow_par: bool,
     pool: &crate::numeric::supernodal::ScratchPool<Vec<T>>,
 ) {
-    use crate::constants::{PANEL_BLOCK, SCHUR_TILE};
+    use crate::constants::PANEL_BLOCK;
     use crate::dense::gemm_backend::{gemm, gemm_work};
     debug_assert!(g.len() >= mt * pw && c1 <= mt);
     debug_assert!(pw == 0 || c1 <= c0 || r.len() >= (pw - 1) * r_ld + c1);
+    let (par, tw, rb) = schur_tile_dims::<T>(mt, pw, c0, c1, allow_par);
     let est_flops =
         (c1.saturating_sub(c0) as f64) * (mt.saturating_sub((c0 + c1) / 2) as f64) * (pw as f64);
     let work = gemm_work::<T>(est_flops);
-    let est_pieces =
-        (c1.saturating_sub(c0).div_ceil(PANEL_BLOCK) * mt.div_ceil(PANEL_BLOCK)).max(1);
-    let par = allow_par && work.width(est_pieces) > 1;
-    let (tw, rb) = if par {
-        (PANEL_BLOCK, PANEL_BLOCK)
-    } else {
-        (SCHUR_TILE, mt)
-    };
-    let (tw, rb) = (tw.max(1), rb.max(1));
     let diag_end = lay.w.saturating_sub(k0).min(mt);
     let mut pieces = Vec::new();
     let mut a = c0;

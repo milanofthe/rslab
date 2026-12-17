@@ -4,7 +4,7 @@
 //! the deep rows, and the deferred trailing update with panel lookahead.
 
 use super::factor::LlEmitLdlt;
-use crate::constants::{GROWTH_EPS, PANEL_BLOCK, SCHUR_TILE, TRAILING_BLOCK};
+use crate::constants::{GROWTH_EPS, PANEL_BLOCK, TRAILING_BLOCK};
 use crate::numeric::gemm_tuning::panel_width;
 use crate::numeric::supernodal::perturb_pivot;
 use crate::numeric::supernodal::schur_tiles;
@@ -576,7 +576,7 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
     workers: usize,
 ) -> u64 {
     use crate::memory::grown;
-    let par_cdiv = k.cdiv_par(nrow, ncol);
+    use crate::numeric::supernodal::schur_tile_dims;
     let nb = panel_width(k.panel_nb, ncol).min(ncol.max(1));
     let (mut l21, mut diag) = (0, 0);
     let mut kb = 0;
@@ -585,24 +585,21 @@ pub(super) fn ll_cdiv_scratch<T: Scalar>(
         let (pw, cw, mt) = (ke - kb, ncol - ke, nrow - ke);
         if pw > 0 && cw > 0 && mt > 0 {
             l21 = grown(l21, mt * pw);
-            let par = mt * cw * pw >= par_cdiv;
-            let (tw, rb) = if par {
-                (PANEL_BLOCK, PANEL_BLOCK)
-            } else {
-                (SCHUR_TILE, mt)
-            };
             let cw_n = (ke + nb).min(ncol) - ke;
             for (c0, c1) in [(0, cw_n), (cw_n, cw)] {
                 if c1 > c0 {
+                    let (par, tw, rb) = schur_tile_dims::<T>(mt, pw, c0, c1, workers > 1);
                     let mut pieces = 0;
                     let mut a = c0;
                     while a < c1 {
-                        let b = (a + tw.max(1)).min(c1);
-                        pieces += 1 + (mt - b).div_ceil(rb.max(1));
+                        let block_end = ((ke + a) / PANEL_BLOCK + 1) * PANEL_BLOCK - ke;
+                        let b = (a + tw).min(c1).min(block_end);
+                        pieces += 1 + (mt - b).div_ceil(rb);
                         a = b;
                     }
                     let at_once = if par { pieces.min(workers.max(1)) } else { 1 };
-                    diag = diag.max(tw.min(cw).pow(2) * at_once);
+                    let dw = tw.min(PANEL_BLOCK).min(cw);
+                    diag = diag.max(dw * dw * at_once);
                 }
             }
         }

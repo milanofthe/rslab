@@ -4,11 +4,7 @@
 use super::factor::factor_general_lu_numeric;
 use super::factors::LuPivots;
 use super::structure::LuStructure;
-use crate::constants::{
-    IDX32_BYTES, INPUT_PROGRAM_BYTES_PER_ENTRY, LU_DELAY_ALLOWANCE, LU_INPUT_BUILD_BYTES_PER_COL,
-    LU_INPUT_SCALING_BYTES_PER_COL, LU_NODE_CELL_BYTES, LU_NODE_CELL_BYTES_PER_COL,
-    LU_PERM_SCALE_BYTES_PER_COL, LU_SCRATCH_POOLS, VEC_HEADER_BYTES, WORD_BYTES,
-};
+use crate::constants::{LU_DELAY_ALLOWANCE, LU_SCRATCH_POOLS};
 
 static DIAGONAL_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
 
@@ -402,22 +398,19 @@ impl LuSymbolic {
     /// will run on.
     pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
         let threads = rspool::threads();
-        let mut plan = crate::MemoryPlan {
-            threads,
-            nrhs,
-            ..Default::default()
-        };
         let (Some((sym, _)), Some(sched)) = (self.symb.sym_and_levels(), self.symb.ll_schedule())
         else {
-            return plan;
+            return crate::MemoryPlan {
+                threads,
+                nrhs,
+                ..Default::default()
+            };
         };
         let st = &self.structure;
-        plan.analysis_bytes = self.heap_bytes();
         let vb = std::mem::size_of::<T>();
         let k = opts.kernel().k;
         let (n, nnz, ns) = (sym.n, self.nnz, sym.supernodes.len());
         let w = |s: usize| sym.supernodes[s].ncol;
-        let widths: Vec<usize> = (0..ns).map(w).collect();
         let delay_growth = super::factor::delay_growth(opts);
         let (l_slots, u_slots) = super::factor::lu_slots(sym, st);
         let allowance = super::factor::delay_allowance(&l_slots, &u_slots, delay_growth);
@@ -435,65 +428,42 @@ impl LuSymbolic {
         } else {
             0
         };
-        let kept: Vec<bool> = sym.supernodes.iter().map(|sn| sn.ncol > 0).collect();
-        let parent = crate::symbolic::supernode_parents(&sym.supernodes, &kept);
-        use crate::numeric::supernodal::solve::layout_size;
-        let cores = threads;
-        let layout_l = layout_size(
-            &parent,
-            &widths,
-            &|s| &st.rows_l(s)[w(s)..],
-            &opts.tuning.solve,
-            cores,
+        use crate::numeric::supernodal::solve::layout_size_for;
+        let layout_l =
+            layout_size_for(sym, &|s| &st.rows_l(s)[w(s)..], &opts.tuning.solve, threads);
+        let layout_u =
+            layout_size_for(sym, &|s| &st.cols_u(s)[w(s)..], &opts.tuning.solve, threads);
+        let (idx, word) = (
+            std::mem::size_of::<crate::numeric::supernodal::Li>(),
+            std::mem::size_of::<usize>(),
         );
-        let layout_u = layout_size(
-            &parent,
-            &widths,
-            &|s| &st.cols_u(s)[w(s)..],
-            &opts.tuning.solve,
-            cores,
-        );
-        let (growth, growth_build) = if self.input.get().is_some() {
-            (0, 0)
-        } else {
-            (
-                INPUT_PROGRAM_BYTES_PER_ENTRY * nnz + 2 * WORD_BYTES * (n + 1),
-                INPUT_PROGRAM_BYTES_PER_ENTRY * nnz + LU_INPUT_BUILD_BYTES_PER_COL * n,
-            )
-        };
-        let factor_with = |panels: usize| {
-            vb * (panels + n)
-                + (layout_l.held + layout_u.held) as usize
-                + LU_PERM_SCALE_BYTES_PER_COL * n
-                + WORD_BYTES * ns
-        };
-        let factor = factor_with(panels);
-        let cells =
-            ns * LU_NODE_CELL_BYTES + LU_NODE_CELL_BYTES_PER_COL * n + IDX32_BYTES * passing;
-        let slots =
-            WORD_BYTES * (0..ns).map(|s| st.rows_l(s).len()).sum::<usize>() + IDX32_BYTES * rows;
-        let scratch: Vec<u64> = (0..ns)
-            .map(|s| super::node::lu_node_scratch::<T>(s, sym, sched, st, &k, threads))
-            .collect();
-        let (workers, kept) = crate::memory::worker_bytes(n, 2, threads);
-        let largest = scratch.iter().copied().max().unwrap_or(0);
-        let pooled = crate::memory::pooled_bytes(LU_SCRATCH_POOLS, threads, largest);
-        let nodes = crate::memory::concurrent_peak(sym, threads, |s| scratch[s]);
-        let during = (LU_INPUT_SCALING_BYTES_PER_COL * n + vb * panels + cells + slots) as u64
-            + workers
-            + pooled
-            + nodes;
-        let after = factor_with(panels) as u64
-            + (IDX32_BYTES * rows + 2 * VEC_HEADER_BYTES * ns) as u64
+        let factor = vb * (panels + n)
+            + (layout_l.held + layout_u.held) as usize
+            + (std::mem::size_of::<[usize; 2]>() + std::mem::size_of::<[f64; 2]>()) * n
+            + word * ns;
+        let cells = super::factor::LlEmit::<T>::planned_bytes(n, ns, passing);
+        let slots = word * (0..ns).map(|s| st.rows_l(s).len()).sum::<usize>() + idx * rows;
+        let after = factor as u64
+            + (idx * rows + 2 * std::mem::size_of::<Vec<u32>>() * ns) as u64
             + layout_l.build.max(layout_u.build);
-        plan.analysis_growth_bytes = growth as u64;
-        plan.factor_bytes = factor as u64;
-        plan.kept_bytes = kept + pooled;
-        plan.factor_peak_bytes = (growth_build as u64).max(growth as u64 + during.max(after))
-            + crate::constants::BOOKKEEPING;
-        plan.solve_bytes = (nrhs * vb) as u64
-            * (2 * n as u64 + layout_l.solve_per_rhs.max(layout_u.solve_per_rhs));
-        plan
+        crate::memory::supernodal_plan(
+            sym,
+            threads,
+            crate::memory::SupernodalPlanInputs {
+                nrhs,
+                analysis_bytes: self.heap_bytes(),
+                nnz,
+                input_built: self.input.get().is_some(),
+                general: true,
+                factor,
+                during_fixed: std::mem::size_of::<[f64; 4]>() * n + vb * panels + cells + slots,
+                after,
+                pools: LU_SCRATCH_POOLS,
+                value_bytes: vb,
+                solve_per_rhs: layout_l.solve_per_rhs.max(layout_u.solve_per_rhs),
+            },
+            |s| super::node::lu_node_scratch::<T>(s, sym, sched, st, &k, threads),
+        )
     }
 }
 
