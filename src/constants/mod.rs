@@ -56,6 +56,9 @@ pub use precision::*;
 pub use scaling::*;
 pub use solve::*;
 
+/// Blocks per worker `rslab_metis` cuts the contraction of nested dissection
+/// into, shared with `symbolic::ordering_graph`.
+pub use rslab_metis::constants::FINE_PIECES_PER_WORKER;
 /// The steps every progress is reported in, the ordering crates' and this
 /// crate's alike.
 pub use rslab_ordering_core::constants::PROGRESS_STEPS;

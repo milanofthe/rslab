@@ -26,14 +26,6 @@ pub const WAY_TIME_RISE: u64 = 16;
 /// Contract: bits per thread count, and timing.
 pub const UPDATE_UNITS_PER_WORKER: usize = 4;
 
-/// Blocks per worker `rslab_metis` cuts the contraction of nested
-/// dissection into (its own `FINE_PIECES_PER_WORKER`), for the least work
-/// worth a parallel contraction (pieces per worker).
-/// Used by: `symbolic::ordering_graph` (`MetisOptions::parallel_min_edges`
-/// where unset).
-/// Contract: timing.
-pub const FINE_PIECES_PER_WORKER: usize = 8;
-
 /// Fewest columns per block of a GEMM split on the lent pool (columns).
 /// Used by: `dense::gemm_backend::gemm`.
 /// Why: narrower blocks lose the GEMM kernel's rate.
