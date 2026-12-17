@@ -90,8 +90,15 @@ fn reduce_columns<T: Scalar>(mut a: MatMut<'_, T>, swaps: &mut [usize], small: &
             return false;
         };
         a.set(k, k, diagonal);
-        for i in k + 1..m {
-            a.set(i, k, a.get(i, k) / diagonal);
+        let inv = diagonal.recip();
+        if inv.is_finite() {
+            for i in k + 1..m {
+                a.set(i, k, a.get(i, k) * inv);
+            }
+        } else {
+            for i in k + 1..m {
+                a.set(i, k, a.get(i, k) / diagonal);
+            }
         }
         for j in k + 1..n {
             let above = a.get(k, j);

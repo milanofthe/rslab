@@ -235,20 +235,57 @@ pub(super) fn panel_project<T: Scalar>(
     }
     let nchunks = n.div_ceil(chunk);
     let part = &mut scratch[..nchunks * width];
+    let arch = pulp::Arch::new();
     let sums = |ci: usize, out: &mut [T]| {
-        let r0 = ci * chunk;
-        let r1 = (r0 + chunk).min(n);
-        for j in 0..cols {
-            let vj = &v[j * n + r0..j * n + r1];
-            for c in 0..q {
-                let wc = &w[c * n + r0..c * n + r1];
-                let mut s = T::zero();
-                for (a, b) in vj.iter().zip(wc) {
-                    s = s + a.conj() * *b;
+        struct ProjectChunk<'a, T> {
+            v: &'a [T],
+            w: &'a [T],
+            out: &'a mut [T],
+            cols: usize,
+            q: usize,
+            n: usize,
+            r0: usize,
+            r1: usize,
+        }
+        impl<T: Scalar> pulp::WithSimd for ProjectChunk<'_, T> {
+            type Output = ();
+            #[inline(always)]
+            fn with_simd<S: pulp::Simd>(self, _: S) {
+                let Self {
+                    v,
+                    w,
+                    out,
+                    cols,
+                    q,
+                    n,
+                    r0,
+                    r1,
+                } = self;
+                for j in 0..cols {
+                    let vj = &v[j * n + r0..j * n + r1];
+                    for c in 0..q {
+                        let wc = &w[c * n + r0..c * n + r1];
+                        let mut s = T::zero();
+                        for (&a, &b) in vj.iter().zip(wc) {
+                            s = s + a.conj() * b;
+                        }
+                        out[j * q + c] = s;
+                    }
                 }
-                out[j * q + c] = s;
             }
         }
+        let r0 = ci * chunk;
+        let r1 = (r0 + chunk).min(n);
+        arch.dispatch(ProjectChunk {
+            v,
+            w,
+            out,
+            cols,
+            q,
+            n,
+            r0,
+            r1,
+        });
     };
     if nchunks == 1 {
         sums(0, part);
@@ -273,20 +310,56 @@ pub(super) fn panel_subtract<T: Scalar>(
     chunk: usize,
     coef: &[T],
 ) {
+    let arch = pulp::Arch::new();
     for c in 0..q {
         let wc = &mut w[c * n..(c + 1) * n];
         let update = |ci: usize, part: &mut [T]| {
-            let r0 = ci * chunk;
-            for j in 0..cols {
-                let h = coef[j * q + c];
-                if h == T::zero() {
-                    continue;
-                }
-                let vj = &v[j * n + r0..j * n + r0 + part.len()];
-                for (x, &y) in part.iter_mut().zip(vj) {
-                    *x = *x - h * y;
+            struct SubChunk<'a, T> {
+                v: &'a [T],
+                coef: &'a [T],
+                part: &'a mut [T],
+                cols: usize,
+                q: usize,
+                c: usize,
+                n: usize,
+                r0: usize,
+            }
+            impl<T: Scalar> pulp::WithSimd for SubChunk<'_, T> {
+                type Output = ();
+                #[inline(always)]
+                fn with_simd<S: pulp::Simd>(self, _: S) {
+                    let Self {
+                        v,
+                        coef,
+                        part,
+                        cols,
+                        q,
+                        c,
+                        n,
+                        r0,
+                    } = self;
+                    for j in 0..cols {
+                        let h = coef[j * q + c];
+                        if h == T::zero() {
+                            continue;
+                        }
+                        let vj = &v[j * n + r0..j * n + r0 + part.len()];
+                        for (x, &y) in part.iter_mut().zip(vj) {
+                            *x = *x - h * y;
+                        }
+                    }
                 }
             }
+            arch.dispatch(SubChunk {
+                v,
+                coef,
+                part,
+                cols,
+                q,
+                c,
+                n,
+                r0: ci * chunk,
+            });
         };
         if n <= chunk {
             update(0, wc);

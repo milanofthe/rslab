@@ -42,21 +42,24 @@ pub fn refine_bisection(
     let max_side = ((1.0 + max_imbalance) * total as f64 / 2.0).ceil() as i64;
 
     let mut pass_cut = cut_size(graph, labels);
+    let mut gain: Vec<i32> = vec![0; n];
+    let mut locked: Vec<bool> = vec![false; n];
+    let mut heap: BinaryHeap<(i32, Reverse<i32>, i32)> = BinaryHeap::with_capacity(n);
+    let mut moves: Vec<i32> = Vec::new();
 
     for _pass in 0..max_passes {
         let before_pass = pass_cut;
-        let mut gain: Vec<i32> = vec![0; n];
         compute_gains(graph, labels, &mut gain);
 
-        let mut locked: Vec<bool> = vec![false; n];
-        let mut heap: BinaryHeap<(i32, Reverse<i32>, i32)> = BinaryHeap::new();
+        locked.fill(false);
+        heap.clear();
         // https://github.com/milanofthe/rslab/issues/291
         for (v, &g) in gain.iter().enumerate().take(n) {
             heap.push((g, Reverse(v as i32), g));
         }
 
         let mut cur_cut = pass_cut;
-        let mut moves: Vec<i32> = Vec::new();
+        moves.clear();
         let mut a_w = part_weight(graph, labels, PART_A);
         let mut b_w = total - a_w;
         let starts_balanced = a_w.max(b_w) <= max_side;

@@ -235,14 +235,17 @@ impl<T: Scalar> CscMatrix<T> {
             *yi = T::zero();
         }
         for j in 0..self.n {
+            let xj = x[j];
+            let mut acc = T::zero();
             for k in self.col_ptr[j]..self.col_ptr[j + 1] {
                 let i = self.row_idx[k];
                 let v = self.values[k];
-                y[i] = y[i] + v * x[j];
+                y[i] = y[i] + v * xj;
                 if i != j {
-                    y[j] = y[j] + v * x[i];
+                    acc = acc + v * x[i];
                 }
             }
+            y[j] = y[j] + acc;
         }
     }
 

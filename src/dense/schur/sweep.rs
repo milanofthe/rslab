@@ -104,7 +104,10 @@ pub(super) fn sweep<T: Scalar>(
             kbot_i
         };
         if accum {
-            u = Mat::identity(kdu);
+            u.col_major_mut().fill(T::zero());
+            for i in 0..kdu {
+                u[(i, i)] = T::one();
+            }
         }
         let last = (incol + 2 * nbmps as isize - 1).min(kbot_i - 2);
         for krcol in incol..=last {
