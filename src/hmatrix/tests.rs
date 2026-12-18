@@ -1367,3 +1367,33 @@ fn thread_determinism_and_into_lu<T: Sample>() {
 fn hmatrix_and_hlu_are_deterministic_across_threads() {
     on_every_scalar!(thread_determinism_and_into_lu);
 }
+
+fn noncontiguous_block_reads_for<T: Sample>() {
+    let tol = T::UNIT_ROUNDOFF.sqrt();
+    let src = Symmetric::scattered(tol);
+    let full: HMatrix<T> = HMatrix::build(&src.tree, &src).unwrap();
+    let sym: HMatrix<T> = HMatrix::build_symmetric(&src.tree, &src).unwrap();
+    let n = full.n();
+    let cases = [
+        (vec![0, n - 1], vec![0, n - 1]),
+        (vec![n - 1, 0, n / 2], vec![1, n - 2, n / 3]),
+        (
+            (0..n).step_by(7).rev().collect(),
+            (2..n).step_by(9).collect(),
+        ),
+    ];
+    for h in [&full, &sym] {
+        for (rows, cols) in &cases {
+            let mut got = vec![T::zero(); rows.len() * cols.len()];
+            h.dense_block(rows, cols, &mut got).unwrap();
+            let want = Mat::from_fn(rows.len(), cols.len(), |i, j| h.entry(rows[i], cols[j]));
+            let bound = rounding_over_the_norm::<T>(rows.len(), cols.len()) * frobenius(&want);
+            assert!(distance(&Mat::from_col_major(rows.len(), cols.len(), got), &want) <= bound);
+        }
+    }
+}
+
+#[test]
+fn noncontiguous_block_reads_match_entries() {
+    on_every_scalar!(noncontiguous_block_reads_for);
+}
