@@ -216,22 +216,42 @@ impl Index {
         (rows, cols): (&[At], &[At]),
         transposed: bool,
     ) -> Vec<Part> {
-        let (Some(&(top, _)), Some(&(bottom, _))) = (rows.first(), rows.last()) else {
+        if rows.is_empty() || cols.is_empty() {
             return Vec::new();
-        };
-        let (Some(&(left, _)), Some(&(right, _))) = (cols.first(), cols.last()) else {
-            return Vec::new();
-        };
-        let (first, last) = (self.band_of[top], self.band_of[bottom]);
+        }
         let mut found: Vec<usize> = Vec::new();
-        for across in &self.across[first..=last] {
-            let reach = across.partition_point(|&(start, _)| start <= right);
-            found.extend(
-                across[..reach]
-                    .iter()
-                    .filter(|&&(start, leaf)| start + leaves[leaf].cols() > left)
-                    .map(|&(_, leaf)| leaf),
-            );
+        let mut prev_band = usize::MAX;
+        for &(row_pos, _) in rows {
+            let band = self.band_of[row_pos];
+            if band == prev_band {
+                continue;
+            }
+            prev_band = band;
+            let across = &self.across[band];
+            if across.is_empty() {
+                continue;
+            }
+            let mut c = 0;
+            while c < cols.len() {
+                let col_pos = cols[c].0;
+                let pos = across.partition_point(|&(start, _)| start <= col_pos);
+                if pos == 0 {
+                    let first_col = across[0].0;
+                    c += cols[c..].partition_point(|&(at, _)| at < first_col);
+                    continue;
+                }
+                let (start, leaf) = across[pos - 1];
+                let end = start + leaves[leaf].cols();
+                if col_pos < end {
+                    found.push(leaf);
+                    c += cols[c..].partition_point(|&(at, _)| at < end);
+                } else if pos < across.len() {
+                    let next_start = across[pos].0;
+                    c += cols[c..].partition_point(|&(at, _)| at < next_start);
+                } else {
+                    break;
+                }
+            }
         }
         found.sort_unstable();
         found.dedup();
