@@ -580,7 +580,7 @@ fn hlu_matched_and_errors() {
     let mut merges = 0;
     for op in &plan.ops {
         match *op {
-            Op::Factor { leaf, .. } | Op::Solve { leaf, .. } => made_final[leaf] += 1,
+            Op::Factor { leaf, .. } | Op::Solve { leaf, .. } => made_final[leaf as usize] += 1,
             Op::Merge(_) => merges += 1,
             Op::Push(_) | Op::Product { .. } | Op::Done(_) => {}
         }

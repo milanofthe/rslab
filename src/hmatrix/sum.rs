@@ -170,7 +170,8 @@ impl<T: Scalar> Sum<T> {
             }
             (Leaf::LowRank(block), Sum::Factored { terms, .. }) => {
                 let (u, v) = terms.factors();
-                block.append(T::one(), (0, 0), u, v);
+                block.append_exact(T::one(), (0, 0), u, v);
+                drop(terms);
                 block.truncate_to(bound)?;
                 if dense_is_smaller(block.rows(), block.cols(), block.rank()) {
                     *leaf = Leaf::Dense(entries_of(block));
@@ -179,6 +180,7 @@ impl<T: Scalar> Sum<T> {
             (Leaf::LowRank(block), Sum::Dense(mut entries)) => {
                 let (u, v) = block.factors();
                 gemm(entries.as_mut(), true, u, v.t(), T::one());
+                *leaf = Leaf::Dense(Mat::zeros(0, 0));
                 let compressed = LowRank::compressed(entries.clone(), bound)?;
                 let (rows, cols) = (entries.rows(), entries.cols());
                 *leaf = if dense_is_smaller(rows, cols, compressed.rank()) {

@@ -86,6 +86,14 @@ impl<T: Scalar> Mat<T> {
     }
 
     pub(crate) fn push_cols(&mut self, scale: T, above: usize, more: MatRef<'_, T>) {
+        self.push_cols_inner(scale, above, more, false);
+    }
+
+    pub(crate) fn push_cols_exact(&mut self, scale: T, above: usize, more: MatRef<'_, T>) {
+        self.push_cols_inner(scale, above, more, true);
+    }
+
+    fn push_cols_inner(&mut self, scale: T, above: usize, more: MatRef<'_, T>, exact: bool) {
         assert!(
             above + more.rows() <= self.rows,
             "columns of {} rows from row {above} of {}",
@@ -93,8 +101,11 @@ impl<T: Scalar> Mat<T> {
             self.rows
         );
         let filled = self.data.len();
-        self.data
-            .resize(filled + self.rows * more.cols(), T::zero());
+        let extra = self.rows * more.cols();
+        if exact {
+            self.data.reserve_exact(extra);
+        }
+        self.data.resize(filled + extra, T::zero());
         for j in 0..more.cols() {
             let at = filled + j * self.rows + above;
             let column = &mut self.data[at..at + more.rows()];
