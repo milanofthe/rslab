@@ -9,7 +9,7 @@ use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
 use crate::parallel::{gather_columns, Ordered, ScalarRates};
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, join, map, map_owned, Work};
+use rspool::{chunks_mut, map, map_owned, Work};
 
 use super::access::{Index, Part};
 use super::low_rank::LowRank;
@@ -395,12 +395,8 @@ impl<L: ?Sized> Blocks<'_, L> {
             self.apply_add(kid(i, 0), transposed, alpha, x0, y.rb_mut());
             self.apply_add(kid(i, 1), transposed, alpha, x1, y);
         };
-        let flops = (self.nodes[at].stored * x.cols()) as f64;
-        join(
-            Work::of(flops, APPLY_RATE.of::<T>()),
-            || onto_half(0, y0),
-            || onto_half(1, y1),
-        );
+        onto_half(0, y0);
+        onto_half(1, y1);
     }
 
     pub(super) fn to_dense<T: Scalar>(self, at: usize, transposed: bool, mut out: MatMut<'_, T>)
@@ -447,18 +443,10 @@ impl<L: ?Sized> Blocks<'_, L> {
         let (tl, tr) = top.split_cols(c);
         let (bl, br) = bot.split_cols(c);
         let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
-        let flops = self.nodes[at].stored as f64;
-        join(
-            Work::of(flops, APPLY_RATE.of::<T>()),
-            || {
-                self.to_dense(kid(0, 0), transposed, tl);
-                self.to_dense(kid(0, 1), transposed, tr);
-            },
-            || {
-                self.to_dense(kid(1, 0), transposed, bl);
-                self.to_dense(kid(1, 1), transposed, br);
-            },
-        );
+        self.to_dense(kid(0, 0), transposed, tl);
+        self.to_dense(kid(0, 1), transposed, tr);
+        self.to_dense(kid(1, 0), transposed, bl);
+        self.to_dense(kid(1, 1), transposed, br);
     }
 }
 
@@ -480,7 +468,7 @@ pub struct HMatrix<T: Scalar> {
     mirrored: bool,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Held<T>>,
-    places: Vec<Place>,
+    pub(super) places: Vec<Place>,
     schedule: Schedule,
     index: std::sync::OnceLock<Index>,
 }
@@ -864,7 +852,7 @@ impl<T: Scalar> HMatrix<T> {
         let mut product = Mat::zeros(m, s);
         let (places, leaves) = (&self.places, &self.leaves);
         self.schedule
-            .apply_add(places, leaves, columns.as_ref(), product.as_mut());
+            .apply_add(places, leaves, T::one(), columns.as_ref(), product.as_mut());
         let (product, position) = (product.col_major(), &self.position);
         chunks_mut(y, 1, moved(m * s), |first, part| {
             for (at, entry) in (first..).zip(part) {

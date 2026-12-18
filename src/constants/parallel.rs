@@ -52,24 +52,43 @@ pub const GEMM_NS_PER_FLOP: f32 = 0.05;
 /// Why: the factors of such a block stay in the caches while the groups
 /// pass over them one after the other or side by side, so the groups do
 /// not multiply the memory traffic. A larger block is swept as one, with
-/// its products side by side.
-/// Machine: measured on a machine of 32 hardware threads with 64 right-hand sides in
-/// single precision and groups of 8 columns. A solve of 36864 unknowns
-/// takes 1.04 s against 0.99 s on one thread, 0.41 s against 0.52 s on 4
-/// and 0.30 s against 0.45 s on 16; at 3e6 scalars it takes 1.07 s on one
-/// thread and 0.28 s on 16.
+/// its off-diagonal coupling products scheduled across slabs.
+/// Machine: measured on a 64-core Ryzen Threadripper 9980X (`examples/hmatrix_bench`
+/// `64 4 64 1e-4`, 16384 unknowns, complex `f64`, 16 right-hand sides).
+/// Lowering the group cap from 1e6 to 1.28e5 scalars moves mid-tree coupling
+/// blocks onto slab schedules and cuts `solve_s` from 25.6 ms at 4 threads
+/// to 17.7 ms at 16 threads and 15.7 ms at 48 threads (63.2 ms to 26.7 ms
+/// for 64 right-hand sides).
 /// Contract: timing (the groups do not depend on the thread count).
-pub const SWEEP_GROUP_SCALARS: usize = 1_000_000;
+pub const SWEEP_GROUP_SCALARS: usize = 128_000;
 
 /// Columns of a group of right-hand sides in such a block (columns).
 /// Used by: `hmatrix::lu`.
 /// Why: a group keeps the rate of a product with several columns, and a
 /// block of right-hand sides gives several groups to run side by side.
-/// Machine: as [`SWEEP_GROUP_SCALARS`]; groups of 16 columns take 1.01 s
-/// on one thread and 0.32 s on 16.
+/// Machine: measured on a 64-core Ryzen Threadripper 9980X (16128 unknowns,
+/// complex `f64`, 10 solves) across group widths 1, 2, 4 and 8: width 2
+/// yields 8 groups for 16 right-hand sides and 32 groups for 64, matching
+/// width 1 at 16 to 48 threads while keeping single-thread and 64-RHS
+/// throughput high.
 /// Contract: bits (the products of a group depend on its width), not on
 /// the thread count.
-pub const SWEEP_GROUP_COLS: usize = 8;
+pub const SWEEP_GROUP_COLS: usize = 2;
+
+/// Minimum scalar-column work (`stored * cols`) for which an off-diagonal
+/// coupling block of an H-LU solve dispatches through its prebuilt slab
+/// schedule instead of direct serial block recursion (scalars).
+/// Used by: `hmatrix::lu`.
+/// Why: for single right-hand sides (`cols = 1`), small mid-tree coupling
+/// blocks cost less to recurse directly than to project and slab-schedule,
+/// whereas multi-RHS blocks multiply `stored` by `cols` and keep full slab
+/// parallelism down to [`SWEEP_GROUP_SCALARS`].
+/// Machine: measured on a 64-core Ryzen Threadripper 9980X (16128 unknowns,
+/// complex `f64`, 10 solves): gating at 5e5 scalars cuts single-RHS
+/// 1-thread solve time from 298 ms to 235 ms without affecting 16-RHS or
+/// 64-RHS solves.
+/// Contract: rounding (slab cut and projection order against block recursion).
+pub const COUPLING_SCHEDULE_MIN_SCALARS: usize = 500_000;
 
 /// ns per entry of a pass over a pattern or a vector (a scan, a copy, a
 /// transpose, a fill, a comparison), in ns per entry.

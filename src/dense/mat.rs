@@ -388,6 +388,15 @@ impl<'a, T: Scalar> MatMut<'a, T> {
         Self::unique(self.shared().rows_reversed())
     }
 
+    pub(crate) fn col_mut(&mut self, j: usize) -> Option<&mut [T]> {
+        let len = self.rb().col(j)?.len();
+        // SAFETY: `self.rb().col(j)` verified `j < self.cols` and `self.rs == 1`,
+        // and `self` holds unique access to the underlying buffer.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.offset(offset(0, j, self.rs, self.cs)), len)
+        })
+    }
+
     #[inline]
     pub(crate) fn get(&self, i: usize, j: usize) -> T {
         self.rb().get(i, j)
@@ -480,7 +489,7 @@ pub(crate) fn product<T: Scalar>(
         }
         return;
     }
-    let parallelism = gemm::Parallelism::Rayon(0);
+    let parallelism = gemm::Parallelism::None;
     // SAFETY: the views describe valid matrices of these sizes and strides;
     // `dst` holds its entries uniquely, so neither factor overlaps it.
     unsafe {

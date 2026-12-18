@@ -33,6 +33,8 @@ fn rslab_contract_constants() {
     assert_eq!(c::JACOBI_SWEEPS, 60);
     assert_eq!(c::DENSE_LU_BLOCK, 16);
     assert_eq!(c::DENSE_LU_UNBLOCKED_MAX, 64);
+    assert_eq!(c::DENSE_TRI_DIRECT_COLS, 4);
+    assert_eq!(c::COUPLING_SCHEDULE_MIN_SCALARS, 500_000);
     assert_eq!(c::AUTO_DENSE_ALWAYS_MAX_N, 16);
     assert_eq!(c::AUTO_DENSE_MAX_N, 64);
     assert_eq!(c::AUTO_DENSE_MIN_DENSITY.to_bits(), 0.25f64.to_bits());

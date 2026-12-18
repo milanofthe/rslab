@@ -175,6 +175,17 @@ impl Graph {
             after[free[first as usize]] = then;
             free[first as usize] += 1;
         }
+        let mut depth_to_sink = vec![0u32; tasks];
+        for at in (0..tasks).rev() {
+            let mut depth = 0u32;
+            for &next in &after[starts[at]..starts[at + 1]] {
+                depth = depth.max(depth_to_sink[next as usize] + 1);
+            }
+            depth_to_sink[at] = depth;
+            after[starts[at]..starts[at + 1]].sort_unstable_by(|&a, &b| {
+                depth_to_sink[b as usize].cmp(&depth_to_sink[a as usize])
+            });
+        }
         Graph {
             before,
             starts,
@@ -210,14 +221,25 @@ impl Graph {
             graph: &'s Graph,
             open: &'s [AtomicU32],
             task: &'s (dyn Fn(usize) + Sync),
-            at: usize,
+            mut at: usize,
         ) {
-            task(at);
-            for &next in &graph.after[graph.starts[at]..graph.starts[at + 1]] {
-                if open[next as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    scope.spawn(Box::new(move |sc: &dyn Spawn<'_>| {
-                        go(sc, graph, open, task, next as usize)
-                    }));
+            loop {
+                task(at);
+                let mut inline = None;
+                for &next in &graph.after[graph.starts[at]..graph.starts[at + 1]] {
+                    if open[next as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                        if inline.is_none() {
+                            inline = Some(next as usize);
+                        } else {
+                            scope.spawn(Box::new(move |sc: &dyn Spawn<'_>| {
+                                go(sc, graph, open, task, next as usize)
+                            }));
+                        }
+                    }
+                }
+                match inline {
+                    Some(next) => at = next,
+                    None => break,
                 }
             }
         }
