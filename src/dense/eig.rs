@@ -57,11 +57,25 @@ impl DenseLu {
     }
 }
 
+#[inline]
+pub(crate) fn cdiv(a: C, b: C) -> C {
+    if b.re.abs() >= b.im.abs() {
+        let r = b.im / b.re;
+        let d = b.re + b.im * r;
+        C::new((a.re + a.im * r) / d, (a.im - a.re * r) / d)
+    } else {
+        let r = b.re / b.im;
+        let d = b.im + b.re * r;
+        C::new((a.re * r + a.im) / d, (a.im * r - a.re) / d)
+    }
+}
+
 // https://github.com/milanofthe/rslab/issues/290
 pub(crate) fn triangular_eigenvector(t: &[C], d: usize, k: usize, left: bool) -> Option<Vec<C>> {
     let zero = C::new(0.0, 0.0);
     let lam = t[k * d + k];
-    let floor = (f64::EPSILON * lam.norm()).max(TINY);
+    let t_scale = t.iter().map(|v| v.norm()).fold(0.0f64, f64::max);
+    let floor = (f64::EPSILON * t_scale.max(lam.norm())).max(TINY);
     let big = f64::MAX.sqrt();
     let mut y = vec![zero; d];
     y[k] = C::new(1.0, 0.0);
@@ -76,16 +90,30 @@ pub(crate) fn triangular_eigenvector(t: &[C], d: usize, k: usize, left: bool) ->
         } else {
             ((i + 1)..=k).map(|j| t[i * d + j] * y[j]).sum()
         };
-        let mut den = t[i * d + i] - lam;
-        if den.norm() < floor {
-            den = C::new(floor, 0.0);
+        if s == zero {
+            y[i] = zero;
+            continue;
         }
-        y[i] = -s / den;
+        let mut den = t[i * d + i] - lam;
+        let mut dn = den.norm();
+        if dn < floor {
+            den = C::new(floor, 0.0);
+            dn = floor;
+        }
+        let sn = s.norm();
+        let mut num = -s;
+        if sn > big * dn {
+            let scale = (big * dn) / sn;
+            y.iter_mut().for_each(|v| *v *= scale);
+            num *= scale;
+        }
+        y[i] = cdiv(num, den);
         if !(y[i].re.is_finite() && y[i].im.is_finite()) {
             return None;
         }
-        if y[i].norm() > big {
-            let inv = 1.0 / y[i].norm();
+        let yn = y[i].norm();
+        if yn > big {
+            let inv = 1.0 / yn;
             y.iter_mut().for_each(|v| *v *= inv);
         }
     }
