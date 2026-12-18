@@ -27,6 +27,8 @@
 //!   recycled and Arnoldi bases with a conditional DGKS second pass triggered
 //!   when one sweep cancels more than `1/sqrt2` of `||w||`.
 
+use super::simd;
+
 mod arnoldi;
 mod block;
 mod cg;
@@ -36,7 +38,6 @@ mod operator;
 mod recycle;
 mod result;
 mod settings;
-mod simd;
 #[cfg(test)]
 mod tests;
 mod util;

@@ -21,7 +21,8 @@
 //! Bujanovic 2008, as in LAPACK `xGEQP3`).
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
+use crate::dense::mat::{norm, Mat, MatRef};
+use crate::numeric::simd::{axpy, dotc};
 use crate::scalar::Scalar;
 
 /// The singular values that a truncation or a cross approximation drops: those at most `tol`
@@ -57,13 +58,11 @@ pub(crate) struct Qr<T> {
     remainder: f64,
 }
 
-fn reflect<T: Scalar>(w: MatRef<'_, T>, x: MatMut<'_, T>, scratch: &mut Mat<T>) {
-    if x.cols() == 0 {
-        return;
+fn reflect<T: Scalar>(w: &[T], columns: &mut [T], rows: usize) {
+    for column in columns.chunks_exact_mut(rows) {
+        let x = &mut column[rows - w.len()..];
+        axpy(w, -dotc(w, x), x);
     }
-    let mut w_h_x = scratch.as_mut().sub(0, 1, 0, x.cols());
-    gemm_conj(w_h_x.rb_mut(), false, w.t(), x.rb(), T::one());
-    gemm(x, true, w, w_h_x.rb(), -T::one());
 }
 
 fn split_factor<T: Scalar>(factor: f64) -> (T, T) {
@@ -102,7 +101,6 @@ impl<T: Scalar> Qr<T> {
             bound.at(largest).max(T::EPSILON * norm(&partial))
         });
         let mut reference = partial.clone();
-        let mut scratch = Mat::zeros(1, k.saturating_sub(1));
         let mut reflects = Vec::with_capacity(m.min(k));
         let mut diagonal = Vec::with_capacity(m.min(k));
         for j in 0..m.min(k) {
@@ -133,12 +131,8 @@ impl<T: Scalar> Qr<T> {
             reflects.push(length > 0.0);
             diagonal.push(on_diagonal);
             if length > 0.0 {
-                let (left, right) = reduced.as_mut().split_cols(j + 1);
-                reflect(
-                    left.rb().sub(j, m - j, j, 1),
-                    right.sub(j, m - j, 0, k - j - 1),
-                    &mut scratch,
-                );
+                let (left, right) = reduced.col_major_mut().split_at_mut((j + 1) * m);
+                reflect(&left[j * m + j..], right, m);
             }
             if floor.is_none() {
                 continue;
@@ -199,14 +193,9 @@ impl<T: Scalar> Qr<T> {
     }
 
     fn apply_reflectors(&self, x: &mut Mat<T>, order: impl Iterator<Item = usize>) {
-        let (m, n) = (x.rows(), x.cols());
-        let mut scratch = Mat::zeros(1, n);
+        let m = x.rows();
         for j in order.filter(|&j| self.reflects[j]) {
-            reflect(
-                self.reduced.as_ref().sub(j, m - j, j, 1),
-                x.as_mut().sub(j, m - j, 0, n),
-                &mut scratch,
-            );
+            reflect(&self.reduced.col(j)[j..], x.col_major_mut(), m);
         }
     }
 

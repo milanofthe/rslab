@@ -80,7 +80,7 @@ pub const BLOCK_GMRES_INDEX_VECTORS: usize = 4;
 
 /// Row sub-tile length of the L1/L2-blocked SIMD orthogonalization kernels
 /// (entries).
-/// Used by: `krylov::simd` (blocked `dotc`, `axpy`, `delayed_project`,
+/// Used by: `numeric::simd` (blocked `dotc`, `axpy`, `delayed_project`,
 /// `delayed_update`).
 /// Why: 512 `Complex<f64>` entries take 8 KiB (2 full 4 KiB pages), keeping two
 /// working vectors in L1/L2 cache while giving DRAM stream prefetchers long
@@ -90,7 +90,7 @@ pub(crate) const KRYLOV_SIMD_TILE: usize = 512;
 
 /// Basis columns grouped per pass in the register-blocked SIMD orthogonalization
 /// kernels (columns).
-/// Used by: `krylov::simd`.
+/// Used by: `numeric::simd`.
 /// Why: four basis columns against two working vectors use eight SIMD
 /// accumulators, hiding FMA latency while fitting in 16 AVX2/AVX-512 registers.
 /// Contract: timing (deterministic per chunk, independent of thread count).
