@@ -34,6 +34,12 @@ enum Norm {
     Frobenius,
 }
 
+struct Reduced<T> {
+    u: Mat<T>,
+    right: Qr<T>,
+    v: Mat<T>,
+}
+
 fn cut<T: Scalar>(left: &Qr<T>, bound: Bound, norm: Norm) -> Result<(Mat<T>, Mat<T>), RslabError> {
     let right = Qr::of(left.r().as_ref().t().to_mat());
     let svd = {
@@ -220,6 +226,17 @@ impl<T: Scalar> LowRank<T> {
         self.v.push_cols(T::one(), left, v);
     }
 
+    pub(crate) fn append_exact(
+        &mut self,
+        sign: T,
+        (above, left): (usize, usize),
+        u: MatRef<'_, T>,
+        v: MatRef<'_, T>,
+    ) {
+        self.u.push_cols_exact(sign, above, u);
+        self.v.push_cols_exact(T::one(), left, v);
+    }
+
     pub(crate) fn compressed(entries: Mat<T>, bound: Bound) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!(TRACE, "compress");
         let (u, v) = cut(&Qr::pivoted(entries, bound.halved()), bound, Norm::Spectral)?;
@@ -259,13 +276,23 @@ impl<T: Scalar> LowRank<T> {
         self.truncate_in(bound, Norm::Spectral)
     }
 
+    pub(crate) fn truncated_copy(&self, bound: Bound) -> Result<Self, RslabError> {
+        match self.reduce_parts(bound, Norm::Spectral)? {
+            Some(Reduced { u, right, v }) => Ok(LowRank {
+                u,
+                v: right.q_times(v.as_ref()),
+            }),
+            None => Ok(self.clone()),
+        }
+    }
+
     pub(crate) fn truncate_frobenius(&mut self, bound: Bound) -> Result<(), RslabError> {
         self.truncate_in(bound, Norm::Frobenius)
     }
 
-    fn truncate_in(&mut self, bound: Bound, norm: Norm) -> Result<(), RslabError> {
+    fn reduce_parts(&self, bound: Bound, norm: Norm) -> Result<Option<Reduced<T>>, RslabError> {
         if self.rank() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let _s = rsprobe::scope!(TRACE, "truncate");
         rsprobe::add!(DEBUG, "columns", self.rank());
@@ -280,8 +307,13 @@ impl<T: Scalar> LowRank<T> {
             T::one(),
         );
         let (u, v) = cut(&Qr::pivoted(scaled, bound.halved()), bound, norm)?;
-        if u.cols() < self.rank() {
+        Ok((u.cols() < self.rank()).then_some(Reduced { u, right, v }))
+    }
+
+    fn truncate_in(&mut self, bound: Bound, norm: Norm) -> Result<(), RslabError> {
+        if let Some(Reduced { u, right, v }) = self.reduce_parts(bound, norm)? {
             self.u = u;
+            self.v = Mat::zeros(0, 0);
             self.v = right.q_times(v.as_ref());
         }
         Ok(())

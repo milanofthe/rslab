@@ -187,7 +187,7 @@ struct Elimination<'a, T> {
     plan: &'a Plan<'a>,
     leaves: Ordered<Leaf<T>>,
     pivots: Vec<OnceLock<Lu<T>>>,
-    sums: Vec<Mutex<Sum<T>>>,
+    sums: Vec<Mutex<Option<Box<Sum<T>>>>>,
     bound: Bound,
     floor: f64,
     raised: AtomicUsize,
@@ -201,9 +201,16 @@ impl<T: Scalar> Elimination<'_, T> {
         }
     }
 
-    fn taken(&self, at: usize) -> Sum<T> {
+    fn taken(&self, at: usize) -> Option<Box<Sum<T>>> {
+        lock(&self.sums[at]).take()
+    }
+
+    fn with_sum<R>(&self, at: usize, f: impl FnOnce(&mut Sum<T>) -> R) -> R {
         let spot = self.plan.spots[at];
-        std::mem::replace(&mut *lock(&self.sums[at]), Sum::zero(spot.rows, spot.cols))
+        let mut held = lock(&self.sums[at]);
+        let sum =
+            held.get_or_insert_with(|| Box::new(Sum::zero(spot.rows as usize, spot.cols as usize)));
+        f(sum)
     }
 
     fn product(&self, into: usize, left: usize, right: usize) -> Result<(), RslabError> {
@@ -214,9 +221,9 @@ impl<T: Scalar> Elimination<'_, T> {
         };
         let (a, b) = (held(left), held(right));
         let (rows, inner, cols) = (
-            plan.spots[left].rows,
-            plan.spots[left].cols,
-            plan.spots[right].cols,
+            plan.spots[left].rows as usize,
+            plan.spots[left].cols as usize,
+            plan.spots[right].cols as usize,
         );
         let left_times = |x: MatRef<'_, T>| {
             let mut product = Mat::zeros(rows, x.cols());
@@ -240,7 +247,7 @@ impl<T: Scalar> Elimination<'_, T> {
         };
         let add = |u: MatRef<'_, T>, v: MatRef<'_, T>| {
             let _s = rsprobe::scope!(TRACE, "add");
-            lock(&self.sums[into]).add(-one, (0, 0), u, v, self.bound)
+            self.with_sum(into, |sum| sum.add(-one, (0, 0), u, v, self.bound))
         };
         let dense_of = |at: usize, transposed: bool, r: usize, c: usize| {
             let mut out = Mat::zeros(r, c);
@@ -248,6 +255,10 @@ impl<T: Scalar> Elimination<'_, T> {
             out
         };
         match (a, b) {
+            (Some(Leaf::LowRank(a)), Some(Leaf::LowRank(b))) if b.rank() < a.rank() => {
+                let (u, v) = b.factors();
+                add(left_times(u).as_ref(), v)
+            }
             (Some(Leaf::LowRank(a)), _) => {
                 let (u, v) = a.factors();
                 add(u, times_right(v).as_ref())
@@ -287,33 +298,42 @@ impl<T: Scalar> Elimination<'_, T> {
         match op {
             Op::Push(at) => {
                 let _s = rsprobe::scope!(TRACE, "push");
-                let mut whole = self.taken(at);
+                let at = at as usize;
+                let Some(mut whole) = self.taken(at) else {
+                    return Ok(());
+                };
                 whole.settle(self.bound)?;
                 for (kid, place) in halves(at) {
-                    lock(&self.sums[kid]).add_part_of(&whole, place, self.bound)?;
+                    self.with_sum(kid, |sum| sum.add_part_of(&whole, place, self.bound))?;
                 }
                 Ok(())
             }
             Op::Merge(at) => {
                 let _s = rsprobe::scope!(TRACE, "merge");
+                let at = at as usize;
                 for (kid, place) in halves(at) {
-                    let mut part = self.taken(kid);
+                    let Some(mut part) = self.taken(kid) else {
+                        continue;
+                    };
                     part.settle(self.bound)?;
-                    lock(&self.sums[at]).add_part(&part, place, self.bound)?;
+                    self.with_sum(at, |sum| sum.add_part(&part, place, self.bound))?;
                 }
                 Ok(())
             }
             Op::Product { into, left, right } => {
                 let _s = rsprobe::scope!(TRACE, "product");
-                self.product(into, left, right)
+                self.product(into as usize, left as usize, right as usize)
             }
             Op::Done(_) => Ok(()),
             Op::Factor { at, leaf } => {
                 let _s = rsprobe::scope!(TRACE, "leaf");
+                let (at, leaf) = (at as usize, leaf as usize);
                 // SAFETY: the graph runs this operation after those that
                 // updated the leaf and before those that read it.
                 let held = unsafe { self.leaves.write(leaf) };
-                self.taken(at).add_to(held, self.bound)?;
+                if let Some(sum) = self.taken(at) {
+                    sum.add_to(held, self.bound)?;
+                }
                 let entries = match std::mem::replace(held, Leaf::Dense(Mat::zeros(0, 0))) {
                     Leaf::Dense(entries) => entries,
                     Leaf::LowRank(_) => {
@@ -335,10 +355,13 @@ impl<T: Scalar> Elimination<'_, T> {
                 leaf,
             } => {
                 let _s = rsprobe::scope!(TRACE, "solve");
+                let (pivot, block, leaf) = (pivot as usize, block as usize, leaf as usize);
                 // SAFETY: the graph runs this operation after those that
                 // updated the leaf and before those that read it.
                 let held = unsafe { self.leaves.write(leaf) };
-                self.taken(block).add_to(held, self.bound)?;
+                if let Some(sum) = self.taken(block) {
+                    sum.add_to(held, self.bound)?;
+                }
                 let factors = Factors {
                     blocks: self.blocks(),
                     pivots: &self.pivots[..],
@@ -413,21 +436,27 @@ impl<T: Scalar> HMatrix<T> {
     ///
     /// [`into_lu`]: Self::into_lu
     pub fn lu(&self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
-        self.holds_every_block()?;
         let _s = rsprobe::scope!("hlu");
+        let (bound, entries) = self.lu_setup(tol)?;
         let leaves = {
             let _s = rsprobe::scope!(DEBUG, "copy");
-            let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
-            map(self.leaves.len(), entries, |leaf| {
-                self.leaves[leaf].clone().full()
-            })
+            let cut = map(self.leaves.len(), entries, |leaf| {
+                match &self.leaves[leaf] {
+                    Held::Full(Leaf::LowRank(block)) => {
+                        Ok(Leaf::LowRank(block.truncated_copy(bound)?))
+                    }
+                    Held::Full(Leaf::Dense(entries)) => Ok(Leaf::Dense(entries.clone())),
+                    Held::Low(_) => cut_held(self.leaves[leaf].clone(), bound),
+                }
+            });
+            cut.into_iter().collect::<Result<Vec<_>, RslabError>>()?
         };
         eliminated(
             self.order.clone(),
             self.nodes.clone(),
             leaves,
             self.places.clone(),
-            tol,
+            bound,
             floor,
         )
     }
@@ -435,14 +464,49 @@ impl<T: Scalar> HMatrix<T> {
     /// The LU factorization of [`lu`](Self::lu) in the memory of the
     /// matrix, which it takes: no block is held twice.
     pub fn into_lu(self, tol: f64, floor: f64) -> Result<HLu<T>, RslabError> {
-        self.holds_every_block()?;
         let _s = rsprobe::scope!("hlu");
-        let leaves = self.leaves.into_iter().map(Held::full).collect();
-        eliminated(self.order, self.nodes, leaves, self.places, tol, floor)
+        let (bound, entries) = self.lu_setup(tol)?;
+        let leaves = {
+            let _s = rsprobe::scope!(DEBUG, "cut");
+            let cut = map_owned(self.leaves, entries, |held| cut_held(held, bound));
+            cut.into_iter().collect::<Result<Vec<_>, RslabError>>()?
+        };
+        eliminated(self.order, self.nodes, leaves, self.places, bound, floor)
     }
 }
 
+fn cut_held<T: Scalar>(held: Held<T>, bound: Bound) -> Result<Leaf<T>, RslabError> {
+    let mut leaf = held.full();
+    if let Leaf::LowRank(block) = &mut leaf {
+        block.truncate_to(bound)?;
+    }
+    Ok(leaf)
+}
+
 impl<T: Scalar> HMatrix<T> {
+    fn lu_setup(&self, tol: f64) -> Result<(Bound, Work<'static>), RslabError> {
+        self.holds_every_block()?;
+        let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
+        let _s = rsprobe::scope!(DEBUG, "scale");
+        let (mut diagonal, mut open) = (Vec::new(), vec![0]);
+        while let Some(at) = open.pop() {
+            match self.nodes.get(at).map(|node| node.kind) {
+                Some(Kind::Leaf(leaf)) => diagonal.push(leaf),
+                Some(Kind::Split(kids)) => open.extend([kids[0], kids[3]]),
+                None => {}
+            }
+        }
+        let norms = map(diagonal.len(), entries, |at| {
+            let leaf = diagonal[at];
+            match &self.leaves[leaf] {
+                Held::Full(l) => l.frobenius(),
+                Held::Low(_) => self.leaves[leaf].clone().full().frobenius(),
+            }
+        });
+        let squares: f64 = norms.iter().map(|norm| norm * norm).sum();
+        let bound = Bound::Absolute(tol * (squares / self.order.len().max(1) as f64).sqrt());
+        Ok((bound, entries))
+    }
     fn holds_every_block(&self) -> Result<(), RslabError> {
         if self.nodes.is_empty() {
             return Err(RslabError::InvalidInput(
@@ -500,7 +564,7 @@ fn eliminated<T: Scalar>(
     mut nodes: Vec<Node>,
     leaves: Vec<Leaf<T>>,
     places: Vec<Place>,
-    tol: f64,
+    bound: Bound,
     floor: f64,
 ) -> Result<HLu<T>, RslabError> {
     let (leaves, pivots, raised) = {
@@ -508,45 +572,11 @@ fn eliminated<T: Scalar>(
             let _s = rsprobe::scope!(DEBUG, "plan");
             Plan::new(&nodes)?
         };
-        let entries = {
-            let stored = nodes.first().map_or(0, |root| root.stored);
-            Work::of(stored as f64, COPY_RATE.of::<T>())
-        };
-        let bound = {
-            let _s = rsprobe::scope!(DEBUG, "scale");
-            let (mut diagonal, mut open) = (Vec::new(), vec![0]);
-            while let Some(at) = open.pop() {
-                match nodes.get(at).map(|node| node.kind) {
-                    Some(Kind::Leaf(leaf)) => diagonal.push(leaf),
-                    Some(Kind::Split(kids)) => open.extend([kids[0], kids[3]]),
-                    None => {}
-                }
-            }
-            let norms = map(diagonal.len(), entries, |at| {
-                leaves[diagonal[at]].frobenius()
-            });
-            let squares: f64 = norms.iter().map(|norm| norm * norm).sum();
-            Bound::Absolute(tol * (squares / order.len().max(1) as f64).sqrt())
-        };
-        let leaves = {
-            let _s = rsprobe::scope!(DEBUG, "cut");
-            let cut = map_owned(leaves, entries, |mut leaf| {
-                if let Leaf::LowRank(block) = &mut leaf {
-                    block.truncate_to(bound)?;
-                }
-                Ok(leaf)
-            });
-            cut.into_iter().collect::<Result<Vec<_>, RslabError>>()?
-        };
         let work = Elimination {
             plan: &plan,
             pivots: leaves.iter().map(|_| OnceLock::new()).collect(),
             leaves: Ordered::new(leaves),
-            sums: plan
-                .spots
-                .iter()
-                .map(|spot| Mutex::new(Sum::zero(spot.rows, spot.cols)))
-                .collect(),
+            sums: (0..plan.spots.len()).map(|_| Mutex::new(None)).collect(),
             bound,
             floor,
             raised: AtomicUsize::new(0),
@@ -560,7 +590,11 @@ fn eliminated<T: Scalar>(
             };
             let (failed, error) = (AtomicBool::new(false), Mutex::new(None));
             let probed = rsprobe::active!();
-            let took: Vec<AtomicU64> = plan.ops.iter().map(|_| AtomicU64::new(0)).collect();
+            let took: Vec<AtomicU64> = if probed {
+                plan.ops.iter().map(|_| AtomicU64::new(0)).collect()
+            } else {
+                Vec::new()
+            };
             graph.run(&|at| {
                 if failed.load(Ordering::Relaxed) {
                     return;
