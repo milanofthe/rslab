@@ -4,7 +4,7 @@
 //! `O(d^3)` routines on row-major `Complex<f64>` matrices of up to a few hundred
 //! rows, independent of the sparse solvers.
 
-use crate::dense::eig::{lu, normalize, triangular_eigenvector};
+use crate::dense::eig::{cdiv, lu, normalize, triangular_eigenvector};
 use crate::dense::mat::{Mat, MatRef};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
@@ -139,7 +139,7 @@ impl Schur<C> {
         if !(lx.re.is_finite() && lx.im.is_finite()) || lx.norm() <= f64::EPSILON * lnorm {
             return None;
         }
-        l.iter_mut().for_each(|v| *v /= lx);
+        l.iter_mut().for_each(|v| *v = cdiv(*v, lx));
         Some((x, l))
     }
 
@@ -196,7 +196,7 @@ impl Schur<C> {
                 if den.norm().is_nan() || den.norm() <= thresh {
                     return Err(RslabError::NumericallyRankDeficient);
                 }
-                y[i * nrhs + c] = s / den;
+                y[i * nrhs + c] = cdiv(s, den);
             }
         }
         Ok((0..d * nrhs)
@@ -579,6 +579,61 @@ mod tests {
             let (ws, wl) = (omega(&column(&x)), omega(&column(&want)));
             assert!(ws <= omega_schur, "column {c}: Schur backward error {ws:e}");
             assert!(wl <= omega_lu, "column {c}: LU backward error {wl:e}");
+        }
+    }
+
+    #[test]
+    fn zero_and_repeated_zero_triangular_matrices_give_finite_eigenvectors() {
+        for d in 1..=5 {
+            let zero = vec![C::new(0.0, 0.0); d * d];
+            let eig = eigen(&zero, d).expect("zero matrix eigen");
+            let ortho_tol = gamma(d, UC64);
+            assert_eq!(eig.values.len(), d);
+            for &lam in &eig.values {
+                assert_eq!(lam, C::new(0.0, 0.0));
+            }
+            for c in 0..d {
+                let col: Vec<C> = (0..d).map(|i| eig.vectors[i * d + c]).collect();
+                assert!((norm(&col) - 1.0).abs() <= ortho_tol);
+                for other in (c + 1)..d {
+                    let dot: C = (0..d)
+                        .map(|i| col[i].conj() * eig.vectors[i * d + other])
+                        .sum();
+                    assert!(dot.norm() <= ortho_tol, "d={d} cols {c},{other} dot={dot}");
+                }
+            }
+        }
+
+        for scale in [1.0, 1e-200, 1e200] {
+            let d = 5;
+            let mut a = vec![C::new(0.0, 0.0); d * d];
+            let set = |m: &mut [C], r: usize, c: usize, v: C| m[r * d + c] = v;
+            set(&mut a, 0, 1, C::new(scale, 0.0));
+            set(&mut a, 1, 1, C::new(2.0 * scale, scale));
+            set(&mut a, 1, 2, C::new(0.5 * scale, -0.25 * scale));
+            set(&mut a, 2, 4, C::new(scale, 0.0));
+            set(&mut a, 3, 3, C::new(-scale, 0.5 * scale));
+            set(&mut a, 3, 4, C::new(0.3 * scale, 0.7 * scale));
+            let eig = eigen(&a, d).expect("repeated-zero triangular eigen");
+            let anorm = mat_norm1(&a, d);
+            let res_tol = eig_backward_error(d, UC64) * anorm;
+            let norm_tol = gamma(d, UC64);
+            for k in 0..d {
+                let col: Vec<C> = (0..d).map(|i| eig.vectors[i * d + k]).collect();
+                assert!(col.iter().all(|v| v.re.is_finite() && v.im.is_finite()));
+                assert!((norm(&col) - 1.0).abs() <= norm_tol);
+                let ax = matvec(&a, d, &col);
+                let res: Vec<C> = ax
+                    .iter()
+                    .zip(&col)
+                    .map(|(&p, &v)| p - eig.values[k] * v)
+                    .collect();
+                assert!(
+                    norm1(&res) <= res_tol,
+                    "scale={scale:e} k={k} res={:e} tol={res_tol:e}",
+                    norm1(&res)
+                );
+            }
         }
     }
 }
