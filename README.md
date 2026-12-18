@@ -34,7 +34,7 @@ solves).
 
 ```toml
 [dependencies]
-rslab = { git = "https://github.com/milanofthe/rslab", tag = "v1.2.0" }
+rslab = { git = "https://github.com/milanofthe/rslab", tag = "v2.0.0" }
 ```
 
 ```bash
@@ -78,6 +78,7 @@ let next = cocg(&a_next, &b, &m, &ks, Some(&res.x))?;       // from the last sol
 
 ```python
 import rslab
+rslab.set_threads(8)             # global worker pool size
 x = rslab.spsolve(A, b)          # one-shot, on the automatic path
 f = rslab.lu(A); x = f.solve(b)  # factor once, solve many
 sym = rslab.analyze(A)           # analysis alone, then sym.factor(A_k) per sweep point
@@ -89,24 +90,41 @@ diagnostics, estimates and logging; the Python reference is
 
 ## Performance
 
-Against MKL PARDISO on 28 systems exported from production codes (FEM,
-power grids, MoM near field, SuiteSparse circuits), 12 threads each, wall
-time relative to PARDISO (below 1 is faster), geomean per class:
+### Against MKL PARDISO
 
-| class | factor | refactor | solve | one-shot |
-|---|:-:|:-:|:-:|:-:|
-| FEM curl-curl (6) | 1.35 | 1.38 | 0.34 | 1.05 |
-| power grid (2) | 3.97 | 4.28 | 0.43 | 1.06 |
-| MoM near field (7) | 0.95 | 0.90 | 0.37 | 0.74 |
-| circuit, KLU path (13) | 4.76 | 1.83 | 0.30 | 1.12 |
+Measured on 19 systems (MoM near field, FEM curl-curl from rapidfem, and
+SuiteSparse PDE/structural matrices) at 8 threads on an AMD Ryzen 9 5950X
+(Linux). Values are wall time relative to MKL PARDISO (below 1 is faster),
+geometric mean per class:
+
+| class | analyze | factor | refactor | solve | one-shot |
+|---|:-:|:-:|:-:|:-:|:-:|
+| MoM near field (7) | 0.65 | 0.85 | 0.71 | 0.30 | 0.68 |
+| FEM curl-curl (5) | 1.56 | 1.45 | 1.43 | 0.57 | 1.33 |
+| SuiteSparse PDE (7) | 1.77 | 1.67 | 1.39 | 0.56 | 1.52 |
 
 One-shot is analysis, factorization and solve. PARDISO runs `pardisoinit`'s
-defaults for its matrix type (parallel METIS), per system the faster of its
+defaults for each matrix type (parallel METIS) and uses the faster of its
 classic and two-level factorization (`iparm(24)`). On MoM both perturb small
 pivots, PARDISO with `iparm(10) = 6` and RSLAB in preconditioner mode at
-1e-6.
+`1e-6`.
 
-![wall time per stage](docs/figures/wct_breakdown.png)
+![wall time per stage against MKL PARDISO](docs/figures/wct_breakdown.png)
+
+### KLU against SuiteSparse KLU
+
+Measured on 13 circuit matrices from the SuiteSparse Matrix Collection on an
+AMD EPYC-Milan node (Linux), comparing RSLAB KLU (1 thread and 8 threads)
+against SuiteSparse KLU (C, 1 thread). Ratios are `SuiteSparse / RSLAB`
+(above 1 is faster):
+
+| metric | geomean (13 circuits) | `twotone` (121k) | `onetone1` (36k) | `ASIC_320ks` (322k) | `ASIC_100ks` (99k) |
+|---|:-:|:-:|:-:|:-:|:-:|
+| first factor (1t) | 1.26x | 31.8x | 18.0x | 2.18x | 1.54x |
+| refactor (1t / 8t) | 2.03x / 3.80x | 97.7x / 371x | 54.2x / 126x | 8.82x / 20.7x | 5.51x / 12.2x |
+| 20-point sweep (1t / 8t) | 2.68x / 3.13x | 95.1x / 231x | 52.6x / 114x | 8.43x / 15.2x | 5.24x / 11.1x |
+
+![RSLAB KLU against SuiteSparse KLU on 13 real-world circuits](docs/figures/klu_realworld.png)
 
 Before any numeric work, the memory plan predicts the heap the
 factorization will hold and its peak, here against a counting allocator at
