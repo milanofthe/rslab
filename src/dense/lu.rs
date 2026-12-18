@@ -26,7 +26,7 @@ use std::marker::PhantomData;
 
 use pulp::{Arch, Simd, WithSimd};
 
-use crate::constants::{DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX};
+use crate::constants::{DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS};
 use crate::dense::gemm_backend::gemm as gemm_raw;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::error::RslabError;
@@ -1698,12 +1698,55 @@ impl<T: Scalar> Lu<T> {
         self.swaps.len()
     }
 
+    fn can_direct_cols(&self, x: &mut MatMut<'_, T>) -> bool {
+        self.swaps.len() <= DENSE_LU_UNBLOCKED_MAX
+            && x.cols() > 0
+            && x.cols() <= DENSE_TRI_DIRECT_COLS
+            && x.col_mut(0).is_some()
+    }
+
     pub(crate) fn forward(&self, mut x: MatMut<'_, T>) {
+        if self.can_direct_cols(&mut x) {
+            let n = self.swaps.len();
+            for c in 0..x.cols() {
+                if let Some(col) = x.col_mut(c) {
+                    for (k, &p) in self.swaps.iter().enumerate() {
+                        if p != k {
+                            col.swap(k, p);
+                        }
+                    }
+                    for k in 0..n {
+                        let xk = col[k];
+                        let l_col = &self.packed.col(k)[k + 1..];
+                        for (dst, &lv) in col[k + 1..].iter_mut().zip(l_col) {
+                            *dst = *dst - lv * xk;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         swap_rows_tri(x.rb_mut(), &PivotView::Usize(&self.swaps), false);
         lower_tri(self.packed.as_ref(), true, x);
     }
 
-    pub(crate) fn backward(&self, x: MatMut<'_, T>) {
+    pub(crate) fn backward(&self, mut x: MatMut<'_, T>) {
+        if self.can_direct_cols(&mut x) {
+            let n = self.swaps.len();
+            for c in 0..x.cols() {
+                if let Some(col) = x.col_mut(c) {
+                    for k in (0..n).rev() {
+                        let u_col = self.packed.col(k);
+                        let xk = col[k] / u_col[k];
+                        col[k] = xk;
+                        for (dst, &uv) in col[..k].iter_mut().zip(&u_col[..k]) {
+                            *dst = *dst - uv * xk;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         upper_tri(self.packed.as_ref(), false, x);
     }
 

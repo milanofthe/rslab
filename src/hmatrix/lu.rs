@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use crate::constants::{SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
+use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
@@ -33,12 +33,13 @@ use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::parallel::Ordered;
 use crate::scalar::Scalar;
-use rspool::{join, map, map_owned, threads, Work};
+use rspool::{chunks_mut, map, map_owned, threads, Work};
 
 use super::matrix::{
     in_the_order_of, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
 };
 use super::plan::{Op, Plan, Side};
+use super::product::{Place, Schedule};
 use super::sum::Sum;
 
 fn lock<X>(held: &Mutex<X>) -> MutexGuard<'_, X> {
@@ -52,9 +53,23 @@ enum Sweep {
     BackwardTransposed,
 }
 
+struct Scheduled<'a, T> {
+    places: &'a [Place],
+    leaves: &'a [Leaf<T>],
+    schedules: &'a [Option<Box<Schedule>>],
+}
+
+impl<T> Clone for Scheduled<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Scheduled<'_, T> {}
+
 struct Factors<'a, T, L: ?Sized> {
     blocks: Blocks<'a, L>,
     pivots: &'a [OnceLock<Lu<T>>],
+    apply: Option<Scheduled<'a, T>>,
     grouped: bool,
 }
 
@@ -70,25 +85,46 @@ impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
         self,
         at: usize,
         pass: Sweep,
-        x: MatMut<'_, T>,
+        mut x: MatMut<'_, T>,
         group: usize,
     ) -> Result<(), RslabError> {
-        if x.cols() <= group {
-            let alone = Factors {
-                grouped: false,
-                ..self
-            };
-            return alone.sweep(at, pass, x);
+        let cols = x.cols();
+        let n_groups = cols.div_ceil(group);
+        let mut groups = Vec::with_capacity(n_groups);
+        for _ in 0..n_groups - 1 {
+            let (left, right) = x.split_cols(group);
+            groups.push(left);
+            x = right;
         }
-        let flops = (self.blocks.nodes[at].stored * x.cols()) as f64;
-        let halfway = (x.cols() / 2).div_ceil(group) * group;
-        let (left, right) = x.split_cols(halfway);
-        let (first, second) = join(
+        groups.push(x);
+        let alone = Factors {
+            apply: None,
+            grouped: false,
+            ..self
+        };
+        let flops = (self.blocks.nodes[at].stored * cols) as f64;
+        let failed = AtomicBool::new(false);
+        let error: Mutex<Option<RslabError>> = Mutex::new(None);
+        chunks_mut(
+            &mut groups,
+            1,
             Work::of(flops, APPLY_RATE.of::<T>()),
-            || self.side_by_side(at, pass, left, group),
-            || self.side_by_side(at, pass, right, group),
+            |_, chunk| {
+                for part in chunk {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Err(e) = alone.sweep(at, pass, part.rb_mut()) {
+                        failed.store(true, Ordering::Relaxed);
+                        lock(&error).get_or_insert(e);
+                    }
+                }
+            },
         );
-        first.and(second)
+        match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn sweep(self, at: usize, pass: Sweep, x: MatMut<'_, T>) -> Result<(), RslabError> {
@@ -121,6 +157,26 @@ impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
             Sweep::Forward | Sweep::BackwardTransposed => ((kids[0], x0), (kids[3], x1)),
         };
         self.sweep(before, pass, solved.rb_mut())?;
+        if !transposed {
+            if let Some(sched) = self.apply {
+                let enough_work = self.blocks.nodes[coupling]
+                    .stored
+                    .saturating_mul(solved.cols())
+                    >= COUPLING_SCHEDULE_MIN_SCALARS;
+                if enough_work {
+                    if let Some(schedule) = sched.schedules[coupling].as_deref() {
+                        schedule.apply_add(
+                            sched.places,
+                            sched.leaves,
+                            -T::one(),
+                            solved.rb(),
+                            open.rb_mut(),
+                        );
+                        return self.sweep(after, pass, open);
+                    }
+                }
+            }
+        }
         self.blocks
             .apply_add(coupling, transposed, -T::one(), solved.rb(), open.rb_mut());
         self.sweep(after, pass, open)
@@ -286,6 +342,7 @@ impl<T: Scalar> Elimination<'_, T> {
                 let factors = Factors {
                     blocks: self.blocks(),
                     pivots: &self.pivots[..],
+                    apply: None,
                     grouped: false,
                 };
                 let _s = rsprobe::scope!(TRACE, "sweep");
@@ -315,6 +372,8 @@ pub struct HLu<T> {
     order: Vec<usize>,
     nodes: Vec<Node>,
     leaves: Vec<Leaf<T>>,
+    places: Vec<Place>,
+    schedules: Vec<Option<Box<Schedule>>>,
     pivots: Vec<OnceLock<Lu<T>>>,
     raised: usize,
 }
@@ -363,7 +422,14 @@ impl<T: Scalar> HMatrix<T> {
                 self.leaves[leaf].clone().full()
             })
         };
-        eliminated(self.order.clone(), self.nodes.clone(), leaves, tol, floor)
+        eliminated(
+            self.order.clone(),
+            self.nodes.clone(),
+            leaves,
+            self.places.clone(),
+            tol,
+            floor,
+        )
     }
 
     /// The LU factorization of [`lu`](Self::lu) in the memory of the
@@ -372,7 +438,7 @@ impl<T: Scalar> HMatrix<T> {
         self.holds_every_block()?;
         let _s = rsprobe::scope!("hlu");
         let leaves = self.leaves.into_iter().map(Held::full).collect();
-        eliminated(self.order, self.nodes, leaves, tol, floor)
+        eliminated(self.order, self.nodes, leaves, self.places, tol, floor)
     }
 }
 
@@ -387,10 +453,53 @@ impl<T: Scalar> HMatrix<T> {
     }
 }
 
+fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
+    match nodes[at].kind {
+        Kind::Leaf(leaf) => out.push(leaf),
+        Kind::Split(kids) => {
+            for kid in kids {
+                collect_leaves(nodes, kid, out);
+            }
+        }
+    }
+}
+
+fn build_coupling_schedules<T: Scalar>(
+    nodes: &[Node],
+    places: &[Place],
+    leaves: &[Leaf<T>],
+) -> Vec<Option<Box<Schedule>>> {
+    let mut schedules: Vec<Option<Box<Schedule>>> = (0..nodes.len()).map(|_| None).collect();
+    let mut subset = Vec::new();
+    let mut stack = vec![(0usize, 0usize, 0usize)];
+    while let Some((at, row0, col0)) = stack.pop() {
+        let Kind::Split(kids) = nodes[at].kind else {
+            continue;
+        };
+        let r0 = nodes[kids[0]].rows;
+        let c0 = nodes[kids[0]].cols;
+        for &(coupling, origin) in &[(kids[2], (row0 + r0, col0)), (kids[1], (row0, col0 + c0))] {
+            if matches!(nodes[coupling].kind, Kind::Split(_)) && nodes[coupling].stored > 0 {
+                subset.clear();
+                collect_leaves(nodes, coupling, &mut subset);
+                let sched =
+                    Schedule::for_leaves(nodes[coupling].rows, origin, places, leaves, &subset);
+                if sched.slabs_len() > 1 {
+                    schedules[coupling] = Some(Box::new(sched));
+                }
+            }
+        }
+        stack.push((kids[0], row0, col0));
+        stack.push((kids[3], row0 + r0, col0 + c0));
+    }
+    schedules
+}
+
 fn eliminated<T: Scalar>(
     order: Vec<usize>,
-    nodes: Vec<Node>,
+    mut nodes: Vec<Node>,
     leaves: Vec<Leaf<T>>,
+    places: Vec<Place>,
     tol: f64,
     floor: f64,
 ) -> Result<HLu<T>, RslabError> {
@@ -482,10 +591,21 @@ fn eliminated<T: Scalar>(
         let raised = work.raised.into_inner();
         (work.leaves.into_inner(), work.pivots, raised)
     };
+    for at in (0..nodes.len()).rev() {
+        nodes[at].stored = match nodes[at].kind {
+            Kind::Leaf(leaf) => pivots[leaf]
+                .get()
+                .map_or_else(|| leaves[leaf].stored(), |lu| lu.n() * lu.n()),
+            Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+        };
+    }
+    let schedules = build_coupling_schedules(&nodes, &places, &leaves);
     Ok(HLu {
         order,
         nodes,
         leaves,
+        places,
+        schedules,
         pivots,
         raised,
     })
@@ -528,6 +648,11 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
                 leaves: &self.leaves[..],
             },
             pivots: &self.pivots[..],
+            apply: Some(Scheduled {
+                places: &self.places[..],
+                leaves: &self.leaves[..],
+                schedules: &self.schedules[..],
+            }),
             grouped: true,
         };
         let solved = |x: &mut Mat<T>| {

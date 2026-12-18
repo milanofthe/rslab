@@ -27,6 +27,16 @@ pub const DENSE_LU_BLOCK: usize = 16;
 /// Contract: rounding (unblocked SIMD FMA against GEMM blocking).
 pub const DENSE_LU_UNBLOCKED_MAX: usize = 64;
 
+/// Right-hand side columns up to which a small column-major triangular solve
+/// runs directly over contiguous columns instead of recursing into GEMM
+/// (columns).
+/// Used by: `dense::lu::Lu::forward`, `dense::lu::Lu::backward`.
+/// Why: for narrow right-hand sides on leaf-sized factors (up to
+/// [`DENSE_LU_UNBLOCKED_MAX`]), direct contiguous column updates avoid
+/// repeated small-GEMM packing and negative-stride reversals.
+/// Contract: rounding (column AXPY order against GEMM blocking).
+pub const DENSE_TRI_DIRECT_COLS: usize = 4;
+
 /// Maximum system order vectorized across systems in `dense::solve_batch_into`
 /// (rows).
 /// Used by: `dense::batch_lu`.
