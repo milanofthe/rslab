@@ -3,6 +3,7 @@
 //! Gram-Schmidt passes of the block solvers.
 
 use super::simd;
+pub(super) use super::simd::{axpy, dotc, dotu, norm2, xpay};
 use crate::constants::DELAYED_UPDATE_PANEL_VECTORS;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
@@ -126,31 +127,6 @@ impl<T: Scalar> HessenbergQr<T> {
             .map(crate::memory::vec_bytes)
             .sum()
     }
-}
-
-#[inline]
-pub(super) fn dotu<T: Scalar>(x: &[T], y: &[T]) -> T {
-    simd::dotu(x, y)
-}
-
-#[inline]
-pub(super) fn norm2<T: Scalar>(x: &[T]) -> f64 {
-    simd::norm2(x)
-}
-
-#[inline]
-pub(super) fn dotc<T: Scalar>(x: &[T], y: &[T]) -> T {
-    simd::dotc(x, y)
-}
-
-#[inline]
-pub(super) fn axpy<T: Scalar>(x: &[T], a: T, out: &mut [T]) {
-    simd::axpy(x, a, out)
-}
-
-#[inline]
-pub(super) fn xpay<T: Scalar>(x: &[T], a: T, out: &mut [T]) {
-    simd::xpay(x, a, out)
 }
 
 #[inline]

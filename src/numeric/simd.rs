@@ -1,4 +1,4 @@
-//! Runtime-dispatched SIMD kernels (`pulp`) for Krylov vector arithmetic and
+//! Runtime-dispatched SIMD kernels (`pulp`) for vector arithmetic and
 //! blocked multi-column orthogonalization passes.
 
 use std::any::TypeId;
@@ -778,7 +778,7 @@ macro_rules! on_field {
 }
 
 #[inline]
-pub(super) fn dotc<T: Scalar>(x: &[T], y: &[T]) -> T {
+pub(crate) fn dotc<T: Scalar>(x: &[T], y: &[T]) -> T {
     if !is_simd_scalar::<T>() {
         return crate::stored::dotc_as(x, y, |v| v);
     }
@@ -802,7 +802,7 @@ pub(super) fn norm2<T: Scalar>(x: &[T]) -> f64 {
 }
 
 #[inline]
-pub(super) fn axpy<T: Scalar>(x: &[T], a: T, out: &mut [T]) {
+pub(crate) fn axpy<T: Scalar>(x: &[T], a: T, out: &mut [T]) {
     if !is_simd_scalar::<T>() {
         return crate::stored::axpy_as(x, a, out, |v| v);
     }
