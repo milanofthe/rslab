@@ -5,7 +5,7 @@
 //! rows, independent of the sparse solvers.
 
 use crate::dense::eig::{cdiv, lu, normalize, triangular_eigenvector};
-use crate::dense::mat::{Mat, MatRef};
+use crate::dense::mat::{from_row_major, to_row_major};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use num_complex::Complex;
@@ -52,14 +52,6 @@ pub struct Schur<T = C> {
     q: Vec<T>,
 }
 
-fn of_row_major<T: Scalar>(a: &[T], d: usize) -> Mat<T> {
-    MatRef::from_col_major(a, d, d).t().to_mat()
-}
-
-fn row_major<T: Scalar>(a: &Mat<T>) -> Vec<T> {
-    a.as_ref().t().to_mat().col_major().to_vec()
-}
-
 fn not_converged(d: usize) -> RslabError {
     RslabError::NotConverged {
         iterations: crate::constants::QR_ITER_PER_DIM * d.max(crate::constants::QR_BUDGET_MIN_ROWS),
@@ -76,7 +68,7 @@ fn not_converged(d: usize) -> RslabError {
 /// ```
 pub fn eigenvalues<T: Scalar>(a: &[T], d: usize) -> Result<Vec<C>, RslabError> {
     check(a.len(), d * d)?;
-    crate::dense::schur::eigenvalues(of_row_major(a, d)).map_err(|_| not_converged(d))
+    crate::dense::schur::eigenvalues(from_row_major(a, d, d)).map_err(|_| not_converged(d))
 }
 
 impl<T: Scalar> Schur<T> {
@@ -85,11 +77,11 @@ impl<T: Scalar> Schur<T> {
     pub fn new(a: &[T], d: usize) -> Result<Schur<T>, RslabError> {
         check(a.len(), d * d)?;
         let (t, q) =
-            crate::dense::schur::schur(of_row_major(a, d)).map_err(|_| not_converged(d))?;
+            crate::dense::schur::schur(from_row_major(a, d, d)).map_err(|_| not_converged(d))?;
         Ok(Schur {
             d,
-            t: row_major(&t),
-            q: row_major(&q),
+            t: to_row_major(&t),
+            q: to_row_major(&q),
         })
     }
 
@@ -111,7 +103,7 @@ impl<T: Scalar> Schur<T> {
 
     /// The eigenvalues, those of the diagonal blocks of `T` in their order.
     pub fn eigenvalues(&self) -> Vec<C> {
-        let t = of_row_major(&self.t, self.d);
+        let t = from_row_major(&self.t, self.d, self.d);
         crate::dense::schur::diagonal_eigenvalues(&t)
     }
 }

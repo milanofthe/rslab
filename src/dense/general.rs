@@ -3,21 +3,12 @@
 //! ([`qr_triangle`]), the least-squares solution of least norm
 //! ([`least_squares`]) and the singular value decomposition ([`svd`]).
 
-use crate::dense::mat::{gemm, gemm_conj, Mat, MatRef};
+use crate::dense::mat::{from_row_major, gemm, gemm_conj, to_row_major, Mat};
 use crate::dense::qr::{Bound, Qr};
 use crate::dense::small::check;
-use crate::dense::svd::jacobi_svd;
+use crate::dense::svd::dense_svd;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
-
-fn of_row_major<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Result<Mat<T>, RslabError> {
-    check(a.len(), rows * cols)?;
-    Ok(MatRef::from_col_major(a, cols, rows).t().to_mat())
-}
-
-fn row_major<T: Scalar>(a: &Mat<T>) -> Vec<T> {
-    a.as_ref().t().to_mat().col_major().to_vec()
-}
 
 /// The upper triangle `R` of the QR factorization `A = Q R` of `a`
 /// (`rows x cols`, row-major) by Householder reflections in the order of the
@@ -30,7 +21,8 @@ fn row_major<T: Scalar>(a: &Mat<T>) -> Vec<T> {
 /// assert!((r[0].abs() - 5.0).abs() < 1e-15);
 /// ```
 pub fn qr_triangle<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Result<Vec<T>, RslabError> {
-    Ok(row_major(&Qr::of(of_row_major(a, rows, cols)?).r()))
+    check(a.len(), rows * cols)?;
+    Ok(to_row_major(&Qr::of(from_row_major(a, rows, cols)).r()))
 }
 
 /// The solution `X` of least norm among those that minimize the Frobenius
@@ -73,9 +65,9 @@ pub fn least_squares<T: Scalar>(
     let b = Mat::from_fn(top, nrhs, |i, j| reduced[(i, cols + j)]);
     let qr = Qr::pivoted(triangle.clone(), Bound::Relative(0.0));
     if qr.rank() == cols {
-        return Ok(row_major(&qr.least_squares(b.as_ref())));
+        return Ok(to_row_major(&qr.least_squares(b.as_ref())));
     }
-    let svd = jacobi_svd(triangle.as_ref())?;
+    let svd = dense_svd(triangle.as_ref())?;
     let rank = svd.s[..qr.rank()].iter().filter(|&&s| s > 0.0).count();
     let mut w = Mat::zeros(rank, nrhs);
     gemm_conj(
@@ -98,7 +90,7 @@ pub fn least_squares<T: Scalar>(
         w.as_ref(),
         T::one(),
     );
-    Ok(row_major(&x))
+    Ok(to_row_major(&x))
 }
 
 /// The thin singular value decomposition `A = U diag(s) V^H` of [`svd`],
@@ -114,16 +106,18 @@ pub struct Svd<T> {
     pub v: Vec<T>,
 }
 
-/// The thin singular value decomposition of `a` (`rows x cols`, row-major)
-/// by one-sided Jacobi rotations; a singular value at the rounding of the
-/// matrix, its unit roundoff times its Frobenius norm, is zero.
-/// `DimensionMismatch` where `a` has another size, `NotConverged` where it
-/// holds entries that are not finite.
+/// Computes the thin singular value decomposition of `a` (`rows x cols`,
+/// row-major) using blocked Householder bidiagonalization and Golub-Kahan
+/// implicit QR iteration, with one-sided Jacobi rotations for small orders.
+/// It returns [`RslabError::DimensionMismatch`] when `a` has another length,
+/// and it returns [`RslabError::NotConverged`] when `a` holds non-finite
+/// entries or when the iteration does not converge.
 pub fn svd<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Result<Svd<T>, RslabError> {
-    let svd = jacobi_svd(of_row_major(a, rows, cols)?.as_ref())?;
+    check(a.len(), rows * cols)?;
+    let svd = dense_svd(from_row_major(a, rows, cols).as_ref())?;
     Ok(Svd {
-        u: row_major(&svd.u),
+        u: to_row_major(&svd.u),
         s: svd.s,
-        v: row_major(&svd.v),
+        v: to_row_major(&svd.v),
     })
 }

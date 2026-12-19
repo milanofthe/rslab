@@ -1,13 +1,9 @@
 markdown = ["python/docs/api.md"]
 
 [allow]
-environment = [
-    '^src/matgen/download\.rs: .*"RLA_MATGEN_CACHE"',
-    '^src/tuning\.rs: .*"RLA_CALIB_CACHE"',
-]
+environment = ['^src/matgen/download\.rs: .*"RLA_MATGEN_CACHE"']
 print = ['^python/src/logging\.rs: .*eprintln!\("rslab \{\}", event\.line\(&path\)\)']
 duplicate = [
-    '^examples/pool_bench\.rs: .*fn lu<T: Scalar>\(a: &GeneralCsc<T>, s: &SolverSettings, reps: usize\) -> f64',
     '^src/numeric/lu/node\.rs: .*pub\(super\) fn new\(\) -> Self',
     '^src/numeric/settings\.rs: .*pub fn with_threads\(mut self, threads: impl Into<Threads>\) -> Self',
     '^src/scalar\.rs: .*fn le_bytes\(self, out: &mut Vec<u8>\)',

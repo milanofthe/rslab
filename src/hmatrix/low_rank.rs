@@ -3,7 +3,7 @@
 
 use crate::dense::mat::{gemm, gemm_conj, Mat, MatMut, MatRef};
 use crate::dense::qr::{Bound, Qr};
-use crate::dense::svd::jacobi_svd;
+use crate::dense::svd::dense_svd;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 
@@ -44,7 +44,7 @@ fn cut<T: Scalar>(left: &Qr<T>, bound: Bound, norm: Norm) -> Result<(Mat<T>, Mat
     let right = Qr::of(left.r().as_ref().t().to_mat());
     let svd = {
         let _s = rsprobe::scope!(TRACE, "svd");
-        jacobi_svd(right.r().as_ref().t())?
+        dense_svd(right.r().as_ref().t())?
     };
     let keep = match norm {
         Norm::Spectral => {

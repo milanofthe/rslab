@@ -6,7 +6,7 @@ use super::small::Schur;
 use crate::constants::{
     BALANCE_GAIN, PENCIL_BANDS_MAX, PENCIL_BAND_RANGE, PENCIL_COUNT_SPAN, PENCIL_SHIFTS,
 };
-use crate::dense::eig::{normalize, DenseLu};
+use crate::dense::eig::{normalize, ComplexLu};
 use crate::error::RslabError;
 
 type C = Complex<f64>;
@@ -110,7 +110,7 @@ pub fn pencil_roots(
     for _ in 0..PENCIL_BANDS_MAX {
         let shifted: Vec<C> = m.iter().zip(n).map(|(a, b)| a + b * sigma).collect();
         let (shifted, rhs, rows) = row_scaled(&shifted, n, d);
-        let Some(lu) = DenseLu::factor(&shifted, d) else {
+        let Some(lu) = ComplexLu::factor(&shifted, d) else {
             sigma += PENCIL_SHIFTS[nudges % PENCIL_SHIFTS.len()] * sigma.abs().max(rate);
             nudges += 1;
             continue;
@@ -169,7 +169,7 @@ pub fn pencil_roots(
 
 struct Band<'a> {
     d: usize,
-    lu: &'a DenseLu,
+    lu: &'a ComplexLu,
     rhs: &'a [C],
     rows: &'a [f64],
     balance: &'a [f64],
