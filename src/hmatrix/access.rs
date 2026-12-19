@@ -23,7 +23,7 @@ use super::product::Place;
 pub(super) struct Index {
     col_at: Option<Vec<usize>>,
     band_of: Vec<usize>,
-    across: Vec<Vec<(usize, usize)>>,
+    across: Vec<Vec<(usize, usize, usize)>>,
 }
 
 fn at<S: Scalar, T: Scalar>(leaf: &Leaf<S>, row: usize, col: usize, wide: impl Fn(S) -> T) -> T {
@@ -70,11 +70,14 @@ impl Index {
         for (leaf, place) in places.iter().enumerate() {
             let first = band_of[place.row];
             let last = band_of[place.row + leaves[leaf].rows()];
+            let col_end = place.col + leaves[leaf].cols();
             for band in &mut across[first..last] {
-                band.push((place.col, leaf));
+                band.push((place.col, col_end, leaf));
             }
         }
-        across.iter_mut().for_each(|band| band.sort_unstable());
+        across
+            .iter_mut()
+            .for_each(|band| band.sort_unstable_by_key(|&(start, _, _)| start));
         Index {
             col_at: columns.map(inverse),
             band_of,
@@ -95,14 +98,14 @@ impl Index {
             std::mem::swap(&mut row, &mut col);
             across = &self.across[self.band_of[row]];
         }
-        let index = across.partition_point(|&(first, _)| first <= col) - 1;
-        let (first, leaf) = across[index];
+        let index = across.partition_point(|&(first, _, _)| first <= col) - 1;
+        let (first, _, leaf) = across[index];
         let (row, col) = (row - places[leaf].row, col - first);
         held_entry(&leaves[leaf], row, col)
     }
 }
 
-type At = (usize, usize);
+pub(super) type At = (usize, usize);
 
 pub(super) struct Part {
     pub(super) leaf: usize,
@@ -111,10 +114,98 @@ pub(super) struct Part {
     pub(super) cols: Vec<At>,
 }
 
-fn within(sorted: &[At], start: usize, len: usize) -> &[At] {
+pub(super) fn validate_unknowns(
+    rows: &[usize],
+    cols: &[usize],
+    (m_total, n_total): (usize, usize),
+) -> Result<(), RslabError> {
+    for (unknowns, len) in [(rows, m_total), (cols, n_total)] {
+        if let Some(&outside) = unknowns.iter().find(|&&unknown| unknown >= len) {
+            return Err(RslabError::InvalidInput(format!(
+                "unknown {outside} of {len}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_dense_block(
+    rows: &[usize],
+    cols: &[usize],
+    dims: (usize, usize),
+    out_len: usize,
+) -> Result<(), RslabError> {
+    let expected = rows.len() * cols.len();
+    if out_len != expected {
+        return Err(RslabError::DimensionMismatch {
+            expected,
+            got: out_len,
+        });
+    }
+    validate_unknowns(rows, cols, dims)
+}
+
+pub(super) fn within(sorted: &[At], start: usize, len: usize) -> &[At] {
     let first = sorted.partition_point(|&(at, _)| at < start);
     let last = sorted.partition_point(|&(at, _)| at < start + len);
     &sorted[first..last]
+}
+
+pub(super) fn sort_positions(position: &[usize], unknowns: &[usize]) -> Vec<At> {
+    let mut sorted: Vec<At> = unknowns
+        .iter()
+        .enumerate()
+        .map(|(k, &unknown)| (position[unknown], k))
+        .collect();
+    sorted.sort_unstable();
+    sorted
+}
+
+pub(super) fn scan_touched_bands<K: Ord + Copy>(
+    band_of: &[usize],
+    across_bands: &[Vec<(usize, usize, K)>],
+    rows: &[At],
+    cols: &[At],
+) -> Vec<K> {
+    if rows.is_empty() || cols.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<K> = Vec::new();
+    let mut prev_band = usize::MAX;
+    for &(row_pos, _) in rows {
+        let band = band_of[row_pos];
+        if band == prev_band {
+            continue;
+        }
+        prev_band = band;
+        let across = &across_bands[band];
+        if across.is_empty() {
+            continue;
+        }
+        let mut c = 0;
+        while c < cols.len() {
+            let col_pos = cols[c].0;
+            let pos = across.partition_point(|&(start, _, _)| start <= col_pos);
+            if pos == 0 {
+                let first_col = across[0].0;
+                c += cols[c..].partition_point(|&(at, _)| at < first_col);
+                continue;
+            }
+            let (_, end, item) = across[pos - 1];
+            if col_pos < end {
+                found.push(item);
+                c += cols[c..].partition_point(|&(at, _)| at < end);
+            } else if pos < across.len() {
+                let next_start = across[pos].0;
+                c += cols[c..].partition_point(|&(at, _)| at < next_start);
+            } else {
+                break;
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 impl Part {
@@ -205,16 +296,9 @@ impl Index {
         rows: &[usize],
         cols: &[usize],
     ) -> (Vec<At>, Vec<At>) {
-        let at = |of: &[usize], unknowns: &[usize]| {
-            let mut sorted: Vec<At> = (unknowns.iter().enumerate())
-                .map(|(k, &unknown)| (of[unknown], k))
-                .collect();
-            sorted.sort_unstable();
-            sorted
-        };
         (
-            at(position, rows),
-            at(self.col_at.as_deref().unwrap_or(position), cols),
+            sort_positions(position, rows),
+            sort_positions(self.col_at.as_deref().unwrap_or(position), cols),
         )
     }
 
@@ -225,45 +309,7 @@ impl Index {
         (rows, cols): (&[At], &[At]),
         transposed: bool,
     ) -> Vec<Part> {
-        if rows.is_empty() || cols.is_empty() {
-            return Vec::new();
-        }
-        let mut found: Vec<usize> = Vec::new();
-        let mut prev_band = usize::MAX;
-        for &(row_pos, _) in rows {
-            let band = self.band_of[row_pos];
-            if band == prev_band {
-                continue;
-            }
-            prev_band = band;
-            let across = &self.across[band];
-            if across.is_empty() {
-                continue;
-            }
-            let mut c = 0;
-            while c < cols.len() {
-                let col_pos = cols[c].0;
-                let pos = across.partition_point(|&(start, _)| start <= col_pos);
-                if pos == 0 {
-                    let first_col = across[0].0;
-                    c += cols[c..].partition_point(|&(at, _)| at < first_col);
-                    continue;
-                }
-                let (start, leaf) = across[pos - 1];
-                let end = start + leaves[leaf].cols();
-                if col_pos < end {
-                    found.push(leaf);
-                    c += cols[c..].partition_point(|&(at, _)| at < end);
-                } else if pos < across.len() {
-                    let next_start = across[pos].0;
-                    c += cols[c..].partition_point(|&(at, _)| at < next_start);
-                } else {
-                    break;
-                }
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
+        let found = scan_touched_bands(&self.band_of, &self.across, rows, cols);
         let offsets = |hits: &[At], start: usize| -> Vec<At> {
             hits.iter().map(|&(at, k)| (k, at - start)).collect()
         };
