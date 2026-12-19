@@ -498,6 +498,27 @@ impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
     }
 }
 
+pub(super) fn fill_blocks<T: Scalar>(
+    trees: (&ClusterTree, &ClusterTree),
+    source: &impl BlockSource<T>,
+    clusters: &[Clusters],
+) -> Result<Vec<Leaf<T>>, RslabError> {
+    let size = |at: &usize| {
+        let (rows, cols, _) = clusters[*at];
+        trees.0.clusters()[rows].len * trees.1.clusters()[cols].len
+    };
+    let mut order: Vec<usize> = (0..clusters.len()).collect();
+    order.sort_by_key(|at| std::cmp::Reverse(size(at)));
+    let filled = map(order.len(), Work::ns(f64::INFINITY), |at| {
+        leaf(trees, source, clusters[order[at]])
+    });
+    let mut slots: Vec<Option<Leaf<T>>> = (0..clusters.len()).map(|_| None).collect();
+    for (at, block) in order.into_iter().zip(filled) {
+        slots[at] = Some(block?);
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
 impl<T: Scalar> HMatrix<T> {
     /// The matrix of `source` on `tree`. The blocks are filled side by
     /// side on the current workers ([`rspool`]), the largest
@@ -571,20 +592,10 @@ impl<T: Scalar> HMatrix<T> {
         clusters: &[Clusters],
         mirrored: bool,
     ) -> Result<Self, RslabError> {
-        let size = |at: &usize| {
-            let (rows, cols, _) = clusters[*at];
-            trees.0.clusters()[rows].len * trees.1.clusters()[cols].len
-        };
-        let mut order: Vec<usize> = (0..clusters.len()).collect();
-        order.sort_by_key(|at| std::cmp::Reverse(size(at)));
-        let filled = map(order.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(trees, source, clusters[order[at]])
-        });
-        let mut leaves: Vec<Option<Held<T>>> = (0..clusters.len()).map(|_| None).collect();
-        for (at, filled) in order.into_iter().zip(filled) {
-            leaves[at] = Some(Held::Full(filled?));
-        }
-        let leaves: Vec<Held<T>> = leaves.into_iter().flatten().collect();
+        let leaves: Vec<Held<T>> = fill_blocks(trees, source, clusters)?
+            .into_iter()
+            .map(Held::Full)
+            .collect();
         let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {

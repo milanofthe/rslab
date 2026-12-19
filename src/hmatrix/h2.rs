@@ -33,11 +33,44 @@ use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::low_rank::{with_scalar_scratch, LowRank};
 use super::lu::{collect_leaves, HLu};
 use super::matrix::{
-    apply_precond_block, between, leaf, shape, BlockSource, Clusters, HMatrix, Held, Kind, Leaf,
-    Node, APPLY_RATE, COPY_RATE,
+    apply_precond_block, between, fill_blocks, shape, BlockSource, Clusters, HMatrix, Held, Kind,
+    Leaf, Node, APPLY_RATE, COPY_RATE,
 };
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
+
+fn push_promoted<T: Scalar>(src: MatRef<'_, T::Low>, wide: &mut Vec<T>) {
+    wide.extend(
+        (0..src.cols()).flat_map(|c| (0..src.rows()).map(move |r| T::promote(src.get(r, c)))),
+    );
+}
+
+fn promote_mat<'a, T: Scalar>(src: MatRef<'_, T::Low>, wide: &'a mut Vec<T>) -> MatRef<'a, T> {
+    wide.clear();
+    push_promoted(src, wide);
+    MatRef::from_col_major(wide, src.rows(), src.cols())
+}
+
+fn apply_factored_pair<T: Scalar>(
+    left: MatRef<'_, T>,
+    right: MatRef<'_, T>,
+    alpha: T,
+    x: MatRef<'_, T>,
+    y: MatMut<'_, T>,
+    inner_scratch: &mut Vec<T>,
+) {
+    let rank = left.cols();
+    if rank == 0 {
+        return;
+    }
+    let cols = x.cols();
+    let need = rank * cols;
+    inner_scratch.clear();
+    inner_scratch.resize(need, T::zero());
+    let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
+    gemm(inner.rb_mut(), false, right.t(), x, T::one());
+    gemm(y, true, left, inner.rb(), alpha);
+}
 
 #[derive(Clone, Debug)]
 enum Coupling<T> {
@@ -99,19 +132,9 @@ impl<T: Scalar> Coupling<T> {
             Coupling::Dense(s) if transposed => gemm(y, true, s.as_ref().t(), x, alpha),
             Coupling::Dense(s) => gemm(y, true, s.as_ref(), x, alpha),
             Coupling::Factored(lr) => {
-                let rank = lr.rank();
-                if rank == 0 {
-                    return;
-                }
                 let (u, v) = lr.factors();
                 let (left, right) = if transposed { (v, u) } else { (u, v) };
-                let cols = x.cols();
-                let need = rank * cols;
-                inner_scratch.clear();
-                inner_scratch.resize(need, T::zero());
-                let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
-                gemm(inner.rb_mut(), false, right.t(), x, T::one());
-                gemm(y, true, left, inner.rb(), alpha);
+                apply_factored_pair(left, right, alpha, x, y, inner_scratch);
             }
         }
     }
@@ -240,9 +263,7 @@ impl<T: Scalar> HeldCoupling<T> {
         match self {
             HeldCoupling::Full(c) => c.apply_add(transposed, alpha, x, y, inner_scratch),
             HeldCoupling::Low(Coupling::Dense(s)) => {
-                wide.clear();
-                wide.extend(s.col_major().iter().map(|&v| T::promote(v)));
-                let mat = MatRef::from_col_major(wide, s.rows(), s.cols());
+                let mat = promote_mat(s.as_ref(), wide);
                 if transposed {
                     gemm(y, true, mat.t(), x, alpha);
                 } else {
@@ -250,33 +271,17 @@ impl<T: Scalar> HeldCoupling<T> {
                 }
             }
             HeldCoupling::Low(Coupling::Factored(lr)) => {
-                let rank = lr.rank();
-                if rank == 0 {
-                    return;
-                }
                 let (u, v) = lr.factors();
                 let (left, right) = if transposed { (v, u) } else { (u, v) };
-                let cols = x.cols();
-                let need = rank * cols;
-                inner_scratch.clear();
-                inner_scratch.resize(need, T::zero());
-                let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
-
+                let left_len = left.rows() * left.cols();
                 wide.clear();
-                wide.extend(
-                    (0..right.cols())
-                        .flat_map(|c| (0..right.rows()).map(move |r| T::promote(right.get(r, c)))),
-                );
-                let right_w = MatRef::from_col_major(wide, right.rows(), right.cols());
-                gemm(inner.rb_mut(), false, right_w.t(), x, T::one());
-
-                wide.clear();
-                wide.extend(
-                    (0..left.cols())
-                        .flat_map(|c| (0..left.rows()).map(move |r| T::promote(left.get(r, c)))),
-                );
-                let left_w = MatRef::from_col_major(wide, left.rows(), left.cols());
-                gemm(y, true, left_w, inner.rb(), alpha);
+                wide.reserve(left_len + right.rows() * right.cols());
+                push_promoted(left, wide);
+                push_promoted(right, wide);
+                let (left_buf, right_buf) = wide.split_at(left_len);
+                let left_w = MatRef::from_col_major(left_buf, left.rows(), left.cols());
+                let right_w = MatRef::from_col_major(right_buf, right.rows(), right.cols());
+                apply_factored_pair(left_w, right_w, alpha, x, y, inner_scratch);
             }
         }
     }
@@ -336,28 +341,51 @@ fn far_coupling_bytes<T: Scalar>(far: &[FarBlock<T>]) -> usize {
     far.iter().map(|b| b.coupling.bytes()).sum()
 }
 
-fn round_held_leaves<T: Scalar>(leaves: Vec<Held<T>>, threshold: f64) -> Vec<Held<T>> {
+fn map_by_copy_work<T: Scalar, X: Send>(
+    items: Vec<X>,
+    stored: impl Fn(&X) -> usize,
+    f: impl Fn(X) -> X + Sync,
+) -> Vec<X> {
     let entries = Work::of(
-        leaves.iter().map(Held::stored).sum::<usize>() as f64,
+        items.iter().map(stored).sum::<usize>() as f64,
         COPY_RATE.of::<T>(),
     );
-    map_owned(leaves, entries, |held| match held {
+    map_owned(items, entries, f)
+}
+
+fn round_held_leaves<T: Scalar>(leaves: Vec<Held<T>>, threshold: f64) -> Vec<Held<T>> {
+    map_by_copy_work::<T, _>(leaves, Held::stored, |held| match held {
         Held::Full(leaf) if leaf.frobenius() <= threshold => Held::Low(leaf.demoted()),
         held => held,
     })
 }
 
 fn round_far_blocks<T: Scalar>(far: Vec<FarBlock<T>>, threshold: f64) -> Vec<FarBlock<T>> {
-    let entries = Work::of(
-        far.iter().map(|b| b.coupling.stored()).sum::<usize>() as f64,
-        COPY_RATE.of::<T>(),
-    );
-    map_owned(far, entries, |mut block| {
-        if block.coupling.frobenius() <= threshold {
-            block.coupling = block.coupling.round_low();
+    map_by_copy_work::<T, _>(
+        far,
+        |b| b.coupling.stored(),
+        |mut block| {
+            if block.coupling.frobenius() <= threshold {
+                block.coupling = block.coupling.round_low();
+            }
+            block
+        },
+    )
+}
+
+fn group_by_cluster(
+    cluster_count: usize,
+    pairs: impl Iterator<Item = (usize, usize)>,
+    mirrored: bool,
+) -> Vec<Vec<(usize, bool)>> {
+    let mut by_cluster: Vec<Vec<(usize, bool)>> = (0..cluster_count).map(|_| Vec::new()).collect();
+    for (idx, (row, col)) in pairs.enumerate() {
+        by_cluster[row].push((idx, false));
+        if mirrored && row != col {
+            by_cluster[col].push((idx, true));
         }
-        block
-    })
+    }
+    by_cluster
 }
 
 fn rounding_threshold<T: Scalar>(
@@ -417,23 +445,22 @@ fn compress_far_blocks<T: Scalar>(
     let sample_work = Work::of(total_scalars as f64, APPLY_RATE.of::<T>());
 
     let (row_basis, col_basis) = if mirrored {
-        let mut by_cluster: Vec<Vec<(usize, bool)>> =
-            (0..row_tree.clusters().len()).map(|_| Vec::new()).collect();
-        for (idx, item) in raw.iter().enumerate() {
-            by_cluster[item.row].push((idx, false));
-            if item.row != item.col {
-                by_cluster[item.col].push((idx, true));
-            }
-        }
+        let by_cluster = group_by_cluster(
+            row_tree.clusters().len(),
+            raw.iter().map(|b| (b.row, b.col)),
+            true,
+        );
         let basis = ClusterBasis::build_from_blocks(row_tree.clone(), &raw, &by_cluster, opts)?;
         (basis, None)
     } else {
-        let mut by_row: Vec<Vec<(usize, bool)>> =
-            (0..row_tree.clusters().len()).map(|_| Vec::new()).collect();
+        let by_row = group_by_cluster(
+            row_tree.clusters().len(),
+            raw.iter().map(|b| (b.row, b.col)),
+            false,
+        );
         let mut by_col: Vec<Vec<(usize, bool)>> =
             (0..col_tree.clusters().len()).map(|_| Vec::new()).collect();
         for (idx, item) in raw.iter().enumerate() {
-            by_row[item.row].push((idx, false));
             by_col[item.col].push((idx, true));
         }
         let row_basis = ClusterBasis::build_from_blocks(row_tree.clone(), &raw, &by_row, opts)?;
@@ -664,14 +691,11 @@ impl<T: Scalar> HMatrix<T> {
         } = compress_far_blocks(row_tree, col_tree, self.mirrored, raw_far, opts)?;
 
         let near_schedule = Schedule::new(row_tree.n(), &near_places, &near_leaves, self.mirrored);
-        let mut far_by_row: Vec<Vec<(usize, bool)>> =
-            (0..row_tree.clusters().len()).map(|_| Vec::new()).collect();
-        for (idx, block) in far.iter().enumerate() {
-            far_by_row[block.row].push((idx, false));
-            if self.mirrored && block.row != block.col {
-                far_by_row[block.col].push((idx, true));
-            }
-        }
+        let far_by_row = group_by_cluster(
+            row_tree.clusters().len(),
+            far.iter().map(|b| (b.row, b.col)),
+            self.mirrored,
+        );
 
         Ok(H2Matrix {
             row_basis,
@@ -706,25 +730,12 @@ impl<T: Scalar> H2Matrix<T> {
             }
         }
 
-        let size_of =
-            |spec: &Clusters| trees.0.clusters()[spec.0].len * trees.1.clusters()[spec.1].len;
-        let mut far_order: Vec<usize> = (0..far_specs.len()).collect();
-        far_order.sort_by_key(|&i| std::cmp::Reverse(size_of(&far_specs[i])));
-        let far_filled = map(far_order.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(trees, source, far_specs[far_order[at]])
-        });
-        let mut far_slots: Vec<Option<Leaf<T>>> = (0..far_specs.len()).map(|_| None).collect();
-        for (idx, res) in far_order.into_iter().zip(far_filled) {
-            far_slots[idx] = Some(res?);
-        }
+        let far_blocks = fill_blocks(trees, source, &far_specs)?;
 
         let mut near_places = Vec::with_capacity(near_specs.len());
         let mut near_leaves: Vec<Held<T>> = Vec::with_capacity(near_specs.len());
         let mut raw_far: Vec<RawFar<T>> = Vec::with_capacity(far_specs.len());
-        for (spec, slot) in far_specs.into_iter().zip(far_slots) {
-            let Some(block) = slot else {
-                continue;
-            };
+        for (spec, block) in far_specs.into_iter().zip(far_blocks) {
             match block {
                 Leaf::LowRank(block) => raw_far.push(RawFar {
                     row: spec.0,
@@ -748,19 +759,8 @@ impl<T: Scalar> H2Matrix<T> {
             far,
         } = compress_far_blocks(trees.0, trees.1, mirrored, raw_far, opts)?;
 
-        let mut near_order: Vec<usize> = (0..near_specs.len()).collect();
-        near_order.sort_by_key(|&i| std::cmp::Reverse(size_of(&near_specs[i])));
-        let near_filled = map(near_order.len(), Work::ns(f64::INFINITY), |at| {
-            leaf(trees, source, near_specs[near_order[at]])
-        });
-        let mut near_slots: Vec<Option<Leaf<T>>> = (0..near_specs.len()).map(|_| None).collect();
-        for (idx, res) in near_order.into_iter().zip(near_filled) {
-            near_slots[idx] = Some(res?);
-        }
-        for (spec, slot) in near_specs.into_iter().zip(near_slots) {
-            let Some(block) = slot else {
-                continue;
-            };
+        let near_blocks = fill_blocks(trees, source, &near_specs)?;
+        for (spec, block) in near_specs.into_iter().zip(near_blocks) {
             near_places.push(Place {
                 row: trees.0.clusters()[spec.0].start,
                 col: trees.1.clusters()[spec.1].start,
@@ -769,14 +769,11 @@ impl<T: Scalar> H2Matrix<T> {
         }
 
         let near_schedule = Schedule::new(trees.0.n(), &near_places, &near_leaves, mirrored);
-        let mut far_by_row: Vec<Vec<(usize, bool)>> =
-            (0..trees.0.clusters().len()).map(|_| Vec::new()).collect();
-        for (idx, block) in far.iter().enumerate() {
-            far_by_row[block.row].push((idx, false));
-            if mirrored && block.row != block.col {
-                far_by_row[block.col].push((idx, true));
-            }
-        }
+        let far_by_row = group_by_cluster(
+            trees.0.clusters().len(),
+            far.iter().map(|b| (b.row, b.col)),
+            mirrored,
+        );
 
         Ok(H2Matrix {
             row_basis,
@@ -1651,9 +1648,7 @@ impl<T: Scalar> H2Lu<T> {
             match held {
                 Held::Full(leaf) => leaf.apply_add(false, minus_one, x_sub, y_sub),
                 Held::Low(Leaf::Dense(entries)) => {
-                    wide.clear();
-                    wide.extend(entries.col_major().iter().map(|&v| T::promote(v)));
-                    let mat = MatRef::from_col_major(wide, entries.rows(), entries.cols());
+                    let mat = promote_mat(entries.as_ref(), wide);
                     gemm(y_sub, true, mat, x_sub, minus_one);
                 }
                 Held::Low(Leaf::LowRank(block)) => {
