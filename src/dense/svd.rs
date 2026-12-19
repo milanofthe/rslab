@@ -34,6 +34,8 @@ pub(crate) struct LeftSvd<T> {
     pub(crate) s: Vec<f64>,
 }
 
+type SvdParts<T> = (Mat<T>, Vec<f64>, Option<Mat<T>>);
+
 fn rotate<T: Scalar>(x: &mut [T], y: &mut [T], cos: f64, sin: f64, turn: T) {
     let (cos, sin) = (T::from_real(cos), T::from_real(sin));
     for (x, y) in x.iter_mut().zip(y.iter_mut()) {
@@ -83,7 +85,7 @@ fn jacobi_core<T: Scalar>(
     mut g: Mat<T>,
     exponent: i32,
     need_v: bool,
-) -> Result<(Mat<T>, Vec<f64>, Option<Mat<T>>), RslabError> {
+) -> Result<SvdParts<T>, RslabError> {
     let (m, n) = (g.rows(), g.cols());
     let mut v = need_v.then(|| Mat::<T>::identity(n));
     let rounding_of_the_matrix = T::EPSILON * norm(g.col_major());
@@ -284,7 +286,7 @@ fn bidiagonalize_panel<T: Scalar>(
             }
 
             let row_len = nc - p - 1;
-            for r in 0..row_len {
+            for (r, slot) in row_buf.iter_mut().take(row_len).enumerate() {
                 let c = p + 1 + r;
                 let mut val = a[(k, k0 + c)];
                 for q in 0..=p {
@@ -293,7 +295,7 @@ fn bidiagonalize_panel<T: Scalar>(
                 for q in 0..p {
                     val = val - panel.x[(p, q)] * panel.v[(c, q)].conj();
                 }
-                row_buf[r] = val.conj();
+                *slot = val.conj();
             }
             let (rhead, rtail) = row_buf[..row_len].split_at_mut(1);
             let tr = larfg(&mut rhead[0], rtail);
@@ -557,9 +559,9 @@ fn bidiag_qr(
         }
     }
 
-    for j in 0..n {
-        if d[j] < 0.0 {
-            d[j] = -d[j];
+    for (j, dj) in d.iter_mut().enumerate() {
+        if *dj < 0.0 {
+            *dj = -*dj;
             for entry in u.col_mut(j) {
                 *entry = -*entry;
             }
@@ -572,7 +574,7 @@ fn bidiag_core<T: Scalar>(
     mut g: Mat<T>,
     exponent: i32,
     need_v: bool,
-) -> Result<(Mat<T>, Vec<f64>, Option<Mat<T>>), RslabError> {
+) -> Result<SvdParts<T>, RslabError> {
     let (m, n) = (g.rows(), g.cols());
     if m > 2 * n {
         let qr = Qr::of(g);
@@ -624,7 +626,7 @@ fn bidiag_core<T: Scalar>(
 fn svd_tall<T: Scalar>(
     a: MatRef<'_, T>,
     need_v: bool,
-) -> Result<(Mat<T>, Vec<f64>, Option<Mat<T>>), RslabError> {
+) -> Result<SvdParts<T>, RslabError> {
     let mut g = a.to_mat();
     if g.col_major().iter().any(|x| !x.is_finite()) {
         return Err(RslabError::NotConverged {
@@ -665,11 +667,10 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
         return Ok(Svd { u: v, s, v: u });
     }
     let (u, s, v) = svd_tall(a, true)?;
-    Ok(Svd {
-        u,
-        s,
-        v: v.expect("right singular vectors requested"),
-    })
+    let Some(v) = v else {
+        unreachable!("right singular vectors requested");
+    };
+    Ok(Svd { u, s, v })
 }
 
 pub(crate) fn svd_left<T: Scalar>(a: MatRef<'_, T>) -> Result<LeftSvd<T>, RslabError> {
