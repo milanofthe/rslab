@@ -216,9 +216,30 @@ fn run_case(
     let t_ulv0_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
     let g_ulv0 = gmres_block(&h, &x, nrhs, &ulv0, &gmres_settings, None, None)?;
 
+    let sample_rows = 32usize.min(n);
+    let mut acc_h = C::new(0.0, 0.0);
+    let t0 = Instant::now();
+    for r in 0..sample_rows {
+        let i = (r * n) / sample_rows;
+        for j in 0..n {
+            acc_h += h.entry(i, j);
+        }
+    }
+    let t_h_entry = t0.elapsed().as_secs_f64() * 1e3;
+    let mut acc_h2 = C::new(0.0, 0.0);
+    let t0 = Instant::now();
+    for r in 0..sample_rows {
+        let i = (r * n) / sample_rows;
+        for j in 0..n {
+            acc_h2 += h2.entry(i, j);
+        }
+    }
+    let t_h2_entry = t0.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box((acc_h, acc_h2));
+
     let sym_tag = if symmetric { "sym" } else { "gen" };
     println!(
-        "CASE {sym_tag} n={n} leaf={leaf:3} k={k:.1} | OP H={:.2}MB ({t_h_build:.0}ms, apply {t_h_apply:.2}ms) -> H2={:.2}MB (comp {t_h2_comp:.0}ms, apply {t_h2_apply:.2}ms, err {op_err:.2e}) | HLu={:.2}MB ({t_hlu:.0}ms, apply {t_hlu_apply:.2}ms, {}it) | H2Lu={:.2}MB (comp {t_h2lu_comp:.0}ms, apply {t_h2lu_apply:.2}ms, err {lu_err:.2e}, {}it) | ULV(1e-2)={:.2}MB ({t_ulv:.0}ms, apply {t_ulv_apply:.2}ms, {}it) | ULV(zf)={:.2}MB ({t_ulv0:.0}ms, apply {t_ulv0_apply:.2}ms, {}it)",
+        "CASE {sym_tag} n={n} leaf={leaf:3} k={k:.1} | OP H={:.2}MB ({t_h_build:.0}ms, apply {t_h_apply:.2}ms, entry {t_h_entry:.1}ms) -> H2={:.2}MB (comp {t_h2_comp:.0}ms, apply {t_h2_apply:.2}ms, entry {t_h2_entry:.1}ms, err {op_err:.2e}) | HLu={:.2}MB ({t_hlu:.0}ms, apply {t_hlu_apply:.2}ms, {}it) | H2Lu={:.2}MB (comp {t_h2lu_comp:.0}ms, apply {t_h2lu_apply:.2}ms, err {lu_err:.2e}, {}it) | ULV(1e-2)={:.2}MB ({t_ulv:.0}ms, apply {t_ulv_apply:.2}ms, {}it) | ULV(zf)={:.2}MB ({t_ulv0:.0}ms, apply {t_ulv0_apply:.2}ms, {}it)",
         h_bytes as f64 / 1e6,
         h2.bytes() as f64 / 1e6,
         hlu_bytes as f64 / 1e6,
