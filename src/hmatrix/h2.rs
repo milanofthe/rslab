@@ -12,9 +12,13 @@
 //! dense leaves (`Held<T>`), preserving mixed-precision rounding across
 //! conversion from [`HMatrix`].
 
+use std::any::TypeId;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+static NEXT_H2_INDEX_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::constants::{
     COUPLING_SCHEDULE_MIN_SCALARS, SINGLE_MARGIN, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS,
@@ -30,7 +34,7 @@ use rspool::{chunks_mut, map, map_owned, Work};
 
 use super::access::{band_map, held_entry};
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
-use super::low_rank::{with_scalar_scratch, LowRank};
+use super::low_rank::LowRank;
 use super::lu::{collect_leaves, HLu};
 use super::matrix::{
     apply_precond_block, between, fill_blocks, shape, BlockSource, Clusters, HMatrix, Held, Kind,
@@ -167,41 +171,152 @@ pub(super) enum HeldCoupling<T: Scalar> {
     Low(Coupling<T::Low>),
 }
 
-fn eval_coupling_bilinear<S: Scalar, T: Scalar>(
+fn dot_unconjugated<T: Scalar>(a: &[T], b: &[T]) -> T {
+    a.iter().zip(b).fold(T::zero(), |sum, (&x, &y)| sum + x * y)
+}
+
+fn coupling_vec_product<S: Scalar, T: Scalar>(
     coupling: &Coupling<S>,
-    u: &[T],
-    v: &[T],
+    vec: &[T],
+    out: &mut [T],
+    from_left: bool,
     wide: impl Fn(S) -> T,
-) -> T {
+) {
+    out.fill(T::zero());
     match coupling {
         Coupling::Dense(s) => {
-            let mut sum = T::zero();
-            for (j, &vj) in v.iter().enumerate() {
-                let mut col_sum = T::zero();
-                for (i, &ui) in u.iter().enumerate() {
-                    col_sum = col_sum + ui * wide(s[(i, j)]);
+            if from_left {
+                for (j, slot) in out.iter_mut().take(s.cols()).enumerate() {
+                    let col = s.col(j);
+                    let mut acc = T::zero();
+                    for (&u_i, &entry) in vec.iter().zip(col) {
+                        acc = acc + u_i * wide(entry);
+                    }
+                    *slot = acc;
                 }
-                sum = sum + col_sum * vj;
+            } else {
+                for (j, &v_j) in vec.iter().take(s.cols()).enumerate() {
+                    let col = s.col(j);
+                    for (slot, &entry) in out.iter_mut().zip(col) {
+                        *slot = *slot + wide(entry) * v_j;
+                    }
+                }
             }
-            sum
         }
         Coupling::Factored(lr) => {
             let (a, b) = lr.factors();
-            let mut sum = T::zero();
+            let (src_f, dst_f) = if from_left { (a, b) } else { (b, a) };
             for r in 0..lr.rank() {
-                let mut ur = T::zero();
-                for (i, &ui) in u.iter().enumerate() {
-                    ur = ur + ui * wide(a.get(i, r));
+                let mut coeff = T::zero();
+                for (i, &x_i) in vec.iter().enumerate() {
+                    coeff = coeff + x_i * wide(src_f.get(i, r));
                 }
-                let mut vr = T::zero();
-                for (j, &vj) in v.iter().enumerate() {
-                    vr = vr + vj * wide(b.get(j, r));
+                for (j, slot) in out.iter_mut().enumerate() {
+                    *slot = *slot + coeff * wide(dst_f.get(j, r));
                 }
-                sum = sum + ur * vr;
             }
-            sum
         }
     }
+}
+
+struct CachedSlot {
+    key: (u64, usize, usize),
+    len: usize,
+    words: Vec<u64>,
+}
+
+impl CachedSlot {
+    const fn empty() -> Self {
+        CachedSlot {
+            key: (0, 0, 0),
+            len: 0,
+            words: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.key = (0, 0, 0);
+        self.len = 0;
+    }
+
+    fn as_slice<T: Scalar>(&self) -> &[T] {
+        // SAFETY: `T` is a plain numeric `Scalar` (`Copy`, valid for all bit
+        // patterns, alignment <= 8) and `words` was populated by `write_mut::<T>`.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<T>(), self.len) }
+    }
+
+    fn prepare_mut<T: Scalar>(&mut self, len: usize) -> &mut [T] {
+        let need = (len * std::mem::size_of::<T>()).div_ceil(std::mem::size_of::<u64>());
+        if self.words.len() < need {
+            self.words.resize(need, 0);
+        }
+        // SAFETY: `T` is a plain numeric `Scalar` (`Copy`, valid for all bit
+        // patterns, alignment <= 8) and `words` holds at least `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<T>(), len) }
+    }
+}
+
+struct EntryCache {
+    type_id: TypeId,
+    last_row: usize,
+    last_col: usize,
+    row_coupling: CachedSlot,
+    col_coupling: CachedSlot,
+    basis_row: CachedSlot,
+    basis_col: CachedSlot,
+    tmp: CachedSlot,
+}
+
+impl EntryCache {
+    fn new() -> Self {
+        EntryCache {
+            type_id: TypeId::of::<()>(),
+            last_row: usize::MAX,
+            last_col: usize::MAX,
+            row_coupling: CachedSlot::empty(),
+            col_coupling: CachedSlot::empty(),
+            basis_row: CachedSlot::empty(),
+            basis_col: CachedSlot::empty(),
+            tmp: CachedSlot::empty(),
+        }
+    }
+
+    fn ensure_type<T: Scalar>(&mut self) {
+        let tid = TypeId::of::<T>();
+        if self.type_id != tid {
+            self.type_id = tid;
+            self.last_row = usize::MAX;
+            self.last_col = usize::MAX;
+            self.row_coupling.clear();
+            self.col_coupling.clear();
+            self.basis_row.clear();
+            self.basis_col.clear();
+        }
+    }
+}
+
+std::thread_local! {
+    static ENTRY_CACHE: RefCell<EntryCache> = RefCell::new(EntryCache::new());
+}
+
+fn eval_cached_basis_row<T: Scalar>(
+    slot: &mut CachedSlot,
+    tmp: &mut CachedSlot,
+    basis: &ClusterBasis<T>,
+    (target, pos, leaf): (usize, usize, usize),
+    parents: &[usize],
+) -> usize {
+    let key = (basis.id(), target, pos);
+    if slot.key == key {
+        return slot.len;
+    }
+    let stride = basis.max_rank().max(1);
+    let out = slot.prepare_mut::<T>(stride);
+    let scratch = tmp.prepare_mut::<T>(stride);
+    let len = basis.eval_row(target, pos, leaf, parents, out, scratch);
+    slot.key = key;
+    slot.len = len;
+    len
 }
 
 impl<T: Scalar> HeldCoupling<T> {
@@ -242,10 +357,10 @@ impl<T: Scalar> HeldCoupling<T> {
         }
     }
 
-    fn eval_bilinear(&self, u: &[T], v: &[T]) -> T {
+    fn mul_vec(&self, vec: &[T], out: &mut [T], from_left: bool) {
         match self {
-            HeldCoupling::Full(c) => eval_coupling_bilinear(c, u, v, |x| x),
-            HeldCoupling::Low(c) => eval_coupling_bilinear(c, u, v, T::promote),
+            HeldCoupling::Full(c) => coupling_vec_product(c, vec, out, from_left, |x| x),
+            HeldCoupling::Low(c) => coupling_vec_product(c, vec, out, from_left, T::promote),
         }
     }
 
@@ -520,6 +635,7 @@ enum BlockRef {
 
 #[derive(Clone, Debug)]
 struct H2Index {
+    id: u64,
     col_position: Option<Vec<usize>>,
     band_of: Vec<usize>,
     across: Vec<Vec<(usize, usize, BlockRef)>>,
@@ -549,12 +665,14 @@ fn tree_parents_and_leaves(tree: &ClusterTree) -> (Vec<usize>, Vec<usize>) {
 
 impl H2Index {
     fn new<T: Scalar>(
-        row_tree: &ClusterTree,
-        col_tree: Option<&ClusterTree>,
+        row_basis: &ClusterBasis<T>,
+        col_basis: Option<&ClusterBasis<T>>,
         near_places: &[Place],
         near_leaves: &[Held<T>],
         far: &[FarBlock<T>],
     ) -> Self {
+        let row_tree = row_basis.tree();
+        let col_tree = col_basis.map(ClusterBasis::tree);
         let col_ref = col_tree.unwrap_or(row_tree);
         let row_clusters = row_tree.clusters();
         let col_clusters = col_tree.unwrap_or(row_tree).clusters();
@@ -599,6 +717,7 @@ impl H2Index {
             (None, None, None)
         };
         H2Index {
+            id: NEXT_H2_INDEX_ID.fetch_add(1, Ordering::Relaxed),
             col_position,
             band_of,
             across,
@@ -886,6 +1005,7 @@ impl<T: Scalar> H2Matrix<T> {
         };
         self.near_leaves = round_held_leaves(self.near_leaves, threshold);
         self.far = round_far_blocks(self.far, threshold);
+        self.index = OnceLock::new();
         self
     }
 
@@ -989,8 +1109,8 @@ impl<T: Scalar> H2Matrix<T> {
     fn index(&self) -> &H2Index {
         self.index.get_or_init(|| {
             H2Index::new(
-                self.row_basis.tree(),
-                self.col_basis.as_ref().map(ClusterBasis::tree),
+                &self.row_basis,
+                self.col_basis.as_ref(),
                 &self.near_places,
                 &self.near_leaves,
                 &self.far,
@@ -1032,21 +1152,63 @@ impl<T: Scalar> H2Matrix<T> {
                 let col_basis = self.col_basis();
                 let col_parent = idx.col_parent.as_deref().unwrap_or(&idx.row_parent);
                 let col_leaf = idx.col_leaf_of.as_deref().unwrap_or(&idx.row_leaf_of);
-                let stride = self.row_basis.max_rank().max(col_basis.max_rank()).max(1);
-                with_scalar_scratch(stride + stride + stride, |buf: &mut [T]| {
-                    let (u_buf, rest) = buf.split_at_mut(stride);
-                    let (v_buf, tmp) = rest.split_at_mut(stride);
-                    let ku = self.row_basis.eval_row(
-                        far.row,
-                        row,
-                        idx.row_leaf_of[row],
-                        &idx.row_parent,
-                        u_buf,
-                        tmp,
-                    );
-                    let kv =
-                        col_basis.eval_row(far.col, col, col_leaf[col], col_parent, v_buf, tmp);
-                    far.coupling.eval_bilinear(&u_buf[..ku], &v_buf[..kv])
+                ENTRY_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let cache = &mut *guard;
+                    cache.ensure_type::<T>();
+                    let row_key = (idx.id, far_idx, row);
+                    let col_key = (idx.id, far_idx, col);
+                    let row_hit = cache.row_coupling.key == row_key;
+                    let col_hit = !row_hit && cache.col_coupling.key == col_key;
+                    let ku = if row_hit {
+                        0
+                    } else {
+                        eval_cached_basis_row(
+                            &mut cache.basis_row,
+                            &mut cache.tmp,
+                            &self.row_basis,
+                            (far.row, row, idx.row_leaf_of[row]),
+                            &idx.row_parent,
+                        )
+                    };
+                    let kv = if col_hit {
+                        0
+                    } else {
+                        eval_cached_basis_row(
+                            &mut cache.basis_col,
+                            &mut cache.tmp,
+                            col_basis,
+                            (far.col, col, col_leaf[col]),
+                            col_parent,
+                        )
+                    };
+                    let prefer_col =
+                        col_hit || (!row_hit && col == cache.last_col && row != cache.last_row);
+                    cache.last_row = row;
+                    cache.last_col = col;
+                    if prefer_col {
+                        if !col_hit {
+                            let v = cache.basis_col.as_slice::<T>();
+                            let out = cache.col_coupling.prepare_mut::<T>(ku);
+                            far.coupling.mul_vec(&v[..kv], out, false);
+                            cache.col_coupling.key = col_key;
+                            cache.col_coupling.len = ku;
+                        }
+                        let u = cache.basis_row.as_slice::<T>();
+                        let w = cache.col_coupling.as_slice::<T>();
+                        dot_unconjugated(&u[..ku], &w[..ku])
+                    } else {
+                        if !row_hit {
+                            let u = cache.basis_row.as_slice::<T>();
+                            let out = cache.row_coupling.prepare_mut::<T>(kv);
+                            far.coupling.mul_vec(&u[..ku], out, true);
+                            cache.row_coupling.key = row_key;
+                            cache.row_coupling.len = kv;
+                        }
+                        let w = cache.row_coupling.as_slice::<T>();
+                        let v = cache.basis_col.as_slice::<T>();
+                        dot_unconjugated(&w[..kv], &v[..kv])
+                    }
                 })
             }
         }

@@ -634,3 +634,116 @@ fn h2_ulv_thread_determinism_into_lu_and_demoted() {
     .unwrap();
     assert!(res.converged, "MixedPrecision H2Ulv::demoted GMRES failed");
 }
+
+#[test]
+fn h2_ulv_matched_unsymmetric_and_entry_cache_consistency() {
+    type C = Complex<f64>;
+    let nx = 14usize;
+    let ny = 14usize;
+    let n = nx * ny;
+    let mut pts = Vec::with_capacity(n);
+    for iy in 0..ny {
+        for ix in 0..nx {
+            pts.push([ix as f64 / nx as f64, iy as f64 / ny as f64, 0.0]);
+        }
+    }
+    let perm: Vec<usize> = (0..n).map(|i| (i * 37 + 19) % n).collect();
+    let supports: Vec<Bounds> = pts.iter().map(|&p| Bounds::point(p)).collect();
+    let tree = ClusterTree::bisected(&supports, 16, Halving::Median).unwrap();
+    let boxes = tree.bounds(|i| supports[i]);
+
+    struct MatchedLike {
+        pts: Vec<[f64; 3]>,
+        perm: Vec<usize>,
+        boxes: Vec<Bounds>,
+    }
+
+    impl Entries<C> for MatchedLike {
+        fn entry(&self, i: usize, j: usize) -> C {
+            let pi = self.pts[self.perm[i]];
+            let pj = self.pts[j];
+            let dx = pi[0] - pj[0];
+            let dy = pi[1] - pj[1];
+            let r = (dx * dx + dy * dy).sqrt();
+            let near = if i == j { 4.0 } else { 0.0 };
+            let phase = 1.5 * r;
+            let inv = 1.0 / (r + 0.08);
+            let scale = 1.0 + 0.25 * pi[0] - 0.15 * pj[1];
+            C::new(near + scale * inv * phase.cos(), scale * inv * phase.sin())
+        }
+    }
+
+    impl BlockSource<C> for MatchedLike {
+        fn admissible(&self, rows: usize, cols: usize) -> bool {
+            self.boxes[rows].apart(&self.boxes[cols], 1.5)
+        }
+
+        fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
+            cross(self, rows, cols, Bound::Relative(1e-6))
+        }
+    }
+
+    let src = MatchedLike { pts, perm, boxes };
+    let opts = H2Options::new(1e-6);
+    let h2 = H2Matrix::build(&tree, &src, &opts).unwrap();
+
+    let ulv_exact = h2.lu(0.0, 0.0).unwrap();
+    assert_eq!(ulv_exact.raised(), 0);
+    let mut rng = Rng::new(97);
+    let b: Mat<C> = random(n, 4, &mut rng);
+    let mut x = vec![C::zero(); n * 4];
+    ulv_exact.apply_block(b.col_major(), &mut x, 4, n).unwrap();
+    let mut ax = vec![C::zero(); n * 4];
+    h2.apply_block(&x, &mut ax, 4);
+    let exact_bound = LAPACK_THRESHOLD * (n as f64) * C::EPSILON;
+    let rel = distance(&Mat::from_col_major(n, 4, ax), &b) / frobenius(&b);
+    assert!(
+        rel <= exact_bound,
+        "matched-like H2Ulv exact solve rel={rel:.3e} > {exact_bound:.3e}"
+    );
+
+    let ulv_pc = h2.lu(1e-6, 0.0).unwrap();
+    assert_eq!(ulv_pc.raised(), 0);
+    let res = gmres_block(
+        &h2,
+        b.col_major(),
+        4,
+        &ulv_pc,
+        &KrylovSettings::default().with_tol(1e-9).with_max_iter(15),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        res.converged,
+        "matched-like H2Ulv(1e-6) GMRES did not converge in 15 iters (got {} iters)",
+        res.iters
+    );
+
+    let entry_bound = LAPACK_THRESHOLD * (n as f64) * C::EPSILON;
+    let mut e = vec![C::zero(); n];
+    let mut col_vec = vec![C::zero(); n];
+    for &j in &[0usize, 11, n / 2, n - 1] {
+        e.fill(C::zero());
+        e[j] = C::one();
+        h2.apply(&e, &mut col_vec);
+        for i in 0..n {
+            let val = h2.entry(i, j);
+            assert!((val - col_vec[i]).norm() <= entry_bound * col_vec[i].norm().max(1.0));
+        }
+    }
+    let round_tol = 1e-3;
+    let h2_r = h2.clone().rounded(round_tol);
+    let round_bound = (n as f64).sqrt() * round_tol;
+    for i in [0usize, 17, n - 1] {
+        let mut row_err_sq = 0.0;
+        let mut row_ref_sq = 0.0;
+        for j in 0..n {
+            let a = h2.entry(i, j);
+            let b_val = h2_r.entry(i, j);
+            row_err_sq += (a - b_val).norm_sqr();
+            row_ref_sq += a.norm_sqr();
+        }
+        assert!(row_err_sq.sqrt() <= round_bound * row_ref_sq.sqrt().max(1.0));
+    }
+}

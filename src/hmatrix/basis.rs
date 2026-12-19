@@ -9,7 +9,14 @@
 //! so every cluster basis has orthonormal columns without ever materializing
 //! the full `|t| x k_t` matrices at internal nodes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+static NEXT_BASIS_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_basis_id() -> u64 {
+    NEXT_BASIS_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::dense::qr::{Bound, Qr};
@@ -120,12 +127,14 @@ impl<T: Scalar> BasisNode<T> {
 /// orthonormal columns (`V_t^H V_t = I` and `E_t^H E_t = I`).
 #[derive(Clone, Debug)]
 pub struct ClusterBasis<T: Scalar> {
+    id: u64,
     tree: ClusterTree,
     nodes: Vec<BasisNode<T>>,
     levels: Vec<Vec<usize>>,
     offsets: Vec<usize>,
     leaf_order: Vec<usize>,
     subtree_end: Option<Vec<usize>>,
+    max_rank: usize,
 }
 
 #[derive(Clone)]
@@ -714,12 +723,14 @@ impl<T: Scalar> ClusterBasis<T> {
         }
         if n_clusters == 0 {
             return Ok(ClusterBasis {
+                id: next_basis_id(),
                 tree,
                 nodes: Vec::new(),
                 levels: Vec::new(),
                 offsets: vec![0],
                 leaf_order: Vec::new(),
                 subtree_end: Some(Vec::new()),
+                max_rank: 0,
             });
         }
         let source = SampleSource {
@@ -741,14 +752,21 @@ impl<T: Scalar> ClusterBasis<T> {
         let offsets = compute_offsets(&nodes);
         let leaf_order = compute_leaf_order(&tree);
         let subtree_end = compute_preorder_ends(&tree);
+        let max_rank = nodes.iter().map(BasisNode::rank).max().unwrap_or(0);
         Ok(ClusterBasis {
+            id: next_basis_id(),
             tree,
             nodes,
             levels,
             offsets,
             leaf_order,
             subtree_end,
+            max_rank,
         })
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(super) fn total_rank(&self) -> usize {
@@ -767,7 +785,7 @@ impl<T: Scalar> ClusterBasis<T> {
 
     /// The largest basis rank across all clusters.
     pub fn max_rank(&self) -> usize {
-        self.nodes.iter().map(BasisNode::rank).max().unwrap_or(0)
+        self.max_rank
     }
 
     /// Total number of scalars stored across all leaf bases and transfer
@@ -805,12 +823,14 @@ impl<T: Scalar> ClusterBasis<T> {
     /// scalar type `T::Low`.
     pub fn demoted(&self) -> ClusterBasis<T::Low> {
         ClusterBasis {
+            id: next_basis_id(),
             tree: self.tree.clone(),
             nodes: self.nodes.iter().map(BasisNode::demoted).collect(),
             levels: self.levels.clone(),
             offsets: self.offsets.clone(),
             leaf_order: self.leaf_order.clone(),
             subtree_end: self.subtree_end.clone(),
+            max_rank: self.max_rank,
         }
     }
 
@@ -934,9 +954,10 @@ impl<T: Scalar> ClusterBasis<T> {
                 };
                 next_len = matrix.cols();
                 for (j, slot) in dst.iter_mut().take(next_len).enumerate() {
+                    let col = &matrix.col(j)[row_off..row_off + len];
                     let mut sum = T::zero();
-                    for (i, &val) in src.iter().enumerate().take(len) {
-                        sum = sum + val * matrix[(row_off + i, j)];
+                    for (&val, &entry) in src.iter().zip(col) {
+                        sum = sum + val * entry;
                     }
                     *slot = sum;
                 }

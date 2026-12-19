@@ -17,10 +17,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::constants::SWEEP_GROUP_COLS;
+use crate::constants::{LU_PIVOT_THRESHOLD, SWEEP_GROUP_COLS};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::dense::qr::{Qr, Reflectors};
+use crate::dense::svd::jacobi_svd;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::scalar::Scalar;
@@ -717,6 +718,118 @@ fn collect_descendant_leaves(
     }
 }
 
+fn pad_basis_rows<T: Scalar>(mat: &mut Mat<T>, new_rows: usize) {
+    if mat.rows() >= new_rows {
+        return;
+    }
+    let cols = mat.cols();
+    let mut padded = Mat::zeros(new_rows, cols);
+    if mat.rows() > 0 && cols > 0 {
+        write_rows(&mut padded, 0, mat.as_ref());
+    }
+    *mat = padded;
+}
+
+struct SubAlign<T> {
+    s_row: usize,
+    s_col: usize,
+    row_sub: Option<(usize, Reflectors<T>)>,
+    col_sub: Option<(usize, Reflectors<T>)>,
+}
+
+fn align_unsymmetric_redundant<T: Scalar>(
+    diag: &Mat<T>,
+    k_r: usize,
+    k_c: usize,
+    floor: f64,
+) -> Result<SubAlign<T>, RslabError> {
+    let (m, n) = (diag.rows(), diag.cols());
+    let r_m = m.saturating_sub(k_r);
+    let r_n = n.saturating_sub(k_c);
+    if r_m == 0 || r_n == 0 {
+        return Ok(SubAlign {
+            s_row: m,
+            s_col: n,
+            row_sub: None,
+            col_sub: None,
+        });
+    }
+    let m_red = copy_sub(diag.as_ref(), k_r, r_m, k_c, r_n);
+    let svd = jacobi_svd(m_red.as_ref())?;
+    let r = svd.s.len();
+
+    let mut g_col = vec![0.0_f64; r];
+    if k_r > 0 && r > 0 {
+        let mut prod = Mat::zeros(k_r, r);
+        gemm(
+            prod.as_mut(),
+            false,
+            diag.as_ref().sub(0, k_r, k_c, r_n),
+            svd.v.as_ref(),
+            T::one(),
+        );
+        for (j, slot) in g_col.iter_mut().enumerate() {
+            *slot = norm(prod.col(j));
+        }
+    }
+
+    let mut g_row = vec![0.0_f64; r];
+    if k_c > 0 && r > 0 {
+        let mut prod = Mat::zeros(r, k_c);
+        gemm_conj(
+            prod.as_mut(),
+            false,
+            svd.u.as_ref().t(),
+            diag.as_ref().sub(k_r, r_m, 0, k_c),
+            T::one(),
+        );
+        for (i, slot) in g_row.iter_mut().enumerate() {
+            let mut sum_sq = 0.0_f64;
+            for j in 0..k_c {
+                sum_sq += prod[(i, j)].magnitude_sq();
+            }
+            *slot = sum_sq.sqrt();
+        }
+    }
+
+    let keep: Vec<usize> = (0..r)
+        .filter(|&j| {
+            let s = svd.s[j];
+            let g = g_col[j].max(g_row[j]);
+            s > 0.0 && s > floor && s >= LU_PIVOT_THRESHOLD * g
+        })
+        .collect();
+    let d_good = keep.len();
+    let s_row = m - d_good;
+    let s_col = n - d_good;
+    if d_good == 0 || (d_good == r_m && d_good == r_n) {
+        return Ok(SubAlign {
+            s_row,
+            s_col,
+            row_sub: None,
+            col_sub: None,
+        });
+    }
+    let row_sub = if r_m > d_good {
+        let rev_u = Mat::from_fn(r_m, d_good, |i, j| svd.u[(r_m - 1 - i, keep[j])]);
+        Some((k_r, Qr::of(rev_u).into_reflectors()))
+    } else {
+        None
+    };
+    let col_sub = if r_n > d_good {
+        let rev_vc = Mat::from_fn(r_n, d_good, |i, j| svd.v[(r_n - 1 - i, keep[j])].conj());
+        Some((k_c, Qr::of(rev_vc).into_reflectors()))
+    } else {
+        None
+    };
+    Ok(SubAlign {
+        s_row,
+        s_col,
+        row_sub,
+        col_sub,
+    })
+}
+
 fn build_cluster_basis_matrix<T: Scalar>(
     basis: &ClusterBasis<T>,
     cluster: usize,
@@ -1312,33 +1425,51 @@ impl<T: Scalar> H2Matrix<T> {
             let mut col_sub_q_lvl: Option<SubRotations<T>> =
                 (!symmetric).then(|| vec![None; elim.len()]);
             if !symmetric {
-                let mut any_sub = false;
-                for (idx, &c) in elim.iter().enumerate() {
-                    let sr = s_row[c];
-                    let sc = s_col[c];
-                    let d = cur_rows[c] - sr;
-                    if d == 0 {
-                        continue;
-                    }
-                    let k_r = self.row_basis().rank(c);
-                    let k_c = self.col_basis().rank(c);
-                    let Some(diag) = active.get(&(c, c)) else {
-                        continue;
-                    };
-                    if sr > k_r {
-                        let len = cur_rows[c] - k_r;
-                        let rev_m =
-                            Mat::from_fn(len, d, |i, j| diag[(cur_rows[c] - 1 - i, sc + j)]);
-                        row_sub_q_lvl[idx] = Some((k_r, Qr::of(rev_m).into_reflectors()));
-                        any_sub = true;
-                    } else if sc > k_c {
-                        let len = cur_cols[c] - k_c;
-                        let rev_mt =
-                            Mat::from_fn(len, d, |i, j| diag[(sr + j, cur_cols[c] - 1 - i)]);
-                        if let Some(cs) = &mut col_sub_q_lvl {
-                            cs[idx] = Some((k_c, Qr::of(rev_mt).into_reflectors()));
+                let diag_refs: Vec<Option<&Mat<T>>> =
+                    elim.iter().map(|&c| active.get(&(c, c))).collect();
+                let aligns: Vec<Result<SubAlign<T>, RslabError>> =
+                    map(elim.len(), Work::ns(f64::INFINITY), |idx| {
+                        let c = elim[idx];
+                        if cur_rows[c] <= s_row[c] {
+                            return Ok(SubAlign {
+                                s_row: cur_rows[c],
+                                s_col: cur_cols[c],
+                                row_sub: None,
+                                col_sub: None,
+                            });
                         }
+                        let Some(diag) = diag_refs[idx] else {
+                            return Ok(SubAlign {
+                                s_row: cur_rows[c],
+                                s_col: cur_cols[c],
+                                row_sub: None,
+                                col_sub: None,
+                            });
+                        };
+                        align_unsymmetric_redundant(
+                            diag,
+                            self.row_basis().rank(c),
+                            self.col_basis().rank(c),
+                            floor,
+                        )
+                    });
+                let mut any_sub = false;
+                remaining.clear();
+                for (idx, (&c, res)) in elim.iter().zip(aligns).enumerate() {
+                    let align = res?;
+                    s_row[c] = align.s_row;
+                    s_col[c] = align.s_col;
+                    pad_basis_rows(&mut r_row[c], align.s_row);
+                    pad_basis_rows(&mut r_col[c], align.s_col);
+                    if align.row_sub.is_some() || align.col_sub.is_some() {
                         any_sub = true;
+                    }
+                    row_sub_q_lvl[idx] = align.row_sub;
+                    if let Some(cs) = &mut col_sub_q_lvl {
+                        cs[idx] = align.col_sub;
+                    }
+                    if cur_rows[c] > align.s_row {
+                        remaining.push(c);
                     }
                 }
                 if any_sub {
@@ -1642,6 +1773,10 @@ impl<T: Scalar> H2Matrix<T> {
                         i != j,
                     );
                 } else {
+                    let f_norm = norm(f_ss.col_major());
+                    let scale = (diag_scales.get(&i).copied().unwrap_or(0.0)
+                        * diag_scales.get(&j).copied().unwrap_or(0.0))
+                    .sqrt();
                     let r_rot = info.depth[i] == ell;
                     let c_rot = info.depth[j] == ell;
                     let mut cur = project_to_basis(
@@ -1656,19 +1791,26 @@ impl<T: Scalar> H2Matrix<T> {
                     cur = project_to_basis(col_r, self.col_basis(), j, c_rot, cur.as_ref(), false);
                     let mut a = i;
                     let mut b = j;
+                    let mut projected = false;
                     loop {
                         if info.depth[a].max(info.depth[b]) < ell {
                             let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
                             if far_index.contains_key(&lookup) {
-                                let to_add = if symmetric && a > b {
-                                    transpose_mat(cur.as_ref())
-                                } else {
-                                    cur
-                                };
-                                let entry = far_updates
-                                    .entry(lookup)
-                                    .or_insert_with(|| Mat::zeros(to_add.rows(), to_add.cols()));
-                                add_sub_into(entry, 0, 0, to_add.as_ref(), false);
+                                let proj_norm = norm(cur.col_major());
+                                let proj_err =
+                                    (f_norm * f_norm - proj_norm * proj_norm).max(0.0).sqrt();
+                                if proj_err <= tol * scale {
+                                    let to_add = if symmetric && a > b {
+                                        transpose_mat(cur.as_ref())
+                                    } else {
+                                        cur
+                                    };
+                                    let entry = far_updates.entry(lookup).or_insert_with(|| {
+                                        Mat::zeros(to_add.rows(), to_add.cols())
+                                    });
+                                    add_sub_into(entry, 0, 0, to_add.as_ref(), false);
+                                    projected = true;
+                                }
                                 break;
                             }
                         }
@@ -1696,6 +1838,17 @@ impl<T: Scalar> H2Matrix<T> {
                             );
                             b = pb;
                         }
+                    }
+                    if !projected {
+                        add_into_active(
+                            &mut next_active,
+                            (pr, pc),
+                            (ro, co),
+                            (&cur_rows, &cur_cols),
+                            f_ss.as_ref(),
+                            symmetric,
+                            i != j,
+                        );
                     }
                 }
             }
