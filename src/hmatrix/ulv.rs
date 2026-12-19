@@ -1378,6 +1378,20 @@ fn lift_one_step<T: Scalar>(
     apply_basis_projection(e, cur, from_left)
 }
 
+fn for_each_active_par<T: Scalar>(
+    active: &mut BlockMap<T>,
+    work: Work,
+    f: impl Fn(usize, usize, &mut Mat<T>) + Sync,
+) {
+    let mut refs: Vec<((usize, usize), &mut Mat<T>)> =
+        active.iter_mut().map(|(&k, v)| (k, v)).collect();
+    chunks_mut(&mut refs, 1, work, |_, part| {
+        for ((r, c), mat) in part.iter_mut() {
+            f(*r, *c, mat);
+        }
+    });
+}
+
 fn validate_lu_inputs<T: Scalar>(
     row_basis: &ClusterBasis<T>,
     col_basis: &ClusterBasis<T>,
@@ -1542,20 +1556,14 @@ fn factor_ulv<T: Scalar>(
         let col_q_ref = col_q_lvl.as_deref().unwrap_or(&row_q_lvl);
         let rot_flops: f64 = active.values().map(|m| (m.rows() * m.cols()) as f64).sum();
         let work = Work::of(rot_flops, APPLY_RATE.of::<T>());
-        {
-            let mut active_refs: Vec<((usize, usize), &mut Mat<T>)> =
-                active.iter_mut().map(|(&k, v)| (k, v)).collect();
-            chunks_mut(&mut active_refs, 1, work, |_, part| {
-                for ((r, c), mat) in part.iter_mut() {
-                    if let Some(&r_idx) = pos_in_level.get(r) {
-                        row_q_lvl[r_idx].apply_qh(mat);
-                    }
-                    if let Some(&c_idx) = pos_in_level.get(c) {
-                        apply_right_conj_q(mat, &col_q_ref[c_idx]);
-                    }
-                }
-            });
-        }
+        for_each_active_par(&mut active, work, |r, c, mat| {
+            if let Some(&r_idx) = pos_in_level.get(&r) {
+                row_q_lvl[r_idx].apply_qh(mat);
+            }
+            if let Some(&c_idx) = pos_in_level.get(&c) {
+                apply_right_conj_q(mat, &col_q_ref[c_idx]);
+            }
+        });
 
         let mut row_sub_q_lvl: SubRotations<T> = vec![None; elim.len()];
         let mut col_sub_q_lvl: Option<SubRotations<T>> =
@@ -1605,19 +1613,15 @@ fn factor_ulv<T: Scalar>(
             }
             if any_sub {
                 let col_sub_ref = col_sub_q_lvl.as_deref();
-                let mut sub_refs: Vec<((usize, usize), &mut Mat<T>)> =
-                    active.iter_mut().map(|(&k, v)| (k, v)).collect();
-                chunks_mut(&mut sub_refs, 1, work, |_, part| {
-                    for ((r, c), mat) in part.iter_mut() {
-                        if let Some(&r_idx) = pos_in_level.get(r) {
-                            if let Some((off, sub_q)) = &row_sub_q_lvl[r_idx] {
-                                apply_sub_rev_qh(*off, sub_q, mat);
-                            }
+                for_each_active_par(&mut active, work, |r, c, mat| {
+                    if let Some(&r_idx) = pos_in_level.get(&r) {
+                        if let Some((off, sub_q)) = &row_sub_q_lvl[r_idx] {
+                            apply_sub_rev_qh(*off, sub_q, mat);
                         }
-                        if let (Some(&c_idx), Some(cs)) = (pos_in_level.get(c), col_sub_ref) {
-                            if let Some((off, sub_q)) = &cs[c_idx] {
-                                apply_right_sub_rev_conj_q(*off, sub_q, mat);
-                            }
+                    }
+                    if let (Some(&c_idx), Some(cs)) = (pos_in_level.get(&c), col_sub_ref) {
+                        if let Some((off, sub_q)) = &cs[c_idx] {
+                            apply_right_sub_rev_conj_q(*off, sub_q, mat);
                         }
                     }
                 });
