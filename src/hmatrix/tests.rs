@@ -1002,7 +1002,14 @@ fn cross_frobenius_and_probing<T: Sample>() {
         block.truncate_frobenius(Bound::Relative(tol)).unwrap();
         assert_eq!(block.rank(), fro_cut.rank());
         let err = distance(&times(&dense(&block), 1.0 / scale), &exact_cut);
-        assert!(err <= rounding_over_the_norm::<T>(m, n) * frobenius(&exact_cut));
+        let limit = rounding_over_the_norm::<T>(m, n) * frobenius(&exact_cut);
+        assert!(
+            err <= limit,
+            "type={} exp={} rank={} err={err:e} limit={limit:e}",
+            std::any::type_name::<T>(),
+            exponent,
+            block.rank()
+        );
     }
 
     let (m_out, n_out) = (32, 24);

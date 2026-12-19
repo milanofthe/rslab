@@ -435,7 +435,7 @@ impl<'a, T: Scalar> MatMut<'a, T> {
 }
 
 pub(crate) fn norm<T: Scalar>(x: &[T]) -> f64 {
-    x.iter().map(|x| x.magnitude_sq()).sum::<f64>().sqrt()
+    crate::numeric::simd::norm2(x)
 }
 
 pub(crate) fn add<T: Scalar>(mut dst: MatMut<'_, T>, scale: T, src: MatRef<'_, T>) {

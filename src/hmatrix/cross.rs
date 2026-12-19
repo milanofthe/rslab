@@ -9,6 +9,7 @@ use crate::constants::{
     CROSS_CHECK_ENTRIES, CROSS_CHECK_MISFIT, CROSS_FIRST_ROWS, CROSS_PROBE_ENTRIES,
 };
 use crate::dense::qr::Bound;
+use crate::numeric::simd::{axpy, dotc, norm2};
 use crate::rng::Rng;
 use crate::scalar::Scalar;
 
@@ -33,29 +34,26 @@ impl<T: Scalar> Factors<T> {
     }
 
     fn norm_with(&self, column: &[T], row: &[T]) -> f64 {
-        let dot = |a: &[T], b: &[T]| {
-            let products = a.iter().zip(b).map(|(&x, &y)| x.conj() * y);
-            products.fold(T::zero(), |sum, product| sum + product)
-        };
         let mixed = (0..self.rank()).map(|t| {
             let (u, v) = (
                 &self.u[t * self.m..(t + 1) * self.m],
                 &self.v[t * self.n..(t + 1) * self.n],
             );
-            2.0 * (dot(u, column) * dot(v, row)).real()
+            2.0 * (dotc(u, column) * dotc(v, row)).real()
         });
         mixed.sum::<f64>() + squares(column) * squares(row)
     }
 }
 
 fn squares<T: Scalar>(x: &[T]) -> f64 {
-    x.iter().map(|entry| entry.magnitude_sq()).sum()
+    let n = norm2(x);
+    n * n
 }
 
 fn without<T: Scalar>(line: &mut [T], along: &[T], weights: impl Iterator<Item = T>) {
     for (part, weight) in along.chunks_exact(line.len()).zip(weights) {
-        for (entry, &explained) in line.iter_mut().zip(part) {
-            *entry = *entry - weight * explained;
+        if weight != T::zero() {
+            axpy(part, -weight, line);
         }
     }
 }
