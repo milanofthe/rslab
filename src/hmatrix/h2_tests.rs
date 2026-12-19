@@ -297,8 +297,10 @@ fn h2_lu_preconditioner_and_gmres<T: Sample>() {
         h2lu.basis_bytes() + h2lu.near_bytes() + h2lu.far_bytes() + h2lu.pivot_bytes()
     );
     assert_eq!(h2lu.bytes(), h2lu.stored() * std::mem::size_of::<T>());
-    check_basis_orthonormal(h2lu.row_basis());
-    check_basis_orthonormal(h2lu.col_basis());
+    check_basis_orthonormal(h2lu.l_row_basis());
+    check_basis_orthonormal(h2lu.l_col_basis());
+    check_basis_orthonormal(h2lu.u_row_basis());
+    check_basis_orthonormal(h2lu.u_col_basis());
 
     for nrhs in [1usize, 5] {
         let r: Mat<T> = random(n, nrhs, &mut rng);
@@ -375,6 +377,64 @@ fn h2_thread_determinism_and_mixed_precision() {
         assert_eq!(z1, zt, "H2Lu::apply_block differed on {t} threads");
     }
 
+    let round_tol = 1e-3;
+    let round_bound = (n as f64).sqrt() * round_tol;
+    let h_rounded = h.clone().rounded(round_tol);
+    let h_rounded_bytes = h_rounded.bytes();
+    assert!(h_rounded_bytes < h.bytes());
+    let h2_from_rounded = h_rounded.into_h2(&tree, &opts).unwrap();
+    assert!(
+        h2_from_rounded.near_bytes() < h2.near_bytes(),
+        "rounded HMatrix near leaves ({}) must stay reduced below unrounded ({})",
+        h2_from_rounded.near_bytes(),
+        h2.near_bytes()
+    );
+    assert!(
+        h2_from_rounded.far_bytes() < h2.far_bytes(),
+        "rounded HMatrix far couplings ({}) must stay reduced below unrounded ({})",
+        h2_from_rounded.far_bytes(),
+        h2.far_bytes()
+    );
+    let mut y_hr = vec![C::zero(); n * 8];
+    h2_from_rounded.apply_block(x.col_major(), &mut y_hr, 8);
+    let mr = Mat::from_col_major(n, 8, y1.clone());
+    let mhr = Mat::from_col_major(n, 8, y_hr);
+    assert!(distance(&mr, &mhr) / frobenius(&mr) <= round_bound);
+
+    let h2_rounded = h2.clone().rounded(round_tol);
+    assert!(h2_rounded.bytes() < h2.bytes());
+    let mut y_r = vec![C::zero(); n * 8];
+    h2_rounded.apply_block(x.col_major(), &mut y_r, 8);
+    let m2r = Mat::from_col_major(n, 8, y_r);
+    assert!(distance(&mr, &m2r) / frobenius(&mr) <= round_bound);
+
+    let h2lu_demoted = h2lu.demoted();
+    assert_eq!(h2lu_demoted.bytes() * 2, h2lu.bytes());
+    let h2lu_rounded = h2lu.rounded(round_tol);
+    assert!(h2lu_rounded.bytes() < h2lu_demoted.bytes() * 2);
+    let mut z_r = vec![C::zero(); n * 8];
+    h2lu_rounded
+        .apply_block(x.col_major(), &mut z_r, 8, n)
+        .unwrap();
+    let mz1 = Mat::from_col_major(n, 8, z1.clone());
+    let mzr = Mat::from_col_major(n, 8, z_r);
+    assert!(distance(&mz1, &mzr) / frobenius(&mz1) <= round_bound);
+
+    let mixed_demoted = MixedPrecision::new(h2lu_demoted);
+    let b_d: Mat<C> = random(n, 1, &mut rng);
+    let res_d = gmres(
+        &h2,
+        b_d.col_major(),
+        &mixed_demoted,
+        &KrylovSettings::default().with_tol(1e-9),
+        None,
+    )
+    .unwrap();
+    assert!(
+        res_d.converged,
+        "MixedPrecision H2Lu::demoted GMRES did not converge"
+    );
+
     let h2_low = h2.demoted();
     assert_eq!(h2_low.stored(), h2.stored());
     assert_eq!(h2_low.bytes() * 2, h2.bytes());
@@ -411,8 +471,38 @@ fn h2_compression_and_hybrid_couplings_on_larger_grid() {
         h2.bytes(),
         h_bytes
     );
+    let h_rounded = HMatrix::build(&tree, &src).unwrap().rounded(1e-3);
+    let h_rounded_bytes = h_rounded.bytes();
+    let h2_rounded = h_rounded.into_h2(&tree, &H2Options::new(1e-4)).unwrap();
     assert!(
-        h2.dense_coupling_count() > 0 || h2.factored_coupling_count() > 0,
-        "expected far-field couplings"
+        h2_rounded.bytes() < h_rounded_bytes,
+        "expected rounded H2 ({}) to stay below rounded HMatrix ({h_rounded_bytes})",
+        h2_rounded.bytes()
     );
+
+    let h2_stream = H2Matrix::build_symmetric(&tree, &src, &H2Options::new(1e-4)).unwrap();
+    assert!(h2_stream.is_symmetric() && h2_stream.bytes() < h_bytes);
+    assert!(h2_stream.product_bytes(4) > 0);
+    assert_eq!(h2_stream.product_bytes(0), 0);
+
+    let n = tree.n();
+    let diag = h2_stream.diagonal();
+    assert_eq!(diag.len(), n);
+    let mut e_j = vec![C::zero(); n];
+    let mut col_j = vec![C::zero(); n];
+    let entry_bound = LAPACK_THRESHOLD * (n as f64) * C::EPSILON;
+    for j in [0usize, 17, n / 2, n - 1] {
+        e_j.fill(C::zero());
+        e_j[j] = C::one();
+        h2_stream.apply(&e_j, &mut col_j);
+        assert!((diag[j] - col_j[j]).norm() <= entry_bound * col_j[j].norm().max(1.0));
+        for i in [0usize, 13, j, n / 3, n - 1] {
+            let val = h2_stream.entry(i, j);
+            let diff = (val - col_j[i]).norm();
+            assert!(
+                diff <= entry_bound * col_j[i].norm().max(1.0),
+                "H2Matrix::entry({i}, {j}) mismatch: diff={diff:.3e}"
+            );
+        }
+    }
 }

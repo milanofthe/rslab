@@ -1698,6 +1698,13 @@ impl<T: Scalar> Lu<T> {
         self.swaps.len()
     }
 
+    pub(crate) fn demoted(&self) -> Lu<T::Low> {
+        Lu {
+            packed: self.packed.demoted(),
+            swaps: self.swaps.clone(),
+        }
+    }
+
     fn can_direct_cols(&self, x: &mut MatMut<'_, T>) -> bool {
         self.swaps.len() <= DENSE_LU_UNBLOCKED_MAX
             && x.cols() > 0
