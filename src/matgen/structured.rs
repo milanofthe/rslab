@@ -1,7 +1,6 @@
 //! Banded and arrow/KKT generators - direct control over fill (bandwidth) and the
 //! symmetric-indefinite saddle-point structure that exercises Bunch-Kaufman 2x2
 //! pivoting.
-#![allow(clippy::needless_range_loop)]
 
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
@@ -58,10 +57,11 @@ mod tests {
     fn banded_is_diagonally_dominant_spd() {
         let a = banded::<f64>(50, 3, 0.5, 1);
         assert_eq!(a.n, 50);
-        for j in 0..a.n {
-            let diag = a.values[a.col_ptr[j]..a.col_ptr[j + 1]]
+        for (j, cols) in a.col_ptr.windows(2).enumerate() {
+            let (lo, hi) = (cols[0], cols[1]);
+            let diag = a.values[lo..hi]
                 .iter()
-                .zip(&a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]])
+                .zip(&a.row_idx[lo..hi])
                 .find(|(_, &r)| r == j)
                 .map(|(&v, _)| v)
                 .unwrap();
@@ -73,10 +73,11 @@ mod tests {
     fn arrow_has_negative_border_and_is_indefinite_shaped() {
         let a = arrow::<f64>(20, 4, 0.01, 1);
         assert_eq!(a.n, 20);
-        for r in 16..20 {
-            let diag = a.values[a.col_ptr[r]..a.col_ptr[r + 1]]
+        for (r, cols) in a.col_ptr.windows(2).enumerate().skip(16) {
+            let (lo, hi) = (cols[0], cols[1]);
+            let diag = a.values[lo..hi]
                 .iter()
-                .zip(&a.row_idx[a.col_ptr[r]..a.col_ptr[r + 1]])
+                .zip(&a.row_idx[lo..hi])
                 .find(|(_, &rr)| rr == r)
                 .map(|(&v, _)| v)
                 .unwrap();

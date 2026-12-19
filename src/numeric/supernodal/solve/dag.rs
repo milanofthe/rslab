@@ -39,10 +39,10 @@
 //! after a triangle, the triangle after its last product) runs where its
 //! inputs were made.
 
-use super::{
-    chunk_align, chunk_rows, gather_rows, sub_indexed, tile_chunk_rows, NodeView, PlanWork, Shared,
-    SolvePlan, NONE,
+use super::kernels::{
+    chunk_align, chunk_rows, gather_rows, sub_indexed, tile_chunk_rows, NodeView,
 };
+use super::{PlanWork, Shared, SolvePlan, NONE};
 use crate::constants::PANEL_BLOCK;
 use crate::scalar::Scalar;
 use rspool::Spawn;
@@ -566,8 +566,8 @@ impl<T: Scalar> SolvePlan<T> {
         dag.base.clear();
         dag.chunk_ptr.clear();
         let (mut at, mut chunks) = (0, 0);
-        for ti in 0..nt {
-            let nd = self.view(self.top[ti]);
+        for &sn in &self.top {
+            let nd = self.view(sn);
             let nb = tiles_of(nd.w);
             let nc = self.node_chunks(true, nd.m, nd.w.min(PANEL_BLOCK), nr);
             dag.base.push(at);
@@ -581,7 +581,7 @@ impl<T: Scalar> SolvePlan<T> {
         let mut tiles = std::mem::take(&mut dag.tiles);
         tiles.clear();
         let dag = &work.dag;
-        for ti in 0..nt {
+        for (ti, (&sn, &p)) in self.top.iter().zip(&self.top_parent).enumerate() {
             let nd = fwd_node(self, dag, nr, ti);
             debug_assert_eq!(nd.len(), dag.base[ti + 1] - dag.base[ti]);
             let set = |i: usize, v: usize| dag.open[i].store(v as u32, Ordering::Relaxed);
@@ -605,13 +605,12 @@ impl<T: Scalar> SolvePlan<T> {
             let kids = self.top_kids_ptr[ti + 1] - self.top_kids_ptr[ti];
             set(nd.kids(), kids);
             set(nd.done(), nd.nc.max(1) + usize::from(kids > 0));
-            let p = self.top_parent[ti];
             let pn = (p != NONE).then(|| fwd_node(self, dag, nr, p as usize));
             for c in 0..nd.nc {
                 let mut reach = (0, 0);
                 if let Some(pn) = &pn {
                     let r = chunk_rows(c, nd.nc, nd.m, nr);
-                    let r0 = self.row_ptr[self.top[ti] as usize];
+                    let r0 = self.row_ptr[sn as usize];
                     let list = &self.rows[r0 + r.start..r0 + r.end];
                     let a = list.partition_point(|&x| (x as usize) < pn.c0);
                     let e = list.partition_point(|&x| (x as usize) < pn.c0 + pn.w);
@@ -665,8 +664,8 @@ impl<T: Scalar> SolvePlan<T> {
         let dag = &mut work.dag;
         dag.base.clear();
         let mut at = 0;
-        for ti in 0..nt {
-            let nd = self.view(self.top[ti]);
+        for &sn in &self.top {
+            let nd = self.view(sn);
             dag.base.push(at);
             at += 2 * tiles_of(nd.w);
         }
@@ -679,9 +678,9 @@ impl<T: Scalar> SolvePlan<T> {
             g: Shared(work.top_acc.as_mut_ptr(), work.top_acc.len()),
             dag: &work.dag,
         };
-        for ti in 0..nt {
-            let view = self.view(self.top[ti]);
-            let (nb, base) = (tiles_of(view.w), bwd.dag.base[ti]);
+        for (&sn, &base) in self.top.iter().zip(&bwd.dag.base) {
+            let view = self.view(sn);
+            let nb = tiles_of(view.w);
             for (b, (jb, je, _, _)) in view.lay.blocks().enumerate() {
                 let (off, inner) = bwd.chunks(view.w, view.m, jb, je);
                 let set = |i: usize, v: usize| bwd.dag.open[i].store(v as u32, Ordering::Relaxed);
