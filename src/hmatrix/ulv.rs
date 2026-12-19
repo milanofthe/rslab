@@ -252,7 +252,7 @@ impl<T: Scalar> H2Ulv<T> {
 
     /// Total bytes occupied by all stored scalars in the factorization.
     pub fn bytes(&self) -> usize {
-        self.stored() * std::mem::size_of::<T>()
+        self.rotation_bytes() + self.factor_bytes()
     }
 
     /// Demotes the entire factorization to `T::Low` for
@@ -309,11 +309,9 @@ impl<T: Scalar> H2Ulv<T> {
             for wave in &level.waves {
                 for step in wave {
                     let t = step.cluster;
-                    let d = step.pivot.n();
                     let s_row = step.s_row;
-                    let r_len = d * cols;
-                    let mut b_r = MatMut::from_col_major(&mut r_scratch[..r_len], d, cols);
-                    copy_rows_into(b_r.rb_mut(), b_buf[t].as_ref(), s_row);
+                    let mut b_r =
+                        load_redundant(&b_buf[t], s_row, step.pivot.n(), cols, &mut r_scratch);
                     if self.symmetric {
                         if s_row > 0 {
                             gemm(
@@ -404,11 +402,9 @@ impl<T: Scalar> H2Ulv<T> {
             for wave in level.waves.iter().rev() {
                 for step in wave {
                     let t = step.cluster;
-                    let d = step.pivot.n();
                     let s_col = step.s_col;
-                    let r_len = d * cols;
-                    let mut x_r = MatMut::from_col_major(&mut r_scratch[..r_len], d, cols);
-                    copy_rows_into(x_r.rb_mut(), x_buf[t].as_ref(), s_col);
+                    let mut x_r =
+                        load_redundant(&x_buf[t], s_col, step.pivot.n(), cols, &mut r_scratch);
                     if s_col > 0 {
                         gemm(
                             x_r.rb_mut(),
@@ -523,12 +519,20 @@ impl<T: Scalar> Preconditioner<T> for H2Ulv<T> {
     }
 }
 
-fn copy_rows_into<T: Scalar>(mut dst: MatMut<'_, T>, src: MatRef<'_, T>, row_start: usize) {
-    for j in 0..dst.cols() {
-        for i in 0..dst.rows() {
-            dst.set(i, j, src.get(row_start + i, j));
+fn load_redundant<'a, T: Scalar>(
+    src: &Mat<T>,
+    row_start: usize,
+    d: usize,
+    cols: usize,
+    scratch: &'a mut [T],
+) -> MatMut<'a, T> {
+    let mut dst = MatMut::from_col_major(&mut scratch[..d * cols], d, cols);
+    for j in 0..cols {
+        for i in 0..d {
+            dst.set(i, j, src[(row_start + i, j)]);
         }
     }
+    dst
 }
 
 fn write_rows<T: Scalar>(dst: &mut Mat<T>, row_start: usize, src: MatRef<'_, T>) {
@@ -1396,15 +1400,17 @@ impl<T: Scalar> H2Matrix<T> {
                     let mut target_keep = HashMap::new();
                     local_scales.insert(t, diag_scales.get(&t).copied().unwrap_or(0.0));
                     target_keep.insert(t, (sr, sc));
+                    for &nbr in r_nbrs.iter().chain(c_nbrs.iter()) {
+                        local_scales.insert(nbr, diag_scales.get(&nbr).copied().unwrap_or(0.0));
+                        let keep = if info.depth[nbr] == ell {
+                            (s_row[nbr], s_col[nbr])
+                        } else {
+                            (cur_rows[nbr], cur_cols[nbr])
+                        };
+                        target_keep.insert(nbr, keep);
+                    }
 
                     for &j in r_nbrs {
-                        local_scales.insert(j, diag_scales.get(&j).copied().unwrap_or(0.0));
-                        let kj = if info.depth[j] == ell {
-                            (s_row[j], s_col[j])
-                        } else {
-                            (cur_rows[j], cur_cols[j])
-                        };
-                        target_keep.insert(j, kj);
                         if symmetric && j < t {
                             if let Some(m) = active.remove(&(j, t)) {
                                 let a_tr = transpose_mat(m.as_ref().sub(0, m.rows(), sc, d));
@@ -1424,13 +1430,6 @@ impl<T: Scalar> H2Matrix<T> {
 
                     if !symmetric {
                         for &i in c_nbrs {
-                            local_scales.insert(i, diag_scales.get(&i).copied().unwrap_or(0.0));
-                            let ki = if info.depth[i] == ell {
-                                (s_row[i], s_col[i])
-                            } else {
-                                (cur_rows[i], cur_cols[i])
-                            };
-                            target_keep.insert(i, ki);
                             if let Some(m) = active.remove(&(i, t)) {
                                 let a_it = copy_sub(m.as_ref(), 0, m.rows(), sc, d);
                                 col_blocks.push((i, a_it));
