@@ -238,7 +238,7 @@ fn bidiagonalize_panel<T: Scalar>(
 ) {
     let (m, n) = (a.rows(), a.cols());
     let (mr, nc) = (m - k0, n - k0);
-    let mut panel = BidiagPanel::new(mr, nc, nb);
+    let mut panel: BidiagPanel<T> = BidiagPanel::new(mr, nc, nb);
     let mut row_buf = vec![T::zero(); nc];
     let mut tmp = vec![T::zero(); mr.max(nc)];
 
