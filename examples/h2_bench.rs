@@ -121,8 +121,9 @@ fn run_case(
     k: f64,
     h2_tol: f64,
     nrhs: usize,
+    symmetric: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (tree, src) = SphereHelmholtz::new(n, leaf, k, 1.5, 1e-5, false)?;
+    let (tree, src) = SphereHelmholtz::new(n, leaf, k, 1.5, 1e-5, symmetric)?;
 
     let t0 = Instant::now();
     let h = HMatrix::build(&tree, &src)?;
@@ -147,7 +148,11 @@ fn run_case(
 
     let opts = H2Options::new(h2_tol);
     let t0 = Instant::now();
-    let h2 = H2Matrix::from_hmatrix(&tree, &h, &opts)?;
+    let h2 = if symmetric {
+        H2Matrix::build_symmetric(&tree, &src, &opts)?
+    } else {
+        H2Matrix::from_hmatrix(&tree, &h, &opts)?
+    };
     let t_h2_comp = t0.elapsed().as_secs_f64() * 1e3;
     let mut y_h2 = vec![C::new(0.0, 0.0); n * nrhs];
     h2.apply_block(&x, &mut y_h2, nrhs);
@@ -187,25 +192,43 @@ fn run_case(
 
     let g_h2lu = gmres_block(&h, &x, nrhs, &h2lu, &gmres_settings, None, None)?;
 
+    let t0 = Instant::now();
+    let ulv = h2.lu(1e-2, 0.0)?;
+    let t_ulv = t0.elapsed().as_secs_f64() * 1e3;
+    let mut z_ulv = vec![C::new(0.0, 0.0); n * nrhs];
+    ulv.apply_block(&x, &mut z_ulv, nrhs, n)?;
+    let t0 = Instant::now();
+    for _ in 0..5 {
+        ulv.apply_block(&x, &mut z_ulv, nrhs, n)?;
+    }
+    let t_ulv_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+    let g_ulv = gmres_block(&h, &x, nrhs, &ulv, &gmres_settings, None, None)?;
+
+    let t0 = Instant::now();
+    let ulv0 = h2.lu(1.0, 0.0)?;
+    let t_ulv0 = t0.elapsed().as_secs_f64() * 1e3;
+    let mut z_ulv0 = vec![C::new(0.0, 0.0); n * nrhs];
+    ulv0.apply_block(&x, &mut z_ulv0, nrhs, n)?;
+    let t0 = Instant::now();
+    for _ in 0..5 {
+        ulv0.apply_block(&x, &mut z_ulv0, nrhs, n)?;
+    }
+    let t_ulv0_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+    let g_ulv0 = gmres_block(&h, &x, nrhs, &ulv0, &gmres_settings, None, None)?;
+
+    let sym_tag = if symmetric { "sym" } else { "gen" };
     println!(
-        "CASE n={n} leaf={leaf:3} k={k:.1} tol={h2_tol:.0e} | OP H={:.2}MB ({t_h_build:.0}ms, apply {t_h_apply:.2}ms) -> H2={:.2}MB (basis {:.2} near {:.2} far {:.2}, d/f {}/{}, comp {t_h2_comp:.0}ms, apply {t_h2_apply:.2}ms, err {op_err:.2e}) | LU HLu={:.2}MB ({t_hlu:.0}ms, apply {t_hlu_apply:.2}ms, gmres {}it) -> H2Lu={:.2}MB (basis {:.2} near {:.2} far {:.2} piv {:.2}, d/f {}/{}, comp {t_h2lu_comp:.0}ms, apply {t_h2lu_apply:.2}ms, err {lu_err:.2e}, gmres {}it)",
+        "CASE {sym_tag} n={n} leaf={leaf:3} k={k:.1} | OP H={:.2}MB ({t_h_build:.0}ms, apply {t_h_apply:.2}ms) -> H2={:.2}MB (comp {t_h2_comp:.0}ms, apply {t_h2_apply:.2}ms, err {op_err:.2e}) | HLu={:.2}MB ({t_hlu:.0}ms, apply {t_hlu_apply:.2}ms, {}it) | H2Lu={:.2}MB (comp {t_h2lu_comp:.0}ms, apply {t_h2lu_apply:.2}ms, err {lu_err:.2e}, {}it) | ULV(1e-2)={:.2}MB ({t_ulv:.0}ms, apply {t_ulv_apply:.2}ms, {}it) | ULV(zf)={:.2}MB ({t_ulv0:.0}ms, apply {t_ulv0_apply:.2}ms, {}it)",
         h_bytes as f64 / 1e6,
         h2.bytes() as f64 / 1e6,
-        h2.basis_bytes() as f64 / 1e6,
-        h2.near_bytes() as f64 / 1e6,
-        h2.far_bytes() as f64 / 1e6,
-        h2.dense_coupling_count(),
-        h2.factored_coupling_count(),
         hlu_bytes as f64 / 1e6,
         g_hlu.iters,
         h2lu.bytes() as f64 / 1e6,
-        h2lu.basis_bytes() as f64 / 1e6,
-        h2lu.near_bytes() as f64 / 1e6,
-        h2lu.far_bytes() as f64 / 1e6,
-        h2lu.pivot_bytes() as f64 / 1e6,
-        h2lu.dense_coupling_count(),
-        h2lu.factored_coupling_count(),
         g_h2lu.iters,
+        ulv.bytes() as f64 / 1e6,
+        g_ulv.iters,
+        ulv0.bytes() as f64 / 1e6,
+        g_ulv0.iters,
     );
     Ok(())
 }
@@ -218,11 +241,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = Arc::new(rspool::Workers::new(threads)?);
     rspool::install(workers, || -> Result<(), Box<dyn std::error::Error>> {
         println!("H2 benchmark on {threads} threads, 16 RHS");
-        for &n in &[2048usize, 4096] {
-            for &leaf in &[128usize, 64, 32] {
-                run_case(n, leaf, 2.0, 1e-4, 16)?;
+        for &symmetric in &[true, false] {
+            for &leaf in &[64usize, 32] {
+                run_case(4096, leaf, 2.0, 1e-4, 16, symmetric)?;
             }
         }
+        run_case(8192, 32, 2.0, 1e-4, 16, true)?;
         Ok(())
     })?;
     Ok(())

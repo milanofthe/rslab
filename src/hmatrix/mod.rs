@@ -38,6 +38,7 @@ mod sum;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod ulv;
 
 pub use crate::dense::qr::Bound;
 pub use basis::{BasisWeight, ClusterBasis, H2Options};
@@ -48,3 +49,4 @@ pub use low_rank::LowRank;
 pub use lu::HLu;
 pub use matrix::{BlockSource, Entries, HMatrix};
 pub use tree::{Cluster, ClusterTree};
+pub use ulv::H2Ulv;
