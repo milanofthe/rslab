@@ -794,7 +794,7 @@ pub(super) fn dotu<T: Scalar>(x: &[T], y: &[T]) -> T {
 }
 
 #[inline]
-pub(super) fn norm2<T: Scalar>(x: &[T]) -> f64 {
+pub(crate) fn norm2<T: Scalar>(x: &[T]) -> f64 {
     if !is_simd_scalar::<T>() {
         return x.iter().map(|v| v.magnitude_sq()).sum::<f64>().sqrt();
     }

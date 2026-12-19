@@ -153,7 +153,7 @@ fn gemm_and_qr_ratios<T: Sample>() {
         assert!(distance(&c, &exact) <= bound);
     }
 
-    for (m, k) in [(40, 12), (12, 12), (9, 20)] {
+    for (m, k) in [(40, 12), (12, 12), (9, 20), (96, 72), (48, 48), (30, 64)] {
         let mut a: Mat<T> = random(m, k, &mut rng);
         a.col_mut(3)[3..].fill(T::zero());
         let qr = Qr::of(a.clone());
@@ -181,24 +181,25 @@ fn gemm_and_qr_ratios<T: Sample>() {
         );
     }
 
-    let (m, n) = (24, 10);
-    let (a, _) = decade_matrix::<T>(m, n, &mut rng);
-    let largest_col = (0..n).map(|j| norm(a.col(j))).fold(0.0, f64::max);
-    let rounding = LAPACK_THRESHOLD * m as f64 * T::UNIT_ROUNDOFF * frobenius(&a);
-    for tol in [1e-1, 1e-3] {
-        let qr = Qr::pivoted(a.clone(), Bound::Relative(tol));
-        let (q, r) = (q_of(&qr), qr.r());
-        assert!(qr.rank() < n && qr.remainder() <= tol * largest_col);
-        assert!(distance(&triple_sum(&q, &r), &a) <= qr.remainder() + rounding);
-        assert!(off_orthonormal(&q) / (m as f64 * T::UNIT_ROUNDOFF) <= LAPACK_THRESHOLD);
+    for (m, n) in [(24, 10), (72, 48), (96, 72)] {
+        let (a, _) = decade_matrix::<T>(m, n, &mut rng);
+        let largest_col = (0..n).map(|j| norm(a.col(j))).fold(0.0, f64::max);
+        let rounding = LAPACK_THRESHOLD * m as f64 * T::UNIT_ROUNDOFF * frobenius(&a);
+        for tol in [1e-1, 1e-3] {
+            let qr = Qr::pivoted(a.clone(), Bound::Relative(tol));
+            let (q, r) = (q_of(&qr), qr.r());
+            assert!(qr.rank() < n && qr.remainder() <= tol * largest_col);
+            assert!(distance(&triple_sum(&q, &r), &a) <= qr.remainder() + rounding);
+            assert!(off_orthonormal(&q) / (m as f64 * T::UNIT_ROUNDOFF) <= LAPACK_THRESHOLD);
+        }
+        let all = Qr::pivoted(a.clone(), Bound::Relative(0.0));
+        assert!(distance(&triple_sum(&q_of(&all), &all.r()), &a) <= rounding);
     }
-    let all = Qr::pivoted(a.clone(), Bound::Relative(0.0));
-    assert!(distance(&triple_sum(&q_of(&all), &all.r()), &a) <= rounding);
 }
 
 fn svd_and_least_squares_ratios<T: Sample>() {
     let mut rng = Rng::new(13);
-    for (m, n) in [(30, 12), (12, 12), (8, 17)] {
+    for (m, n) in [(30, 12), (12, 12), (8, 17), (50, 36), (80, 68), (90, 28), (28, 52)] {
         let a: Mat<T> = random(m, n, &mut rng);
         let s = jacobi_svd(a.as_ref()).unwrap();
         let rank = m.min(n);

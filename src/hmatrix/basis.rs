@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::dense::qr::{Bound, Qr};
-use crate::dense::svd::jacobi_svd;
+use crate::dense::svd::svd_left;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, threads, Work};
@@ -223,7 +223,7 @@ fn orthonormal_basis<T: Scalar>(
         return Ok(Mat::zeros(rows, 0));
     }
     let r_adj = Mat::from_fn(rows, r_rows, |i, j| acc_r[(j, i)].conj());
-    let svd = jacobi_svd(r_adj.as_ref())?;
+    let svd = svd_left(r_adj.as_ref())?;
     let total = svd.s.iter().fold(0.0_f64, |acc, &s| acc.hypot(s));
     if total == 0.0 {
         return Ok(Mat::zeros(rows, 0));
