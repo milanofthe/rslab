@@ -1,18 +1,18 @@
-//! Hybrid dense or factored H2 couplings with per-block precision and shared
-//! compression, rounding, and lookup helpers for [`H2Matrix`](super::H2Matrix)
-//! and [`H2Lu`](super::H2Lu).
+//! Hybrid dense or factored H2 couplings built on [`Held`] blocks, together
+//! with shared compression, rounding, and cluster lookup helpers for
+//! [`H2Matrix`](super::H2Matrix) and [`H2Lu`](super::H2Lu).
 
 use std::collections::HashMap;
 
 use crate::constants::SINGLE_MARGIN;
-use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
+use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use rspool::{map, map_owned, Work};
 
 use super::basis::{ClusterBasis, H2Options, RawFar};
 use super::low_rank::LowRank;
-use super::matrix::{Held, APPLY_RATE, COPY_RATE};
+use super::matrix::{Held, Leaf, APPLY_RATE, COPY_RATE};
 use super::tree::ClusterTree;
 
 fn push_promoted<T: Scalar>(src: MatRef<'_, T::Low>, wide: &mut Vec<T>) {
@@ -107,115 +107,48 @@ fn eval_factored_coupling_subblock<T: Scalar>(
     gemm(out, false, ua.as_ref(), vb.as_ref().t(), T::one());
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum Coupling<T> {
-    Dense(Mat<T>),
-    Factored(LowRank<T>),
-}
-
-impl<T: Scalar> Coupling<T> {
-    fn from_projected(u_hat: Mat<T>, v_hat: Mat<T>) -> Self {
-        let (kt, ks, r) = (u_hat.rows(), v_hat.rows(), u_hat.cols());
-        if kt == 0 || ks == 0 || r == 0 {
-            return Coupling::Dense(Mat::zeros(kt, ks));
-        }
-        if r.saturating_mul(kt + ks) < kt.saturating_mul(ks) {
-            Coupling::Factored(LowRank::from_mats(u_hat, v_hat))
-        } else {
-            let mut s = Mat::zeros(kt, ks);
-            gemm(
-                s.as_mut(),
-                false,
-                u_hat.as_ref(),
-                v_hat.as_ref().t(),
-                T::one(),
-            );
-            Coupling::Dense(s)
-        }
+fn coupling_from_projected<T: Scalar>(
+    u_hat: Mat<T>,
+    v_hat: Mat<T>,
+    low_precision: bool,
+) -> Held<T> {
+    let (kt, ks, r) = (u_hat.rows(), v_hat.rows(), u_hat.cols());
+    let leaf = if kt == 0 || ks == 0 || r == 0 {
+        Leaf::Dense(Mat::zeros(kt, ks))
+    } else if r.saturating_mul(kt + ks) < kt.saturating_mul(ks) {
+        Leaf::LowRank(LowRank::from_mats(u_hat, v_hat))
+    } else {
+        let mut s = Mat::zeros(kt, ks);
+        gemm(
+            s.as_mut(),
+            false,
+            u_hat.as_ref(),
+            v_hat.as_ref().t(),
+            T::one(),
+        );
+        Leaf::Dense(s)
+    };
+    if low_precision && std::mem::size_of::<T::Low>() < std::mem::size_of::<T>() {
+        Held::Low(leaf.demoted())
+    } else {
+        Held::Full(leaf)
     }
-
-    fn stored(&self) -> usize {
-        match self {
-            Coupling::Dense(s) => s.rows() * s.cols(),
-            Coupling::Factored(lr) => lr.rank() * (lr.rows() + lr.cols()),
-        }
-    }
-
-    fn is_dense(&self) -> bool {
-        matches!(self, Coupling::Dense(_))
-    }
-
-    fn frobenius(&self) -> f64 {
-        match self {
-            Coupling::Dense(s) => norm(s.col_major()),
-            Coupling::Factored(lr) => lr.frobenius(),
-        }
-    }
-
-    fn apply_add(
-        &self,
-        transposed: bool,
-        alpha: T,
-        x: MatRef<'_, T>,
-        y: MatMut<'_, T>,
-        inner_scratch: &mut Vec<T>,
-    ) {
-        if x.rows() == 0 || x.cols() == 0 || y.rows() == 0 {
-            return;
-        }
-        match self {
-            Coupling::Dense(s) if transposed => gemm(y, true, s.as_ref().t(), x, alpha),
-            Coupling::Dense(s) => gemm(y, true, s.as_ref(), x, alpha),
-            Coupling::Factored(lr) => {
-                let (u, v) = lr.factors();
-                let (left, right) = if transposed { (v, u) } else { (u, v) };
-                apply_factored_pair(left, right, alpha, x, y, inner_scratch);
-            }
-        }
-    }
-
-    fn to_dense(&self) -> Mat<T> {
-        match self {
-            Coupling::Dense(s) => s.clone(),
-            Coupling::Factored(lr) => {
-                let (u, v) = lr.factors();
-                let mut out = Mat::zeros(lr.rows(), lr.cols());
-                if lr.rank() > 0 {
-                    gemm(out.as_mut(), false, u, v.t(), T::one());
-                }
-                out
-            }
-        }
-    }
-
-    fn demoted(&self) -> Coupling<T::Low> {
-        match self {
-            Coupling::Dense(s) => Coupling::Dense(s.demoted()),
-            Coupling::Factored(lr) => Coupling::Factored(lr.demoted()),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum HeldCoupling<T: Scalar> {
-    Full(Coupling<T>),
-    Low(Coupling<T::Low>),
 }
 
 pub(super) fn dot_unconjugated<T: Scalar>(a: &[T], b: &[T]) -> T {
     a.iter().zip(b).fold(T::zero(), |sum, (&x, &y)| sum + x * y)
 }
 
-fn coupling_vec_product<S: Scalar, T: Scalar>(
-    coupling: &Coupling<S>,
+fn leaf_vec_product<S: Scalar, T: Scalar>(
+    leaf: &Leaf<S>,
     vec: &[T],
     out: &mut [T],
     from_left: bool,
     wide: impl Fn(S) -> T,
 ) {
     out.fill(T::zero());
-    match coupling {
-        Coupling::Dense(s) => {
+    match leaf {
+        Leaf::Dense(s) => {
             if from_left {
                 for (j, slot) in out.iter_mut().take(s.cols()).enumerate() {
                     let col = s.col(j);
@@ -234,7 +167,7 @@ fn coupling_vec_product<S: Scalar, T: Scalar>(
                 }
             }
         }
-        Coupling::Factored(lr) => {
+        Leaf::LowRank(lr) => {
             let (a, b) = lr.factors();
             let (src_f, dst_f) = if from_left { (a, b) } else { (b, a) };
             for r in 0..lr.rank() {
@@ -250,134 +183,82 @@ fn coupling_vec_product<S: Scalar, T: Scalar>(
     }
 }
 
-impl<T: Scalar> HeldCoupling<T> {
-    fn from_projected(u_hat: Mat<T>, v_hat: Mat<T>, low_precision: bool) -> Self {
-        let coupling = Coupling::from_projected(u_hat, v_hat);
-        if low_precision && std::mem::size_of::<T::Low>() < std::mem::size_of::<T>() {
-            HeldCoupling::Low(coupling.demoted())
-        } else {
-            HeldCoupling::Full(coupling)
+pub(super) fn coupling_mul_vec<T: Scalar>(
+    coupling: &Held<T>,
+    vec: &[T],
+    out: &mut [T],
+    from_left: bool,
+) {
+    match coupling {
+        Held::Full(c) => leaf_vec_product(c, vec, out, from_left, |x| x),
+        Held::Low(c) => leaf_vec_product(c, vec, out, from_left, T::promote),
+    }
+}
+
+pub(super) fn coupling_eval_subblock<T: Scalar>(
+    coupling: &Held<T>,
+    u_sub: MatRef<'_, T>,
+    v_sub: MatRef<'_, T>,
+    wide: &mut Vec<T>,
+) -> Mat<T> {
+    let (nr, nc) = (u_sub.rows(), v_sub.rows());
+    let mut out = Mat::zeros(nr, nc);
+    if nr == 0 || nc == 0 || u_sub.cols() == 0 || v_sub.cols() == 0 {
+        return out;
+    }
+    match coupling {
+        Held::Full(Leaf::Dense(s)) => {
+            eval_dense_coupling_subblock(u_sub, s.as_ref(), v_sub, out.as_mut());
+        }
+        Held::Low(Leaf::Dense(s)) => {
+            let mat = promote_mat(s.as_ref(), wide);
+            eval_dense_coupling_subblock(u_sub, mat, v_sub, out.as_mut());
+        }
+        Held::Full(Leaf::LowRank(lr)) => {
+            let (a, b) = lr.factors();
+            eval_factored_coupling_subblock(u_sub, a, b, v_sub, out.as_mut());
+        }
+        Held::Low(Leaf::LowRank(lr)) => {
+            let (a, b) = lr.factors();
+            let (a_w, b_w) = promote_pair(a, b, wide);
+            eval_factored_coupling_subblock(u_sub, a_w, b_w, v_sub, out.as_mut());
         }
     }
+    out
+}
 
-    pub(super) fn stored(&self) -> usize {
-        match self {
-            HeldCoupling::Full(c) => c.stored(),
-            HeldCoupling::Low(c) => c.stored(),
-        }
+pub(super) fn coupling_apply_add<T: Scalar>(
+    coupling: &Held<T>,
+    transposed: bool,
+    alpha: T,
+    x: MatRef<'_, T>,
+    y: MatMut<'_, T>,
+    (wide, inner_scratch): &mut (Vec<T>, Vec<T>),
+) {
+    if x.rows() == 0 || x.cols() == 0 || y.rows() == 0 {
+        return;
     }
-
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            HeldCoupling::Full(c) => c.stored() * std::mem::size_of::<T>(),
-            HeldCoupling::Low(c) => c.stored() * std::mem::size_of::<T::Low>(),
+    match coupling {
+        Held::Full(Leaf::Dense(s)) if transposed => gemm(y, true, s.as_ref().t(), x, alpha),
+        Held::Full(Leaf::Dense(s)) => gemm(y, true, s.as_ref(), x, alpha),
+        Held::Full(Leaf::LowRank(lr)) => {
+            let (u, v) = lr.factors();
+            let (left, right) = if transposed { (v, u) } else { (u, v) };
+            apply_factored_pair(left, right, alpha, x, y, inner_scratch);
         }
-    }
-
-    pub(super) fn is_dense(&self) -> bool {
-        match self {
-            HeldCoupling::Full(c) => c.is_dense(),
-            HeldCoupling::Low(c) => c.is_dense(),
-        }
-    }
-
-    fn frobenius(&self) -> f64 {
-        match self {
-            HeldCoupling::Full(c) => c.frobenius(),
-            HeldCoupling::Low(c) => c.frobenius(),
-        }
-    }
-
-    pub(super) fn mul_vec(&self, vec: &[T], out: &mut [T], from_left: bool) {
-        match self {
-            HeldCoupling::Full(c) => coupling_vec_product(c, vec, out, from_left, |x| x),
-            HeldCoupling::Low(c) => coupling_vec_product(c, vec, out, from_left, T::promote),
-        }
-    }
-
-    pub(super) fn to_dense(&self) -> Mat<T> {
-        match self {
-            HeldCoupling::Full(c) => c.to_dense(),
-            HeldCoupling::Low(c) => {
-                let low = c.to_dense();
-                Mat::from_fn(low.rows(), low.cols(), |i, j| T::promote(low[(i, j)]))
+        Held::Low(Leaf::Dense(s)) => {
+            let mat = promote_mat(s.as_ref(), wide);
+            if transposed {
+                gemm(y, true, mat.t(), x, alpha);
+            } else {
+                gemm(y, true, mat, x, alpha);
             }
         }
-    }
-
-    pub(super) fn eval_subblock(
-        &self,
-        u_sub: MatRef<'_, T>,
-        v_sub: MatRef<'_, T>,
-        wide: &mut Vec<T>,
-    ) -> Mat<T> {
-        let (nr, nc) = (u_sub.rows(), v_sub.rows());
-        let mut out = Mat::zeros(nr, nc);
-        if nr == 0 || nc == 0 || u_sub.cols() == 0 || v_sub.cols() == 0 {
-            return out;
-        }
-        match self {
-            HeldCoupling::Full(Coupling::Dense(s)) => {
-                eval_dense_coupling_subblock(u_sub, s.as_ref(), v_sub, out.as_mut());
-            }
-            HeldCoupling::Low(Coupling::Dense(s)) => {
-                let mat = promote_mat(s.as_ref(), wide);
-                eval_dense_coupling_subblock(u_sub, mat, v_sub, out.as_mut());
-            }
-            HeldCoupling::Full(Coupling::Factored(lr)) => {
-                let (a, b) = lr.factors();
-                eval_factored_coupling_subblock(u_sub, a, b, v_sub, out.as_mut());
-            }
-            HeldCoupling::Low(Coupling::Factored(lr)) => {
-                let (a, b) = lr.factors();
-                let (a_w, b_w) = promote_pair(a, b, wide);
-                eval_factored_coupling_subblock(u_sub, a_w, b_w, v_sub, out.as_mut());
-            }
-        }
-        out
-    }
-
-    fn demoted(&self) -> HeldCoupling<T::Low> {
-        match self {
-            HeldCoupling::Full(c) => HeldCoupling::Full(c.demoted()),
-            HeldCoupling::Low(c) => HeldCoupling::Full(c.clone()),
-        }
-    }
-
-    fn round_low(self) -> Self {
-        match self {
-            HeldCoupling::Full(c) => HeldCoupling::Low(c.demoted()),
-            low @ HeldCoupling::Low(_) => low,
-        }
-    }
-
-    pub(super) fn apply_add(
-        &self,
-        transposed: bool,
-        alpha: T,
-        x: MatRef<'_, T>,
-        y: MatMut<'_, T>,
-        (wide, inner_scratch): &mut (Vec<T>, Vec<T>),
-    ) {
-        if x.rows() == 0 || x.cols() == 0 || y.rows() == 0 {
-            return;
-        }
-        match self {
-            HeldCoupling::Full(c) => c.apply_add(transposed, alpha, x, y, inner_scratch),
-            HeldCoupling::Low(Coupling::Dense(s)) => {
-                let mat = promote_mat(s.as_ref(), wide);
-                if transposed {
-                    gemm(y, true, mat.t(), x, alpha);
-                } else {
-                    gemm(y, true, mat, x, alpha);
-                }
-            }
-            HeldCoupling::Low(Coupling::Factored(lr)) => {
-                let (u, v) = lr.factors();
-                let (left, right) = if transposed { (v, u) } else { (u, v) };
-                let (left_w, right_w) = promote_pair(left, right, wide);
-                apply_factored_pair(left_w, right_w, alpha, x, y, inner_scratch);
-            }
+        Held::Low(Leaf::LowRank(lr)) => {
+            let (u, v) = lr.factors();
+            let (left, right) = if transposed { (v, u) } else { (u, v) };
+            let (left_w, right_w) = promote_pair(left, right, wide);
+            apply_factored_pair(left_w, right_w, alpha, x, y, inner_scratch);
         }
     }
 }
@@ -386,7 +267,7 @@ impl<T: Scalar> HeldCoupling<T> {
 pub(super) struct FarBlock<T: Scalar> {
     pub(super) row: usize,
     pub(super) col: usize,
-    pub(super) coupling: HeldCoupling<T>,
+    pub(super) coupling: Held<T>,
 }
 
 impl<T: Scalar> FarBlock<T> {
@@ -394,7 +275,7 @@ impl<T: Scalar> FarBlock<T> {
         FarBlock {
             row: self.row,
             col: self.col,
-            coupling: self.coupling.demoted(),
+            coupling: Held::Full(self.coupling.low()),
         }
     }
 }
@@ -448,11 +329,15 @@ fn map_by_copy_work<T: Scalar, X: Send>(
     map_owned(items, entries, f)
 }
 
-pub(super) fn round_held_leaves<T: Scalar>(leaves: Vec<Held<T>>, threshold: f64) -> Vec<Held<T>> {
-    map_by_copy_work::<T, _>(leaves, Held::stored, |held| match held {
+fn round_held<T: Scalar>(held: Held<T>, threshold: f64) -> Held<T> {
+    match held {
         Held::Full(leaf) if leaf.frobenius() <= threshold => Held::Low(leaf.demoted()),
         held => held,
-    })
+    }
+}
+
+pub(super) fn round_held_leaves<T: Scalar>(leaves: Vec<Held<T>>, threshold: f64) -> Vec<Held<T>> {
+    map_by_copy_work::<T, _>(leaves, Held::stored, |held| round_held(held, threshold))
 }
 
 pub(super) fn round_far_blocks<T: Scalar>(
@@ -463,9 +348,7 @@ pub(super) fn round_far_blocks<T: Scalar>(
         far,
         |b| b.coupling.stored(),
         |mut block| {
-            if block.coupling.frobenius() <= threshold {
-                block.coupling = block.coupling.round_low();
-            }
+            block.coupling = round_held(block.coupling, threshold);
             block
         },
     )
@@ -575,7 +458,7 @@ pub(super) fn compress_far_blocks<T: Scalar>(
         FarBlock {
             row: item.row,
             col: item.col,
-            coupling: HeldCoupling::from_projected(u_hat, v_hat, item.low_precision),
+            coupling: coupling_from_projected(u_hat, v_hat, item.low_precision),
         }
     });
 

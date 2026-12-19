@@ -114,6 +114,37 @@ pub(super) struct Part {
     pub(super) cols: Vec<At>,
 }
 
+pub(super) fn validate_unknowns(
+    rows: &[usize],
+    cols: &[usize],
+    (m_total, n_total): (usize, usize),
+) -> Result<(), RslabError> {
+    for (unknowns, len) in [(rows, m_total), (cols, n_total)] {
+        if let Some(&outside) = unknowns.iter().find(|&&unknown| unknown >= len) {
+            return Err(RslabError::InvalidInput(format!(
+                "unknown {outside} of {len}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_dense_block(
+    rows: &[usize],
+    cols: &[usize],
+    dims: (usize, usize),
+    out_len: usize,
+) -> Result<(), RslabError> {
+    let expected = rows.len() * cols.len();
+    if out_len != expected {
+        return Err(RslabError::DimensionMismatch {
+            expected,
+            got: out_len,
+        });
+    }
+    validate_unknowns(rows, cols, dims)
+}
+
 pub(super) fn within(sorted: &[At], start: usize, len: usize) -> &[At] {
     let first = sorted.partition_point(|&(at, _)| at < start);
     let last = sorted.partition_point(|&(at, _)| at < start + len);

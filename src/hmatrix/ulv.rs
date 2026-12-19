@@ -1686,7 +1686,7 @@ impl<T: Scalar> H2Matrix<T> {
                 let Some(&(far_idx, flipped)) = far_index.get(&(r, c)) else {
                     continue;
                 };
-                let mut s_mat = far_blocks[far_idx].coupling.to_dense();
+                let mut s_mat = held_to_dense(&far_blocks[far_idx].coupling);
                 if flipped {
                     s_mat = transpose_mat(s_mat.as_ref());
                 }
@@ -1872,7 +1872,7 @@ impl<T: Scalar> H2Matrix<T> {
         let mut root_mat = active.remove(&(0, 0)).unwrap_or_else(|| Mat::zeros(m0, n0));
         for &(r, c) in &far_by_level[0] {
             if let Some(&(far_idx, flipped)) = far_index.get(&(r, c)) {
-                let mut s_mat = far_blocks[far_idx].coupling.to_dense();
+                let mut s_mat = held_to_dense(&far_blocks[far_idx].coupling);
                 if flipped {
                     s_mat = transpose_mat(s_mat.as_ref());
                 }

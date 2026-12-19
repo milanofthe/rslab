@@ -17,9 +17,9 @@ use rspool::{chunks_mut, Work};
 
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::coupling::{
-    cluster_map, compress_far_blocks, far_coupling_bytes, held_leaf_bytes, lookup_cluster,
-    promote_mat, round_far_blocks, round_held_leaves, rounding_threshold, validate_tree_order,
-    FarBlock,
+    cluster_map, compress_far_blocks, coupling_apply_add, far_coupling_bytes, held_leaf_bytes,
+    lookup_cluster, promote_mat, round_far_blocks, round_held_leaves, rounding_threshold,
+    validate_tree_order, FarBlock,
 };
 use super::low_rank::LowRank;
 use super::lu::{collect_leaves, HLu};
@@ -315,7 +315,7 @@ impl<T: Scalar> H2Lu<T> {
     pub fn dense_coupling_count(&self) -> usize {
         self.far_couplings
             .iter()
-            .filter(|b| b.coupling.is_dense())
+            .filter(|b| !b.coupling.factored())
             .count()
     }
 
@@ -323,7 +323,7 @@ impl<T: Scalar> H2Lu<T> {
     pub fn factored_coupling_count(&self) -> usize {
         self.far_couplings
             .iter()
-            .filter(|b| !b.coupling.is_dense())
+            .filter(|b| b.coupling.factored())
             .count()
     }
 
@@ -488,7 +488,8 @@ impl<T: Scalar> H2Lu<T> {
                 }
                 for &far_idx in ids {
                     let block = &self.far_couplings[far_idx];
-                    block.coupling.apply_add(
+                    coupling_apply_add(
+                        &block.coupling,
                         false,
                         minus_one,
                         work.x_hat.slot(block.col),
@@ -518,7 +519,8 @@ impl<T: Scalar> H2Lu<T> {
                 }
                 for &far_idx in *ids {
                     let block = &self.far_couplings[far_idx];
-                    block.coupling.apply_add(
+                    coupling_apply_add(
+                        &block.coupling,
                         false,
                         minus_one,
                         x_hat.slot(block.col),

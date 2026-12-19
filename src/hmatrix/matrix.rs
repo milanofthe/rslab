@@ -11,7 +11,7 @@ use crate::parallel::{gather_columns, Ordered, ScalarRates};
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, Work};
 
-use super::access::{Index, Part};
+use super::access::{validate_dense_block, validate_unknowns, Index, Part};
 use super::low_rank::LowRank;
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -690,13 +690,8 @@ impl<T: Scalar> HMatrix<T> {
         cols: &[usize],
         out: &mut [T],
     ) -> Result<(), RslabError> {
-        let expected = rows.len() * cols.len();
-        if out.len() != expected {
-            return Err(RslabError::DimensionMismatch {
-                expected,
-                got: out.len(),
-            });
-        }
+        let n = self.columns.as_ref().map_or(self.order.len(), Vec::len);
+        validate_dense_block(rows, cols, (self.order.len(), n), out.len())?;
         out.fill(T::zero());
         for part in self.parts(rows, cols)? {
             match &self.leaves[part.leaf] {
@@ -745,13 +740,7 @@ impl<T: Scalar> HMatrix<T> {
     fn parts(&self, rows: &[usize], cols: &[usize]) -> Result<Vec<Part>, RslabError> {
         let index = self.index();
         let n = self.columns.as_ref().map_or(self.order.len(), Vec::len);
-        for (unknowns, len) in [(rows, self.order.len()), (cols, n)] {
-            if let Some(&outside) = unknowns.iter().find(|&&unknown| unknown >= len) {
-                return Err(RslabError::InvalidInput(format!(
-                    "unknown {outside} of {len}"
-                )));
-            }
-        }
+        validate_unknowns(rows, cols, (self.order.len(), n))?;
         let (rows, cols) = index.sorted(&self.position, rows, cols);
         let mut parts = index.parts(&self.places, &self.leaves, (&rows, &cols), false);
         if self.mirrored {

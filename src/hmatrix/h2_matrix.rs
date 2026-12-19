@@ -25,12 +25,15 @@ use crate::parallel::gather_columns;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, Work};
 
-use super::access::{band_map, held_entry, scan_touched_bands, sort_positions, within, At};
+use super::access::{
+    band_map, held_entry, scan_touched_bands, sort_positions, validate_dense_block, within, At,
+};
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::coupling::{
-    cluster_map, compress_far_blocks, dot_unconjugated, far_coupling_bytes, group_by_cluster,
-    held_leaf_bytes, lookup_cluster, round_far_blocks, round_held_leaves, rounding_threshold,
-    validate_tree_order, CompressedFar, FarBlock,
+    cluster_map, compress_far_blocks, coupling_apply_add, coupling_eval_subblock, coupling_mul_vec,
+    dot_unconjugated, far_coupling_bytes, group_by_cluster, held_leaf_bytes, lookup_cluster,
+    round_far_blocks, round_held_leaves, rounding_threshold, validate_tree_order, CompressedFar,
+    FarBlock,
 };
 use super::matrix::{
     between, fill_blocks, shape, BlockSource, Clusters, HMatrix, Held, Leaf, APPLY_RATE, COPY_RATE,
@@ -598,12 +601,12 @@ impl<T: Scalar> H2Matrix<T> {
 
     /// Number of far-field couplings stored as dense `k_t x k_s` matrices.
     pub fn dense_coupling_count(&self) -> usize {
-        self.far.iter().filter(|b| b.coupling.is_dense()).count()
+        self.far.iter().filter(|b| !b.coupling.factored()).count()
     }
 
     /// Number of far-field couplings stored as factored low-rank pairs.
     pub fn factored_coupling_count(&self) -> usize {
-        self.far.iter().filter(|b| !b.coupling.is_dense()).count()
+        self.far.iter().filter(|b| b.coupling.factored()).count()
     }
 
     /// Total scalars stored across cluster bases, transfer matrices, hybrid
@@ -738,7 +741,7 @@ impl<T: Scalar> H2Matrix<T> {
                         if !col_hit {
                             let v = cache.basis_col.as_slice::<T>();
                             let out = cache.col_coupling.prepare_mut::<T>(ku);
-                            far.coupling.mul_vec(&v[..kv], out, false);
+                            coupling_mul_vec(&far.coupling, &v[..kv], out, false);
                             cache.col_coupling.key = col_key;
                             cache.col_coupling.len = ku;
                         }
@@ -749,7 +752,7 @@ impl<T: Scalar> H2Matrix<T> {
                         if !row_hit {
                             let u = cache.basis_row.as_slice::<T>();
                             let out = cache.row_coupling.prepare_mut::<T>(kv);
-                            far.coupling.mul_vec(&u[..ku], out, true);
+                            coupling_mul_vec(&far.coupling, &u[..ku], out, true);
                             cache.row_coupling.key = row_key;
                             cache.row_coupling.len = kv;
                         }
@@ -835,9 +838,12 @@ impl<T: Scalar> H2Matrix<T> {
                             (&mut scratch.0, &mut scratch.1),
                         )
                     });
-                    let part =
-                        far.coupling
-                            .eval_subblock(u_sub.as_ref(), v_sub.as_ref(), &mut scratch.2);
+                    let part = coupling_eval_subblock(
+                        &far.coupling,
+                        u_sub.as_ref(),
+                        v_sub.as_ref(),
+                        &mut scratch.2,
+                    );
                     for (j, &(_, c_idx)) in c_hits.iter().enumerate() {
                         for (i, &(_, r_idx)) in r_hits.iter().enumerate() {
                             if transposed {
@@ -867,21 +873,8 @@ impl<T: Scalar> H2Matrix<T> {
         out: &mut [T],
     ) -> Result<(), RslabError> {
         let m = rows.len();
-        let expected = m * cols.len();
-        if out.len() != expected {
-            return Err(RslabError::DimensionMismatch {
-                expected,
-                got: out.len(),
-            });
-        }
-        let (m_total, n_total) = (self.row_basis.tree().n(), self.col_basis().tree().n());
-        for (unknowns, len) in [(rows, m_total), (cols, n_total)] {
-            if let Some(&outside) = unknowns.iter().find(|&&unknown| unknown >= len) {
-                return Err(RslabError::InvalidInput(format!(
-                    "unknown {outside} of {len}"
-                )));
-            }
-        }
+        let dims = (self.row_basis.tree().n(), self.col_basis().tree().n());
+        validate_dense_block(rows, cols, dims, out.len())?;
         out.fill(T::zero());
         if m == 0 || cols.is_empty() {
             return Ok(());
@@ -990,7 +983,8 @@ impl<T: Scalar> H2Matrix<T> {
                     for &(far_idx, transposed) in &self.far_by_row[row_cluster] {
                         let block = &self.far[far_idx];
                         let src_cluster = if transposed { block.row } else { block.col };
-                        block.coupling.apply_add(
+                        coupling_apply_add(
+                            &block.coupling,
                             transposed,
                             T::one(),
                             x_hat.slot(src_cluster),
