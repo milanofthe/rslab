@@ -290,6 +290,15 @@ impl H2Index {
     }
 }
 
+pub(super) struct H2UlvParts<T: Scalar> {
+    pub(super) row_basis: ClusterBasis<T>,
+    pub(super) col_basis: Option<ClusterBasis<T>>,
+    pub(super) mirrored: bool,
+    pub(super) near_places: Vec<Place>,
+    pub(super) near_leaves: Vec<Held<T>>,
+    pub(super) far: Vec<FarBlock<T>>,
+}
+
 /// A hierarchical H2 matrix with nested orthonormal cluster bases, hybrid
 /// dense or factored couplings, and optional per-block lower-precision storage.
 ///
@@ -587,6 +596,17 @@ impl<T: Scalar> H2Matrix<T> {
 
     pub(super) fn has_distinct_col_basis(&self) -> bool {
         self.col_basis.is_some()
+    }
+
+    pub(super) fn into_ulv_parts(self) -> H2UlvParts<T> {
+        H2UlvParts {
+            row_basis: self.row_basis,
+            col_basis: self.col_basis,
+            mirrored: self.mirrored,
+            near_places: self.near_places,
+            near_leaves: self.near_leaves,
+            far: self.far,
+        }
     }
 
     /// Number of near-field dense leaf blocks.

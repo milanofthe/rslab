@@ -28,8 +28,10 @@ use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, threads, Work};
 
 use super::basis::{BasisNode, ClusterBasis};
-use super::h2_matrix::H2Matrix;
+use super::coupling::{cluster_map, FarBlock};
+use super::h2_matrix::{H2Matrix, H2UlvParts};
 use super::matrix::{Held, Leaf, APPLY_RATE};
+use super::product::Place;
 use super::tree::ClusterTree;
 
 type BlockMap<T> = BTreeMap<(usize, usize), Mat<T>>;
@@ -702,6 +704,103 @@ fn held_to_dense<T: Scalar>(held: &Held<T>) -> Mat<T> {
     }
 }
 
+fn held_into_dense<T: Scalar>(held: Held<T>) -> Mat<T> {
+    match held {
+        Held::Full(Leaf::Dense(m)) => m,
+        other => held_to_dense(&other),
+    }
+}
+
+enum FarSource<'a, T: Scalar> {
+    Borrowed(&'a [FarBlock<T>]),
+    Owned(Vec<Option<FarBlock<T>>>),
+}
+
+impl<T: Scalar> FarSource<'_, T> {
+    fn len(&self) -> usize {
+        match self {
+            FarSource::Borrowed(slice) => slice.len(),
+            FarSource::Owned(vec) => vec.len(),
+        }
+    }
+
+    fn coords(&self, idx: usize) -> (usize, usize) {
+        match self {
+            FarSource::Borrowed(slice) => (slice[idx].row, slice[idx].col),
+            FarSource::Owned(vec) => vec[idx].as_ref().map_or((0, 0), |b| (b.row, b.col)),
+        }
+    }
+
+    fn take_dense(&mut self, idx: usize) -> Mat<T> {
+        match self {
+            FarSource::Borrowed(slice) => held_to_dense(&slice[idx].coupling),
+            FarSource::Owned(vec) => match vec[idx].take() {
+                Some(block) => held_into_dense(block.coupling),
+                None => Mat::zeros(0, 0),
+            },
+        }
+    }
+}
+
+fn build_initial_active<T: Scalar>(
+    tree: &ClusterTree,
+    symmetric: bool,
+    near: impl Iterator<Item = (Place, Mat<T>)>,
+) -> BlockMap<T> {
+    let mut active: BlockMap<T> = BTreeMap::new();
+    if tree.n() == 0 {
+        return active;
+    }
+    let clusters = tree.clusters();
+    let nc = clusters.len();
+    let span_to_cluster = cluster_map(tree);
+    let mut cur_rows = vec![0usize; nc];
+    let mut cur_cols = vec![0usize; nc];
+    for (c, cl) in clusters.iter().enumerate() {
+        if cl.children.is_none() {
+            cur_rows[c] = cl.len;
+            cur_cols[c] = cl.len;
+        }
+    }
+    let mut r_leaves = Vec::new();
+    let mut c_leaves = Vec::new();
+    for (place, dense) in near {
+        let r_cl = span_to_cluster[&(place.row, dense.rows())];
+        let c_cl = span_to_cluster[&(place.col, dense.cols())];
+        r_leaves.clear();
+        c_leaves.clear();
+        collect_descendant_leaves(tree, r_cl, place.row, &mut r_leaves);
+        collect_descendant_leaves(tree, c_cl, place.col, &mut c_leaves);
+        if r_leaves.len() == 1 && c_leaves.len() == 1 {
+            let (rl, _, _) = r_leaves[0];
+            let (cl, _, _) = c_leaves[0];
+            if !(symmetric && rl > cl) && !active.contains_key(&(rl, cl)) {
+                active.insert((rl, cl), dense);
+                continue;
+            }
+        }
+        let same_diag = symmetric && r_cl == c_cl;
+        for &(rl, r_off, r_len) in &r_leaves {
+            for &(cl, c_off, c_len) in &c_leaves {
+                if same_diag && rl > cl {
+                    continue;
+                }
+                let sub = dense.as_ref().sub(r_off, r_len, c_off, c_len);
+                add_into_active(
+                    &mut active,
+                    (rl, cl),
+                    (0, 0),
+                    (&cur_rows, &cur_cols),
+                    sub,
+                    symmetric,
+                    false,
+                );
+            }
+        }
+    }
+    active
+}
+
 fn collect_descendant_leaves(
     tree: &ClusterTree,
     cluster: usize,
@@ -984,9 +1083,74 @@ struct WaveOutput<T> {
     deferred_ss: Vec<(usize, usize, Mat<T>)>,
 }
 
+struct RowSchurBucket<T> {
+    row: usize,
+    l_it: Mat<T>,
+    existing: Vec<(usize, Mat<T>)>,
+    new_dense: Vec<(usize, Mat<T>)>,
+    deferred: Vec<(usize, Mat<T>)>,
+}
+
+fn update_row_schur<T: Scalar>(
+    bucket: &mut RowSchurBucket<T>,
+    u_list: &[(usize, &Mat<T>)],
+    diag_scales: &HashMap<usize, f64>,
+    target_keep: &HashMap<usize, (usize, usize)>,
+    symmetric: bool,
+    tol: f64,
+) {
+    let i = bucket.row;
+    if bucket.l_it.rows() == 0 {
+        return;
+    }
+    let scale_i = diag_scales.get(&i).copied().unwrap_or(0.0);
+    let s_r_i = target_keep
+        .get(&i)
+        .map_or(bucket.l_it.rows(), |&(sr, _)| sr);
+    for &(j, u_tj) in u_list {
+        if u_tj.cols() == 0 || (symmetric && i > j) {
+            continue;
+        }
+        if let Ok(pos) = bucket.existing.binary_search_by_key(&j, |&(c, _)| c) {
+            gemm(
+                bucket.existing[pos].1.as_mut(),
+                true,
+                bucket.l_it.as_ref(),
+                u_tj.as_ref(),
+                -T::one(),
+            );
+        } else {
+            let mut fill = Mat::zeros(bucket.l_it.rows(), u_tj.cols());
+            gemm(
+                fill.as_mut(),
+                false,
+                bucket.l_it.as_ref(),
+                u_tj.as_ref(),
+                -T::one(),
+            );
+            let s_c_j = target_keep.get(&j).map_or(fill.cols(), |&(_, sc)| sc);
+            let red_norm = redundant_remainder_norm(&fill, s_r_i, s_c_j);
+            let scale = (scale_i * diag_scales.get(&j).copied().unwrap_or(0.0)).sqrt();
+            let keep_dense = tol == 0.0 || (red_norm > 0.0 && red_norm > tol * scale);
+            if keep_dense {
+                bucket.new_dense.push((j, fill));
+            } else {
+                let sr = s_r_i.min(fill.rows());
+                let sc = s_c_j.min(fill.cols());
+                if sr > 0 && sc > 0 {
+                    bucket
+                        .deferred
+                        .push((j, copy_sub(fill.as_ref(), 0, sr, 0, sc)));
+                }
+            }
+        }
+    }
+}
+
 fn eliminate_one_cluster<T: Scalar>(
     input: WaveInput<T>,
     symmetric: bool,
+    parallel_rows: bool,
     tol: f64,
     floor: f64,
 ) -> Result<WaveOutput<T>, RslabError> {
@@ -1034,9 +1198,7 @@ fn eliminate_one_cluster<T: Scalar>(
             off += b.cols();
         }
     } else {
-        for (i, b) in &input.col_blocks {
-            l_list.push((*i, b.clone()));
-        }
+        l_list.extend(input.col_blocks);
     }
 
     pivot.solve(rhs_all.as_mut());
@@ -1049,13 +1211,35 @@ fn eliminate_one_cluster<T: Scalar>(
         off += w;
     }
 
-    let mut block_map: BTreeMap<(usize, usize), Mat<T>> = input
-        .existing_pairs
-        .into_iter()
-        .map(|(r, c, m)| ((r, c), m))
-        .collect();
     let diag_ss = copy_sub(input.diag_block.as_ref(), 0, s_row, 0, s_col);
-    block_map.insert((t, t), diag_ss);
+    let mut row_to_bucket: HashMap<usize, usize> = HashMap::with_capacity(l_list.len());
+    let mut buckets: Vec<RowSchurBucket<T>> = Vec::with_capacity(l_list.len());
+    for (row, l_it) in l_list {
+        row_to_bucket.insert(row, buckets.len());
+        buckets.push(RowSchurBucket {
+            row,
+            l_it,
+            existing: Vec::new(),
+            new_dense: Vec::new(),
+            deferred: Vec::new(),
+        });
+    }
+    let mut updated_blocks: Vec<(usize, usize, Mat<T>)> = Vec::new();
+    for (r, c, m) in input.existing_pairs {
+        if let Some(&b_idx) = row_to_bucket.get(&r) {
+            buckets[b_idx].existing.push((c, m));
+        } else {
+            updated_blocks.push((r, c, m));
+        }
+    }
+    if let Some(&b_idx) = row_to_bucket.get(&t) {
+        buckets[b_idx].existing.push((t, diag_ss));
+    } else {
+        updated_blocks.push((t, t, diag_ss));
+    }
+    for bucket in &mut buckets {
+        bucket.existing.sort_unstable_by_key(|&(c, _)| c);
+    }
 
     let mut u_list: Vec<(usize, &Mat<T>)> = Vec::with_capacity(1 + u_nbrs.len());
     if s_col > 0 {
@@ -1065,76 +1249,57 @@ fn eliminate_one_cluster<T: Scalar>(
         u_list.push((*j, u_tj));
     }
 
-    let mut deferred_ss = Vec::new();
-    for (i, l_it) in &l_list {
-        if l_it.rows() == 0 {
-            continue;
-        }
-        for &(j, u_tj) in &u_list {
-            if u_tj.cols() == 0 {
-                continue;
+    if parallel_rows && buckets.len() > 1 {
+        let total_l_rows: usize = buckets.iter().map(|b| b.l_it.rows()).sum();
+        let total_u_cols: usize = u_list.iter().map(|(_, u)| u.cols()).sum();
+        let flops = (total_l_rows * total_u_cols * d.max(1)) as f64;
+        let work = Work::of(flops, APPLY_RATE.of::<T>());
+        let diag_scales = &input.diag_scales;
+        let target_keep = &input.target_keep;
+        chunks_mut(&mut buckets, 1, work, |_, part| {
+            for bucket in part.iter_mut() {
+                update_row_schur(bucket, &u_list, diag_scales, target_keep, symmetric, tol);
             }
-            if symmetric && *i > j {
-                continue;
-            }
-            if let Some(target) = block_map.get_mut(&(*i, j)) {
-                gemm(
-                    target.as_mut(),
-                    true,
-                    l_it.as_ref(),
-                    u_tj.as_ref(),
-                    -T::one(),
-                );
-            } else {
-                let mut fill = Mat::zeros(l_it.rows(), u_tj.cols());
-                gemm(
-                    fill.as_mut(),
-                    false,
-                    l_it.as_ref(),
-                    u_tj.as_ref(),
-                    -T::one(),
-                );
-                let (s_r_i, _) = input
-                    .target_keep
-                    .get(i)
-                    .copied()
-                    .unwrap_or((fill.rows(), fill.cols()));
-                let (_, s_c_j) = input
-                    .target_keep
-                    .get(&j)
-                    .copied()
-                    .unwrap_or((fill.rows(), fill.cols()));
-                let red_norm = redundant_remainder_norm(&fill, s_r_i, s_c_j);
-                let scale = (input.diag_scales.get(i).copied().unwrap_or(0.0)
-                    * input.diag_scales.get(&j).copied().unwrap_or(0.0))
-                .sqrt();
-                let keep_dense = tol == 0.0 || (red_norm > 0.0 && red_norm > tol * scale);
-                if keep_dense {
-                    block_map.insert((*i, j), fill);
-                } else {
-                    let sr = s_r_i.min(fill.rows());
-                    let sc = s_c_j.min(fill.cols());
-                    if sr > 0 && sc > 0 {
-                        deferred_ss.push((*i, j, copy_sub(fill.as_ref(), 0, sr, 0, sc)));
-                    }
-                }
-            }
+        });
+    } else {
+        for bucket in &mut buckets {
+            update_row_schur(
+                bucket,
+                &u_list,
+                &input.diag_scales,
+                &input.target_keep,
+                symmetric,
+                tol,
+            );
         }
     }
 
-    let (l_self, l_nbrs) = if symmetric {
-        (None, None)
-    } else {
-        let mut iter = l_list.into_iter();
-        let ls = if s_row > 0 {
-            iter.next().map(|(_, m)| m)
-        } else {
-            Some(Mat::zeros(0, d))
-        };
-        (ls, Some(iter.collect()))
-    };
+    let mut l_self = None;
+    let mut l_nbrs = (!symmetric).then(|| Vec::with_capacity(buckets.len()));
+    let mut deferred_ss = Vec::new();
+    for bucket in buckets {
+        let r = bucket.row;
+        for (c, m) in bucket.existing {
+            updated_blocks.push((r, c, m));
+        }
+        for (c, m) in bucket.new_dense {
+            updated_blocks.push((r, c, m));
+        }
+        for (c, m) in bucket.deferred {
+            deferred_ss.push((r, c, m));
+        }
+        if !symmetric {
+            if r == t {
+                l_self = Some(bucket.l_it);
+            } else if let Some(nbrs) = &mut l_nbrs {
+                nbrs.push((r, bucket.l_it));
+            }
+        }
+    }
+    if !symmetric && l_self.is_none() {
+        l_self = Some(Mat::zeros(0, d));
+    }
 
-    let updated_blocks = block_map.into_iter().map(|((r, c), m)| (r, c, m)).collect();
     Ok(WaveOutput {
         step: ElimStep {
             cluster: t,
@@ -1213,6 +1378,664 @@ fn lift_one_step<T: Scalar>(
     apply_basis_projection(e, cur, from_left)
 }
 
+fn for_each_active_par<T: Scalar>(
+    active: &mut BlockMap<T>,
+    work: Work,
+    f: impl Fn(usize, usize, &mut Mat<T>) + Sync,
+) {
+    let mut refs: Vec<((usize, usize), &mut Mat<T>)> =
+        active.iter_mut().map(|(&k, v)| (k, v)).collect();
+    chunks_mut(&mut refs, 1, work, |_, part| {
+        for ((r, c), mat) in part.iter_mut() {
+            f(*r, *c, mat);
+        }
+    });
+}
+
+fn validate_lu_inputs<T: Scalar>(
+    row_basis: &ClusterBasis<T>,
+    col_basis: &ClusterBasis<T>,
+    tol: f64,
+    floor: f64,
+) -> Result<(), RslabError> {
+    if row_basis.tree() != col_basis.tree() {
+        return Err(RslabError::InvalidInput(
+            "H2Matrix::lu requires a square matrix on a single cluster tree".to_string(),
+        ));
+    }
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(RslabError::InvalidInput(format!(
+            "H2Matrix::lu tolerance must be finite and non-negative, got {tol}"
+        )));
+    }
+    if !floor.is_finite() || floor < 0.0 {
+        return Err(RslabError::InvalidInput(format!(
+            "H2Matrix::lu pivot floor must be finite and non-negative, got {floor}"
+        )));
+    }
+    Ok(())
+}
+
+fn factor_ulv<T: Scalar>(
+    row_basis: &ClusterBasis<T>,
+    col_basis: &ClusterBasis<T>,
+    symmetric: bool,
+    mut active: BlockMap<T>,
+    mut far_source: FarSource<'_, T>,
+    tol: f64,
+    floor: f64,
+) -> Result<H2Ulv<T>, RslabError> {
+    let tree = row_basis.tree();
+    let clusters = tree.clusters();
+    let nc = clusters.len();
+    let n = tree.n();
+    let info = TreeInfo::of(tree);
+
+    let leaves: Vec<(usize, usize, usize)> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(c, cl)| cl.children.is_none().then_some((c, cl.start, cl.len)))
+        .collect();
+
+    if n == 0 {
+        let root_lu =
+            Lu::factor(Mat::zeros(0, 0), floor).ok_or(RslabError::NumericallyRankDeficient)?;
+        return Ok(H2Ulv {
+            order: Vec::new(),
+            symmetric,
+            leaves,
+            cluster_rows: vec![0; nc],
+            cluster_cols: vec![0; nc],
+            levels: Vec::new(),
+            root_lu,
+            raised: 0,
+        });
+    }
+
+    let mut cur_rows = vec![0usize; nc];
+    let mut cur_cols = vec![0usize; nc];
+    for &(c, _, len) in &leaves {
+        cur_rows[c] = len;
+        cur_cols[c] = len;
+    }
+
+    let mut far_by_level: Vec<Vec<(usize, usize)>> =
+        (0..=info.max_depth).map(|_| Vec::new()).collect();
+    let mut far_index: HashMap<(usize, usize), (usize, bool)> =
+        HashMap::with_capacity(far_source.len());
+    for idx in 0..far_source.len() {
+        let (row, col) = far_source.coords(idx);
+        let (r, c, flipped) = if symmetric && row > col {
+            (col, row, true)
+        } else {
+            (row, col, false)
+        };
+        let lvl = info.depth[r].max(info.depth[c]);
+        far_by_level[lvl].push((r, c));
+        far_index.insert((r, c), (idx, flipped));
+    }
+    let mut far_updates: HashMap<(usize, usize), Mat<T>> = HashMap::new();
+
+    let mut r_row: Vec<Mat<T>> = (0..nc).map(|_| Mat::zeros(0, 0)).collect();
+    let mut r_col: Vec<Mat<T>> = if symmetric {
+        Vec::new()
+    } else {
+        (0..nc).map(|_| Mat::zeros(0, 0)).collect()
+    };
+    let mut s_row = vec![0usize; nc];
+    let mut s_col = vec![0usize; nc];
+    let mut cluster_rows = vec![0usize; nc];
+    let mut cluster_cols = vec![0usize; nc];
+    for &(c, _, len) in &leaves {
+        cluster_rows[c] = len;
+        cluster_cols[c] = len;
+    }
+
+    let mut level_factors: Vec<LevelFactor<T>> = Vec::with_capacity(info.max_depth);
+    let mut total_raised = 0usize;
+
+    for ell in (1..=info.max_depth).rev() {
+        let elim = &info.levels[ell];
+        let rot_results: Vec<ClusterRotation<T>> =
+            map(elim.len(), Work::ns(f64::INFINITY), |idx| {
+                let c = elim[idx];
+                let m_c = cur_rows[c];
+                let n_c = cur_cols[c];
+                let k_r = row_basis.rank(c);
+                let k_c = col_basis.rank(c);
+                let d_c = m_c.saturating_sub(k_r).min(n_c.saturating_sub(k_c));
+                let sr = m_c - d_c;
+                let sc = n_c - d_c;
+                let b_r = build_cluster_basis_matrix(row_basis, c, &r_row, m_c);
+                let (row_q, row_r) = rotate_cluster_basis(b_r, sr, d_c > 0);
+                let col_part = if symmetric {
+                    None
+                } else {
+                    let b_c = build_cluster_basis_matrix(col_basis, c, &r_col, n_c);
+                    Some(rotate_cluster_basis(b_c, sc, d_c > 0))
+                };
+                ClusterRotation {
+                    row_q,
+                    row_r,
+                    col_part,
+                    s_row: sr,
+                    s_col: sc,
+                    d: d_c,
+                }
+            });
+
+        if ell < info.max_depth {
+            for &child in &info.levels[ell + 1] {
+                r_row[child] = Mat::zeros(0, 0);
+                if !symmetric {
+                    r_col[child] = Mat::zeros(0, 0);
+                }
+            }
+        }
+
+        let mut row_q_lvl: Vec<Reflectors<T>> = Vec::with_capacity(elim.len());
+        let mut col_q_lvl: Option<Vec<Reflectors<T>>> =
+            (!symmetric).then(|| Vec::with_capacity(elim.len()));
+        let mut pos_in_level: HashMap<usize, usize> = HashMap::with_capacity(elim.len());
+        let mut remaining: Vec<usize> = Vec::with_capacity(elim.len());
+        for (idx, (&c, rot)) in elim.iter().zip(rot_results).enumerate() {
+            pos_in_level.insert(c, idx);
+            row_q_lvl.push(rot.row_q);
+            r_row[c] = rot.row_r;
+            if let (Some(col_qs), Some((qr_c, rm_c))) = (&mut col_q_lvl, rot.col_part) {
+                col_qs.push(qr_c);
+                r_col[c] = rm_c;
+            }
+            s_row[c] = rot.s_row;
+            s_col[c] = rot.s_col;
+            if rot.d > 0 {
+                remaining.push(c);
+            }
+        }
+
+        let col_q_ref = col_q_lvl.as_deref().unwrap_or(&row_q_lvl);
+        let rot_flops: f64 = active.values().map(|m| (m.rows() * m.cols()) as f64).sum();
+        let work = Work::of(rot_flops, APPLY_RATE.of::<T>());
+        for_each_active_par(&mut active, work, |r, c, mat| {
+            if let Some(&r_idx) = pos_in_level.get(&r) {
+                row_q_lvl[r_idx].apply_qh(mat);
+            }
+            if let Some(&c_idx) = pos_in_level.get(&c) {
+                apply_right_conj_q(mat, &col_q_ref[c_idx]);
+            }
+        });
+
+        let mut row_sub_q_lvl: SubRotations<T> = vec![None; elim.len()];
+        let mut col_sub_q_lvl: Option<SubRotations<T>> =
+            (!symmetric).then(|| vec![None; elim.len()]);
+        if !symmetric {
+            let diag_refs: Vec<Option<&Mat<T>>> =
+                elim.iter().map(|&c| active.get(&(c, c))).collect();
+            let aligns: Vec<Result<SubAlign<T>, RslabError>> =
+                map(elim.len(), Work::ns(f64::INFINITY), |idx| {
+                    let c = elim[idx];
+                    if cur_rows[c] <= s_row[c] {
+                        return Ok(SubAlign {
+                            s_row: cur_rows[c],
+                            s_col: cur_cols[c],
+                            row_sub: None,
+                            col_sub: None,
+                        });
+                    }
+                    let Some(diag) = diag_refs[idx] else {
+                        return Ok(SubAlign {
+                            s_row: cur_rows[c],
+                            s_col: cur_cols[c],
+                            row_sub: None,
+                            col_sub: None,
+                        });
+                    };
+                    align_unsymmetric_redundant(diag, row_basis.rank(c), col_basis.rank(c), floor)
+                });
+            let mut any_sub = false;
+            remaining.clear();
+            for (idx, (&c, res)) in elim.iter().zip(aligns).enumerate() {
+                let align = res?;
+                s_row[c] = align.s_row;
+                s_col[c] = align.s_col;
+                pad_basis_rows(&mut r_row[c], align.s_row);
+                pad_basis_rows(&mut r_col[c], align.s_col);
+                if align.row_sub.is_some() || align.col_sub.is_some() {
+                    any_sub = true;
+                }
+                row_sub_q_lvl[idx] = align.row_sub;
+                if let Some(cs) = &mut col_sub_q_lvl {
+                    cs[idx] = align.col_sub;
+                }
+                if cur_rows[c] > align.s_row {
+                    remaining.push(c);
+                }
+            }
+            if any_sub {
+                let col_sub_ref = col_sub_q_lvl.as_deref();
+                for_each_active_par(&mut active, work, |r, c, mat| {
+                    if let Some(&r_idx) = pos_in_level.get(&r) {
+                        if let Some((off, sub_q)) = &row_sub_q_lvl[r_idx] {
+                            apply_sub_rev_qh(*off, sub_q, mat);
+                        }
+                    }
+                    if let (Some(&c_idx), Some(cs)) = (pos_in_level.get(&c), col_sub_ref) {
+                        if let Some((off, sub_q)) = &cs[c_idx] {
+                            apply_right_sub_rev_conj_q(*off, sub_q, mat);
+                        }
+                    }
+                });
+            }
+        }
+
+        let mut diag_scales: HashMap<usize, f64> = HashMap::new();
+        for (&(r, c), mat) in &active {
+            if r == c {
+                diag_scales.insert(r, norm(mat.col_major()));
+            }
+        }
+
+        let mut waves: Vec<Vec<ElimStep<T>>> = Vec::new();
+        let mut deferred_map: BlockMap<T> = BTreeMap::new();
+
+        let use_parallel_rows = threads() > 1;
+        while !remaining.is_empty() {
+            let (row_nbrs, col_nbrs) = build_adjacency(nc, &active, symmetric);
+            let wave_ids = next_independent_wave(&remaining, &row_nbrs, &col_nbrs, nc);
+            let mut in_wave = vec![false; nc];
+            for &t in &wave_ids {
+                in_wave[t] = true;
+            }
+            remaining.retain(|&c| !in_wave[c]);
+
+            let mut wave_inputs: Vec<WaveInput<T>> = Vec::with_capacity(wave_ids.len());
+            for &t in &wave_ids {
+                let diag_block = active
+                    .remove(&(t, t))
+                    .unwrap_or_else(|| Mat::zeros(cur_rows[t], cur_cols[t]));
+                let sr = s_row[t];
+                let sc = s_col[t];
+                let d = cur_rows[t] - sr;
+                let r_nbrs = &row_nbrs[t];
+                let c_nbrs = &col_nbrs[t];
+
+                let mut row_blocks = Vec::with_capacity(r_nbrs.len());
+                let mut col_blocks = Vec::with_capacity(if symmetric { 0 } else { c_nbrs.len() });
+                let mut existing_pairs = Vec::new();
+                let mut local_scales = HashMap::new();
+                let mut target_keep = HashMap::new();
+                local_scales.insert(t, diag_scales.get(&t).copied().unwrap_or(0.0));
+                target_keep.insert(t, (sr, sc));
+                for &nbr in r_nbrs.iter().chain(c_nbrs.iter()) {
+                    local_scales.insert(nbr, diag_scales.get(&nbr).copied().unwrap_or(0.0));
+                    let keep = if info.depth[nbr] == ell {
+                        (s_row[nbr], s_col[nbr])
+                    } else {
+                        (cur_rows[nbr], cur_cols[nbr])
+                    };
+                    target_keep.insert(nbr, keep);
+                }
+
+                for &j in r_nbrs {
+                    if symmetric && j < t {
+                        if let Some(m) = active.remove(&(j, t)) {
+                            let a_tr = transpose_mat(m.as_ref().sub(0, m.rows(), sc, d));
+                            row_blocks.push((j, a_tr));
+                            existing_pairs.push((j, t, copy_sub(m.as_ref(), 0, m.rows(), 0, sc)));
+                        }
+                    } else if let Some(m) = active.remove(&(t, j)) {
+                        let a_tr = copy_sub(m.as_ref(), sr, d, 0, m.cols());
+                        row_blocks.push((j, a_tr));
+                        existing_pairs.push((t, j, copy_sub(m.as_ref(), 0, sr, 0, m.cols())));
+                    }
+                }
+
+                if !symmetric {
+                    for &i in c_nbrs {
+                        if let Some(m) = active.remove(&(i, t)) {
+                            let a_it = copy_sub(m.as_ref(), 0, m.rows(), sc, d);
+                            col_blocks.push((i, a_it));
+                            existing_pairs.push((i, t, copy_sub(m.as_ref(), 0, m.rows(), 0, sc)));
+                        }
+                    }
+                }
+
+                for &i in c_nbrs {
+                    for &j in r_nbrs {
+                        if symmetric && i > j {
+                            continue;
+                        }
+                        if let Some(m) = active.remove(&(i, j)) {
+                            existing_pairs.push((i, j, m));
+                        }
+                    }
+                }
+
+                wave_inputs.push(WaveInput {
+                    cluster: t,
+                    s_row: sr,
+                    s_col: sc,
+                    d,
+                    diag_block,
+                    row_blocks,
+                    col_blocks,
+                    existing_pairs,
+                    diag_scales: local_scales,
+                    target_keep,
+                });
+            }
+
+            let results: Vec<Result<WaveOutput<T>, RslabError>> = if wave_inputs.len() <= 1 {
+                wave_inputs
+                    .into_iter()
+                    .map(|inp| eliminate_one_cluster(inp, symmetric, use_parallel_rows, tol, floor))
+                    .collect()
+            } else {
+                let mut out_slots: Vec<WaveSlot<T>> = wave_inputs
+                    .into_iter()
+                    .map(|input| WaveSlot {
+                        input: Some(input),
+                        output: None,
+                    })
+                    .collect();
+                chunks_mut(&mut out_slots, 1, Work::ns(f64::INFINITY), |_, part| {
+                    for slot in part.iter_mut() {
+                        if let Some(item) = slot.input.take() {
+                            slot.output =
+                                Some(eliminate_one_cluster(item, symmetric, false, tol, floor));
+                        }
+                    }
+                });
+                out_slots.into_iter().filter_map(|s| s.output).collect()
+            };
+
+            let mut wave_steps = Vec::with_capacity(results.len());
+            for res in results {
+                let out = res?;
+                let t = out.step.cluster;
+                total_raised += out.raised;
+                cur_rows[t] = s_row[t];
+                cur_cols[t] = s_col[t];
+                for (r, c, m) in out.updated_blocks {
+                    active.insert((r, c), m);
+                }
+                for (i, j, mat) in out.deferred_ss {
+                    let (key, transposed) = if symmetric && i > j {
+                        ((j, i), true)
+                    } else {
+                        ((i, j), false)
+                    };
+                    match deferred_map.get_mut(&key) {
+                        Some(existing) => add_sub_into(existing, 0, 0, mat.as_ref(), transposed),
+                        None => {
+                            let block = if transposed {
+                                transpose_mat(mat.as_ref())
+                            } else {
+                                mat
+                            };
+                            deferred_map.insert(key, block);
+                        }
+                    }
+                }
+                wave_steps.push(out.step);
+            }
+            waves.push(wave_steps);
+        }
+
+        let mut merges = Vec::new();
+        for &p in &info.levels[ell - 1] {
+            if let Some((c0, c1)) = clusters[p].children {
+                let (sr0, sr1) = (s_row[c0], s_row[c1]);
+                let (sc0, sc1) = (s_col[c0], s_col[c1]);
+                cur_rows[p] = sr0 + sr1;
+                cur_cols[p] = sc0 + sc1;
+                cluster_rows[p] = cur_rows[p];
+                cluster_cols[p] = cur_cols[p];
+                merges.push((p, c0, c1, sr0, sr1, sc0, sc1));
+            }
+        }
+
+        let up_pos = |c: usize| -> (usize, usize, usize) {
+            if info.depth[c] == ell {
+                let p = info.parent[c];
+                let Some((c0, _)) = clusters[p].children else {
+                    return (p, 0, 0);
+                };
+                if info.is_left[c] {
+                    (p, 0, 0)
+                } else {
+                    (p, s_row[c0], s_col[c0])
+                }
+            } else {
+                (c, 0, 0)
+            }
+        };
+
+        let mut next_active: BlockMap<T> = BTreeMap::new();
+        while let Some(((r, c), mat)) = active.pop_first() {
+            let (pr, ro, _) = up_pos(r);
+            let (pc, _, co) = up_pos(c);
+            add_into_active(
+                &mut next_active,
+                (pr, pc),
+                (ro, co),
+                (&cur_rows, &cur_cols),
+                mat.as_ref(),
+                symmetric,
+                r != c,
+            );
+        }
+
+        for &(r, c) in &far_by_level[ell] {
+            let Some(&(far_idx, flipped)) = far_index.get(&(r, c)) else {
+                continue;
+            };
+            let mut s_mat = far_source.take_dense(far_idx);
+            if flipped {
+                s_mat = transpose_mat(s_mat.as_ref());
+            }
+            if let Some(delta) = far_updates.remove(&(r, c)) {
+                add_sub_into(&mut s_mat, 0, 0, delta.as_ref(), false);
+            }
+            if s_mat.rows() == 0 || s_mat.cols() == 0 {
+                continue;
+            }
+            let left_mat = if info.depth[r] == ell {
+                r_row[r].as_ref()
+            } else if let BasisNode::Leaf(v) = row_basis.node(r) {
+                v.as_ref()
+            } else {
+                continue;
+            };
+            let right_mat = if info.depth[c] == ell {
+                if symmetric {
+                    r_row[c].as_ref()
+                } else {
+                    r_col[c].as_ref()
+                }
+            } else if let BasisNode::Leaf(v) = col_basis.node(c) {
+                v.as_ref()
+            } else {
+                continue;
+            };
+            if left_mat.rows() == 0 || right_mat.rows() == 0 {
+                continue;
+            }
+            let mut tmp = Mat::zeros(left_mat.rows(), s_mat.cols());
+            gemm(tmp.as_mut(), false, left_mat, s_mat.as_ref(), T::one());
+            let mut dense = Mat::zeros(left_mat.rows(), right_mat.rows());
+            gemm(dense.as_mut(), false, tmp.as_ref(), right_mat.t(), T::one());
+            let (pr, ro, _) = up_pos(r);
+            let (pc, _, co) = up_pos(c);
+            add_into_active(
+                &mut next_active,
+                (pr, pc),
+                (ro, co),
+                (&cur_rows, &cur_cols),
+                dense.as_ref(),
+                symmetric,
+                r != c,
+            );
+        }
+
+        while let Some(((i, j), f_ss)) = deferred_map.pop_first() {
+            let (pr, ro, _) = up_pos(i);
+            let (pc, _, co) = up_pos(j);
+            let key = if symmetric && pr > pc {
+                (pc, pr)
+            } else {
+                (pr, pc)
+            };
+            let mut far_ancestor = None;
+            if !next_active.contains_key(&key) {
+                let mut a = pr;
+                let mut b = pc;
+                loop {
+                    let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
+                    if far_index.contains_key(&lookup) {
+                        far_ancestor = Some(lookup);
+                        break;
+                    }
+                    if a == 0 && b == 0 {
+                        break;
+                    }
+                    if info.depth[a] >= info.depth[b] && a != 0 {
+                        a = info.parent[a];
+                    } else if b != 0 {
+                        b = info.parent[b];
+                    }
+                }
+            }
+            if far_ancestor.is_none() {
+                add_into_active(
+                    &mut next_active,
+                    (pr, pc),
+                    (ro, co),
+                    (&cur_rows, &cur_cols),
+                    f_ss.as_ref(),
+                    symmetric,
+                    i != j,
+                );
+            } else {
+                let f_norm = norm(f_ss.col_major());
+                let scale = (diag_scales.get(&i).copied().unwrap_or(0.0)
+                    * diag_scales.get(&j).copied().unwrap_or(0.0))
+                .sqrt();
+                let r_rot = info.depth[i] == ell;
+                let c_rot = info.depth[j] == ell;
+                let mut cur = project_to_basis(&r_row[i], row_basis, i, r_rot, f_ss.as_ref(), true);
+                let col_r = if symmetric { &r_row[j] } else { &r_col[j] };
+                cur = project_to_basis(col_r, col_basis, j, c_rot, cur.as_ref(), false);
+                let mut a = i;
+                let mut b = j;
+                let mut projected = false;
+                loop {
+                    if info.depth[a].max(info.depth[b]) < ell {
+                        let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
+                        if far_index.contains_key(&lookup) {
+                            let proj_norm = norm(cur.col_major());
+                            let proj_err =
+                                (f_norm * f_norm - proj_norm * proj_norm).max(0.0).sqrt();
+                            if proj_err <= tol * scale {
+                                let to_add = if symmetric && a > b {
+                                    transpose_mat(cur.as_ref())
+                                } else {
+                                    cur
+                                };
+                                let entry = far_updates
+                                    .entry(lookup)
+                                    .or_insert_with(|| Mat::zeros(to_add.rows(), to_add.cols()));
+                                add_sub_into(entry, 0, 0, to_add.as_ref(), false);
+                                projected = true;
+                            }
+                            break;
+                        }
+                    }
+                    if a == 0 && b == 0 {
+                        break;
+                    }
+                    if info.depth[a] >= info.depth[b] && a != 0 {
+                        let pa = info.parent[a];
+                        cur = lift_one_step(row_basis, pa, info.is_left[a], cur.as_ref(), true);
+                        a = pa;
+                    } else if b != 0 {
+                        let pb = info.parent[b];
+                        cur = lift_one_step(col_basis, pb, info.is_left[b], cur.as_ref(), false);
+                        b = pb;
+                    }
+                }
+                if !projected {
+                    add_into_active(
+                        &mut next_active,
+                        (pr, pc),
+                        (ro, co),
+                        (&cur_rows, &cur_cols),
+                        f_ss.as_ref(),
+                        symmetric,
+                        i != j,
+                    );
+                }
+            }
+        }
+
+        active = next_active;
+        level_factors.push(LevelFactor {
+            clusters: elim.clone(),
+            row_q: row_q_lvl,
+            row_sub_q: row_sub_q_lvl,
+            col_q: col_q_lvl,
+            col_sub_q: col_sub_q_lvl,
+            waves,
+            merges,
+        });
+    }
+
+    let m0 = if info.max_depth == 0 { n } else { cur_rows[0] };
+    let n0 = if info.max_depth == 0 { n } else { cur_cols[0] };
+    cluster_rows[0] = m0;
+    cluster_cols[0] = n0;
+    let mut root_mat = active.remove(&(0, 0)).unwrap_or_else(|| Mat::zeros(m0, n0));
+    for &(r, c) in &far_by_level[0] {
+        if let Some(&(far_idx, flipped)) = far_index.get(&(r, c)) {
+            let mut s_mat = far_source.take_dense(far_idx);
+            if flipped {
+                s_mat = transpose_mat(s_mat.as_ref());
+            }
+            if let Some(delta) = far_updates.remove(&(r, c)) {
+                add_sub_into(&mut s_mat, 0, 0, delta.as_ref(), false);
+            }
+            if let (BasisNode::Leaf(vr), BasisNode::Leaf(vc)) =
+                (row_basis.node(0), col_basis.node(0))
+            {
+                let mut tmp = Mat::zeros(vr.rows(), s_mat.cols());
+                gemm(tmp.as_mut(), false, vr.as_ref(), s_mat.as_ref(), T::one());
+                gemm(
+                    root_mat.as_mut(),
+                    true,
+                    tmp.as_ref(),
+                    vc.as_ref().t(),
+                    T::one(),
+                );
+            }
+        }
+    }
+    let Some((root_lu, root_raised)) = Lu::factor_raising(root_mat, floor) else {
+        return Err(RslabError::NumericallyRankDeficient);
+    };
+    total_raised += root_raised;
+
+    Ok(H2Ulv {
+        order: tree.order().to_vec(),
+        symmetric,
+        leaves,
+        cluster_rows,
+        cluster_cols,
+        levels: level_factors,
+        root_lu,
+        raised: total_raised,
+    })
+}
+
 impl<T: Scalar> H2Matrix<T> {
     /// Factors this square or symmetric [`H2Matrix`] directly using a native
     /// strong-admissibility H2-ULV factorization.
@@ -1227,695 +2050,56 @@ impl<T: Scalar> H2Matrix<T> {
     /// `tol` is negative or non-finite, and with
     /// [`RslabError::NumericallyRankDeficient`] if a pivot is singular.
     pub fn lu(&self, tol: f64, floor: f64) -> Result<H2Ulv<T>, RslabError> {
-        if self.row_basis().tree() != self.col_basis().tree() {
-            return Err(RslabError::InvalidInput(
-                "H2Matrix::lu requires a square matrix on a single cluster tree".to_string(),
-            ));
-        }
-        if !tol.is_finite() || tol < 0.0 {
-            return Err(RslabError::InvalidInput(format!(
-                "H2Matrix::lu tolerance must be finite and non-negative, got {tol}"
-            )));
-        }
-        if !floor.is_finite() || floor < 0.0 {
-            return Err(RslabError::InvalidInput(format!(
-                "H2Matrix::lu pivot floor must be finite and non-negative, got {floor}"
-            )));
-        }
-
-        let tree = self.row_basis().tree();
-        let clusters = tree.clusters();
-        let nc = clusters.len();
-        let n = tree.n();
+        let row_basis = self.row_basis();
+        let col_basis = self.col_basis();
+        validate_lu_inputs(row_basis, col_basis, tol, floor)?;
         let symmetric = self.is_symmetric() && !self.has_distinct_col_basis();
-        let info = TreeInfo::of(tree);
-
-        let leaves: Vec<(usize, usize, usize)> = clusters
-            .iter()
-            .enumerate()
-            .filter_map(|(c, cl)| cl.children.is_none().then_some((c, cl.start, cl.len)))
-            .collect();
-
-        if n == 0 {
-            let root_lu =
-                Lu::factor(Mat::zeros(0, 0), floor).ok_or(RslabError::NumericallyRankDeficient)?;
-            return Ok(H2Ulv {
-                order: Vec::new(),
-                symmetric,
-                leaves,
-                cluster_rows: vec![0; nc],
-                cluster_cols: vec![0; nc],
-                levels: Vec::new(),
-                root_lu,
-                raised: 0,
-            });
-        }
-
-        let span_to_cluster: HashMap<(usize, usize), usize> = clusters
-            .iter()
-            .enumerate()
-            .map(|(c, cl)| ((cl.start, cl.len), c))
-            .collect();
-
-        let mut cur_rows = vec![0usize; nc];
-        let mut cur_cols = vec![0usize; nc];
-        for &(c, _, len) in &leaves {
-            cur_rows[c] = len;
-            cur_cols[c] = len;
-        }
-
-        let mut active: BlockMap<T> = BTreeMap::new();
         let (near_places, near_leaves) = self.near_blocks();
-        let mut r_leaves = Vec::new();
-        let mut c_leaves = Vec::new();
-        for (place, held) in near_places.iter().zip(near_leaves) {
-            let dense = held_to_dense(held);
-            let r_cl = span_to_cluster[&(place.row, dense.rows())];
-            let c_cl = span_to_cluster[&(place.col, dense.cols())];
-            r_leaves.clear();
-            c_leaves.clear();
-            collect_descendant_leaves(tree, r_cl, place.row, &mut r_leaves);
-            collect_descendant_leaves(tree, c_cl, place.col, &mut c_leaves);
-            let same_diag = symmetric && r_cl == c_cl;
-            for &(rl, r_off, r_len) in &r_leaves {
-                for &(cl, c_off, c_len) in &c_leaves {
-                    if same_diag && rl > cl {
-                        continue;
-                    }
-                    let sub = dense.as_ref().sub(r_off, r_len, c_off, c_len);
-                    add_into_active(
-                        &mut active,
-                        (rl, cl),
-                        (0, 0),
-                        (&cur_rows, &cur_cols),
-                        sub,
-                        symmetric,
-                        false,
-                    );
-                }
-            }
-        }
-
-        let far_blocks = self.far_blocks();
-        let mut far_by_level: Vec<Vec<(usize, usize)>> =
-            (0..=info.max_depth).map(|_| Vec::new()).collect();
-        let mut far_index: HashMap<(usize, usize), (usize, bool)> =
-            HashMap::with_capacity(far_blocks.len());
-        for (idx, block) in far_blocks.iter().enumerate() {
-            let (r, c, flipped) = if symmetric && block.row > block.col {
-                (block.col, block.row, true)
-            } else {
-                (block.row, block.col, false)
-            };
-            let lvl = info.depth[r].max(info.depth[c]);
-            far_by_level[lvl].push((r, c));
-            far_index.insert((r, c), (idx, flipped));
-        }
-        let mut far_updates: HashMap<(usize, usize), Mat<T>> = HashMap::new();
-
-        let mut r_row: Vec<Mat<T>> = (0..nc).map(|_| Mat::zeros(0, 0)).collect();
-        let mut r_col: Vec<Mat<T>> = if symmetric {
-            Vec::new()
-        } else {
-            (0..nc).map(|_| Mat::zeros(0, 0)).collect()
-        };
-        let mut s_row = vec![0usize; nc];
-        let mut s_col = vec![0usize; nc];
-        let mut cluster_rows = vec![0usize; nc];
-        let mut cluster_cols = vec![0usize; nc];
-        for &(c, _, len) in &leaves {
-            cluster_rows[c] = len;
-            cluster_cols[c] = len;
-        }
-
-        let mut level_factors: Vec<LevelFactor<T>> = Vec::with_capacity(info.max_depth);
-        let mut total_raised = 0usize;
-
-        for ell in (1..=info.max_depth).rev() {
-            let elim = &info.levels[ell];
-            let rot_results: Vec<ClusterRotation<T>> =
-                map(elim.len(), Work::ns(f64::INFINITY), |idx| {
-                    let c = elim[idx];
-                    let m_c = cur_rows[c];
-                    let n_c = cur_cols[c];
-                    let k_r = self.row_basis().rank(c);
-                    let k_c = self.col_basis().rank(c);
-                    let d_c = m_c.saturating_sub(k_r).min(n_c.saturating_sub(k_c));
-                    let sr = m_c - d_c;
-                    let sc = n_c - d_c;
-                    let b_r = build_cluster_basis_matrix(self.row_basis(), c, &r_row, m_c);
-                    let (row_q, row_r) = rotate_cluster_basis(b_r, sr, d_c > 0);
-                    let col_part = if symmetric {
-                        None
-                    } else {
-                        let b_c = build_cluster_basis_matrix(self.col_basis(), c, &r_col, n_c);
-                        Some(rotate_cluster_basis(b_c, sc, d_c > 0))
-                    };
-                    ClusterRotation {
-                        row_q,
-                        row_r,
-                        col_part,
-                        s_row: sr,
-                        s_col: sc,
-                        d: d_c,
-                    }
-                });
-
-            let mut row_q_lvl: Vec<Reflectors<T>> = Vec::with_capacity(elim.len());
-            let mut col_q_lvl: Option<Vec<Reflectors<T>>> =
-                (!symmetric).then(|| Vec::with_capacity(elim.len()));
-            let mut pos_in_level: HashMap<usize, usize> = HashMap::with_capacity(elim.len());
-            let mut remaining: Vec<usize> = Vec::with_capacity(elim.len());
-            for (idx, (&c, rot)) in elim.iter().zip(rot_results).enumerate() {
-                pos_in_level.insert(c, idx);
-                row_q_lvl.push(rot.row_q);
-                r_row[c] = rot.row_r;
-                if let (Some(col_qs), Some((qr_c, rm_c))) = (&mut col_q_lvl, rot.col_part) {
-                    col_qs.push(qr_c);
-                    r_col[c] = rm_c;
-                }
-                s_row[c] = rot.s_row;
-                s_col[c] = rot.s_col;
-                if rot.d > 0 {
-                    remaining.push(c);
-                }
-            }
-
-            let active_vec: Vec<((usize, usize), Mat<T>)> = active.into_iter().collect();
-            let col_q_ref = col_q_lvl.as_deref().unwrap_or(&row_q_lvl);
-            let mut active_mut = active_vec;
-            let rot_flops: f64 = active_mut
-                .iter()
-                .map(|(_, m)| (m.rows() * m.cols()) as f64)
-                .sum();
-            let work = Work::of(rot_flops, APPLY_RATE.of::<T>());
-            chunks_mut(&mut active_mut, 1, work, |_, part| {
-                for ((r, c), mat) in part.iter_mut() {
-                    if let Some(&r_idx) = pos_in_level.get(r) {
-                        row_q_lvl[r_idx].apply_qh(mat);
-                    }
-                    if let Some(&c_idx) = pos_in_level.get(c) {
-                        apply_right_conj_q(mat, &col_q_ref[c_idx]);
-                    }
-                }
-            });
-            active = active_mut.into_iter().collect();
-
-            let mut row_sub_q_lvl: SubRotations<T> = vec![None; elim.len()];
-            let mut col_sub_q_lvl: Option<SubRotations<T>> =
-                (!symmetric).then(|| vec![None; elim.len()]);
-            if !symmetric {
-                let diag_refs: Vec<Option<&Mat<T>>> =
-                    elim.iter().map(|&c| active.get(&(c, c))).collect();
-                let aligns: Vec<Result<SubAlign<T>, RslabError>> =
-                    map(elim.len(), Work::ns(f64::INFINITY), |idx| {
-                        let c = elim[idx];
-                        if cur_rows[c] <= s_row[c] {
-                            return Ok(SubAlign {
-                                s_row: cur_rows[c],
-                                s_col: cur_cols[c],
-                                row_sub: None,
-                                col_sub: None,
-                            });
-                        }
-                        let Some(diag) = diag_refs[idx] else {
-                            return Ok(SubAlign {
-                                s_row: cur_rows[c],
-                                s_col: cur_cols[c],
-                                row_sub: None,
-                                col_sub: None,
-                            });
-                        };
-                        align_unsymmetric_redundant(
-                            diag,
-                            self.row_basis().rank(c),
-                            self.col_basis().rank(c),
-                            floor,
-                        )
-                    });
-                let mut any_sub = false;
-                remaining.clear();
-                for (idx, (&c, res)) in elim.iter().zip(aligns).enumerate() {
-                    let align = res?;
-                    s_row[c] = align.s_row;
-                    s_col[c] = align.s_col;
-                    pad_basis_rows(&mut r_row[c], align.s_row);
-                    pad_basis_rows(&mut r_col[c], align.s_col);
-                    if align.row_sub.is_some() || align.col_sub.is_some() {
-                        any_sub = true;
-                    }
-                    row_sub_q_lvl[idx] = align.row_sub;
-                    if let Some(cs) = &mut col_sub_q_lvl {
-                        cs[idx] = align.col_sub;
-                    }
-                    if cur_rows[c] > align.s_row {
-                        remaining.push(c);
-                    }
-                }
-                if any_sub {
-                    let mut sub_vec: Vec<((usize, usize), Mat<T>)> = active.into_iter().collect();
-                    let col_sub_ref = col_sub_q_lvl.as_deref();
-                    chunks_mut(&mut sub_vec, 1, work, |_, part| {
-                        for ((r, c), mat) in part.iter_mut() {
-                            if let Some(&r_idx) = pos_in_level.get(r) {
-                                if let Some((off, sub_q)) = &row_sub_q_lvl[r_idx] {
-                                    apply_sub_rev_qh(*off, sub_q, mat);
-                                }
-                            }
-                            if let (Some(&c_idx), Some(cs)) = (pos_in_level.get(c), col_sub_ref) {
-                                if let Some((off, sub_q)) = &cs[c_idx] {
-                                    apply_right_sub_rev_conj_q(*off, sub_q, mat);
-                                }
-                            }
-                        }
-                    });
-                    active = sub_vec.into_iter().collect();
-                }
-            }
-
-            let mut diag_scales: HashMap<usize, f64> = HashMap::new();
-            for (&(r, c), mat) in &active {
-                if r == c {
-                    diag_scales.insert(r, norm(mat.col_major()));
-                }
-            }
-
-            let mut waves: Vec<Vec<ElimStep<T>>> = Vec::new();
-            let mut deferred_all: Vec<(usize, usize, Mat<T>)> = Vec::new();
-
-            while !remaining.is_empty() {
-                let (row_nbrs, col_nbrs) = build_adjacency(nc, &active, symmetric);
-                let wave_ids = next_independent_wave(&remaining, &row_nbrs, &col_nbrs, nc);
-                let mut in_wave = vec![false; nc];
-                for &t in &wave_ids {
-                    in_wave[t] = true;
-                }
-                remaining.retain(|&c| !in_wave[c]);
-
-                let mut wave_inputs: Vec<WaveInput<T>> = Vec::with_capacity(wave_ids.len());
-                for &t in &wave_ids {
-                    let diag_block = active
-                        .remove(&(t, t))
-                        .unwrap_or_else(|| Mat::zeros(cur_rows[t], cur_cols[t]));
-                    let sr = s_row[t];
-                    let sc = s_col[t];
-                    let d = cur_rows[t] - sr;
-                    let r_nbrs = &row_nbrs[t];
-                    let c_nbrs = &col_nbrs[t];
-
-                    let mut row_blocks = Vec::with_capacity(r_nbrs.len());
-                    let mut col_blocks =
-                        Vec::with_capacity(if symmetric { 0 } else { c_nbrs.len() });
-                    let mut existing_pairs = Vec::new();
-                    let mut local_scales = HashMap::new();
-                    let mut target_keep = HashMap::new();
-                    local_scales.insert(t, diag_scales.get(&t).copied().unwrap_or(0.0));
-                    target_keep.insert(t, (sr, sc));
-                    for &nbr in r_nbrs.iter().chain(c_nbrs.iter()) {
-                        local_scales.insert(nbr, diag_scales.get(&nbr).copied().unwrap_or(0.0));
-                        let keep = if info.depth[nbr] == ell {
-                            (s_row[nbr], s_col[nbr])
-                        } else {
-                            (cur_rows[nbr], cur_cols[nbr])
-                        };
-                        target_keep.insert(nbr, keep);
-                    }
-
-                    for &j in r_nbrs {
-                        if symmetric && j < t {
-                            if let Some(m) = active.remove(&(j, t)) {
-                                let a_tr = transpose_mat(m.as_ref().sub(0, m.rows(), sc, d));
-                                row_blocks.push((j, a_tr));
-                                existing_pairs.push((
-                                    j,
-                                    t,
-                                    copy_sub(m.as_ref(), 0, m.rows(), 0, sc),
-                                ));
-                            }
-                        } else if let Some(m) = active.remove(&(t, j)) {
-                            let a_tr = copy_sub(m.as_ref(), sr, d, 0, m.cols());
-                            row_blocks.push((j, a_tr));
-                            existing_pairs.push((t, j, copy_sub(m.as_ref(), 0, sr, 0, m.cols())));
-                        }
-                    }
-
-                    if !symmetric {
-                        for &i in c_nbrs {
-                            if let Some(m) = active.remove(&(i, t)) {
-                                let a_it = copy_sub(m.as_ref(), 0, m.rows(), sc, d);
-                                col_blocks.push((i, a_it));
-                                existing_pairs.push((
-                                    i,
-                                    t,
-                                    copy_sub(m.as_ref(), 0, m.rows(), 0, sc),
-                                ));
-                            }
-                        }
-                    }
-
-                    for &i in c_nbrs {
-                        for &j in r_nbrs {
-                            if symmetric && i > j {
-                                continue;
-                            }
-                            if let Some(m) = active.remove(&(i, j)) {
-                                existing_pairs.push((i, j, m));
-                            }
-                        }
-                    }
-
-                    wave_inputs.push(WaveInput {
-                        cluster: t,
-                        s_row: sr,
-                        s_col: sc,
-                        d,
-                        diag_block,
-                        row_blocks,
-                        col_blocks,
-                        existing_pairs,
-                        diag_scales: local_scales,
-                        target_keep,
-                    });
-                }
-
-                let results: Vec<Result<WaveOutput<T>, RslabError>> = if wave_inputs.len() <= 1 {
-                    wave_inputs
-                        .into_iter()
-                        .map(|inp| eliminate_one_cluster(inp, symmetric, tol, floor))
-                        .collect()
-                } else {
-                    let mut out_slots: Vec<WaveSlot<T>> = wave_inputs
-                        .into_iter()
-                        .map(|input| WaveSlot {
-                            input: Some(input),
-                            output: None,
-                        })
-                        .collect();
-                    chunks_mut(&mut out_slots, 1, Work::ns(f64::INFINITY), |_, part| {
-                        for slot in part.iter_mut() {
-                            if let Some(item) = slot.input.take() {
-                                slot.output =
-                                    Some(eliminate_one_cluster(item, symmetric, tol, floor));
-                            }
-                        }
-                    });
-                    out_slots.into_iter().filter_map(|s| s.output).collect()
-                };
-
-                let mut wave_steps = Vec::with_capacity(results.len());
-                for res in results {
-                    let out = res?;
-                    let t = out.step.cluster;
-                    total_raised += out.raised;
-                    cur_rows[t] = s_row[t];
-                    cur_cols[t] = s_col[t];
-                    for (r, c, m) in out.updated_blocks {
-                        active.insert((r, c), m);
-                    }
-                    deferred_all.extend(out.deferred_ss);
-                    wave_steps.push(out.step);
-                }
-                waves.push(wave_steps);
-            }
-
-            let mut merges = Vec::new();
-            for &p in &info.levels[ell - 1] {
-                if let Some((c0, c1)) = clusters[p].children {
-                    let (sr0, sr1) = (s_row[c0], s_row[c1]);
-                    let (sc0, sc1) = (s_col[c0], s_col[c1]);
-                    cur_rows[p] = sr0 + sr1;
-                    cur_cols[p] = sc0 + sc1;
-                    cluster_rows[p] = cur_rows[p];
-                    cluster_cols[p] = cur_cols[p];
-                    merges.push((p, c0, c1, sr0, sr1, sc0, sc1));
-                }
-            }
-
-            let up_pos = |c: usize| -> (usize, usize, usize) {
-                if info.depth[c] == ell {
-                    let p = info.parent[c];
-                    let Some((c0, _)) = clusters[p].children else {
-                        return (p, 0, 0);
-                    };
-                    if info.is_left[c] {
-                        (p, 0, 0)
-                    } else {
-                        (p, s_row[c0], s_col[c0])
-                    }
-                } else {
-                    (c, 0, 0)
-                }
-            };
-
-            let mut next_active: BlockMap<T> = BTreeMap::new();
-            for ((r, c), mat) in active {
-                let (pr, ro, _) = up_pos(r);
-                let (pc, _, co) = up_pos(c);
-                add_into_active(
-                    &mut next_active,
-                    (pr, pc),
-                    (ro, co),
-                    (&cur_rows, &cur_cols),
-                    mat.as_ref(),
-                    symmetric,
-                    r != c,
-                );
-            }
-
-            for &(r, c) in &far_by_level[ell] {
-                let Some(&(far_idx, flipped)) = far_index.get(&(r, c)) else {
-                    continue;
-                };
-                let mut s_mat = held_to_dense(&far_blocks[far_idx].coupling);
-                if flipped {
-                    s_mat = transpose_mat(s_mat.as_ref());
-                }
-                if let Some(delta) = far_updates.remove(&(r, c)) {
-                    add_sub_into(&mut s_mat, 0, 0, delta.as_ref(), false);
-                }
-                if s_mat.rows() == 0 || s_mat.cols() == 0 {
-                    continue;
-                }
-                let left_mat = if info.depth[r] == ell {
-                    r_row[r].as_ref()
-                } else if let BasisNode::Leaf(v) = self.row_basis().node(r) {
-                    v.as_ref()
-                } else {
-                    continue;
-                };
-                let right_mat = if info.depth[c] == ell {
-                    if symmetric {
-                        r_row[c].as_ref()
-                    } else {
-                        r_col[c].as_ref()
-                    }
-                } else if let BasisNode::Leaf(v) = self.col_basis().node(c) {
-                    v.as_ref()
-                } else {
-                    continue;
-                };
-                if left_mat.rows() == 0 || right_mat.rows() == 0 {
-                    continue;
-                }
-                let mut tmp = Mat::zeros(left_mat.rows(), s_mat.cols());
-                gemm(tmp.as_mut(), false, left_mat, s_mat.as_ref(), T::one());
-                let mut dense = Mat::zeros(left_mat.rows(), right_mat.rows());
-                gemm(dense.as_mut(), false, tmp.as_ref(), right_mat.t(), T::one());
-                let (pr, ro, _) = up_pos(r);
-                let (pc, _, co) = up_pos(c);
-                add_into_active(
-                    &mut next_active,
-                    (pr, pc),
-                    (ro, co),
-                    (&cur_rows, &cur_cols),
-                    dense.as_ref(),
-                    symmetric,
-                    r != c,
-                );
-            }
-
-            for (i, j, f_ss) in deferred_all {
-                let (pr, ro, _) = up_pos(i);
-                let (pc, _, co) = up_pos(j);
-                let key = if symmetric && pr > pc {
-                    (pc, pr)
-                } else {
-                    (pr, pc)
-                };
-                let mut far_ancestor = None;
-                if !next_active.contains_key(&key) {
-                    let mut a = pr;
-                    let mut b = pc;
-                    loop {
-                        let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
-                        if far_index.contains_key(&lookup) {
-                            far_ancestor = Some(lookup);
-                            break;
-                        }
-                        if a == 0 && b == 0 {
-                            break;
-                        }
-                        if info.depth[a] >= info.depth[b] && a != 0 {
-                            a = info.parent[a];
-                        } else if b != 0 {
-                            b = info.parent[b];
-                        }
-                    }
-                }
-                if far_ancestor.is_none() {
-                    add_into_active(
-                        &mut next_active,
-                        (pr, pc),
-                        (ro, co),
-                        (&cur_rows, &cur_cols),
-                        f_ss.as_ref(),
-                        symmetric,
-                        i != j,
-                    );
-                } else {
-                    let f_norm = norm(f_ss.col_major());
-                    let scale = (diag_scales.get(&i).copied().unwrap_or(0.0)
-                        * diag_scales.get(&j).copied().unwrap_or(0.0))
-                    .sqrt();
-                    let r_rot = info.depth[i] == ell;
-                    let c_rot = info.depth[j] == ell;
-                    let mut cur = project_to_basis(
-                        &r_row[i],
-                        self.row_basis(),
-                        i,
-                        r_rot,
-                        f_ss.as_ref(),
-                        true,
-                    );
-                    let col_r = if symmetric { &r_row[j] } else { &r_col[j] };
-                    cur = project_to_basis(col_r, self.col_basis(), j, c_rot, cur.as_ref(), false);
-                    let mut a = i;
-                    let mut b = j;
-                    let mut projected = false;
-                    loop {
-                        if info.depth[a].max(info.depth[b]) < ell {
-                            let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
-                            if far_index.contains_key(&lookup) {
-                                let proj_norm = norm(cur.col_major());
-                                let proj_err =
-                                    (f_norm * f_norm - proj_norm * proj_norm).max(0.0).sqrt();
-                                if proj_err <= tol * scale {
-                                    let to_add = if symmetric && a > b {
-                                        transpose_mat(cur.as_ref())
-                                    } else {
-                                        cur
-                                    };
-                                    let entry = far_updates.entry(lookup).or_insert_with(|| {
-                                        Mat::zeros(to_add.rows(), to_add.cols())
-                                    });
-                                    add_sub_into(entry, 0, 0, to_add.as_ref(), false);
-                                    projected = true;
-                                }
-                                break;
-                            }
-                        }
-                        if a == 0 && b == 0 {
-                            break;
-                        }
-                        if info.depth[a] >= info.depth[b] && a != 0 {
-                            let pa = info.parent[a];
-                            cur = lift_one_step(
-                                self.row_basis(),
-                                pa,
-                                info.is_left[a],
-                                cur.as_ref(),
-                                true,
-                            );
-                            a = pa;
-                        } else if b != 0 {
-                            let pb = info.parent[b];
-                            cur = lift_one_step(
-                                self.col_basis(),
-                                pb,
-                                info.is_left[b],
-                                cur.as_ref(),
-                                false,
-                            );
-                            b = pb;
-                        }
-                    }
-                    if !projected {
-                        add_into_active(
-                            &mut next_active,
-                            (pr, pc),
-                            (ro, co),
-                            (&cur_rows, &cur_cols),
-                            f_ss.as_ref(),
-                            symmetric,
-                            i != j,
-                        );
-                    }
-                }
-            }
-
-            active = next_active;
-            level_factors.push(LevelFactor {
-                clusters: elim.clone(),
-                row_q: row_q_lvl,
-                row_sub_q: row_sub_q_lvl,
-                col_q: col_q_lvl,
-                col_sub_q: col_sub_q_lvl,
-                waves,
-                merges,
-            });
-        }
-
-        let m0 = if info.max_depth == 0 { n } else { cur_rows[0] };
-        let n0 = if info.max_depth == 0 { n } else { cur_cols[0] };
-        cluster_rows[0] = m0;
-        cluster_cols[0] = n0;
-        let mut root_mat = active.remove(&(0, 0)).unwrap_or_else(|| Mat::zeros(m0, n0));
-        for &(r, c) in &far_by_level[0] {
-            if let Some(&(far_idx, flipped)) = far_index.get(&(r, c)) {
-                let mut s_mat = held_to_dense(&far_blocks[far_idx].coupling);
-                if flipped {
-                    s_mat = transpose_mat(s_mat.as_ref());
-                }
-                if let Some(delta) = far_updates.remove(&(r, c)) {
-                    add_sub_into(&mut s_mat, 0, 0, delta.as_ref(), false);
-                }
-                if let (BasisNode::Leaf(vr), BasisNode::Leaf(vc)) =
-                    (self.row_basis().node(0), self.col_basis().node(0))
-                {
-                    let mut tmp = Mat::zeros(vr.rows(), s_mat.cols());
-                    gemm(tmp.as_mut(), false, vr.as_ref(), s_mat.as_ref(), T::one());
-                    gemm(
-                        root_mat.as_mut(),
-                        true,
-                        tmp.as_ref(),
-                        vc.as_ref().t(),
-                        T::one(),
-                    );
-                }
-            }
-        }
-        let Some((root_lu, root_raised)) = Lu::factor_raising(root_mat, floor) else {
-            return Err(RslabError::NumericallyRankDeficient);
-        };
-        total_raised += root_raised;
-
-        Ok(H2Ulv {
-            order: tree.order().to_vec(),
+        let active = build_initial_active(
+            row_basis.tree(),
             symmetric,
-            leaves,
-            cluster_rows,
-            cluster_cols,
-            levels: level_factors,
-            root_lu,
-            raised: total_raised,
-        })
+            near_places
+                .iter()
+                .zip(near_leaves)
+                .map(|(&place, held)| (place, held_to_dense(held))),
+        );
+        factor_ulv(
+            row_basis,
+            col_basis,
+            symmetric,
+            active,
+            FarSource::Borrowed(self.far_blocks()),
+            tol,
+            floor,
+        )
     }
 
     /// Consumes this square or symmetric [`H2Matrix`] and factors it directly
-    /// with [`H2Matrix::lu`], dropping the operator once factored.
+    /// with a native H2-ULV factorization, moving near-field dense leaves into
+    /// the active set and releasing far-field couplings as each level merges.
     pub fn into_lu(self, tol: f64, floor: f64) -> Result<H2Ulv<T>, RslabError> {
-        let ulv = self.lu(tol, floor)?;
-        drop(self);
-        Ok(ulv)
+        validate_lu_inputs(self.row_basis(), self.col_basis(), tol, floor)?;
+        let H2UlvParts {
+            row_basis,
+            col_basis,
+            mirrored,
+            near_places,
+            near_leaves,
+            far,
+        } = self.into_ulv_parts();
+        let symmetric = mirrored && col_basis.is_none();
+        let active = build_initial_active(
+            row_basis.tree(),
+            symmetric,
+            near_places
+                .into_iter()
+                .zip(near_leaves)
+                .map(|(place, held)| (place, held_into_dense(held))),
+        );
+        let col_ref = col_basis.as_ref().unwrap_or(&row_basis);
+        let far_source = FarSource::Owned(far.into_iter().map(Some).collect());
+        factor_ulv(
+            &row_basis, col_ref, symmetric, active, far_source, tol, floor,
+        )
     }
 }
