@@ -204,6 +204,22 @@ pub(super) fn sub_indexed<T: Scalar>(y: &mut [T], src: &[T], rows: &[u32], base_
 }
 
 #[inline(always)]
+fn scatter_one<T: Scalar>(y: &mut [T], acc: &mut [T], ti: &[T], row: u32, sl: u32, width: usize) {
+    if sl == NONE {
+        let r = row as usize * width;
+        sub_assign(&mut y[r..r + width], ti);
+    } else {
+        let a = (sl & !FIRST_WRITE) as usize * width;
+        let to = &mut acc[a..a + width];
+        if sl & FIRST_WRITE != 0 {
+            to.copy_from_slice(ti);
+        } else {
+            add_assign(to, ti);
+        }
+    }
+}
+
+#[inline(always)]
 fn scatter_fixed<T: Scalar, const W: usize>(
     y: &mut [T],
     acc: &mut [T],
@@ -212,18 +228,7 @@ fn scatter_fixed<T: Scalar, const W: usize>(
     slots: &[u32],
 ) {
     for ((ti, &row), &sl) in t.as_chunks::<W>().0.iter().zip(rows).zip(slots) {
-        if sl == NONE {
-            let r = row as usize * W;
-            sub_assign(&mut y[r..r + W], ti);
-        } else {
-            let a = (sl & !FIRST_WRITE) as usize * W;
-            let to = &mut acc[a..a + W];
-            if sl & FIRST_WRITE != 0 {
-                to.copy_from_slice(ti);
-            } else {
-                add_assign(to, ti);
-            }
-        }
+        scatter_one(y, acc, ti, row, sl, W);
     }
 }
 
@@ -243,18 +248,7 @@ pub(super) fn scatter_rows<T: Scalar>(
         8 => scatter_fixed::<T, 8>(y, acc, t, rows, slots),
         _ => {
             for ((ti, &row), &sl) in t.chunks_exact(nr).zip(rows).zip(slots) {
-                if sl == NONE {
-                    let r = row as usize * nr;
-                    sub_assign(&mut y[r..r + nr], ti);
-                } else {
-                    let a = (sl & !FIRST_WRITE) as usize * nr;
-                    let to = &mut acc[a..a + nr];
-                    if sl & FIRST_WRITE != 0 {
-                        to.copy_from_slice(ti);
-                    } else {
-                        add_assign(to, ti);
-                    }
-                }
+                scatter_one(y, acc, ti, row, sl, nr);
             }
         }
     }
