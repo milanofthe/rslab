@@ -277,7 +277,11 @@ fn bidiagonalize_panel<T: Scalar>(
                 for q in 0..p {
                     let xq = dotc(&panel.x.col(q)[p..], up);
                     if xq != T::zero() {
-                        axpy(&panel.v.col(q)[p + 1..], -xq, &mut panel.y.col_mut(p)[p + 1..]);
+                        axpy(
+                            &panel.v.col(q)[p + 1..],
+                            -xq,
+                            &mut panel.y.col_mut(p)[p + 1..],
+                        );
                     }
                 }
                 for entry in &mut panel.y.col_mut(p)[p + 1..] {
@@ -391,7 +395,12 @@ fn apply_left_bidiag_q<T: Scalar>(a: &Mat<T>, tau_l: &[T], out: &mut Mat<T>) {
                 }
             }
             let t = build_wy_t(&v, &tau_l[k0..k1]);
-            apply_wy(v.as_ref(), t.as_ref(), false, out.as_mut().sub(k0, mr, 0, nc));
+            apply_wy(
+                v.as_ref(),
+                t.as_ref(),
+                false,
+                out.as_mut().sub(k0, mr, 0, nc),
+            );
         }
         k1 = k0;
     }
@@ -421,7 +430,12 @@ fn apply_right_bidiag_q<T: Scalar>(a: &Mat<T>, tau_r: &[T], out: &mut Mat<T>) {
             }
         }
         let t = build_wy_t(&v, &tau_r[k0..k1]);
-        apply_wy(v.as_ref(), t.as_ref(), false, out.as_mut().sub(row_start, mr, 0, nc));
+        apply_wy(
+            v.as_ref(),
+            t.as_ref(),
+            false,
+            out.as_mut().sub(row_start, mr, 0, nc),
+        );
         k1 = k0;
     }
 }
@@ -601,10 +615,7 @@ fn bidiag_core<T: Scalar>(
     let (ub, vb) = bidiag_qr(&mut d, &mut e, T::EPSILON, need_v)?;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&p, &q| d[q].total_cmp(&d[p]));
-    let s: Vec<f64> = order
-        .iter()
-        .map(|&j| d[j] * 2f64.powi(-exponent))
-        .collect();
+    let s: Vec<f64> = order.iter().map(|&j| d[j] * 2f64.powi(-exponent)).collect();
 
     let mut u = Mat::from_fn(m, n, |i, c| {
         if i < n {
@@ -623,10 +634,7 @@ fn bidiag_core<T: Scalar>(
     Ok((u, s, v))
 }
 
-fn svd_tall<T: Scalar>(
-    a: MatRef<'_, T>,
-    need_v: bool,
-) -> Result<SvdParts<T>, RslabError> {
+fn svd_tall<T: Scalar>(a: MatRef<'_, T>, need_v: bool) -> Result<SvdParts<T>, RslabError> {
     let mut g = a.to_mat();
     if g.col_major().iter().any(|x| !x.is_finite()) {
         return Err(RslabError::NotConverged {

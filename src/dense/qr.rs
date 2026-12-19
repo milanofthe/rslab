@@ -291,7 +291,8 @@ impl<T: Scalar> Qr<T> {
                 if nb == 1 || trail_cols < DENSE_TRI_DIRECT_COLS {
                     for j in j0..trail_start {
                         if reflects[j] {
-                            let (left, right) = reduced.col_major_mut().split_at_mut(trail_start * m);
+                            let (left, right) =
+                                reduced.col_major_mut().split_at_mut(trail_start * m);
                             reflect(&left[j * m + j..(j + 1) * m], right, m);
                         }
                     }
@@ -434,10 +435,17 @@ impl<T: Scalar> Qr<T> {
                 if actual > 0 && j0 + actual < m && j0 + actual < k {
                     let w_below = w.as_ref().sub(actual, mr - actual, 0, actual);
                     let f_trail = f.as_ref().sub(actual, nc - actual, 0, actual);
-                    let trail = reduced
-                        .as_mut()
-                        .sub(j0 + actual, mr - actual, j0 + actual, nc - actual);
-                    product(trail, true, (w_below, false), (f_trail.t(), true), -T::one());
+                    let trail =
+                        reduced
+                            .as_mut()
+                            .sub(j0 + actual, mr - actual, j0 + actual, nc - actual);
+                    product(
+                        trail,
+                        true,
+                        (w_below, false),
+                        (f_trail.t(), true),
+                        -T::one(),
+                    );
                 }
                 for &c in &recompute {
                     partial[c] = norm(&reduced.col(c)[j0 + actual..]);
@@ -511,7 +519,12 @@ impl<T: Scalar> Qr<T> {
             while j0 < rank {
                 let nb = DENSE_LU_BLOCK.min(rank - j0);
                 let (w, t) = build_wy_panel(&self.reduced, &self.reflects, j0, nb);
-                apply_wy(w.as_ref(), t.as_ref(), true, x.as_mut().sub(j0, m - j0, 0, nc));
+                apply_wy(
+                    w.as_ref(),
+                    t.as_ref(),
+                    true,
+                    x.as_mut().sub(j0, m - j0, 0, nc),
+                );
                 j0 += nb;
             }
         } else {

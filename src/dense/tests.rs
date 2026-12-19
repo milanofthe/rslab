@@ -199,7 +199,15 @@ fn gemm_and_qr_ratios<T: Sample>() {
 
 fn svd_and_least_squares_ratios<T: Sample>() {
     let mut rng = Rng::new(13);
-    for (m, n) in [(30, 12), (12, 12), (8, 17), (50, 36), (80, 68), (90, 28), (28, 52)] {
+    for (m, n) in [
+        (30, 12),
+        (12, 12),
+        (8, 17),
+        (50, 36),
+        (80, 68),
+        (90, 28),
+        (28, 52),
+    ] {
         let a: Mat<T> = random(m, n, &mut rng);
         let s = jacobi_svd(a.as_ref()).unwrap();
         let rank = m.min(n);
