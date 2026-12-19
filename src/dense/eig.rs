@@ -6,7 +6,7 @@
 //! everything runs in `Complex<f64>` regardless of the outer solve's scalar
 //! field.
 //!
-//! * `DenseLu`: the LU of [`crate::dense::lu`] on the row-major matrices of this
+//! * `ComplexLu`: the LU of [`crate::dense::lu`] on the row-major matrices of this
 //!   module and its solves with `A` and `A^T`; a pivot below
 //!   [`DENSE_SINGULAR_TOL`] times the largest row sum (at least 1) is singular.
 //! * the Schur form's eigenvectors: back and forward substitution on `T` with a
@@ -27,19 +27,19 @@ use num_complex::Complex;
 type C = Complex<f64>;
 
 pub(crate) fn lu(a: &[C], d: usize, b: &[C], nrhs: usize) -> Option<Vec<C>> {
-    DenseLu::factor(a, d).map(|f| f.solve(b, nrhs))
+    ComplexLu::factor(a, d).map(|f| f.solve(b, nrhs))
 }
 
-pub(crate) struct DenseLu {
+pub(crate) struct ComplexLu {
     lu: Lu<C>,
 }
 
-impl DenseLu {
-    pub(crate) fn factor(a: &[C], d: usize) -> Option<DenseLu> {
+impl ComplexLu {
+    pub(crate) fn factor(a: &[C], d: usize) -> Option<ComplexLu> {
         let row_major = MatRef::from_col_major(a, d, d).t();
         let row_sum = |i: usize| (0..d).map(|j| row_major.get(i, j).norm()).sum::<f64>();
         let floor = DENSE_SINGULAR_TOL * (0..d).map(row_sum).fold(0.0, f64::max).max(1.0);
-        Lu::factor(row_major.to_mat(), floor).map(|lu| DenseLu { lu })
+        Lu::factor(row_major.to_mat(), floor).map(|lu| ComplexLu { lu })
     }
 
     pub(crate) fn solve(&self, b: &[C], nrhs: usize) -> Vec<C> {

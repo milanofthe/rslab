@@ -434,6 +434,14 @@ impl<'a, T: Scalar> MatMut<'a, T> {
     }
 }
 
+pub(crate) fn from_row_major<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Mat<T> {
+    MatRef::from_col_major(a, cols, rows).t().to_mat()
+}
+
+pub(crate) fn to_row_major<T: Scalar>(a: &Mat<T>) -> Vec<T> {
+    a.as_ref().t().to_mat().col_major().to_vec()
+}
+
 pub(crate) fn norm<T: Scalar>(x: &[T]) -> f64 {
     crate::numeric::simd::norm2(x)
 }

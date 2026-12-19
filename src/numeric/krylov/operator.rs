@@ -12,7 +12,7 @@ use num_complex::Complex;
 /// A linear operator `A`: applies `y = A x`. The Krylov solvers depend only on
 /// this trait, so the operator may be an explicit sparse matrix
 /// ([`CscMatrix`] symmetric / [`GeneralCsc`] general) **or matrix-free** - e.g.
-/// a fast multipole (FMM/MLFMA) MoM operator the caller implements. RLA then
+/// a fast multipole (FMM/MLFMA) MoM operator the caller implements. RSLAB then
 /// only factors the sparse near-field as the [`Preconditioner`].
 pub trait LinearOperator<T: Scalar> {
     /// The system dimension.

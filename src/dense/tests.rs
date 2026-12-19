@@ -7,7 +7,7 @@ use crate::constants::JACOBI_SWEEPS;
 use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, norm, Mat, MatRef};
 use crate::dense::qr::{Bound, Qr};
-use crate::dense::svd::jacobi_svd;
+use crate::dense::svd::dense_svd;
 use crate::dense::{least_squares, qr_triangle, svd, Svd};
 use crate::error::RslabError;
 use crate::rng::Rng;
@@ -209,7 +209,7 @@ fn svd_and_least_squares_ratios<T: Sample>() {
         (28, 52),
     ] {
         let a: Mat<T> = random(m, n, &mut rng);
-        let s = jacobi_svd(a.as_ref()).unwrap();
+        let s = dense_svd(a.as_ref()).unwrap();
         let rank = m.min(n);
         assert_eq!((s.u.cols(), s.v.cols(), s.s.len()), (rank, rank, rank));
         assert!(s.s.windows(2).all(|w| w[0] >= w[1]));
@@ -236,7 +236,7 @@ fn svd_and_least_squares_ratios<T: Sample>() {
 
     let (m, n) = (24, 10);
     let (a, given) = decade_matrix::<T>(m, n, &mut rng);
-    let s = jacobi_svd(a.as_ref()).unwrap();
+    let s = dense_svd(a.as_ref()).unwrap();
     let weyl = LAPACK_THRESHOLD * m as f64 * T::UNIT_ROUNDOFF * given[0];
     assert!(s.s.iter().zip(&given).all(|(f, e)| (f - e).abs() <= weyl));
 
@@ -266,7 +266,7 @@ fn svd_and_least_squares_ratios<T: Sample>() {
     );
     assert!((0..2).all(|c| x[(zero, c)] == T::zero()));
     let rest = Mat::from_fn(k, 2, |i, c| x[(if i < zero { i } else { i + 1 }, c)]);
-    let sv = jacobi_svd(full.as_ref()).unwrap().s;
+    let sv = dense_svd(full.as_ref()).unwrap().s;
     let cond = sv[0] / sv[k - 1];
     assert!(
         distance(&rest, &without) / (m as f64 * T::UNIT_ROUNDOFF * frobenius(&without) * cond)
@@ -331,7 +331,7 @@ fn dense_error_and_floor_handling() {
     let mut nan_mat: Mat<f64> = random(6, 4, &mut Rng::new(19));
     nan_mat[(2, 1)] = f64::NAN;
     assert!(matches!(
-        jacobi_svd(nan_mat.as_ref()),
+        dense_svd(nan_mat.as_ref()),
         Err(RslabError::NotConverged {
             iterations: JACOBI_SWEEPS
         })

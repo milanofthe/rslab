@@ -9,7 +9,7 @@ use super::sum::Sum;
 use super::{cross, BlockSource, Bounds, Cluster, ClusterTree, Entries, HMatrix, Halving, LowRank};
 use crate::dense::mat::Mat;
 use crate::dense::qr::{Bound, Qr};
-use crate::dense::svd::jacobi_svd;
+use crate::dense::svd::dense_svd;
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, triple_sum, Sample};
 use crate::error::RslabError;
 use crate::numeric::krylov::{
@@ -72,7 +72,7 @@ fn low_rank_properties<T: Sample>() {
     let v: Mat<T> = random(n, k, &mut rng);
     let full = of_factors(&u, &v);
     let exact = dense(&full);
-    let largest = jacobi_svd(exact.as_ref()).unwrap().s[0];
+    let largest = dense_svd(exact.as_ref()).unwrap().s[0];
     let mut rank_before = k;
     for tol in [1e-6, 1e-4, 1e-2] {
         let mut cut = full.clone();
@@ -311,7 +311,7 @@ impl<T: Sample> BlockSource<T> for Points<T> {
     fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
         let tol = self.tol?;
         let block = Mat::from_fn(rows.len(), cols.len(), |r, c| self.entry(rows[r], cols[c]));
-        let svd = jacobi_svd(block.as_ref()).ok()?;
+        let svd = dense_svd(block.as_ref()).ok()?;
         let k = svd.s.iter().take_while(|&&s| s > tol * svd.s[0]).count();
         let u = Mat::from_fn(rows.len(), k, |i, c| svd.u[(i, c)] * T::from_real(svd.s[c]));
         let v = Mat::from_fn(cols.len(), k, |i, c| svd.v[(i, c)].conj());
@@ -459,7 +459,7 @@ fn residual<T: Sample>(h: &HMatrix<T>, lu: &impl Preconditioner<T>) -> f64 {
 }
 
 fn rounding_of_a_solve_with<T: Sample>(a: &Mat<T>) -> f64 {
-    let singular = jacobi_svd(a.as_ref()).unwrap().s;
+    let singular = dense_svd(a.as_ref()).unwrap().s;
     let condition = singular[0] / singular[singular.len() - 1];
     LAPACK_THRESHOLD * a.rows() as f64 * T::UNIT_ROUNDOFF * condition
 }

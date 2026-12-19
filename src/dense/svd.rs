@@ -1,4 +1,4 @@
-//! The singular value decomposition of a dense matrix: [`jacobi_svd`] gives
+//! The singular value decomposition of a dense matrix: [`dense_svd`] gives
 //! `A = U diag(s) V^H` ([`Svd`]) with the singular values `s` descending, `U`
 //! of `m x r` and `V` of `n x r`, `r = min(m, n)`, and [`svd_left`] computes
 //! `U` and `s` alone when right singular vectors are not needed.
@@ -667,11 +667,11 @@ fn svd_tall<T: Scalar>(a: MatRef<'_, T>, need_v: bool) -> Result<SvdParts<T>, Rs
     }
 }
 
-pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabError> {
+pub(crate) fn dense_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabError> {
     let (m, n) = (a.rows(), a.cols());
     if m < n {
         let adjoint = Mat::from_fn(n, m, |i, j| a.get(j, i).conj());
-        let Svd { u, s, v } = jacobi_svd(adjoint.as_ref())?;
+        let Svd { u, s, v } = dense_svd(adjoint.as_ref())?;
         return Ok(Svd { u: v, s, v: u });
     }
     let (u, s, v) = svd_tall(a, true)?;
@@ -684,7 +684,7 @@ pub(crate) fn jacobi_svd<T: Scalar>(a: MatRef<'_, T>) -> Result<Svd<T>, RslabErr
 pub(crate) fn svd_left<T: Scalar>(a: MatRef<'_, T>) -> Result<LeftSvd<T>, RslabError> {
     let (m, n) = (a.rows(), a.cols());
     if m < n {
-        let Svd { u, s, .. } = jacobi_svd(a)?;
+        let Svd { u, s, .. } = dense_svd(a)?;
         return Ok(LeftSvd { u, s });
     }
     let (u, s, _) = svd_tall(a, false)?;

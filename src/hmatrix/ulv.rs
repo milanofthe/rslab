@@ -21,7 +21,7 @@ use crate::constants::{LU_PIVOT_THRESHOLD, SWEEP_GROUP_COLS};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::dense::qr::{Qr, Reflectors};
-use crate::dense::svd::jacobi_svd;
+use crate::dense::svd::dense_svd;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::scalar::Scalar;
@@ -755,7 +755,7 @@ fn align_unsymmetric_redundant<T: Scalar>(
         });
     }
     let m_red = copy_sub(diag.as_ref(), k_r, r_m, k_c, r_n);
-    let svd = jacobi_svd(m_red.as_ref())?;
+    let svd = dense_svd(m_red.as_ref())?;
     let r = svd.s.len();
 
     let mut g_col = vec![0.0_f64; r];
