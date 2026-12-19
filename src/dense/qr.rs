@@ -132,6 +132,32 @@ fn swap_cols<T: Scalar>(a: &mut Mat<T>, i: usize, j: usize) {
     }
 }
 
+pub(crate) fn build_wy_t<T: Scalar>(v: &Mat<T>, taus: &[T]) -> Mat<T> {
+    let nb = taus.len();
+    let mut t = Mat::<T>::zeros(nb, nb);
+    let mut u = vec![T::zero(); nb];
+    for p in 0..nb {
+        let tau = taus[p];
+        if tau == T::zero() {
+            continue;
+        }
+        t[(p, p)] = tau;
+        if p > 0 {
+            for (q, uq) in u[..p].iter_mut().enumerate() {
+                *uq = dotc(&v.col(q)[p..], &v.col(p)[p..]);
+            }
+            for i in 0..p {
+                let mut sum = T::zero();
+                for (q, &uq) in u[..p].iter().enumerate().skip(i) {
+                    sum = sum + t[(i, q)] * uq;
+                }
+                t[(i, p)] = -(tau * sum);
+            }
+        }
+    }
+    t
+}
+
 fn build_wy_panel<T: Scalar>(
     reduced: &Mat<T>,
     reflects: &[bool],
@@ -140,31 +166,23 @@ fn build_wy_panel<T: Scalar>(
 ) -> (Mat<T>, Mat<T>) {
     let mr = reduced.rows() - j0;
     let mut w = Mat::<T>::zeros(mr, nb);
-    let mut t = Mat::<T>::zeros(nb, nb);
-    let mut u = vec![T::zero(); nb];
+    let mut taus = vec![T::zero(); nb];
     for p in 0..nb {
-        if !reflects[j0 + p] {
-            continue;
-        }
-        w.col_mut(p)[p..].copy_from_slice(&reduced.col(j0 + p)[j0 + p..]);
-        t[(p, p)] = T::one();
-        if p > 0 {
-            for (q, uq) in u[..p].iter_mut().enumerate() {
-                *uq = dotc(&w.col(q)[p..], &w.col(p)[p..]);
-            }
-            for i in 0..p {
-                let mut sum = T::zero();
-                for (q, &uq) in u[..p].iter().enumerate().skip(i) {
-                    sum = sum + t[(i, q)] * uq;
-                }
-                t[(i, p)] = -sum;
-            }
+        if reflects[j0 + p] {
+            w.col_mut(p)[p..].copy_from_slice(&reduced.col(j0 + p)[j0 + p..]);
+            taus[p] = T::one();
         }
     }
+    let t = build_wy_t(&w, &taus);
     (w, t)
 }
 
-fn apply_wy<T: Scalar>(w: MatRef<'_, T>, t: MatRef<'_, T>, conj_t: bool, mut b: MatMut<'_, T>) {
+pub(crate) fn apply_wy<T: Scalar>(
+    w: MatRef<'_, T>,
+    t: MatRef<'_, T>,
+    conj_t: bool,
+    mut b: MatMut<'_, T>,
+) {
     let (nb, nc) = (w.cols(), b.cols());
     if nb == 0 || nc == 0 {
         return;
@@ -175,6 +193,39 @@ fn apply_wy<T: Scalar>(w: MatRef<'_, T>, t: MatRef<'_, T>, conj_t: bool, mut b: 
     let t_op = if conj_t { (t.t(), true) } else { (t, false) };
     product(y.as_mut(), false, t_op, (z.as_ref(), false), T::one());
     product(b.rb_mut(), true, (w, false), (y.as_ref(), false), -T::one());
+}
+
+pub(crate) fn subtract_prev_projection<T: Scalar>(
+    basis: &Mat<T>,
+    target: &mut Mat<T>,
+    p: usize,
+    row_start: usize,
+) {
+    let bp = &basis.col(p)[p..];
+    for q in 0..p {
+        let uq = dotc(&basis.col(q)[p..], bp);
+        if uq != T::zero() {
+            let (tq, tp) = target.two_cols_mut(q, p);
+            axpy(&tq[row_start..], -uq, &mut tp[row_start..]);
+        }
+    }
+}
+
+fn reflect_column<T: Scalar>(
+    reduced: &mut Mat<T>,
+    reflects: &mut Vec<bool>,
+    diagonal: &mut Vec<T>,
+    j: usize,
+    trail_cols: usize,
+) {
+    let m = reduced.rows();
+    let (on_diagonal, active) = make_reflector(&mut reduced.col_mut(j)[j..]);
+    reflects.push(active);
+    diagonal.push(on_diagonal);
+    if active && trail_cols > 0 {
+        let (left, right) = reduced.col_major_mut().split_at_mut((j + 1) * m);
+        reflect(&left[j * m + j..], &mut right[..trail_cols * m], m);
+    }
 }
 
 fn downdate_norm<T: Scalar>(pivot_val: T, partial: &mut f64, reference: f64) -> bool {
@@ -211,13 +262,7 @@ impl<T: Scalar> Qr<T> {
         let mut diagonal = Vec::with_capacity(steps);
         if k <= DENSE_LU_UNBLOCKED_MAX || m <= DENSE_LU_BLOCK {
             for j in 0..steps {
-                let (on_diagonal, active) = make_reflector(&mut reduced.col_mut(j)[j..]);
-                reflects.push(active);
-                diagonal.push(on_diagonal);
-                if active {
-                    let (left, right) = reduced.col_major_mut().split_at_mut((j + 1) * m);
-                    reflect(&left[j * m + j..], right, m);
-                }
+                reflect_column(&mut reduced, &mut reflects, &mut diagonal, j, k - j - 1);
             }
             return Qr {
                 reduced,
@@ -232,14 +277,13 @@ impl<T: Scalar> Qr<T> {
         while j0 < steps {
             let nb = DENSE_LU_BLOCK.min(steps - j0);
             for p in 0..nb {
-                let j = j0 + p;
-                let (on_diagonal, active) = make_reflector(&mut reduced.col_mut(j)[j..]);
-                reflects.push(active);
-                diagonal.push(on_diagonal);
-                if active && p + 1 < nb {
-                    let (left, right) = reduced.col_major_mut().split_at_mut((j + 1) * m);
-                    reflect(&left[j * m + j..], &mut right[..(nb - p - 1) * m], m);
-                }
+                reflect_column(
+                    &mut reduced,
+                    &mut reflects,
+                    &mut diagonal,
+                    j0 + p,
+                    nb - p - 1,
+                );
             }
             let trail_start = j0 + nb;
             if trail_start < k {
@@ -307,13 +351,7 @@ impl<T: Scalar> Qr<T> {
                 order.swap(j, pivot);
                 partial.swap(j, pivot);
                 reference.swap(j, pivot);
-                let (on_diagonal, active) = make_reflector(&mut reduced.col_mut(j)[j..]);
-                reflects.push(active);
-                diagonal.push(on_diagonal);
-                if active {
-                    let (left, right) = reduced.col_major_mut().split_at_mut((j + 1) * m);
-                    reflect(&left[j * m + j..], right, m);
-                }
+                reflect_column(&mut reduced, &mut reflects, &mut diagonal, j, k - j - 1);
                 for c in j + 1..k {
                     if downdate_norm(reduced[(j, c)], &mut partial[c], reference[c]) {
                         partial[c] = norm(&reduced.col(c)[j + 1..]);
@@ -373,13 +411,7 @@ impl<T: Scalar> Qr<T> {
                             f[(c - j0, p)] = dotc(&reduced.col(c)[j..], wp);
                         }
                         if p > 0 {
-                            for q in 0..p {
-                                let uq = dotc(&w.col(q)[p..], wp);
-                                if uq != T::zero() {
-                                    let (fq, fp) = f.two_cols_mut(q, p);
-                                    axpy(&fq[p + 1..], -uq, &mut fp[p + 1..]);
-                                }
-                            }
+                            subtract_prev_projection(&w, &mut f, p, p + 1);
                         }
                     }
                     for c in j + 1..k {

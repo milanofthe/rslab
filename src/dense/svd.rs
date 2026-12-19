@@ -17,8 +17,8 @@ use crate::constants::{
     DENSE_LU_BLOCK, DENSE_TRI_DIRECT_COLS, JACOBI_SWEEPS, QR_ITER_PER_DIM, SCHUR_EXCEPTIONAL_PERIOD,
 };
 use crate::dense::hessenberg::larfg;
-use crate::dense::mat::{norm, product, Mat, MatMut, MatRef};
-use crate::dense::qr::Qr;
+use crate::dense::mat::{norm, product, Mat, MatRef};
+use crate::dense::qr::{apply_wy, build_wy_t, subtract_prev_projection, Qr};
 use crate::error::RslabError;
 use crate::numeric::simd::{axpy, dotc};
 use crate::scalar::Scalar;
@@ -209,6 +209,24 @@ fn bidiagonalize_unblocked<T: Scalar>(
     }
 }
 
+struct BidiagPanel<T> {
+    u: Mat<T>,
+    v: Mat<T>,
+    x: Mat<T>,
+    y: Mat<T>,
+}
+
+impl<T: Scalar> BidiagPanel<T> {
+    fn new(mr: usize, nc: usize, nb: usize) -> Self {
+        BidiagPanel {
+            u: Mat::zeros(mr, nb),
+            v: Mat::zeros(nc, nb),
+            x: Mat::zeros(mr, nb),
+            y: Mat::zeros(nc, nb),
+        }
+    }
+}
+
 fn bidiagonalize_panel<T: Scalar>(
     a: &mut Mat<T>,
     k0: usize,
@@ -220,10 +238,7 @@ fn bidiagonalize_panel<T: Scalar>(
 ) {
     let (m, n) = (a.rows(), a.cols());
     let (mr, nc) = (m - k0, n - k0);
-    let mut u = Mat::<T>::zeros(mr, nb);
-    let mut v = Mat::<T>::zeros(nc, nb);
-    let mut x = Mat::<T>::zeros(mr, nb);
-    let mut y = Mat::<T>::zeros(nc, nb);
+    let mut panel = BidiagPanel::new(mr, nc, nb);
     let mut row_buf = vec![T::zero(); nc];
     let mut tmp = vec![T::zero(); mr.max(nc)];
 
@@ -232,13 +247,13 @@ fn bidiagonalize_panel<T: Scalar>(
         if p > 0 {
             let col_k = &mut a.col_mut(k)[k..];
             for q in 0..p {
-                let yq = -y[(p, q)].conj();
+                let yq = -panel.y[(p, q)].conj();
                 if yq != T::zero() {
-                    axpy(&u.col(q)[p..], yq, col_k);
+                    axpy(&panel.u.col(q)[p..], yq, col_k);
                 }
-                let vq = -v[(p, q)].conj();
+                let vq = -panel.v[(p, q)].conj();
                 if vq != T::zero() {
-                    axpy(&x.col(q)[p..], vq, col_k);
+                    axpy(&panel.x.col(q)[p..], vq, col_k);
                 }
             }
         }
@@ -247,27 +262,23 @@ fn bidiagonalize_panel<T: Scalar>(
         let tl = larfg(&mut head[0], tail);
         d[k] = head[0].real();
         tau_l[k] = tl;
-        u[(p, p)] = T::one();
-        u.col_mut(p)[p + 1..].copy_from_slice(tail);
+        panel.u[(p, p)] = T::one();
+        panel.u.col_mut(p)[p + 1..].copy_from_slice(tail);
 
         if p + 1 < nc {
             if tl != T::zero() {
-                let up = &u.col(p)[p..];
+                let up = &panel.u.col(p)[p..];
                 for c in p + 1..nc {
-                    y[(c, p)] = dotc(&a.col(k0 + c)[k..], up);
+                    panel.y[(c, p)] = dotc(&a.col(k0 + c)[k..], up);
                 }
+                subtract_prev_projection(&panel.u, &mut panel.y, p, p + 1);
                 for q in 0..p {
-                    let uq = dotc(&u.col(q)[p..], up);
-                    if uq != T::zero() {
-                        let (yq, yp) = y.two_cols_mut(q, p);
-                        axpy(&yq[p + 1..], -uq, &mut yp[p + 1..]);
-                    }
-                    let xq = dotc(&x.col(q)[p..], up);
+                    let xq = dotc(&panel.x.col(q)[p..], up);
                     if xq != T::zero() {
-                        axpy(&v.col(q)[p + 1..], -xq, &mut y.col_mut(p)[p + 1..]);
+                        axpy(&panel.v.col(q)[p + 1..], -xq, &mut panel.y.col_mut(p)[p + 1..]);
                     }
                 }
-                for entry in &mut y.col_mut(p)[p + 1..] {
+                for entry in &mut panel.y.col_mut(p)[p + 1..] {
                     *entry = tl * *entry;
                 }
             }
@@ -277,10 +288,10 @@ fn bidiagonalize_panel<T: Scalar>(
                 let c = p + 1 + r;
                 let mut val = a[(k, k0 + c)];
                 for q in 0..=p {
-                    val = val - u[(p, q)] * y[(c, q)].conj();
+                    val = val - panel.u[(p, q)] * panel.y[(c, q)].conj();
                 }
                 for q in 0..p {
-                    val = val - x[(p, q)] * v[(c, q)].conj();
+                    val = val - panel.x[(p, q)] * panel.v[(c, q)].conj();
                 }
                 row_buf[r] = val.conj();
             }
@@ -288,15 +299,15 @@ fn bidiagonalize_panel<T: Scalar>(
             let tr = larfg(&mut rhead[0], rtail);
             e[k] = rhead[0].real();
             tau_r[k] = tr;
-            v[(p + 1, p)] = T::one();
+            panel.v[(p + 1, p)] = T::one();
             for (r, &entry) in rtail.iter().enumerate() {
-                v[(p + 2 + r, p)] = entry;
+                panel.v[(p + 2 + r, p)] = entry;
                 a[(k, k + 2 + r)] = entry;
             }
 
             if tr != T::zero() && p + 1 < mr {
                 let x_len = mr - p - 1;
-                let vp = &v.col(p)[p + 1..];
+                let vp = &panel.v.col(p)[p + 1..];
                 let acc = &mut tmp[..x_len];
                 acc.fill(T::zero());
                 for (r, &vr) in vp.iter().enumerate() {
@@ -305,18 +316,18 @@ fn bidiagonalize_panel<T: Scalar>(
                     }
                 }
                 for q in 0..=p {
-                    let yv = dotc(&y.col(q)[p + 1..], vp);
+                    let yv = dotc(&panel.y.col(q)[p + 1..], vp);
                     if yv != T::zero() {
-                        axpy(&u.col(q)[p + 1..], -yv, acc);
+                        axpy(&panel.u.col(q)[p + 1..], -yv, acc);
                     }
                 }
                 for q in 0..p {
-                    let vv = dotc(&v.col(q)[p + 1..], vp);
+                    let vv = dotc(&panel.v.col(q)[p + 1..], vp);
                     if vv != T::zero() {
-                        axpy(&x.col(q)[p + 1..], -vv, acc);
+                        axpy(&panel.x.col(q)[p + 1..], -vv, acc);
                     }
                 }
-                let xp = &mut x.col_mut(p)[p + 1..];
+                let xp = &mut panel.x.col_mut(p)[p + 1..];
                 for (dst, &src) in xp.iter_mut().zip(acc.iter()) {
                     *dst = tr * src;
                 }
@@ -331,59 +342,18 @@ fn bidiagonalize_panel<T: Scalar>(
         product(
             trail.rb_mut(),
             true,
-            (u.as_ref().sub(nb, tr_rows, 0, nb), false),
-            (y.as_ref().sub(nb, tr_cols, 0, nb).t(), true),
+            (panel.u.as_ref().sub(nb, tr_rows, 0, nb), false),
+            (panel.y.as_ref().sub(nb, tr_cols, 0, nb).t(), true),
             -T::one(),
         );
         product(
             trail,
             true,
-            (x.as_ref().sub(nb, tr_rows, 0, nb), false),
-            (v.as_ref().sub(nb, tr_cols, 0, nb).t(), true),
+            (panel.x.as_ref().sub(nb, tr_rows, 0, nb), false),
+            (panel.v.as_ref().sub(nb, tr_cols, 0, nb).t(), true),
             -T::one(),
         );
     }
-}
-
-fn build_larfg_wy<T: Scalar>(
-    v: &Mat<T>,
-    taus: &[T],
-    nb: usize,
-) -> Mat<T> {
-    let mut t = Mat::<T>::zeros(nb, nb);
-    let mut u = vec![T::zero(); nb];
-    for p in 0..nb {
-        let tau = taus[p];
-        if tau == T::zero() {
-            continue;
-        }
-        t[(p, p)] = tau;
-        if p > 0 {
-            for (q, uq) in u[..p].iter_mut().enumerate() {
-                *uq = dotc(&v.col(q)[p..], &v.col(p)[p..]);
-            }
-            for i in 0..p {
-                let mut sum = T::zero();
-                for (q, &uq) in u[..p].iter().enumerate().skip(i) {
-                    sum = sum + t[(i, q)] * uq;
-                }
-                t[(i, p)] = -(tau * sum);
-            }
-        }
-    }
-    t
-}
-
-fn apply_larfg_wy<T: Scalar>(v: MatRef<'_, T>, t: MatRef<'_, T>, mut b: MatMut<'_, T>) {
-    let (nb, nc) = (v.cols(), b.cols());
-    if nb == 0 || nc == 0 {
-        return;
-    }
-    let mut z = Mat::<T>::zeros(nb, nc);
-    product(z.as_mut(), false, (v.t(), true), (b.rb(), false), T::one());
-    let mut y = Mat::<T>::zeros(nb, nc);
-    product(y.as_mut(), false, (t, false), (z.as_ref(), false), T::one());
-    product(b.rb_mut(), true, (v, false), (y.as_ref(), false), -T::one());
 }
 
 fn apply_left_bidiag_q<T: Scalar>(a: &Mat<T>, tau_l: &[T], out: &mut Mat<T>) {
@@ -418,8 +388,8 @@ fn apply_left_bidiag_q<T: Scalar>(a: &Mat<T>, tau_l: &[T], out: &mut Mat<T>) {
                     v.col_mut(p)[p + 1..].copy_from_slice(&a.col(k)[k + 1..]);
                 }
             }
-            let t = build_larfg_wy(&v, &tau_l[k0..k1], nb);
-            apply_larfg_wy(v.as_ref(), t.as_ref(), out.as_mut().sub(k0, mr, 0, nc));
+            let t = build_wy_t(&v, &tau_l[k0..k1]);
+            apply_wy(v.as_ref(), t.as_ref(), false, out.as_mut().sub(k0, mr, 0, nc));
         }
         k1 = k0;
     }
@@ -448,8 +418,8 @@ fn apply_right_bidiag_q<T: Scalar>(a: &Mat<T>, tau_r: &[T], out: &mut Mat<T>) {
                 }
             }
         }
-        let t = build_larfg_wy(&v, &tau_r[k0..k1], nb);
-        apply_larfg_wy(v.as_ref(), t.as_ref(), out.as_mut().sub(row_start, mr, 0, nc));
+        let t = build_wy_t(&v, &tau_r[k0..k1]);
+        apply_wy(v.as_ref(), t.as_ref(), false, out.as_mut().sub(row_start, mr, 0, nc));
         k1 = k0;
     }
 }
