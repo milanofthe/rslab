@@ -909,6 +909,48 @@ impl<T: Scalar> ClusterBasis<T> {
         }
     }
 
+    pub(super) fn eval_rows(&self, cluster: usize, hits: &[super::access::At]) -> Mat<T> {
+        let rank = self.rank(cluster);
+        let mut out = Mat::zeros(hits.len(), rank);
+        if hits.is_empty() || rank == 0 {
+            return out;
+        }
+        match &self.nodes[cluster] {
+            BasisNode::Leaf(v) => {
+                let start = self.tree.clusters()[cluster].start;
+                for (i, &(pos, _)) in hits.iter().enumerate() {
+                    let local = pos - start;
+                    for k in 0..rank {
+                        out[(i, k)] = v[(local, k)];
+                    }
+                }
+            }
+            BasisNode::Transfer {
+                matrix,
+                left_rank,
+                right_rank,
+            } => {
+                let Some((c0, c1)) = self.tree.clusters()[cluster].children else {
+                    return out;
+                };
+                let mid = self.tree.clusters()[c1].start;
+                let split = hits.partition_point(|&(pos, _)| pos < mid);
+                let (h0, h1) = hits.split_at(split);
+                let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
+                let (top, bot) = out.as_mut().split_rows(split);
+                if !h0.is_empty() && *left_rank > 0 {
+                    let v0 = self.eval_rows(c0, h0);
+                    gemm(top, false, v0.as_ref(), e0, T::one());
+                }
+                if !h1.is_empty() && *right_rank > 0 {
+                    let v1 = self.eval_rows(c1, h1);
+                    gemm(bot, false, v1.as_ref(), e1, T::one());
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn eval_row(
         &self,
         target: usize,

@@ -24,9 +24,11 @@
 
 mod access;
 mod basis;
+mod coupling;
 mod cross;
 mod geometry;
-mod h2;
+mod h2_lu;
+mod h2_matrix;
 #[cfg(test)]
 mod h2_tests;
 mod low_rank;
@@ -44,7 +46,8 @@ pub use crate::dense::qr::Bound;
 pub use basis::{BasisWeight, ClusterBasis, H2Options};
 pub use cross::cross;
 pub use geometry::{Bounds, Halving};
-pub use h2::{H2Lu, H2Matrix};
+pub use h2_lu::H2Lu;
+pub use h2_matrix::H2Matrix;
 pub use low_rank::LowRank;
 pub use lu::HLu;
 pub use matrix::{BlockSource, Entries, HMatrix};

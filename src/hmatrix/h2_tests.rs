@@ -10,6 +10,7 @@ use super::{
 };
 use crate::dense::mat::{gemm_conj, Mat};
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, Sample};
+use crate::error::RslabError;
 use crate::numeric::krylov::{
     gmres, gmres_block, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner,
 };
@@ -745,5 +746,82 @@ fn h2_ulv_matched_unsymmetric_and_entry_cache_consistency() {
             row_ref_sq += a.norm_sqr();
         }
         assert!(row_err_sq.sqrt() <= round_bound * row_ref_sq.sqrt().max(1.0));
+    }
+}
+
+#[test]
+fn h2_dense_block_matches_entry_across_layouts_and_rounded() {
+    type C = Complex<f64>;
+    let (nx, ny) = (16usize, 10usize);
+    let n = nx * ny;
+    let (sym_tree, sym_src) = KernelSource::<C>::symmetric_grid(nx, ny, 16, 1.4, 1e-6, 1.5);
+    let (gen_tree, gen_src) = KernelSource::<C>::unsymmetric_grid(nx, ny, 16, 1.4, 1e-6, 1.5);
+    let opts = H2Options::new(1e-6);
+    let h2_sym = H2Matrix::build_symmetric(&sym_tree, &sym_src, &opts).unwrap();
+    let h2_gen = H2Matrix::build(&gen_tree, &gen_src, &opts).unwrap();
+    let h2_rnd = h2_gen.clone().rounded(1e-3);
+
+    let permuted_rows: Vec<usize> = (0..45).map(|k| (k * 37 + 11) % n).collect();
+    let permuted_cols: Vec<usize> = (0..38).map(|k| (k * 53 + 7) % n).collect();
+    let dup_rows = vec![5, 120, 5, 17, 120];
+    let single_row = vec![73usize];
+    let all_cols: Vec<usize> = (0..n).collect();
+    let cases: [(&[usize], &[usize]); 4] = [
+        (&permuted_rows, &permuted_cols),
+        (&dup_rows, &permuted_cols),
+        (&single_row, &all_cols),
+        (&all_cols, &single_row),
+    ];
+
+    let bound = LAPACK_THRESHOLD * (n as f64) * C::EPSILON;
+    for mat in [&h2_sym, &h2_gen, &h2_rnd] {
+        for &(rows, cols) in &cases {
+            let mut got = vec![C::zero(); rows.len() * cols.len()];
+            mat.dense_block(rows, cols, &mut got).unwrap();
+            let mut max_err = 0.0_f64;
+            let mut max_ref = 1.0_f64;
+            for (j, &col) in cols.iter().enumerate() {
+                for (i, &row) in rows.iter().enumerate() {
+                    let expected = mat.entry(row, col);
+                    max_err = max_err.max((got[j * rows.len() + i] - expected).norm());
+                    max_ref = max_ref.max(expected.norm());
+                }
+            }
+            assert!(
+                max_err <= bound * max_ref,
+                "dense_block mismatch: max_err={max_err:.3e} > {:.3e}",
+                bound * max_ref
+            );
+        }
+        let mut empty = Vec::new();
+        mat.dense_block(&[], &single_row, &mut empty).unwrap();
+        assert!(matches!(
+            mat.dense_block(&single_row, &permuted_cols, &mut empty),
+            Err(RslabError::DimensionMismatch { .. })
+        ));
+        let mut one = vec![C::zero(); 1];
+        assert!(matches!(
+            mat.dense_block(&[n], &[0], &mut one),
+            Err(RslabError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            mat.dense_block(&[0], &[n], &mut one),
+            Err(RslabError::InvalidInput(_))
+        ));
+    }
+
+    let (row_tree, col_tree, rsrc) = KernelSource::<C>::rectangular_grids(96, 128, 16, 1.5, 1e-6);
+    let h2_rect = H2Matrix::build_between(&row_tree, &col_tree, &rsrc, &opts).unwrap();
+    let r_rows: Vec<usize> = (0..30).map(|k| (k * 29 + 3) % 96).collect();
+    let r_cols: Vec<usize> = (0..40).map(|k| (k * 43 + 5) % 128).collect();
+    let mut got = vec![C::zero(); r_rows.len() * r_cols.len()];
+    h2_rect.dense_block(&r_rows, &r_cols, &mut got).unwrap();
+    for (j, &col) in r_cols.iter().enumerate() {
+        for (i, &row) in r_rows.iter().enumerate() {
+            let expected = h2_rect.entry(row, col);
+            assert!(
+                (got[j * r_rows.len() + i] - expected).norm() <= bound * expected.norm().max(1.0)
+            );
+        }
     }
 }

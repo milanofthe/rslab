@@ -28,7 +28,7 @@ use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, threads, Work};
 
 use super::basis::{BasisNode, ClusterBasis};
-use super::h2::H2Matrix;
+use super::h2_matrix::H2Matrix;
 use super::matrix::{Held, Leaf, APPLY_RATE};
 use super::tree::ClusterTree;
 
