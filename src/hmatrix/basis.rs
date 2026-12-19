@@ -884,6 +884,68 @@ impl<T: Scalar> ClusterBasis<T> {
         }
     }
 
+    pub(super) fn eval_row(
+        &self,
+        target: usize,
+        pos: usize,
+        leaf: usize,
+        parents: &[usize],
+        buf_a: &mut [T],
+        buf_b: &mut [T],
+    ) -> usize {
+        let info = self.tree.clusters()[leaf];
+        let mut cur_len = 0usize;
+        let mut cur_in_a = true;
+        if let BasisNode::Leaf(v) = &self.nodes[leaf] {
+            let local_row = pos - info.start;
+            cur_len = v.cols();
+            for (j, slot) in buf_a.iter_mut().take(cur_len).enumerate() {
+                *slot = v[(local_row, j)];
+            }
+        }
+        let mut node = leaf;
+        while node != target {
+            let parent = parents[node];
+            let Some((c0, _)) = self.tree.clusters()[parent].children else {
+                break;
+            };
+            let is_left = node == c0;
+            let (src, dst): (&[T], &mut [T]) = if cur_in_a {
+                (&buf_a[..cur_len], buf_b)
+            } else {
+                (&buf_b[..cur_len], buf_a)
+            };
+            let mut next_len = 0usize;
+            if let BasisNode::Transfer {
+                matrix,
+                left_rank,
+                right_rank,
+            } = &self.nodes[parent]
+            {
+                let (row_off, len) = if is_left {
+                    (0, *left_rank)
+                } else {
+                    (*left_rank, *right_rank)
+                };
+                next_len = matrix.cols();
+                for (j, slot) in dst.iter_mut().take(next_len).enumerate() {
+                    let mut sum = T::zero();
+                    for (i, &val) in src.iter().enumerate().take(len) {
+                        sum = sum + val * matrix[(row_off + i, j)];
+                    }
+                    *slot = sum;
+                }
+            }
+            cur_len = next_len;
+            cur_in_a = !cur_in_a;
+            node = parent;
+        }
+        if !cur_in_a {
+            buf_a[..cur_len].copy_from_slice(&buf_b[..cur_len]);
+        }
+        cur_len
+    }
+
     pub(super) fn forward_leaf_into(&self, cluster: usize, x_c: MatRef<'_, T>, out: MatMut<'_, T>) {
         if let BasisNode::Leaf(v) = &self.nodes[cluster] {
             if v.cols() > 0 && x_c.cols() > 0 {

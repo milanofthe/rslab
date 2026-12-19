@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::constants::{
     COUPLING_SCHEDULE_MIN_SCALARS, SINGLE_MARGIN, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS,
@@ -29,7 +29,7 @@ use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, Work};
 
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
-use super::low_rank::LowRank;
+use super::low_rank::{with_scalar_scratch, LowRank};
 use super::lu::{collect_leaves, HLu};
 use super::matrix::{
     apply_precond_block, between, leaf, shape, BlockSource, Clusters, HMatrix, Held, Kind, Leaf,
@@ -129,6 +129,43 @@ enum HeldCoupling<T: Scalar> {
     Low(Coupling<T::Low>),
 }
 
+fn eval_coupling_bilinear<S: Scalar, T: Scalar>(
+    coupling: &Coupling<S>,
+    u: &[T],
+    v: &[T],
+    wide: impl Fn(S) -> T,
+) -> T {
+    match coupling {
+        Coupling::Dense(s) => {
+            let mut sum = T::zero();
+            for (j, &vj) in v.iter().enumerate() {
+                let mut col_sum = T::zero();
+                for (i, &ui) in u.iter().enumerate() {
+                    col_sum = col_sum + ui * wide(s[(i, j)]);
+                }
+                sum = sum + col_sum * vj;
+            }
+            sum
+        }
+        Coupling::Factored(lr) => {
+            let (a, b) = lr.factors();
+            let mut sum = T::zero();
+            for r in 0..lr.rank() {
+                let mut ur = T::zero();
+                for (i, &ui) in u.iter().enumerate() {
+                    ur = ur + ui * wide(a.get(i, r));
+                }
+                let mut vr = T::zero();
+                for (j, &vj) in v.iter().enumerate() {
+                    vr = vr + vj * wide(b.get(j, r));
+                }
+                sum = sum + ur * vr;
+            }
+            sum
+        }
+    }
+}
+
 impl<T: Scalar> HeldCoupling<T> {
     fn from_projected(u_hat: Mat<T>, v_hat: Mat<T>, low_precision: bool) -> Self {
         let coupling = Coupling::from_projected(u_hat, v_hat);
@@ -164,6 +201,13 @@ impl<T: Scalar> HeldCoupling<T> {
         match self {
             HeldCoupling::Full(c) => c.frobenius(),
             HeldCoupling::Low(c) => c.frobenius(),
+        }
+    }
+
+    fn eval_bilinear(&self, u: &[T], v: &[T]) -> T {
+        match self {
+            HeldCoupling::Full(c) => eval_coupling_bilinear(c, u, v, |x| x),
+            HeldCoupling::Low(c) => eval_coupling_bilinear(c, u, v, T::promote),
         }
     }
 
@@ -416,6 +460,139 @@ fn compress_far_blocks<T: Scalar>(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BlockRef {
+    Near(usize),
+    Far(usize),
+}
+
+#[derive(Clone, Debug)]
+struct H2Index {
+    col_position: Option<Vec<usize>>,
+    band_of: Vec<usize>,
+    across: Vec<Vec<(usize, usize, BlockRef)>>,
+    row_parent: Vec<usize>,
+    row_leaf_of: Vec<usize>,
+    col_parent: Option<Vec<usize>>,
+    col_leaf_of: Option<Vec<usize>>,
+}
+
+fn tree_parents_and_leaves(tree: &ClusterTree) -> (Vec<usize>, Vec<usize>) {
+    let clusters = tree.clusters();
+    let mut parent = vec![0usize; clusters.len()];
+    let mut leaf_of = vec![0usize; tree.n()];
+    for (c, info) in clusters.iter().enumerate() {
+        match info.children {
+            Some((c0, c1)) => {
+                parent[c0] = c;
+                parent[c1] = c;
+            }
+            None => {
+                leaf_of[info.start..info.start + info.len].fill(c);
+            }
+        }
+    }
+    (parent, leaf_of)
+}
+
+impl H2Index {
+    fn new<T: Scalar>(
+        row_tree: &ClusterTree,
+        col_tree: Option<&ClusterTree>,
+        near_places: &[Place],
+        near_leaves: &[Held<T>],
+        far: &[FarBlock<T>],
+    ) -> Self {
+        let col_ref = col_tree.unwrap_or(row_tree);
+        let row_clusters = row_tree.clusters();
+        let col_clusters = col_tree.unwrap_or(row_tree).clusters();
+        let mut cuts: Vec<usize> = Vec::with_capacity(2 * (near_places.len() + far.len()));
+        for (p, l) in near_places.iter().zip(near_leaves) {
+            cuts.push(p.row);
+            cuts.push(p.row + l.rows());
+        }
+        for b in far {
+            let rc = row_clusters[b.row];
+            cuts.push(rc.start);
+            cuts.push(rc.start + rc.len);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut band_of = vec![0usize; cuts.last().copied().unwrap_or(0) + 1];
+        for (band, ends) in cuts.windows(2).enumerate() {
+            band_of[ends[0]..ends[1]].fill(band);
+        }
+        if let Some(&end) = cuts.last() {
+            band_of[end] = cuts.len().saturating_sub(1);
+        }
+        let mut across: Vec<Vec<(usize, usize, BlockRef)>> = vec![Vec::new(); cuts.len()];
+        for (idx, (p, l)) in near_places.iter().zip(near_leaves).enumerate() {
+            let first = band_of[p.row];
+            let last = band_of[p.row + l.rows()];
+            let col_end = p.col + l.cols();
+            for band in &mut across[first..last] {
+                band.push((p.col, col_end, BlockRef::Near(idx)));
+            }
+        }
+        for (idx, b) in far.iter().enumerate() {
+            let rc = row_clusters[b.row];
+            let cc = col_clusters[b.col];
+            let first = band_of[rc.start];
+            let last = band_of[rc.start + rc.len];
+            let col_end = cc.start + cc.len;
+            for band in &mut across[first..last] {
+                band.push((cc.start, col_end, BlockRef::Far(idx)));
+            }
+        }
+        for band in &mut across {
+            band.sort_unstable_by_key(|&(col_start, _, _)| col_start);
+        }
+        let (row_parent, row_leaf_of) = tree_parents_and_leaves(row_tree);
+        let (col_position, col_parent, col_leaf_of) = if col_tree.is_some() {
+            let (cp, cl) = tree_parents_and_leaves(col_ref);
+            (Some(inverse(col_ref.order())), Some(cp), Some(cl))
+        } else {
+            (None, None, None)
+        };
+        H2Index {
+            col_position,
+            band_of,
+            across,
+            row_parent,
+            row_leaf_of,
+            col_parent,
+            col_leaf_of,
+        }
+    }
+
+    fn locate(&self, row: usize, col: usize) -> Option<(usize, BlockRef)> {
+        let across = self.across.get(*self.band_of.get(row)?)?;
+        let pos = across.partition_point(|&(first, _, _)| first <= col);
+        if pos == 0 {
+            return None;
+        }
+        let (first, end, block) = across[pos - 1];
+        (col < end).then_some((first, block))
+    }
+}
+
+fn read_held_entry<T: Scalar>(held: &Held<T>, r: usize, c: usize) -> T {
+    match held {
+        Held::Full(Leaf::Dense(entries)) => entries[(r, c)],
+        Held::Low(Leaf::Dense(entries)) => T::promote(entries[(r, c)]),
+        Held::Full(Leaf::LowRank(block)) => {
+            let (u, v) = block.factors();
+            (0..block.rank()).fold(T::zero(), |s, k| s + u.get(r, k) * v.get(c, k))
+        }
+        Held::Low(Leaf::LowRank(block)) => {
+            let (u, v) = block.factors();
+            (0..block.rank()).fold(T::zero(), |s, k| {
+                s + T::promote(u.get(r, k)) * T::promote(v.get(c, k))
+            })
+        }
+    }
+}
+
 /// A hierarchical H2 matrix with nested orthonormal cluster bases, hybrid
 /// dense or factored couplings, and optional per-block lower-precision storage.
 ///
@@ -432,6 +609,7 @@ pub struct H2Matrix<T: Scalar> {
     near_schedule: Schedule,
     far: Vec<FarBlock<T>>,
     far_by_row: Vec<Vec<(usize, bool)>>,
+    index: OnceLock<H2Index>,
 }
 
 impl<T: Scalar> LinearOperator<T> for H2Matrix<T> {
@@ -529,6 +707,7 @@ impl<T: Scalar> HMatrix<T> {
             near_schedule,
             far,
             far_by_row,
+            index: OnceLock::new(),
         })
     }
 }
@@ -634,6 +813,7 @@ impl<T: Scalar> H2Matrix<T> {
             near_schedule,
             far,
             far_by_row,
+            index: OnceLock::new(),
         })
     }
 
@@ -783,6 +963,96 @@ impl<T: Scalar> H2Matrix<T> {
         self.basis_bytes() + self.near_bytes() + self.far_bytes()
     }
 
+    /// Bytes that [`product`](Self::product) allocates transiently for `s`
+    /// right-hand sides beside the matrix: the reordered input and output
+    /// panels, the flat row and column cluster-basis coefficient buffers, and
+    /// any near-field schedule projections.
+    pub fn product_bytes(&self, s: usize) -> usize {
+        let m = self.row_basis.tree().n();
+        let n = self.col_basis().tree().n();
+        let scalars = m
+            + n
+            + self.row_basis.total_rank()
+            + self.col_basis().total_rank()
+            + self.near_schedule.ahead();
+        scalars * s * std::mem::size_of::<T>()
+    }
+
+    fn index(&self) -> &H2Index {
+        self.index.get_or_init(|| {
+            H2Index::new(
+                self.row_basis.tree(),
+                self.col_basis.as_ref().map(ClusterBasis::tree),
+                &self.near_places,
+                &self.near_leaves,
+                &self.far,
+            )
+        })
+    }
+
+    /// The entry `(i, j)` in caller unknown numbering. Near-field entries are
+    /// read directly without heap allocation; far-field entries are evaluated
+    /// through the nested cluster bases and coupling matrix.
+    ///
+    /// Panics if `i` or `j` is out of bounds.
+    pub fn entry(&self, i: usize, j: usize) -> T {
+        let idx = self.index();
+        let mut row = self.row_position[i];
+        let mut col = idx.col_position.as_deref().unwrap_or(&self.row_position)[j];
+        let (first_col, block) = match idx.locate(row, col) {
+            Some(found) => found,
+            None if self.mirrored => {
+                std::mem::swap(&mut row, &mut col);
+                match idx.locate(row, col) {
+                    Some(found) => found,
+                    None => return T::zero(),
+                }
+            }
+            None => return T::zero(),
+        };
+        match block {
+            BlockRef::Near(near_idx) => {
+                let place = self.near_places[near_idx];
+                read_held_entry(&self.near_leaves[near_idx], row - place.row, col - first_col)
+            }
+            BlockRef::Far(far_idx) => {
+                let far = &self.far[far_idx];
+                let col_basis = self.col_basis();
+                let col_parent = idx.col_parent.as_deref().unwrap_or(&idx.row_parent);
+                let col_leaf = idx.col_leaf_of.as_deref().unwrap_or(&idx.row_leaf_of);
+                let stride = self.row_basis.max_rank().max(col_basis.max_rank()).max(1);
+                with_scalar_scratch(stride + stride + stride, |buf: &mut [T]| {
+                    let (u_buf, rest) = buf.split_at_mut(stride);
+                    let (v_buf, tmp) = rest.split_at_mut(stride);
+                    let ku = self.row_basis.eval_row(
+                        far.row,
+                        row,
+                        idx.row_leaf_of[row],
+                        &idx.row_parent,
+                        u_buf,
+                        tmp,
+                    );
+                    let kv = col_basis.eval_row(
+                        far.col,
+                        col,
+                        col_leaf[col],
+                        col_parent,
+                        v_buf,
+                        tmp,
+                    );
+                    far.coupling.eval_bilinear(&u_buf[..ku], &v_buf[..kv])
+                })
+            }
+        }
+    }
+
+    /// The diagonal of a square H2 matrix in caller unknown numbering.
+    pub fn diagonal(&self) -> Vec<T> {
+        (0..self.row_basis.tree().n())
+            .map(|i| self.entry(i, i))
+            .collect()
+    }
+
     /// Demotes the H2 matrix to the lower-precision scalar type `T::Low`.
     pub fn demoted(&self) -> H2Matrix<T::Low> {
         let near_leaves: Vec<Held<T::Low>> = self
@@ -801,6 +1071,7 @@ impl<T: Scalar> H2Matrix<T> {
             near_schedule: self.near_schedule.clone(),
             far,
             far_by_row: self.far_by_row.clone(),
+            index: OnceLock::new(),
         }
     }
 

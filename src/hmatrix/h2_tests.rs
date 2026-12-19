@@ -478,4 +478,26 @@ fn h2_compression_and_hybrid_couplings_on_larger_grid() {
 
     let h2_stream = H2Matrix::build_symmetric(&tree, &src, &H2Options::new(1e-4)).unwrap();
     assert!(h2_stream.is_symmetric() && h2_stream.bytes() < h_bytes);
+    assert!(h2_stream.product_bytes(4) > 0);
+    assert_eq!(h2_stream.product_bytes(0), 0);
+
+    let n = tree.n();
+    let diag = h2_stream.diagonal();
+    assert_eq!(diag.len(), n);
+    let mut e_j = vec![C::zero(); n];
+    let mut col_j = vec![C::zero(); n];
+    for j in [0usize, 17, n / 2, n - 1] {
+        e_j.fill(C::zero());
+        e_j[j] = C::one();
+        h2_stream.apply(&e_j, &mut col_j);
+        assert!((diag[j] - col_j[j]).norm() <= 1e-12 * col_j[j].norm().max(1.0));
+        for i in [0usize, 13, j, n / 3, n - 1] {
+            let val = h2_stream.entry(i, j);
+            let diff = (val - col_j[i]).norm();
+            assert!(
+                diff <= 1e-12 * col_j[i].norm().max(1.0),
+                "H2Matrix::entry({i}, {j}) mismatch: diff={diff:.3e}"
+            );
+        }
+    }
 }
