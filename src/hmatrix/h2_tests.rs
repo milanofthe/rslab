@@ -411,7 +411,9 @@ fn h2_thread_determinism_and_mixed_precision() {
     let h2lu_rounded = h2lu.rounded(1e-3);
     assert!(h2lu_rounded.bytes() < h2lu_demoted.bytes() * 2);
     let mut z_r = vec![C::zero(); n * 8];
-    h2lu_rounded.apply_block(x.col_major(), &mut z_r, 8, n).unwrap();
+    h2lu_rounded
+        .apply_block(x.col_major(), &mut z_r, 8, n)
+        .unwrap();
     let mz1 = Mat::from_col_major(n, 8, z1.clone());
     let mzr = Mat::from_col_major(n, 8, z_r);
     assert!(distance(&mz1, &mzr) / frobenius(&mz1) <= 1e-2);

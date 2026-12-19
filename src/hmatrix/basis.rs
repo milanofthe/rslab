@@ -143,9 +143,10 @@ enum SlotLayout<'a> {
 impl SlotLayout<'_> {
     fn rank_range(&self, cluster: usize) -> (usize, usize) {
         match self {
-            SlotLayout::Full { offsets, base_rank } => {
-                (offsets[cluster] - base_rank, offsets[cluster + 1] - base_rank)
-            }
+            SlotLayout::Full { offsets, base_rank } => (
+                offsets[cluster] - base_rank,
+                offsets[cluster + 1] - base_rank,
+            ),
             SlotLayout::Compact { clusters, offsets } => {
                 let Ok(idx) = clusters.binary_search(&cluster) else {
                     unreachable!("cluster present in subtree buffer");

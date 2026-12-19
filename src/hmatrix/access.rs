@@ -37,6 +37,26 @@ fn at<S: Scalar, T: Scalar>(leaf: &Leaf<S>, row: usize, col: usize, wide: impl F
     }
 }
 
+pub(super) fn held_entry<T: Scalar>(held: &Held<T>, row: usize, col: usize) -> T {
+    match held {
+        Held::Full(leaf) => at(leaf, row, col, |entry| entry),
+        Held::Low(leaf) => at(leaf, row, col, T::promote),
+    }
+}
+
+pub(super) fn band_map(mut cuts: Vec<usize>) -> (usize, Vec<usize>) {
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut band_of = vec![0; cuts.last().copied().unwrap_or(0) + 1];
+    for (band, ends) in cuts.windows(2).enumerate() {
+        band_of[ends[0]..ends[1]].fill(band);
+    }
+    if let Some(&end) = cuts.last() {
+        band_of[end] = cuts.len().saturating_sub(1);
+    }
+    (cuts.len(), band_of)
+}
+
 impl Index {
     pub(super) fn new<T: Scalar>(
         columns: Option<&[usize]>,
@@ -44,17 +64,9 @@ impl Index {
         leaves: &[Held<T>],
     ) -> Self {
         let ends = (0..leaves.len()).map(|leaf| places[leaf].row + leaves[leaf].rows());
-        let mut bands: Vec<usize> = places.iter().map(|place| place.row).chain(ends).collect();
-        bands.sort_unstable();
-        bands.dedup();
-        let mut band_of = vec![0; bands.last().copied().unwrap_or(0) + 1];
-        for (band, ends) in bands.windows(2).enumerate() {
-            band_of[ends[0]..ends[1]].fill(band);
-        }
-        if let Some(&end) = bands.last() {
-            band_of[end] = bands.len() - 1;
-        }
-        let mut across = vec![Vec::new(); bands.len()];
+        let cuts: Vec<usize> = places.iter().map(|place| place.row).chain(ends).collect();
+        let (band_count, band_of) = band_map(cuts);
+        let mut across = vec![Vec::new(); band_count];
         for (leaf, place) in places.iter().enumerate() {
             let first = band_of[place.row];
             let last = band_of[place.row + leaves[leaf].rows()];
@@ -86,10 +98,7 @@ impl Index {
         let index = across.partition_point(|&(first, _)| first <= col) - 1;
         let (first, leaf) = across[index];
         let (row, col) = (row - places[leaf].row, col - first);
-        match &leaves[leaf] {
-            Held::Full(leaf) => at(leaf, row, col, |entry| entry),
-            Held::Low(leaf) => at(leaf, row, col, T::promote),
-        }
+        held_entry(&leaves[leaf], row, col)
     }
 }
 

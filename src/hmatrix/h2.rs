@@ -28,6 +28,7 @@ use crate::parallel::gather_columns;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, Work};
 
+use super::access::{band_map, held_entry};
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::low_rank::{with_scalar_scratch, LowRank};
 use super::lu::{collect_leaves, HLu};
@@ -516,16 +517,8 @@ impl H2Index {
             cuts.push(rc.start);
             cuts.push(rc.start + rc.len);
         }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut band_of = vec![0usize; cuts.last().copied().unwrap_or(0) + 1];
-        for (band, ends) in cuts.windows(2).enumerate() {
-            band_of[ends[0]..ends[1]].fill(band);
-        }
-        if let Some(&end) = cuts.last() {
-            band_of[end] = cuts.len().saturating_sub(1);
-        }
-        let mut across: Vec<Vec<(usize, usize, BlockRef)>> = vec![Vec::new(); cuts.len()];
+        let (band_count, band_of) = band_map(cuts);
+        let mut across: Vec<Vec<(usize, usize, BlockRef)>> = vec![Vec::new(); band_count];
         for (idx, (p, l)) in near_places.iter().zip(near_leaves).enumerate() {
             let first = band_of[p.row];
             let last = band_of[p.row + l.rows()];
@@ -573,23 +566,6 @@ impl H2Index {
         }
         let (first, end, block) = across[pos - 1];
         (col < end).then_some((first, block))
-    }
-}
-
-fn read_held_entry<T: Scalar>(held: &Held<T>, r: usize, c: usize) -> T {
-    match held {
-        Held::Full(Leaf::Dense(entries)) => entries[(r, c)],
-        Held::Low(Leaf::Dense(entries)) => T::promote(entries[(r, c)]),
-        Held::Full(Leaf::LowRank(block)) => {
-            let (u, v) = block.factors();
-            (0..block.rank()).fold(T::zero(), |s, k| s + u.get(r, k) * v.get(c, k))
-        }
-        Held::Low(Leaf::LowRank(block)) => {
-            let (u, v) = block.factors();
-            (0..block.rank()).fold(T::zero(), |s, k| {
-                s + T::promote(u.get(r, k)) * T::promote(v.get(c, k))
-            })
-        }
     }
 }
 
@@ -730,9 +706,8 @@ impl<T: Scalar> H2Matrix<T> {
             }
         }
 
-        let size_of = |spec: &Clusters| {
-            trees.0.clusters()[spec.0].len * trees.1.clusters()[spec.1].len
-        };
+        let size_of =
+            |spec: &Clusters| trees.0.clusters()[spec.0].len * trees.1.clusters()[spec.1].len;
         let mut far_order: Vec<usize> = (0..far_specs.len()).collect();
         far_order.sort_by_key(|&i| std::cmp::Reverse(size_of(&far_specs[i])));
         let far_filled = map(far_order.len(), Work::ns(f64::INFINITY), |at| {
@@ -964,9 +939,9 @@ impl<T: Scalar> H2Matrix<T> {
     }
 
     /// Bytes that [`product`](Self::product) allocates transiently for `s`
-    /// right-hand sides beside the matrix: the reordered input and output
-    /// panels, the flat row and column cluster-basis coefficient buffers, and
-    /// any near-field schedule projections.
+    /// right-hand sides beside the matrix. This total covers the reordered
+    /// input and output panels, the flat row and column cluster-basis
+    /// coefficient buffers, and any near-field schedule projections.
     pub fn product_bytes(&self, s: usize) -> usize {
         let m = self.row_basis.tree().n();
         let n = self.col_basis().tree().n();
@@ -1013,7 +988,11 @@ impl<T: Scalar> H2Matrix<T> {
         match block {
             BlockRef::Near(near_idx) => {
                 let place = self.near_places[near_idx];
-                read_held_entry(&self.near_leaves[near_idx], row - place.row, col - first_col)
+                held_entry(
+                    &self.near_leaves[near_idx],
+                    row - place.row,
+                    col - first_col,
+                )
             }
             BlockRef::Far(far_idx) => {
                 let far = &self.far[far_idx];
@@ -1032,14 +1011,8 @@ impl<T: Scalar> H2Matrix<T> {
                         u_buf,
                         tmp,
                     );
-                    let kv = col_basis.eval_row(
-                        far.col,
-                        col,
-                        col_leaf[col],
-                        col_parent,
-                        v_buf,
-                        tmp,
-                    );
+                    let kv =
+                        col_basis.eval_row(far.col, col, col_leaf[col], col_parent, v_buf, tmp);
                     far.coupling.eval_bilinear(&u_buf[..ku], &v_buf[..kv])
                 })
             }
