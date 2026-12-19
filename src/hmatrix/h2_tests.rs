@@ -1,0 +1,418 @@
+//! Tests for nested cluster bases, H2 matrices with hybrid dense/factored
+//! couplings, and H2-compressed H-LU preconditioners across all four scalar
+//! types and multiple thread counts.
+
+use num_complex::Complex;
+
+use super::{
+    cross, BasisWeight, BlockSource, Bound, Bounds, ClusterBasis, ClusterTree, Entries, H2Matrix,
+    H2Options, HMatrix, Halving, LowRank,
+};
+use crate::dense::mat::{gemm_conj, Mat};
+use crate::dense::tests::{distance, frobenius, on_every_scalar, random, Sample};
+use crate::numeric::krylov::{
+    gmres, gmres_block, KrylovSettings, LinearOperator, MixedPrecision, Preconditioner,
+};
+use crate::rng::Rng;
+use crate::scalar::Scalar;
+use crate::test_constants::LAPACK_THRESHOLD;
+use crate::test_pool::on;
+
+const THREADS: [usize; 3] = [2, 4, 7];
+
+struct KernelSource<T> {
+    row_pts: Vec<[f64; 3]>,
+    col_pts: Vec<[f64; 3]>,
+    row_boxes: Vec<Bounds>,
+    col_boxes: Vec<Bounds>,
+    eta: f64,
+    tol: f64,
+    diagonal: T,
+    wavenumber: f64,
+    asymmetric: bool,
+}
+
+impl<T: Scalar> KernelSource<T> {
+    fn symmetric_grid(
+        nx: usize,
+        ny: usize,
+        leaf: usize,
+        eta: f64,
+        tol: f64,
+        k: f64,
+    ) -> (ClusterTree, Self) {
+        let mut pts = Vec::with_capacity(nx * ny);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                pts.push([
+                    ix as f64 / nx.max(1) as f64,
+                    iy as f64 / ny.max(1) as f64,
+                    0.0,
+                ]);
+            }
+        }
+        let supports: Vec<Bounds> = pts.iter().map(|&p| Bounds::point(p)).collect();
+        let tree = ClusterTree::bisected(&supports, leaf, Halving::Median).unwrap();
+        let boxes = tree.bounds(|i| supports[i]);
+        let src = KernelSource {
+            row_pts: pts.clone(),
+            col_pts: pts,
+            row_boxes: boxes.clone(),
+            col_boxes: boxes,
+            eta,
+            tol,
+            diagonal: T::from_real(30.0),
+            wavenumber: k,
+            asymmetric: false,
+        };
+        (tree, src)
+    }
+
+    fn unsymmetric_grid(
+        nx: usize,
+        ny: usize,
+        leaf: usize,
+        eta: f64,
+        tol: f64,
+        k: f64,
+    ) -> (ClusterTree, Self) {
+        let (tree, mut src) = Self::symmetric_grid(nx, ny, leaf, eta, tol, k);
+        src.asymmetric = true;
+        (tree, src)
+    }
+
+    fn rectangular_grids(
+        n_rows: usize,
+        n_cols: usize,
+        leaf: usize,
+        eta: f64,
+        tol: f64,
+    ) -> (ClusterTree, ClusterTree, Self) {
+        let row_pts: Vec<[f64; 3]> = (0..n_rows)
+            .map(|i| [(i as f64 + 0.2) / n_rows as f64, 0.0, 0.0])
+            .collect();
+        let col_pts: Vec<[f64; 3]> = (0..n_cols)
+            .map(|j| [(j as f64 + 0.5) / n_cols as f64, 0.25, 0.0])
+            .collect();
+        let row_sup: Vec<Bounds> = row_pts.iter().map(|&p| Bounds::point(p)).collect();
+        let col_sup: Vec<Bounds> = col_pts.iter().map(|&p| Bounds::point(p)).collect();
+        let row_tree = ClusterTree::bisected(&row_sup, leaf, Halving::Median).unwrap();
+        let col_tree = ClusterTree::bisected(&col_sup, leaf, Halving::Median).unwrap();
+        let row_boxes = row_tree.bounds(|i| row_sup[i]);
+        let col_boxes = col_tree.bounds(|i| col_sup[i]);
+        let src = KernelSource {
+            row_pts,
+            col_pts,
+            row_boxes,
+            col_boxes,
+            eta,
+            tol,
+            diagonal: T::from_real(2.0),
+            wavenumber: 1.5,
+            asymmetric: true,
+        };
+        (row_tree, col_tree, src)
+    }
+}
+
+impl<T: Scalar> Entries<T> for KernelSource<T> {
+    fn entry(&self, i: usize, j: usize) -> T {
+        let p = self.row_pts[i];
+        let q = self.col_pts[j];
+        let dx = p[0] - q[0];
+        let dy = p[1] - q[1];
+        let dz = p[2] - q[2];
+        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        if r == 0.0 {
+            return self.diagonal;
+        }
+        let inv = 1.0 / (r + 0.05);
+        let val = if T::COMPLEX {
+            let phase = self.wavenumber * r;
+            T::from_parts(inv * phase.cos(), inv * phase.sin())
+        } else {
+            T::from_real(inv)
+        };
+        if self.asymmetric {
+            let weight = 1.0 + 0.3 * p[0] - 0.2 * q[1];
+            val * T::from_real(weight)
+        } else {
+            val
+        }
+    }
+}
+
+impl<T: Scalar> BlockSource<T> for KernelSource<T> {
+    fn admissible(&self, rows: usize, cols: usize) -> bool {
+        self.row_boxes[rows].apart(&self.col_boxes[cols], self.eta)
+    }
+
+    fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
+        cross(self, rows, cols, Bound::Relative(self.tol))
+    }
+}
+
+fn check_basis_orthonormal<T: Sample>(basis: &ClusterBasis<T>) {
+    let eps = LAPACK_THRESHOLD * (basis.tree().n().max(1) as f64) * T::UNIT_ROUNDOFF;
+    for c in 0..basis.tree().clusters().len() {
+        let rank = basis.rank(c);
+        if rank == 0 {
+            continue;
+        }
+        let v = basis.expand(c);
+        assert_eq!(v.cols(), rank);
+        let mut gram = Mat::<T>::zeros(rank, rank);
+        gemm_conj(gram.as_mut(), false, v.as_ref().t(), v.as_ref(), T::one());
+        let eye = Mat::<T>::identity(rank);
+        let err = distance(&gram, &eye);
+        assert!(
+            err <= eps * (rank as f64).sqrt().max(1.0),
+            "cluster {c} basis not orthonormal: ||V^H V - I||_F = {err:.3e} > {eps:.3e}"
+        );
+    }
+}
+
+fn build_unsymmetric_h<T: Sample>(k: f64) -> (f64, ClusterTree, HMatrix<T>) {
+    let tol = if T::UNIT_ROUNDOFF > 1e-10 { 1e-3 } else { 1e-4 };
+    let (tree, src) = KernelSource::<T>::unsymmetric_grid(16, 16, 16, 1.5, tol * 0.25, k);
+    let h = HMatrix::build(&tree, &src).unwrap();
+    (tol, tree, h)
+}
+
+fn h2_square_and_symmetric<T: Sample>() {
+    let (tol, tree, h) = build_unsymmetric_h::<T>(2.0);
+    let opts = H2Options::new(tol);
+    let h2 = H2Matrix::from_hmatrix(&tree, &h, &opts).unwrap();
+
+    assert!(!h2.is_symmetric());
+    assert!(h2.far_count() > 0);
+    assert!(h2.near_count() > 0);
+    assert_eq!(
+        h2.bytes(),
+        h2.basis_bytes() + h2.near_bytes() + h2.far_bytes()
+    );
+    assert_eq!(h2.bytes(), h2.stored() * std::mem::size_of::<T>());
+    check_basis_orthonormal(h2.row_basis());
+    check_basis_orthonormal(h2.col_basis());
+
+    let n = tree.n();
+    let mut rng = Rng::new(41);
+    for nrhs in [1usize, 4] {
+        let x: Mat<T> = random(n, nrhs, &mut rng);
+        let mut y_h = vec![T::zero(); n * nrhs];
+        let mut y_h2 = vec![T::zero(); n * nrhs];
+        h.apply_block(x.col_major(), &mut y_h, nrhs);
+        h2.apply_block(x.col_major(), &mut y_h2, nrhs);
+        let yh = Mat::from_col_major(n, nrhs, y_h);
+        let yh2 = Mat::from_col_major(n, nrhs, y_h2);
+        let rel = distance(&yh, &yh2) / frobenius(&yh);
+        assert!(
+            rel <= 25.0 * tol,
+            "H2 unsymmetric apply_block(s={nrhs}) rel error {rel:.3e} exceeds bound for tol={tol:.1e}"
+        );
+    }
+
+    let (sym_tree, sym_src) = KernelSource::<T>::symmetric_grid(16, 16, 16, 1.5, tol * 0.25, 2.0);
+    let h_sym = HMatrix::build_symmetric(&sym_tree, &sym_src).unwrap();
+    let h2_sym = H2Matrix::from_hmatrix(&sym_tree, &h_sym, &opts).unwrap();
+    assert!(h2_sym.is_symmetric());
+    assert_eq!(h2_sym.basis_bytes(), h2_sym.row_basis().bytes());
+    check_basis_orthonormal(h2_sym.row_basis());
+
+    let x: Mat<T> = random(n, 3, &mut rng);
+    let mut y_h = vec![T::zero(); n * 3];
+    let mut y_h2 = vec![T::zero(); n * 3];
+    h_sym.apply_block(x.col_major(), &mut y_h, 3);
+    h2_sym.apply_block(x.col_major(), &mut y_h2, 3);
+    let yh = Mat::from_col_major(n, 3, y_h);
+    let yh2 = Mat::from_col_major(n, 3, y_h2);
+    let rel = distance(&yh, &yh2) / frobenius(&yh);
+    assert!(
+        rel <= 25.0 * tol,
+        "H2 symmetric apply_block rel error {rel:.3e} exceeds bound for tol={tol:.1e}"
+    );
+}
+
+fn h2_rectangular_and_global_weight<T: Sample>() {
+    let tol = 1e-3;
+    let (row_tree, col_tree, src) =
+        KernelSource::<T>::rectangular_grids(128, 112, 16, 1.2, tol * 0.25);
+    let h = HMatrix::build_between(&row_tree, &col_tree, &src).unwrap();
+    let opts = H2Options::new(tol).with_weight(BasisWeight::Global);
+    let h2 = H2Matrix::from_hmatrix_between(&row_tree, &col_tree, &h, &opts).unwrap();
+    assert!(h2.far_count() > 0);
+    check_basis_orthonormal(h2.row_basis());
+    check_basis_orthonormal(h2.col_basis());
+
+    let mut rng = Rng::new(73);
+    let x: Mat<T> = random(col_tree.n(), 3, &mut rng);
+    let mut y_h = vec![T::zero(); row_tree.n() * 3];
+    let mut y_h2 = vec![T::zero(); row_tree.n() * 3];
+    h.product(x.col_major(), &mut y_h, 3).unwrap();
+    h2.product(x.col_major(), &mut y_h2, 3).unwrap();
+    let yh = Mat::from_col_major(row_tree.n(), 3, y_h);
+    let yh2 = Mat::from_col_major(row_tree.n(), 3, y_h2);
+    let rel = distance(&yh, &yh2) / frobenius(&yh);
+    assert!(
+        rel <= 25.0 * tol,
+        "H2 rectangular product rel error {rel:.3e}"
+    );
+}
+
+fn h2_lu_preconditioner_and_gmres<T: Sample>() {
+    let (tol, tree, h) = build_unsymmetric_h::<T>(2.5);
+    let hlu_ref = h.lu(tol * 0.5, 0.0).unwrap();
+
+    let n = tree.n();
+    let mut rng = Rng::new(97);
+    let r_exact: Mat<T> = random(n, 3, &mut rng);
+    let mut z_ref_exact = vec![T::zero(); n * 3];
+    hlu_ref
+        .apply_block(r_exact.col_major(), &mut z_ref_exact, 3, n)
+        .unwrap();
+    let h2lu_exact = h
+        .lu(tol * 0.5, 0.0)
+        .unwrap()
+        .into_h2(&tree, &H2Options::new(0.0))
+        .unwrap();
+    let mut z_h2_exact = vec![T::zero(); n * 3];
+    h2lu_exact
+        .apply_block(r_exact.col_major(), &mut z_h2_exact, 3, n)
+        .unwrap();
+    let mr_exact = Mat::from_col_major(n, 3, z_ref_exact);
+    let mh_exact = Mat::from_col_major(n, 3, z_h2_exact);
+    let exact_rel = distance(&mr_exact, &mh_exact) / frobenius(&mr_exact);
+    let round_bound = LAPACK_THRESHOLD * (n as f64) * T::UNIT_ROUNDOFF;
+    assert!(
+        exact_rel <= round_bound,
+        "H2Lu(tol=0) apply_block rel error {exact_rel:.3e} exceeds machine rounding {round_bound:.3e}"
+    );
+
+    let hlu_for_h2 = h.lu(tol * 0.5, 0.0).unwrap();
+    let opts = H2Options::new(tol);
+    let h2lu = hlu_for_h2.into_h2(&tree, &opts).unwrap();
+
+    assert_eq!(
+        h2lu.bytes(),
+        h2lu.basis_bytes() + h2lu.near_bytes() + h2lu.far_bytes() + h2lu.pivot_bytes()
+    );
+    assert_eq!(h2lu.bytes(), h2lu.stored() * std::mem::size_of::<T>());
+    check_basis_orthonormal(h2lu.row_basis());
+    check_basis_orthonormal(h2lu.col_basis());
+
+    for nrhs in [1usize, 5] {
+        let r: Mat<T> = random(n, nrhs, &mut rng);
+        let mut z_ref = vec![T::zero(); n * nrhs];
+        let mut z_h2 = vec![T::zero(); n * nrhs];
+        hlu_ref
+            .apply_block(r.col_major(), &mut z_ref, nrhs, n)
+            .unwrap();
+        h2lu.apply_block(r.col_major(), &mut z_h2, nrhs, n).unwrap();
+        let mr = Mat::from_col_major(n, nrhs, z_ref);
+        let mh = Mat::from_col_major(n, nrhs, z_h2);
+        let rel = distance(&mr, &mh) / frobenius(&mr);
+        assert!(
+            rel <= 50.0 * tol,
+            "H2Lu apply_block(s={nrhs}) rel error {rel:.3e} exceeds bound for tol={tol:.1e}"
+        );
+    }
+
+    let h2_op = H2Matrix::from_hmatrix(&tree, &h, &opts).unwrap();
+    let b: Mat<T> = random(n, 1, &mut rng);
+    let ktol = if T::UNIT_ROUNDOFF > 1e-10 { 1e-4 } else { 1e-9 };
+    let settings = KrylovSettings::default().with_tol(ktol);
+    let res = gmres(&h2_op, b.col_major(), &h2lu, &settings, None).unwrap();
+    assert!(res.converged, "GMRES with H2Lu did not converge");
+    assert!(
+        res.iters <= 6,
+        "GMRES with H2Lu took {} iterations (expected <= 6)",
+        res.iters
+    );
+
+    let b_many: Mat<T> = random(n, 3, &mut rng);
+    let res_block =
+        gmres_block(&h2_op, b_many.col_major(), 3, &h2lu, &settings, None, None).unwrap();
+    assert!(
+        res_block.converged,
+        "block GMRES with H2Lu did not converge"
+    );
+}
+
+#[test]
+fn h2_properties_on_every_scalar() {
+    on_every_scalar!(h2_square_and_symmetric);
+    on_every_scalar!(h2_rectangular_and_global_weight);
+    on_every_scalar!(h2_lu_preconditioner_and_gmres);
+}
+
+#[test]
+fn h2_thread_determinism_and_mixed_precision() {
+    type C = Complex<f64>;
+    let (tree, src) = KernelSource::<C>::unsymmetric_grid(14, 14, 12, 1.5, 1e-6, 3.0);
+    let h = HMatrix::build(&tree, &src).unwrap();
+    let opts = H2Options::new(1e-4);
+    let h2 = H2Matrix::from_hmatrix(&tree, &h, &opts).unwrap();
+    let h2lu = h.lu(1e-4, 0.0).unwrap().into_h2(&tree, &opts).unwrap();
+
+    let n = tree.n();
+    let mut rng = Rng::new(131);
+    let x: Mat<C> = random(n, 8, &mut rng);
+
+    let mut y1 = vec![C::zero(); n * 8];
+    let mut z1 = vec![C::zero(); n * 8];
+    on(1, || {
+        h2.apply_block(x.col_major(), &mut y1, 8);
+        h2lu.apply_block(x.col_major(), &mut z1, 8, n).unwrap();
+    });
+    for &t in &THREADS {
+        let mut yt = vec![C::zero(); n * 8];
+        let mut zt = vec![C::zero(); n * 8];
+        on(t, || {
+            h2.apply_block(x.col_major(), &mut yt, 8);
+            h2lu.apply_block(x.col_major(), &mut zt, 8, n).unwrap();
+        });
+        assert_eq!(y1, yt, "H2Matrix::apply_block differed on {t} threads");
+        assert_eq!(z1, zt, "H2Lu::apply_block differed on {t} threads");
+    }
+
+    let h2_low = h2.demoted();
+    assert_eq!(h2_low.stored(), h2.stored());
+    assert_eq!(h2_low.bytes() * 2, h2.bytes());
+
+    let h_low = h.demoted();
+    let h2lu_low = h_low
+        .lu(1e-3, 0.0)
+        .unwrap()
+        .into_h2(&tree, &H2Options::new(1e-3))
+        .unwrap();
+    let mixed = MixedPrecision::new(h2lu_low);
+    let b: Mat<C> = random(n, 1, &mut rng);
+    let res = gmres(
+        &h2,
+        b.col_major(),
+        &mixed,
+        &KrylovSettings::default().with_tol(1e-9),
+        None,
+    )
+    .unwrap();
+    assert!(res.converged, "MixedPrecision H2Lu GMRES did not converge");
+}
+
+#[test]
+fn h2_compression_and_hybrid_couplings_on_larger_grid() {
+    type C = Complex<f64>;
+    let (tree, src) = KernelSource::<C>::symmetric_grid(20, 20, 16, 1.5, 1e-6, 2.0);
+    let h = HMatrix::build(&tree, &src).unwrap();
+    let h_bytes = h.bytes();
+    let h2 = h.into_h2(&tree, &H2Options::new(1e-4)).unwrap();
+    assert!(
+        h2.bytes() < h_bytes,
+        "expected H2 ({}) to compress below HMatrix ({})",
+        h2.bytes(),
+        h_bytes
+    );
+    assert!(
+        h2.dense_coupling_count() > 0 || h2.factored_coupling_count() > 0,
+        "expected far-field couplings"
+    );
+}

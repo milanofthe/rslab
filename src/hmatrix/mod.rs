@@ -23,8 +23,12 @@
 //! ([`Transversal`](crate::Transversal)), which has them on the diagonal.
 
 mod access;
+mod basis;
 mod cross;
 mod geometry;
+mod h2;
+#[cfg(test)]
+mod h2_tests;
 mod low_rank;
 mod lu;
 mod matrix;
@@ -36,8 +40,10 @@ mod tests;
 mod tree;
 
 pub use crate::dense::qr::Bound;
+pub use basis::{BasisWeight, ClusterBasis, H2Options};
 pub use cross::cross;
 pub use geometry::{Bounds, Halving};
+pub use h2::{H2Lu, H2Matrix};
 pub use low_rank::LowRank;
 pub use lu::HLu;
 pub use matrix::{BlockSource, Entries, HMatrix};

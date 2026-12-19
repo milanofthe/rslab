@@ -36,7 +36,7 @@ use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, threads, Work};
 
 use super::matrix::{
-    in_the_order_of, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
+    apply_precond_block, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
 };
 use super::plan::{Op, Plan, Side};
 use super::product::{Place, Schedule};
@@ -392,13 +392,13 @@ impl<T: Scalar> Elimination<'_, T> {
 /// ([`HMatrix::lu`]): a [`Preconditioner`] for the Krylov solvers, and at a
 /// tolerance near the rounding of the scalar a direct solver.
 pub struct HLu<T> {
-    order: Vec<usize>,
-    nodes: Vec<Node>,
-    leaves: Vec<Leaf<T>>,
-    places: Vec<Place>,
-    schedules: Vec<Option<Box<Schedule>>>,
-    pivots: Vec<OnceLock<Lu<T>>>,
-    raised: usize,
+    pub(super) order: Vec<usize>,
+    pub(super) nodes: Vec<Node>,
+    pub(super) leaves: Vec<Leaf<T>>,
+    pub(super) places: Vec<Place>,
+    pub(super) schedules: Vec<Option<Box<Schedule>>>,
+    pub(super) pivots: Vec<OnceLock<Lu<T>>>,
+    pub(super) raised: usize,
 }
 
 impl<T: Scalar> HMatrix<T> {
@@ -517,7 +517,7 @@ impl<T: Scalar> HMatrix<T> {
     }
 }
 
-fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
+pub(super) fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
     match nodes[at].kind {
         Kind::Leaf(leaf) => out.push(leaf),
         Kind::Split(kids) => {
@@ -670,12 +670,6 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        if n != self.order.len() {
-            return Err(RslabError::DimensionMismatch {
-                expected: self.order.len(),
-                got: n,
-            });
-        }
         let factors = Factors {
             blocks: Blocks {
                 nodes: &self.nodes,
@@ -689,10 +683,9 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
             }),
             grouped: true,
         };
-        let solved = |x: &mut Mat<T>| {
+        apply_precond_block(&self.order, r, z, s, n, |x| {
             factors.sweep(0, Sweep::Forward, x.as_mut())?;
             factors.sweep(0, Sweep::Backward, x.as_mut())
-        };
-        in_the_order_of(&self.order, r, s, solved, z)
+        })
     }
 }

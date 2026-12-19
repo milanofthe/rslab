@@ -167,6 +167,9 @@ name = "klu_refactor"
 name = "hmatrix_bench"
 
 [[example]]
+name = "h2_bench"
+
+[[example]]
 name = "analysis_memory"
 required-features = ["matgen"]
 

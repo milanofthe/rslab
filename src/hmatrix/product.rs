@@ -329,10 +329,10 @@ fn cuts(rows: usize, spans: impl Iterator<Item = (usize, usize, f64)>) -> Vec<us
 }
 
 impl Schedule {
-    pub(super) fn new<T: Scalar>(
+    pub(super) fn new<T: Scalar, L: Entry<T>>(
         rows: usize,
         places: &[Place],
-        leaves: &[Held<T>],
+        leaves: &[L],
         mirrored: bool,
     ) -> Self {
         let direct = (0..leaves.len()).map(|leaf| Apply {
