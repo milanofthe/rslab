@@ -147,9 +147,9 @@ impl SlotLayout<'_> {
                 (offsets[cluster] - base_rank, offsets[cluster + 1] - base_rank)
             }
             SlotLayout::Compact { clusters, offsets } => {
-                let idx = clusters
-                    .binary_search(&cluster)
-                    .expect("cluster present in subtree buffer");
+                let Ok(idx) = clusters.binary_search(&cluster) else {
+                    unreachable!("cluster present in subtree buffer");
+                };
                 (offsets[idx], offsets[idx + 1])
             }
         }

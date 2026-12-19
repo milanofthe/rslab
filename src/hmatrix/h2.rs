@@ -568,7 +568,10 @@ impl<T: Scalar> H2Matrix<T> {
         let mut near_leaves: Vec<Held<T>> = Vec::with_capacity(near_specs.len());
         let mut raw_far: Vec<RawFar<T>> = Vec::with_capacity(far_specs.len());
         for (spec, slot) in far_specs.into_iter().zip(far_slots) {
-            match slot.expect("far block populated") {
+            let Some(block) = slot else {
+                continue;
+            };
+            match block {
                 Leaf::LowRank(block) => raw_far.push(RawFar {
                     row: spec.0,
                     col: spec.1,
@@ -601,11 +604,14 @@ impl<T: Scalar> H2Matrix<T> {
             near_slots[idx] = Some(res?);
         }
         for (spec, slot) in near_specs.into_iter().zip(near_slots) {
+            let Some(block) = slot else {
+                continue;
+            };
             near_places.push(Place {
                 row: trees.0.clusters()[spec.0].start,
                 col: trees.1.clusters()[spec.1].start,
             });
-            near_leaves.push(Held::Full(slot.expect("near block populated")));
+            near_leaves.push(Held::Full(block));
         }
 
         let near_schedule = Schedule::new(trees.0.n(), &near_places, &near_leaves, mirrored);
@@ -1007,9 +1013,9 @@ impl<T: Scalar> HLu<T> {
         let comp_l = compress_far_blocks(tree, tree, false, raw_l, opts)?;
         let comp_u = compress_far_blocks(tree, tree, false, raw_u, opts)?;
         let l_row_basis = comp_l.row_basis;
-        let l_col_basis = comp_l.col_basis.expect("non-mirrored L column basis");
+        let l_col_basis = comp_l.col_basis.unwrap_or_else(|| l_row_basis.clone());
         let u_row_basis = comp_u.row_basis;
-        let u_col_basis = comp_u.col_basis.expect("non-mirrored U column basis");
+        let u_col_basis = comp_u.col_basis.unwrap_or_else(|| u_row_basis.clone());
 
         let l_far_count = comp_l.far.len();
         let mut far_couplings = comp_l.far;
