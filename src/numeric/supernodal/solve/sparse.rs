@@ -42,7 +42,9 @@
 //! pairs are fixed by the columns, so `Z` has the same bits for every thread
 //! count.
 
-use super::{solve_diagonal, sub_assign, supernode_of, SolvePlan, NONE};
+use super::kernels::{solve_diagonal, sub_assign};
+use super::plan::supernode_of;
+use super::{SolvePlan, NONE};
 use crate::constants::SOLVE_PORT_BLOCK;
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
@@ -216,8 +218,12 @@ impl<T: Scalar> SolvePlan<T> {
         let mut rows = 0usize;
         for &s in &nodes {
             offsets.push(rows);
-            for c in self.sn_col[s as usize]..self.sn_col[s as usize + 1] {
-                sc.map[c as usize] = rows as u32;
+            let (lo, hi) = (
+                self.sn_col[s as usize] as usize,
+                self.sn_col[s as usize + 1] as usize,
+            );
+            for slot in &mut sc.map[lo..hi] {
+                *slot = rows as u32;
                 rows += 1;
             }
         }
@@ -427,11 +433,8 @@ mod tests {
                     );
                 }
             }
-            for e in 0..a.n {
-                assert!(
-                    covered[e] || y[e] == C::new(0.0, 0.0),
-                    "nonzero outside the reach"
-                );
+            for (&cov, &ye) in covered.iter().zip(&y) {
+                assert!(cov || ye == C::new(0.0, 0.0), "nonzero outside the reach");
             }
         }
     }

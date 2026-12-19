@@ -5,7 +5,6 @@
 //! follows LAPACK `xLATMS`: build `A = Q Lambda Q^T` with a *prescribed* spectrum, so the
 //! condition number is **exact** - the right tool for accuracy/stability tests.
 //! `QLambdaQ^T` is dense, so this family is small-`n` by nature.
-#![allow(clippy::needless_range_loop)]
 
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
@@ -104,8 +103,9 @@ pub fn spectral<T: Scalar>(n: usize, kappa: f64, indefinite: bool, seed: u64) ->
     for i in 0..n {
         for j in 0..=i {
             let mut s = 0.0;
-            for k in 0..n {
-                s += q[i * n + k] * eig[k] * q[j * n + k];
+            let (qi, qj) = (&q[i * n..(i + 1) * n], &q[j * n..(j + 1) * n]);
+            for ((&a, &e), &b) in qi.iter().zip(&eig).zip(qj) {
+                s += a * e * b;
             }
             t.push(i, j, T::from_real(s));
         }
@@ -132,10 +132,11 @@ mod tests {
         let a = spectral::<f64>(n, kappa, false, 3);
         assert_eq!(a.n, n);
         let mut trace = 0.0;
-        for j in 0..n {
-            for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-                if a.row_idx[k] == j {
-                    trace += a.values[k];
+        for (j, cols) in a.col_ptr.windows(2).enumerate() {
+            let (lo, hi) = (cols[0], cols[1]);
+            for (&r, &v) in a.row_idx[lo..hi].iter().zip(&a.values[lo..hi]) {
+                if r == j {
+                    trace += v;
                 }
             }
         }

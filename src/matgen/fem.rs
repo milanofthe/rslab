@@ -9,7 +9,6 @@
 //! stabilization `-betaC`). References: Jin, *The FEM in Electromagnetics*;
 //! Elman-Silvester-Wathen, *Finite Elements and Fast Iterative Solvers* (IFISS);
 //! Benzi-Golub-Liesen, *Numerical solution of saddle point problems*.
-#![allow(clippy::needless_range_loop)]
 
 use std::collections::HashMap;
 
@@ -25,13 +24,13 @@ use super::{assemble_sym, build_gen_triplets, grid_strides};
 fn divergence_row(k: usize, dims: &[usize], stride: &[usize], n: usize) -> Vec<(usize, f64)> {
     let ndim = dims.len();
     let mut e = Vec::with_capacity(2 * ndim);
-    for a in 0..ndim {
-        let c = (k / stride[a]) % dims[a];
-        if c + 1 < dims[a] {
-            e.push((a * n + (k + stride[a]), 0.5));
+    for (a, (&dim, &st)) in dims.iter().zip(stride).enumerate() {
+        let c = (k / st) % dim;
+        if c + 1 < dim {
+            e.push((a * n + (k + st), 0.5));
         }
         if c > 0 {
-            e.push((a * n + (k - stride[a]), -0.5));
+            e.push((a * n + (k - st), -0.5));
         }
     }
     e
@@ -49,10 +48,10 @@ fn vector_laplacian(
     for a in 0..ndim {
         let off = a * n;
         for i in 0..n {
-            for d in 0..ndim {
-                let c = (i / stride[d]) % dims[d];
-                if c + 1 < dims[d] {
-                    let j = i + stride[d];
+            for (&dim, &st) in dims.iter().zip(stride) {
+                let c = (i / st) % dim;
+                if c + 1 < dim {
+                    let j = i + st;
                     diag[off + i] += 1.0;
                     diag[off + j] += 1.0;
                     tri.push((off + j, off + i, -1.0));
@@ -95,11 +94,9 @@ pub fn curl_curl(dims: &[usize], omega: f64, sigma: f64) -> CscMatrix<Complex<f6
     }
     for k in 0..n {
         let e = divergence_row(k, dims, &stride, n);
-        for a in 0..e.len() {
-            let (p, cp) = e[a];
+        for (a, &(p, cp)) in e.iter().enumerate() {
             diag[p] -= cp * cp;
-            for b in (a + 1)..e.len() {
-                let (q, cq) = e[b];
+            for &(q, cq) in &e[a + 1..] {
                 let (hi, lo) = if p > q { (p, q) } else { (q, p) };
                 *off.entry((hi, lo)).or_insert(0.0) -= cp * cq;
             }
@@ -150,8 +147,11 @@ pub fn saddle_point<T: Scalar>(dims: &[usize], beta: f64) -> CscMatrix<T> {
     }
 
     let (c_diag, c_tri) = vector_laplacian(dims, &stride, n);
-    for i in 0..n {
-        diag[pdof(i)] -= beta * c_diag[i];
+    for (d, &cd) in diag[velocity_dofs..velocity_dofs + n]
+        .iter_mut()
+        .zip(&c_diag[..n])
+    {
+        *d -= beta * cd;
     }
     for (r, c, w) in c_tri {
         if r < n && c < n {
@@ -214,13 +214,13 @@ pub fn convection_diffusion<T: Scalar>(
                 .collect(),
         };
         let mut diag = 0.0;
-        for k in 0..d {
-            let diff = eps / (h[k] * h[k]);
+        for ((((&hk, &ck), &dim), &sk), &bk) in h.iter().zip(&ci).zip(dims).zip(&s).zip(&b) {
+            let diff = eps / (hk * hk);
             diag += 2.0 * diff;
-            let has_lo = ci[k] > 0;
-            let has_hi = ci[k] + 1 < dims[k];
-            let lo = p.wrapping_sub(s[k]);
-            let hi = p + s[k];
+            let has_lo = ck > 0;
+            let has_hi = ck + 1 < dim;
+            let lo = p.wrapping_sub(sk);
+            let hi = p + sk;
             if has_lo {
                 t.push(p, lo, T::from_real(-diff));
             }
@@ -228,8 +228,8 @@ pub fn convection_diffusion<T: Scalar>(
                 t.push(p, hi, T::from_real(-diff));
             }
             if upwind {
-                let a = b[k] / h[k];
-                if b[k] >= 0.0 {
+                let a = bk / hk;
+                if bk >= 0.0 {
                     diag += a;
                     if has_lo {
                         t.push(p, lo, T::from_real(-a));
@@ -241,7 +241,7 @@ pub fn convection_diffusion<T: Scalar>(
                     }
                 }
             } else {
-                let a = b[k] / (2.0 * h[k]);
+                let a = bk / (2.0 * hk);
                 if has_hi {
                     t.push(p, hi, T::from_real(a));
                 }
@@ -322,10 +322,10 @@ mod tests {
                 .unwrap_or(0.0)
         };
         let mut asymmetric = false;
-        for j in 0..a.n {
-            for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-                let i = a.row_idx[k];
-                if i != j && a.values[k] != get(j, i) {
+        for (j, cols) in a.col_ptr.windows(2).enumerate() {
+            let (lo, hi) = (cols[0], cols[1]);
+            for (&i, &v) in a.row_idx[lo..hi].iter().zip(&a.values[lo..hi]) {
+                if i != j && v != get(j, i) {
                     asymmetric = true;
                 }
             }

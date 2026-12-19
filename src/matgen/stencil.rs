@@ -3,7 +3,6 @@
 //! number ~ h^-2 (steered by grid size); a complex Helmholtz shift makes it
 //! complex-symmetric and, near a resonance, ill-conditioned; anisotropy and
 //! jumping coefficients add further conditioning/structure stress.
-#![allow(clippy::needless_range_loop)]
 
 use num_complex::Complex;
 
@@ -50,24 +49,22 @@ fn laplacian_weights(dims: &[usize], opts: &StencilOpts) -> (Vec<f64>, Vec<(usiz
     } else {
         vec![1.0; n]
     };
-    let coord = |i: usize, d: usize| (i / stride[d]) % dims[d];
-
     let mut diag = vec![opts.shift; n];
     let mut tri: Vec<(usize, usize, f64)> = Vec::with_capacity(n * ndim);
-    for i in 0..n {
-        for d in 0..ndim.min(3) {
-            let c = coord(i, d);
-            if c + 1 < dims[d] {
-                let j = i + stride[d];
-                let w = opts.aniso[d] * (coeff[i] * coeff[j]).sqrt();
+    for (i, &ci) in coeff.iter().enumerate() {
+        for ((&dim, &st), &aniso) in dims.iter().zip(&stride).zip(&opts.aniso) {
+            let c = (i / st) % dim;
+            if c + 1 < dim {
+                let j = i + st;
+                let w = aniso * (ci * coeff[j]).sqrt();
                 diag[i] += w;
                 diag[j] += w;
                 tri.push((j, i, -w));
             } else {
-                diag[i] += opts.aniso[d] * coeff[i];
+                diag[i] += aniso * ci;
             }
             if c == 0 {
-                diag[i] += opts.aniso[d] * coeff[i];
+                diag[i] += aniso * ci;
             }
         }
     }
@@ -98,14 +95,14 @@ mod tests {
     fn poisson2d_is_spd_lower_triangle() {
         let a = laplacian::<f64>(&[4, 4], &StencilOpts::default());
         assert_eq!(a.n, 16);
-        for j in 0..a.n {
-            for k in a.col_ptr[j]..a.col_ptr[j + 1] {
-                let i = a.row_idx[k];
+        for (j, cols) in a.col_ptr.windows(2).enumerate() {
+            let (lo, hi) = (cols[0], cols[1]);
+            for (&i, &v) in a.row_idx[lo..hi].iter().zip(&a.values[lo..hi]) {
                 assert!(i >= j, "lower triangle only");
                 if i == j {
-                    assert!(a.values[k] >= 4.0, "Dirichlet diagonal >= 2*ndim");
+                    assert!(v >= 4.0, "Dirichlet diagonal >= 2*ndim");
                 } else {
-                    assert!(a.values[k] < 0.0, "off-diagonal is -w");
+                    assert!(v < 0.0, "off-diagonal is -w");
                 }
             }
         }
