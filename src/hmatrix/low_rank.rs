@@ -104,6 +104,11 @@ impl<T: Scalar> LowRank<T> {
         }
     }
 
+    pub(super) fn from_mats(u: Mat<T>, v: Mat<T>) -> Self {
+        debug_assert_eq!(u.cols(), v.cols());
+        LowRank { u, v }
+    }
+
     pub(crate) fn promoted(low: &LowRank<T::Low>) -> Self {
         LowRank {
             u: Mat::promoted(&low.u),

@@ -463,9 +463,9 @@ impl<L: ?Sized> Blocks<'_, L> {
 #[derive(Clone, Debug)]
 pub struct HMatrix<T: Scalar> {
     pub(super) order: Vec<usize>,
-    position: Vec<usize>,
-    columns: Option<Vec<usize>>,
-    mirrored: bool,
+    pub(super) position: Vec<usize>,
+    pub(super) columns: Option<Vec<usize>>,
+    pub(super) mirrored: bool,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Held<T>>,
     pub(super) places: Vec<Place>,
@@ -804,6 +804,23 @@ impl<T: Scalar> HMatrix<T> {
         });
         self
     }
+}
+
+pub(super) fn apply_precond_block<T: Scalar>(
+    order: &[usize],
+    r: &[T],
+    z: &mut [T],
+    s: usize,
+    n: usize,
+    solved: impl FnOnce(&mut Mat<T>) -> Result<(), RslabError>,
+) -> Result<(), RslabError> {
+    if n != order.len() {
+        return Err(RslabError::DimensionMismatch {
+            expected: order.len(),
+            got: n,
+        });
+    }
+    in_the_order_of(order, r, s, solved, z)
 }
 
 pub(super) fn in_the_order_of<T: Scalar>(
