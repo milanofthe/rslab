@@ -1,32 +1,39 @@
 //! H2 matrices and compressed H-LU preconditioners with nested orthonormal
-//! cluster bases and hybrid dense or factored couplings.
+//! cluster bases, hybrid dense or factored couplings, and per-block mixed
+//! precision.
 //!
 //! Each far-field block `(t, s)` is represented as `U_t S_{t,s} V_s^T` over
 //! nested orthonormal cluster bases `U` and `V` (`U_t^H U_t = I`,
 //! `V_s^H V_s = I`), matching [`LowRank`] (`U V^T`) and complex-symmetric
 //! storage (`A = A^T`, where one shared [`ClusterBasis`] serves both rows and
 //! columns). Each coupling `S_{t,s}` is stored dense (`k_t x k_s`) or factored
-//! (`A B^T`, `(k_t + k_s) * r`), whichever holds fewer scalars. Near-field
-//! blocks remain dense leaves.
+//! (`A B^T`, `(k_t + k_s) * r`), whichever holds fewer scalars, and in either
+//! full precision `T` or lower precision `T::Low`. Near-field blocks remain
+//! dense leaves (`Held<T>`), preserving mixed-precision rounding across
+//! conversion from [`HMatrix`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
+use crate::constants::{
+    COUPLING_SCHEDULE_MIN_SCALARS, SINGLE_MARGIN, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS,
+};
 use crate::dense::lu::Lu;
-use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
+use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::{LinearOperator, Preconditioner};
+use crate::ordering::inverse;
 use crate::parallel::gather_columns;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, Work};
 
-use super::basis::{interaction_sample, ClusterBasis, H2Options};
+use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::low_rank::LowRank;
 use super::lu::{collect_leaves, HLu};
 use super::matrix::{
-    apply_precond_block, BlockSource, HMatrix, Kind, Leaf, Node, APPLY_RATE, COPY_RATE,
+    apply_precond_block, between, leaf, shape, BlockSource, Clusters, HMatrix, Held, Kind, Leaf,
+    Node, APPLY_RATE, COPY_RATE,
 };
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -69,13 +76,20 @@ impl<T: Scalar> Coupling<T> {
         matches!(self, Coupling::Dense(_))
     }
 
+    fn frobenius(&self) -> f64 {
+        match self {
+            Coupling::Dense(s) => norm(s.col_major()),
+            Coupling::Factored(lr) => lr.frobenius(),
+        }
+    }
+
     fn apply_add(
         &self,
         transposed: bool,
         alpha: T,
         x: MatRef<'_, T>,
         y: MatMut<'_, T>,
-        scratch: &mut Vec<T>,
+        inner_scratch: &mut Vec<T>,
     ) {
         if x.rows() == 0 || x.cols() == 0 || y.rows() == 0 {
             return;
@@ -92,9 +106,9 @@ impl<T: Scalar> Coupling<T> {
                 let (left, right) = if transposed { (v, u) } else { (u, v) };
                 let cols = x.cols();
                 let need = rank * cols;
-                scratch.clear();
-                scratch.resize(need, T::zero());
-                let mut inner = MatMut::from_col_major(&mut scratch[..need], rank, cols);
+                inner_scratch.clear();
+                inner_scratch.resize(need, T::zero());
+                let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
                 gemm(inner.rb_mut(), false, right.t(), x, T::one());
                 gemm(y, true, left, inner.rb(), alpha);
             }
@@ -110,10 +124,124 @@ impl<T: Scalar> Coupling<T> {
 }
 
 #[derive(Clone, Debug)]
-struct FarBlock<T> {
+enum HeldCoupling<T: Scalar> {
+    Full(Coupling<T>),
+    Low(Coupling<T::Low>),
+}
+
+impl<T: Scalar> HeldCoupling<T> {
+    fn from_projected(u_hat: Mat<T>, v_hat: Mat<T>, low_precision: bool) -> Self {
+        let coupling = Coupling::from_projected(u_hat, v_hat);
+        if low_precision && std::mem::size_of::<T::Low>() < std::mem::size_of::<T>() {
+            HeldCoupling::Low(coupling.demoted())
+        } else {
+            HeldCoupling::Full(coupling)
+        }
+    }
+
+    fn stored(&self) -> usize {
+        match self {
+            HeldCoupling::Full(c) => c.stored(),
+            HeldCoupling::Low(c) => c.stored(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            HeldCoupling::Full(c) => c.stored() * std::mem::size_of::<T>(),
+            HeldCoupling::Low(c) => c.stored() * std::mem::size_of::<T::Low>(),
+        }
+    }
+
+    fn is_dense(&self) -> bool {
+        match self {
+            HeldCoupling::Full(c) => c.is_dense(),
+            HeldCoupling::Low(c) => c.is_dense(),
+        }
+    }
+
+    fn frobenius(&self) -> f64 {
+        match self {
+            HeldCoupling::Full(c) => c.frobenius(),
+            HeldCoupling::Low(c) => c.frobenius(),
+        }
+    }
+
+    fn demoted(&self) -> HeldCoupling<T::Low> {
+        match self {
+            HeldCoupling::Full(c) => HeldCoupling::Full(c.demoted()),
+            HeldCoupling::Low(c) => HeldCoupling::Full(c.clone()),
+        }
+    }
+
+    fn round_low(self) -> Self {
+        match self {
+            HeldCoupling::Full(c) => HeldCoupling::Low(c.demoted()),
+            low @ HeldCoupling::Low(_) => low,
+        }
+    }
+
+    fn apply_add(
+        &self,
+        transposed: bool,
+        alpha: T,
+        x: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+        (wide, inner_scratch): &mut (Vec<T>, Vec<T>),
+    ) {
+        if x.rows() == 0 || x.cols() == 0 || y.rows() == 0 {
+            return;
+        }
+        match self {
+            HeldCoupling::Full(c) => c.apply_add(transposed, alpha, x, y, inner_scratch),
+            HeldCoupling::Low(Coupling::Dense(s)) => {
+                wide.clear();
+                wide.extend(s.col_major().iter().map(|&v| T::promote(v)));
+                let mat = MatRef::from_col_major(wide, s.rows(), s.cols());
+                if transposed {
+                    gemm(y, true, mat.t(), x, alpha);
+                } else {
+                    gemm(y, true, mat, x, alpha);
+                }
+            }
+            HeldCoupling::Low(Coupling::Factored(lr)) => {
+                let rank = lr.rank();
+                if rank == 0 {
+                    return;
+                }
+                let (u, v) = lr.factors();
+                let (left, right) = if transposed { (v, u) } else { (u, v) };
+                let cols = x.cols();
+                let need = rank * cols;
+                inner_scratch.clear();
+                inner_scratch.resize(need, T::zero());
+                let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
+
+                wide.clear();
+                wide.extend(
+                    (0..right.cols())
+                        .flat_map(|c| (0..right.rows()).map(move |r| T::promote(right.get(r, c)))),
+                );
+                let right_w = MatRef::from_col_major(wide, right.rows(), right.cols());
+                gemm(inner.rb_mut(), false, right_w.t(), x, T::one());
+
+                wide.clear();
+                wide.extend(
+                    (0..left.cols())
+                        .flat_map(|c| (0..left.rows()).map(move |r| T::promote(left.get(r, c)))),
+                );
+                let left_w = MatRef::from_col_major(wide, left.rows(), left.cols());
+                gemm(y, true, left_w, inner.rb(), alpha);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FarBlock<T: Scalar> {
     row: usize,
     col: usize,
-    coupling: Coupling<T>,
+    coupling: HeldCoupling<T>,
 }
 
 impl<T: Scalar> FarBlock<T> {
@@ -155,37 +283,73 @@ fn lookup_cluster(
     })
 }
 
-fn leaf_bytes<T: Scalar>(leaves: &[Leaf<T>]) -> usize {
-    leaves.iter().map(Leaf::stored).sum::<usize>() * std::mem::size_of::<T>()
+fn held_leaf_bytes<T: Scalar>(leaves: &[Held<T>]) -> usize {
+    leaves.iter().map(Held::bytes).sum()
 }
 
 fn far_coupling_bytes<T: Scalar>(far: &[FarBlock<T>]) -> usize {
-    far.iter().map(|b| b.coupling.stored()).sum::<usize>() * std::mem::size_of::<T>()
+    far.iter().map(|b| b.coupling.bytes()).sum()
 }
 
-fn build_side_basis<T: Scalar>(
-    tree: &ClusterTree,
-    raw: &[(usize, usize, LowRank<T>)],
-    column_side: bool,
-    opts: &H2Options,
-    work: Work<'_>,
-) -> Result<ClusterBasis<T>, RslabError> {
-    let generated: Vec<Option<Mat<T>>> = map(raw.len(), work, |idx| {
-        let (u, v) = raw[idx].2.factors();
-        if column_side {
-            interaction_sample(v, u, opts.weight)
-        } else {
-            interaction_sample(u, v, opts.weight)
+fn round_held_leaves<T: Scalar>(leaves: Vec<Held<T>>, threshold: f64) -> Vec<Held<T>> {
+    let entries = Work::of(
+        leaves.iter().map(Held::stored).sum::<usize>() as f64,
+        COPY_RATE.of::<T>(),
+    );
+    map_owned(leaves, entries, |held| match held {
+        Held::Full(leaf) if leaf.frobenius() <= threshold => Held::Low(leaf.demoted()),
+        held => held,
+    })
+}
+
+fn round_far_blocks<T: Scalar>(far: Vec<FarBlock<T>>, threshold: f64) -> Vec<FarBlock<T>> {
+    let entries = Work::of(
+        far.iter().map(|b| b.coupling.stored()).sum::<usize>() as f64,
+        COPY_RATE.of::<T>(),
+    );
+    map_owned(far, entries, |mut block| {
+        if block.coupling.frobenius() <= threshold {
+            block.coupling = block.coupling.round_low();
         }
-    });
-    let mut samples: Vec<Vec<Mat<T>>> = (0..tree.clusters().len()).map(|_| Vec::new()).collect();
-    for ((r, c, _), sample) in raw.iter().zip(generated) {
-        if let Some(m) = sample {
-            let target = if column_side { *c } else { *r };
-            samples[target].push(m);
-        }
+        block
+    })
+}
+
+fn rounding_threshold<T: Scalar>(
+    near_leaves: &[Held<T>],
+    far: &[FarBlock<T>],
+    tol: f64,
+) -> Option<f64> {
+    if std::mem::size_of::<T::Low>() == std::mem::size_of::<T>() {
+        return None;
     }
-    ClusterBasis::build(tree.clone(), &samples, opts.basis_bound)
+    let total = near_leaves.len() + far.len();
+    if total == 0 {
+        return None;
+    }
+    let near_work = Work::of(
+        near_leaves.iter().map(Held::stored).sum::<usize>() as f64,
+        COPY_RATE.of::<T>(),
+    );
+    let near_sq: f64 = map(near_leaves.len(), near_work, |i| {
+        let n = near_leaves[i].frobenius();
+        n * n
+    })
+    .into_iter()
+    .sum();
+    let far_work = Work::of(
+        far.iter().map(|b| b.coupling.stored()).sum::<usize>() as f64,
+        COPY_RATE.of::<T>(),
+    );
+    let far_sq: f64 = map(far.len(), far_work, |i| {
+        let n = far[i].coupling.frobenius();
+        n * n
+    })
+    .into_iter()
+    .sum();
+    let rms = ((near_sq + far_sq) / total as f64).sqrt();
+    let rounding = SINGLE_MARGIN * <T::Low as Scalar>::EPSILON / 2.0;
+    Some(tol * rms / rounding)
 }
 
 struct CompressedFar<T: Scalar> {
@@ -198,53 +362,50 @@ fn compress_far_blocks<T: Scalar>(
     row_tree: &ClusterTree,
     col_tree: &ClusterTree,
     mirrored: bool,
-    raw: Vec<(usize, usize, LowRank<T>)>,
+    raw: Vec<RawFar<T>>,
     opts: &H2Options,
 ) -> Result<CompressedFar<T>, RslabError> {
     let total_scalars: usize = raw
         .iter()
-        .map(|(_, _, lr)| lr.rank() * (lr.rows() + lr.cols()))
+        .map(|b| b.block.rank() * (b.block.rows() + b.block.cols()))
         .sum();
     let sample_work = Work::of(total_scalars as f64, APPLY_RATE.of::<T>());
 
     let (row_basis, col_basis) = if mirrored {
-        let pairs = map(raw.len(), sample_work, |idx| {
-            let (r, c, lr) = &raw[idx];
-            let (u, v) = lr.factors();
-            let left = interaction_sample(u, v, opts.weight);
-            let right = (*r != *c)
-                .then(|| interaction_sample(v, u, opts.weight))
-                .flatten();
-            [left, right]
-        });
-        let mut samples: Vec<Vec<Mat<T>>> =
+        let mut by_cluster: Vec<Vec<(usize, bool)>> =
             (0..row_tree.clusters().len()).map(|_| Vec::new()).collect();
-        for ((r, c, _), [left, right]) in raw.iter().zip(pairs) {
-            if let Some(m) = left {
-                samples[*r].push(m);
-            }
-            if let Some(m) = right {
-                samples[*c].push(m);
+        for (idx, item) in raw.iter().enumerate() {
+            by_cluster[item.row].push((idx, false));
+            if item.row != item.col {
+                by_cluster[item.col].push((idx, true));
             }
         }
-        let basis = ClusterBasis::build(row_tree.clone(), &samples, opts.basis_bound)?;
+        let basis = ClusterBasis::build_from_blocks(row_tree.clone(), &raw, &by_cluster, opts)?;
         (basis, None)
     } else {
-        let row_basis = build_side_basis(row_tree, &raw, false, opts, sample_work)?;
-        let col_basis = build_side_basis(col_tree, &raw, true, opts, sample_work)?;
+        let mut by_row: Vec<Vec<(usize, bool)>> =
+            (0..row_tree.clusters().len()).map(|_| Vec::new()).collect();
+        let mut by_col: Vec<Vec<(usize, bool)>> =
+            (0..col_tree.clusters().len()).map(|_| Vec::new()).collect();
+        for (idx, item) in raw.iter().enumerate() {
+            by_row[item.row].push((idx, false));
+            by_col[item.col].push((idx, true));
+        }
+        let row_basis = ClusterBasis::build_from_blocks(row_tree.clone(), &raw, &by_row, opts)?;
+        let col_basis = ClusterBasis::build_from_blocks(col_tree.clone(), &raw, &by_col, opts)?;
         (row_basis, Some(col_basis))
     };
 
     let col_ref = col_basis.as_ref().unwrap_or(&row_basis);
-    let far: Vec<FarBlock<T>> = map_owned(raw, sample_work, |(row, col, lr)| {
-        let (u, v) = lr.factors();
-        let u_hat = row_basis.project(row, u);
-        let v_hat = col_ref.project(col, v);
-        drop(lr);
+    let far: Vec<FarBlock<T>> = map_owned(raw, sample_work, |item| {
+        let (u, v) = item.block.factors();
+        let u_hat = row_basis.project(item.row, u);
+        let v_hat = col_ref.project(item.col, v);
+        drop(item.block);
         FarBlock {
-            row,
-            col,
-            coupling: Coupling::from_projected(u_hat, v_hat),
+            row: item.row,
+            col: item.col,
+            coupling: HeldCoupling::from_projected(u_hat, v_hat, item.low_precision),
         }
     });
 
@@ -255,8 +416,8 @@ fn compress_far_blocks<T: Scalar>(
     })
 }
 
-/// A hierarchical H2 matrix with nested orthonormal cluster bases and hybrid
-/// dense or factored couplings.
+/// A hierarchical H2 matrix with nested orthonormal cluster bases, hybrid
+/// dense or factored couplings, and optional per-block lower-precision storage.
 ///
 /// Square H2 matrices implement [`LinearOperator`]. Rectangular matrices
 /// between two cluster trees are multiplied with [`product`](Self::product).
@@ -267,7 +428,7 @@ pub struct H2Matrix<T: Scalar> {
     row_position: Vec<usize>,
     mirrored: bool,
     near_places: Vec<Place>,
-    near_leaves: Vec<Leaf<T>>,
+    near_leaves: Vec<Held<T>>,
     near_schedule: Schedule,
     far: Vec<FarBlock<T>>,
     far_by_row: Vec<Vec<(usize, bool)>>,
@@ -289,8 +450,9 @@ impl<T: Scalar> LinearOperator<T> for H2Matrix<T> {
 
 impl<T: Scalar> HMatrix<T> {
     /// Converts this hierarchical matrix into an [`H2Matrix`] on `tree`,
-    /// consuming the matrix so dense leaves are moved without cloning and
-    /// unshared low-rank factors are released once compressed.
+    /// consuming the matrix so dense near-field leaves (including rounded
+    /// lower-precision blocks) are moved without cloning and unshared low-rank
+    /// factors are released once compressed.
     pub fn into_h2(self, tree: &ClusterTree, opts: &H2Options) -> Result<H2Matrix<T>, RslabError> {
         if self.columns.is_some() {
             return Err(RslabError::InvalidInput(
@@ -301,40 +463,43 @@ impl<T: Scalar> HMatrix<T> {
         self.into_h2_between(tree, tree, opts)
     }
 
-    /// Converts a rectangular (or square) hierarchical matrix between `rows`
-    /// and `cols` into an [`H2Matrix`], consuming the matrix.
+    /// Converts this hierarchical matrix between `row_tree` and `col_tree`
+    /// into an [`H2Matrix`], consuming `self` and preserving per-block
+    /// lower-precision storage on both near-field leaves and far-field
+    /// couplings.
     pub fn into_h2_between(
         self,
-        rows: &ClusterTree,
-        cols: &ClusterTree,
+        row_tree: &ClusterTree,
+        col_tree: &ClusterTree,
         opts: &H2Options,
     ) -> Result<H2Matrix<T>, RslabError> {
-        validate_tree_order(rows, &self.order)?;
+        validate_tree_order(row_tree, &self.order)?;
         let col_order = self.columns.as_deref().unwrap_or(&self.order);
-        validate_tree_order(cols, col_order)?;
-        if self.mirrored && rows.clusters() != cols.clusters() {
-            return Err(RslabError::InvalidInput(
-                "a symmetric HMatrix requires identical row and column cluster trees".to_string(),
-            ));
-        }
-        let row_map = cluster_map(rows);
-        let col_map = cluster_map(cols);
+        validate_tree_order(col_tree, col_order)?;
+        let row_map = cluster_map(row_tree);
+        let col_map = cluster_map(col_tree);
+
         let mut near_places = Vec::new();
         let mut near_leaves = Vec::new();
-        let mut raw_far = Vec::new();
+        let mut raw_far: Vec<RawFar<T>> = Vec::new();
 
         for (place, held) in self.places.into_iter().zip(self.leaves) {
-            let leaf = held.full();
-            match leaf {
-                Leaf::Dense(entries) => {
-                    near_places.push(place);
-                    near_leaves.push(Leaf::Dense(entries));
-                }
-                Leaf::LowRank(lr) => {
-                    let r = lookup_cluster(&row_map, place.row, lr.rows())?;
-                    let c = lookup_cluster(&col_map, place.col, lr.cols())?;
-                    raw_far.push((r, c, lr));
-                }
+            let low_precision = held.is_low();
+            if held.factored() {
+                let Leaf::LowRank(lr) = held.full() else {
+                    unreachable!();
+                };
+                let r = lookup_cluster(&row_map, place.row, lr.rows())?;
+                let c = lookup_cluster(&col_map, place.col, lr.cols())?;
+                raw_far.push(RawFar {
+                    row: r,
+                    col: c,
+                    block: lr,
+                    low_precision,
+                });
+            } else {
+                near_places.push(place);
+                near_leaves.push(held);
             }
         }
 
@@ -342,10 +507,11 @@ impl<T: Scalar> HMatrix<T> {
             row_basis,
             col_basis,
             far,
-        } = compress_far_blocks(rows, cols, self.mirrored, raw_far, opts)?;
-        let near_schedule = Schedule::new(rows.n(), &near_places, &near_leaves, self.mirrored);
+        } = compress_far_blocks(row_tree, col_tree, self.mirrored, raw_far, opts)?;
+
+        let near_schedule = Schedule::new(row_tree.n(), &near_places, &near_leaves, self.mirrored);
         let mut far_by_row: Vec<Vec<(usize, bool)>> =
-            (0..rows.clusters().len()).map(|_| Vec::new()).collect();
+            (0..row_tree.clusters().len()).map(|_| Vec::new()).collect();
         for (idx, block) in far.iter().enumerate() {
             far_by_row[block.row].push((idx, false));
             if self.mirrored && block.row != block.col {
@@ -368,6 +534,103 @@ impl<T: Scalar> HMatrix<T> {
 }
 
 impl<T: Scalar> H2Matrix<T> {
+    fn build_streaming(
+        trees: (&ClusterTree, &ClusterTree),
+        source: &impl BlockSource<T>,
+        clusters: &[Clusters],
+        mirrored: bool,
+        opts: &H2Options,
+    ) -> Result<Self, RslabError> {
+        let mut far_specs: Vec<Clusters> = Vec::new();
+        let mut near_specs: Vec<Clusters> = Vec::new();
+        for &spec in clusters {
+            if spec.2 {
+                far_specs.push(spec);
+            } else {
+                near_specs.push(spec);
+            }
+        }
+
+        let size_of = |spec: &Clusters| {
+            trees.0.clusters()[spec.0].len * trees.1.clusters()[spec.1].len
+        };
+        let mut far_order: Vec<usize> = (0..far_specs.len()).collect();
+        far_order.sort_by_key(|&i| std::cmp::Reverse(size_of(&far_specs[i])));
+        let far_filled = map(far_order.len(), Work::ns(f64::INFINITY), |at| {
+            leaf(trees, source, far_specs[far_order[at]])
+        });
+        let mut far_slots: Vec<Option<Leaf<T>>> = (0..far_specs.len()).map(|_| None).collect();
+        for (idx, res) in far_order.into_iter().zip(far_filled) {
+            far_slots[idx] = Some(res?);
+        }
+
+        let mut near_places = Vec::with_capacity(near_specs.len());
+        let mut near_leaves: Vec<Held<T>> = Vec::with_capacity(near_specs.len());
+        let mut raw_far: Vec<RawFar<T>> = Vec::with_capacity(far_specs.len());
+        for (spec, slot) in far_specs.into_iter().zip(far_slots) {
+            match slot.expect("far block populated") {
+                Leaf::LowRank(block) => raw_far.push(RawFar {
+                    row: spec.0,
+                    col: spec.1,
+                    block,
+                    low_precision: false,
+                }),
+                dense @ Leaf::Dense(_) => {
+                    near_places.push(Place {
+                        row: trees.0.clusters()[spec.0].start,
+                        col: trees.1.clusters()[spec.1].start,
+                    });
+                    near_leaves.push(Held::Full(dense));
+                }
+            }
+        }
+
+        let CompressedFar {
+            row_basis,
+            col_basis,
+            far,
+        } = compress_far_blocks(trees.0, trees.1, mirrored, raw_far, opts)?;
+
+        let mut near_order: Vec<usize> = (0..near_specs.len()).collect();
+        near_order.sort_by_key(|&i| std::cmp::Reverse(size_of(&near_specs[i])));
+        let near_filled = map(near_order.len(), Work::ns(f64::INFINITY), |at| {
+            leaf(trees, source, near_specs[near_order[at]])
+        });
+        let mut near_slots: Vec<Option<Leaf<T>>> = (0..near_specs.len()).map(|_| None).collect();
+        for (idx, res) in near_order.into_iter().zip(near_filled) {
+            near_slots[idx] = Some(res?);
+        }
+        for (spec, slot) in near_specs.into_iter().zip(near_slots) {
+            near_places.push(Place {
+                row: trees.0.clusters()[spec.0].start,
+                col: trees.1.clusters()[spec.1].start,
+            });
+            near_leaves.push(Held::Full(slot.expect("near block populated")));
+        }
+
+        let near_schedule = Schedule::new(trees.0.n(), &near_places, &near_leaves, mirrored);
+        let mut far_by_row: Vec<Vec<(usize, bool)>> =
+            (0..trees.0.clusters().len()).map(|_| Vec::new()).collect();
+        for (idx, block) in far.iter().enumerate() {
+            far_by_row[block.row].push((idx, false));
+            if mirrored && block.row != block.col {
+                far_by_row[block.col].push((idx, true));
+            }
+        }
+
+        Ok(H2Matrix {
+            row_basis,
+            col_basis,
+            row_position: inverse(trees.0.order()),
+            mirrored,
+            near_places,
+            near_leaves,
+            near_schedule,
+            far,
+            far_by_row,
+        })
+    }
+
     /// Compresses a borrowed square or symmetric [`HMatrix`] on `tree` into an
     /// [`H2Matrix`].
     pub fn from_hmatrix(
@@ -389,34 +652,59 @@ impl<T: Scalar> H2Matrix<T> {
         matrix.clone().into_h2_between(rows, cols, opts)
     }
 
-    /// Builds an [`H2Matrix`] directly from a [`BlockSource`] on `tree`.
+    /// Builds an [`H2Matrix`] directly from a [`BlockSource`] on `tree`,
+    /// compressing and releasing far-field factors before materializing
+    /// near-field dense blocks.
     pub fn build(
         tree: &ClusterTree,
         source: &impl BlockSource<T>,
         opts: &H2Options,
     ) -> Result<Self, RslabError> {
-        HMatrix::build(tree, source)?.into_h2(tree, opts)
+        let (mut nodes, mut places) = (Vec::new(), Vec::new());
+        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
+        shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
+        Self::build_streaming((tree, tree), source, &places, false, opts)
     }
 
     /// Builds a symmetric (`A = A^T`) [`H2Matrix`] with one shared
-    /// [`ClusterBasis`] from a [`BlockSource`] on `tree`.
+    /// [`ClusterBasis`] directly from a [`BlockSource`] on `tree`, compressing
+    /// and releasing far-field factors before materializing near-field dense
+    /// blocks.
     pub fn build_symmetric(
         tree: &ClusterTree,
         source: &impl BlockSource<T>,
         opts: &H2Options,
     ) -> Result<Self, RslabError> {
-        HMatrix::build_symmetric(tree, source)?.into_h2(tree, opts)
+        let mut places = Vec::new();
+        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
+        between((tree, tree), &admissible, (0, 0), true, &mut places);
+        Self::build_streaming((tree, tree), source, &places, true, opts)
     }
 
-    /// Builds a rectangular [`H2Matrix`] between `rows` and `cols` from a
-    /// [`BlockSource`].
+    /// Builds a rectangular [`H2Matrix`] between `rows` and `cols` directly
+    /// from a [`BlockSource`].
     pub fn build_between(
         rows: &ClusterTree,
         cols: &ClusterTree,
         source: &impl BlockSource<T>,
         opts: &H2Options,
     ) -> Result<Self, RslabError> {
-        HMatrix::build_between(rows, cols, source)?.into_h2_between(rows, cols, opts)
+        let mut places = Vec::new();
+        let admissible = |r: usize, c: usize| source.admissible(r, c);
+        between((rows, cols), &admissible, (0, 0), false, &mut places);
+        Self::build_streaming((rows, cols), source, &places, false, opts)
+    }
+
+    /// Rounds weak near-field leaves and far-field couplings to `T::Low` when
+    /// their rounding error lies within `tol` times the root-mean-square block
+    /// norm, matching [`HMatrix::rounded`].
+    pub fn rounded(mut self, tol: f64) -> Self {
+        let Some(threshold) = rounding_threshold(&self.near_leaves, &self.far, tol) else {
+            return self;
+        };
+        self.near_leaves = round_held_leaves(self.near_leaves, threshold);
+        self.far = round_far_blocks(self.far, threshold);
+        self
     }
 
     /// The nested cluster basis for rows.
@@ -461,7 +749,7 @@ impl<T: Scalar> H2Matrix<T> {
     pub fn stored(&self) -> usize {
         let basis =
             self.row_basis.stored() + self.col_basis.as_ref().map_or(0, ClusterBasis::stored);
-        let near: usize = self.near_leaves.iter().map(Leaf::stored).sum();
+        let near: usize = self.near_leaves.iter().map(Held::stored).sum();
         let far: usize = self.far.iter().map(|b| b.coupling.stored()).sum();
         basis + near + far
     }
@@ -471,12 +759,14 @@ impl<T: Scalar> H2Matrix<T> {
         self.row_basis.bytes() + self.col_basis.as_ref().map_or(0, ClusterBasis::bytes)
     }
 
-    /// Bytes occupied by all near-field dense leaves.
+    /// Bytes occupied by all near-field dense leaves, counting each block in
+    /// its stored precision.
     pub fn near_bytes(&self) -> usize {
-        leaf_bytes(&self.near_leaves)
+        held_leaf_bytes(&self.near_leaves)
     }
 
-    /// Bytes occupied by all hybrid far-field couplings.
+    /// Bytes occupied by all hybrid far-field couplings, counting each
+    /// coupling in its stored precision.
     pub fn far_bytes(&self) -> usize {
         far_coupling_bytes(&self.far)
     }
@@ -489,13 +779,10 @@ impl<T: Scalar> H2Matrix<T> {
 
     /// Demotes the H2 matrix to the lower-precision scalar type `T::Low`.
     pub fn demoted(&self) -> H2Matrix<T::Low> {
-        let near_leaves: Vec<Leaf<T::Low>> = self
+        let near_leaves: Vec<Held<T::Low>> = self
             .near_leaves
             .iter()
-            .map(|leaf| match leaf {
-                Leaf::Dense(entries) => Leaf::Dense(entries.demoted()),
-                Leaf::LowRank(lr) => Leaf::LowRank(lr.demoted()),
-            })
+            .map(|held| Held::Full(held.low()))
             .collect();
         let far: Vec<FarBlock<T::Low>> = self.far.iter().map(FarBlock::demoted).collect();
         H2Matrix {
@@ -532,10 +819,7 @@ impl<T: Scalar> H2Matrix<T> {
 
         let x_ordered = Mat::from_col_major(n, s, gather_columns(x, col_order, |_, entry| entry));
         let x_hat = self.col_basis().forward(x_ordered.as_ref());
-        let n_row_clusters = self.row_basis.tree().clusters().len();
-        let mut y_hat: Vec<Mat<T>> = (0..n_row_clusters)
-            .map(|c| Mat::zeros(self.row_basis.rank(c), s))
-            .collect();
+        let mut y_hat = BasisBuf::zeros(&self.row_basis, s);
         let coupling_flops: f64 = self
             .far
             .iter()
@@ -549,26 +833,29 @@ impl<T: Scalar> H2Matrix<T> {
             })
             .sum();
         let work = Work::of(coupling_flops, APPLY_RATE.of::<T>());
-        chunks_mut(&mut y_hat, 1, work, |first, part| {
-            let mut scratch: Vec<T> = Vec::new();
-            for (offset, dst) in part.iter_mut().enumerate() {
-                let row_cluster = first + offset;
-                if dst.rows() == 0 {
-                    continue;
+        {
+            let mut y_slots = y_hat.split_all();
+            chunks_mut(&mut y_slots, 1, work, |first, part| {
+                let mut scratch = (Vec::new(), Vec::new());
+                for (offset, dst) in part.iter_mut().enumerate() {
+                    let row_cluster = first + offset;
+                    if dst.rows() == 0 {
+                        continue;
+                    }
+                    for &(far_idx, transposed) in &self.far_by_row[row_cluster] {
+                        let block = &self.far[far_idx];
+                        let src_cluster = if transposed { block.row } else { block.col };
+                        block.coupling.apply_add(
+                            transposed,
+                            T::one(),
+                            x_hat.slot(src_cluster),
+                            dst.rb_mut(),
+                            &mut scratch,
+                        );
+                    }
                 }
-                for &(far_idx, transposed) in &self.far_by_row[row_cluster] {
-                    let block = &self.far[far_idx];
-                    let src_cluster = if transposed { block.row } else { block.col };
-                    block.coupling.apply_add(
-                        transposed,
-                        T::one(),
-                        x_hat[src_cluster].as_ref(),
-                        dst.as_mut(),
-                        &mut scratch,
-                    );
-                }
-            }
-        });
+            });
+        }
 
         let mut y_ordered = Mat::zeros(m, s);
         self.row_basis.backward_add(&mut y_hat, y_ordered.as_mut());
@@ -591,17 +878,20 @@ impl<T: Scalar> H2Matrix<T> {
     }
 }
 
+#[derive(Clone)]
 struct OffDiagBlock {
     near_indices: Vec<usize>,
     near_schedule: Option<Box<Schedule>>,
     near_stored: usize,
-    far_by_row: Vec<(usize, Vec<usize>)>,
+    far_rows: Vec<usize>,
+    far_by_row: Vec<Vec<usize>>,
     far_stored: usize,
 }
 
-/// An H-LU factorization whose off-diagonal low-rank blocks are compressed
-/// onto nested orthonormal cluster bases with hybrid dense or factored
-/// couplings.
+/// An H-LU factorization whose lower (`L`) and upper (`U`) off-diagonal
+/// low-rank blocks are compressed onto separate nested orthonormal cluster
+/// bases with hybrid dense or factored couplings and optional per-block
+/// lower-precision storage.
 ///
 /// Diagonal leaves keep their dense LU pivots and off-diagonal near-field
 /// blocks stay dense. [`Preconditioner::apply`] and
@@ -610,12 +900,14 @@ struct OffDiagBlock {
 /// top-down backward transform per cluster.
 pub struct H2Lu<T: Scalar> {
     order: Vec<usize>,
-    row_basis: ClusterBasis<T>,
-    col_basis: ClusterBasis<T>,
+    l_row_basis: ClusterBasis<T>,
+    l_col_basis: ClusterBasis<T>,
+    u_row_basis: ClusterBasis<T>,
+    u_col_basis: ClusterBasis<T>,
     nodes: Vec<Node>,
     pivots: Vec<Option<Lu<T>>>,
     near_places: Vec<Place>,
-    near_leaves: Vec<Leaf<T>>,
+    near_leaves: Vec<Held<T>>,
     far_couplings: Vec<FarBlock<T>>,
     off_diag: Vec<Option<OffDiagBlock>>,
     raised: usize,
@@ -649,6 +941,8 @@ impl<T: Scalar> HLu<T> {
     /// Compresses this [`HLu`] into an [`H2Lu`] on `tree`, consuming `self` so
     /// diagonal pivots and near-field dense leaves are moved without cloning
     /// and the original unshared low-rank factors are released immediately.
+    /// Lower (`L`) and upper (`U`) far-field blocks receive separate row and
+    /// column cluster bases so their ranks do not inflate each other.
     pub fn into_h2(self, tree: &ClusterTree, opts: &H2Options) -> Result<H2Lu<T>, RslabError> {
         validate_tree_order(tree, &self.order)?;
         if self.nodes.is_empty() {
@@ -662,10 +956,12 @@ impl<T: Scalar> HLu<T> {
         let n_orig_leaves = self.leaves.len();
         let mut pivots: Vec<Option<Lu<T>>> = Vec::with_capacity(n_orig_leaves);
         let mut near_places = Vec::new();
-        let mut near_leaves = Vec::new();
-        let mut raw_far: Vec<(usize, usize, LowRank<T>)> = Vec::new();
+        let mut near_leaves: Vec<Held<T>> = Vec::new();
+        let mut raw_l: Vec<RawFar<T>> = Vec::new();
+        let mut raw_u: Vec<RawFar<T>> = Vec::new();
         let mut orig_to_near: Vec<Option<usize>> = vec![None; n_orig_leaves];
-        let mut orig_to_far: Vec<Option<usize>> = vec![None; n_orig_leaves];
+        let mut orig_to_l_far: Vec<Option<usize>> = vec![None; n_orig_leaves];
+        let mut orig_to_u_far: Vec<Option<usize>> = vec![None; n_orig_leaves];
         drop(self.schedules);
 
         for (orig_idx, ((place, leaf), pivot_cell)) in self
@@ -685,25 +981,49 @@ impl<T: Scalar> HLu<T> {
                 Leaf::Dense(entries) => {
                     let near_idx = near_leaves.len();
                     near_places.push(place);
-                    near_leaves.push(Leaf::Dense(entries));
+                    near_leaves.push(Held::Full(Leaf::Dense(entries)));
                     orig_to_near[orig_idx] = Some(near_idx);
                 }
                 Leaf::LowRank(lr) => {
                     let r = lookup_cluster(&cmap, place.row, lr.rows())?;
                     let c = lookup_cluster(&cmap, place.col, lr.cols())?;
-                    let far_idx = raw_far.len();
-                    raw_far.push((r, c, lr));
-                    orig_to_far[orig_idx] = Some(far_idx);
+                    let item = RawFar {
+                        row: r,
+                        col: c,
+                        block: lr,
+                        low_precision: false,
+                    };
+                    if place.row > place.col {
+                        orig_to_l_far[orig_idx] = Some(raw_l.len());
+                        raw_l.push(item);
+                    } else {
+                        orig_to_u_far[orig_idx] = Some(raw_u.len());
+                        raw_u.push(item);
+                    }
                 }
             }
         }
 
-        let CompressedFar {
-            row_basis,
-            col_basis: col_basis_opt,
-            far: far_couplings,
-        } = compress_far_blocks(tree, tree, false, raw_far, opts)?;
-        let col_basis = col_basis_opt.unwrap_or_else(|| row_basis.clone());
+        let comp_l = compress_far_blocks(tree, tree, false, raw_l, opts)?;
+        let comp_u = compress_far_blocks(tree, tree, false, raw_u, opts)?;
+        let l_row_basis = comp_l.row_basis;
+        let l_col_basis = comp_l.col_basis.expect("non-mirrored L column basis");
+        let u_row_basis = comp_u.row_basis;
+        let u_col_basis = comp_u.col_basis.expect("non-mirrored U column basis");
+
+        let l_far_count = comp_l.far.len();
+        let mut far_couplings = comp_l.far;
+        far_couplings.extend(comp_u.far);
+
+        let mut orig_to_far: Vec<Option<usize>> = vec![None; n_orig_leaves];
+        for i in 0..n_orig_leaves {
+            if let Some(idx) = orig_to_l_far[i] {
+                orig_to_far[i] = Some(idx);
+            } else if let Some(idx) = orig_to_u_far[i] {
+                orig_to_far[i] = Some(l_far_count + idx);
+            }
+        }
+
         let mut off_diag: Vec<Option<OffDiagBlock>> = (0..self.nodes.len()).map(|_| None).collect();
         let mut leaf_subset = Vec::new();
         let mut stack = vec![(0usize, 0usize, 0usize)];
@@ -744,15 +1064,20 @@ impl<T: Scalar> HLu<T> {
                 } else {
                     None
                 };
-                let mut far_by_row: Vec<(usize, Vec<usize>)> = far_map.into_iter().collect();
-                far_by_row.sort_unstable_by_key(|(row_cluster, _)| *row_cluster);
-                for (_, ids) in &mut far_by_row {
+                let mut pairs: Vec<(usize, Vec<usize>)> = far_map.into_iter().collect();
+                pairs.sort_unstable_by_key(|(row_cluster, _)| *row_cluster);
+                let mut far_rows = Vec::with_capacity(pairs.len());
+                let mut far_by_row = Vec::with_capacity(pairs.len());
+                for (row_cluster, mut ids) in pairs {
                     ids.sort_unstable();
+                    far_rows.push(row_cluster);
+                    far_by_row.push(ids);
                 }
                 off_diag[coupling_node] = Some(OffDiagBlock {
                     near_indices,
                     near_schedule,
                     near_stored,
+                    far_rows,
                     far_by_row,
                     far_stored,
                 });
@@ -781,8 +1106,10 @@ impl<T: Scalar> HLu<T> {
 
         Ok(H2Lu {
             order: self.order,
-            row_basis,
-            col_basis,
+            l_row_basis,
+            l_col_basis,
+            u_row_basis,
+            u_col_basis,
             nodes,
             pivots,
             near_places,
@@ -794,21 +1121,31 @@ impl<T: Scalar> HLu<T> {
     }
 }
 
-struct SweepWork<T> {
-    x_hat: Vec<Mat<T>>,
-    y_hat: Vec<Mat<T>>,
-    scratch: Vec<T>,
+struct SweepWork<'a, T> {
+    x_hat: BasisBuf<'a, T>,
+    y_hat: BasisBuf<'a, T>,
+    scratch: (Vec<T>, Vec<T>),
 }
 
 impl<T: Scalar> H2Lu<T> {
-    /// The nested row cluster basis shared by the off-diagonal factors.
-    pub fn row_basis(&self) -> &ClusterBasis<T> {
-        &self.row_basis
+    /// The nested row cluster basis of the lower factor `L`.
+    pub fn l_row_basis(&self) -> &ClusterBasis<T> {
+        &self.l_row_basis
     }
 
-    /// The nested column cluster basis shared by the off-diagonal factors.
-    pub fn col_basis(&self) -> &ClusterBasis<T> {
-        &self.col_basis
+    /// The nested column cluster basis of the lower factor `L`.
+    pub fn l_col_basis(&self) -> &ClusterBasis<T> {
+        &self.l_col_basis
+    }
+
+    /// The nested row cluster basis of the upper factor `U`.
+    pub fn u_row_basis(&self) -> &ClusterBasis<T> {
+        &self.u_row_basis
+    }
+
+    /// The nested column cluster basis of the upper factor `U`.
+    pub fn u_col_basis(&self) -> &ClusterBasis<T> {
+        &self.u_col_basis
     }
 
     /// Number of diagonal pivots raised to the floor during factorization.
@@ -816,9 +1153,13 @@ impl<T: Scalar> H2Lu<T> {
         self.raised
     }
 
-    /// Largest basis rank across both row and column cluster bases.
+    /// Largest basis rank across all `L` and `U` row and column cluster bases.
     pub fn max_rank(&self) -> usize {
-        self.row_basis.max_rank().max(self.col_basis.max_rank())
+        self.l_row_basis
+            .max_rank()
+            .max(self.l_col_basis.max_rank())
+            .max(self.u_row_basis.max_rank())
+            .max(self.u_col_basis.max_rank())
     }
 
     /// Number of far-field couplings stored dense.
@@ -840,24 +1181,32 @@ impl<T: Scalar> H2Lu<T> {
     /// Scalars stored in all bases, transfers, couplings, near-field dense
     /// leaves, and diagonal dense LU pivots.
     pub fn stored(&self) -> usize {
-        let basis = self.row_basis.stored() + self.col_basis.stored();
-        let near: usize = self.near_leaves.iter().map(Leaf::stored).sum();
+        let basis = self.l_row_basis.stored()
+            + self.l_col_basis.stored()
+            + self.u_row_basis.stored()
+            + self.u_col_basis.stored();
+        let near: usize = self.near_leaves.iter().map(Held::stored).sum();
         let far: usize = self.far_couplings.iter().map(|b| b.coupling.stored()).sum();
         let pivots: usize = self.pivots.iter().flatten().map(|lu| lu.n() * lu.n()).sum();
         basis + near + far + pivots
     }
 
-    /// Bytes occupied by all row and column leaf bases and transfer matrices.
+    /// Bytes occupied by all `L` and `U` leaf bases and transfer matrices.
     pub fn basis_bytes(&self) -> usize {
-        self.row_basis.bytes() + self.col_basis.bytes()
+        self.l_row_basis.bytes()
+            + self.l_col_basis.bytes()
+            + self.u_row_basis.bytes()
+            + self.u_col_basis.bytes()
     }
 
-    /// Bytes occupied by all off-diagonal near-field dense leaves.
+    /// Bytes occupied by all off-diagonal near-field dense leaves, counting
+    /// each leaf in its stored precision.
     pub fn near_bytes(&self) -> usize {
-        leaf_bytes(&self.near_leaves)
+        held_leaf_bytes(&self.near_leaves)
     }
 
-    /// Bytes occupied by all hybrid far-field couplings.
+    /// Bytes occupied by all hybrid far-field couplings, counting each
+    /// coupling in its stored precision.
     pub fn far_bytes(&self) -> usize {
         far_coupling_bytes(&self.far_couplings)
     }
@@ -878,6 +1227,57 @@ impl<T: Scalar> H2Lu<T> {
         self.basis_bytes() + self.near_bytes() + self.far_bytes() + self.pivot_bytes()
     }
 
+    /// Rounds weak off-diagonal near-field leaves and far-field couplings to
+    /// `T::Low` while keeping diagonal pivots and cluster bases in `T`.
+    pub fn rounded(mut self, tol: f64) -> Self {
+        let Some(threshold) = rounding_threshold(&self.near_leaves, &self.far_couplings, tol)
+        else {
+            return self;
+        };
+        self.near_leaves = round_held_leaves(self.near_leaves, threshold);
+        self.far_couplings = round_far_blocks(self.far_couplings, threshold);
+        self
+    }
+
+    /// Demotes the entire compressed factorization (bases, couplings,
+    /// near-field leaves, and diagonal pivots) to `T::Low`, suitable for
+    /// [`MixedPrecision`](crate::MixedPrecision).
+    pub fn demoted(&self) -> H2Lu<T::Low> {
+        let pivots = self
+            .pivots
+            .iter()
+            .map(|p| p.as_ref().map(Lu::demoted))
+            .collect();
+        let near_leaves = self
+            .near_leaves
+            .iter()
+            .map(|h| Held::Full(h.low()))
+            .collect();
+        let far_couplings = self.far_couplings.iter().map(FarBlock::demoted).collect();
+        H2Lu {
+            order: self.order.clone(),
+            l_row_basis: self.l_row_basis.demoted(),
+            l_col_basis: self.l_col_basis.demoted(),
+            u_row_basis: self.u_row_basis.demoted(),
+            u_col_basis: self.u_col_basis.demoted(),
+            nodes: self.nodes.clone(),
+            pivots,
+            near_places: self.near_places.clone(),
+            near_leaves,
+            far_couplings,
+            off_diag: self.off_diag.clone(),
+            raised: self.raised,
+        }
+    }
+
+    fn sweep_bases(&self, forward: bool) -> (&ClusterBasis<T>, &ClusterBasis<T>) {
+        if forward {
+            (&self.l_row_basis, &self.l_col_basis)
+        } else {
+            (&self.u_row_basis, &self.u_col_basis)
+        }
+    }
+
     fn apply_off_diag(
         &self,
         coupling_node: usize,
@@ -885,7 +1285,7 @@ impl<T: Scalar> H2Lu<T> {
         parallel: bool,
         src_x: MatRef<'_, T>,
         mut dst_x: MatMut<'_, T>,
-        work: &mut SweepWork<T>,
+        work: &mut SweepWork<'_, T>,
     ) {
         let Some(off) = self.off_diag[coupling_node].as_ref() else {
             return;
@@ -906,22 +1306,34 @@ impl<T: Scalar> H2Lu<T> {
                         dst_x.rb_mut(),
                     );
                 } else {
-                    self.apply_near_serial(&off.near_indices, origin, src_x, dst_x.rb_mut());
+                    self.apply_near_serial(
+                        &off.near_indices,
+                        origin,
+                        src_x,
+                        dst_x.rb_mut(),
+                        &mut work.scratch.0,
+                    );
                 }
             } else {
-                self.apply_near_serial(&off.near_indices, origin, src_x, dst_x.rb_mut());
+                self.apply_near_serial(
+                    &off.near_indices,
+                    origin,
+                    src_x,
+                    dst_x.rb_mut(),
+                    &mut work.scratch.0,
+                );
             }
         }
 
-        if off.far_by_row.is_empty() {
+        if off.far_rows.is_empty() {
             return;
         }
         let use_parallel_far = parallel
-            && off.far_by_row.len() > 1
+            && off.far_rows.len() > 1
             && off.far_stored.saturating_mul(cols) >= COUPLING_SCHEDULE_MIN_SCALARS;
         if !use_parallel_far {
-            for (row_cluster, ids) in &off.far_by_row {
-                let dst = &mut work.y_hat[*row_cluster];
+            for (&row_cluster, ids) in off.far_rows.iter().zip(&off.far_by_row) {
+                let mut dst = work.y_hat.slot_mut(row_cluster);
                 if dst.rows() == 0 {
                     continue;
                 }
@@ -930,8 +1342,8 @@ impl<T: Scalar> H2Lu<T> {
                     block.coupling.apply_add(
                         false,
                         minus_one,
-                        work.x_hat[block.col].as_ref(),
-                        dst.as_mut(),
+                        work.x_hat.slot(block.col),
+                        dst.rb_mut(),
                         &mut work.scratch,
                     );
                 }
@@ -940,20 +1352,17 @@ impl<T: Scalar> H2Lu<T> {
         }
 
         let x_hat = &work.x_hat;
-        let mut targets: Vec<(&[usize], &mut Mat<T>)> = Vec::with_capacity(off.far_by_row.len());
-        let mut rest: &mut [Mat<T>] = &mut work.y_hat;
-        let mut base = 0usize;
-        for (row_cluster, ids) in &off.far_by_row {
-            let (_, tail) = rest.split_at_mut(*row_cluster - base);
-            let (slot, after) = tail.split_at_mut(1);
-            targets.push((ids.as_slice(), &mut slot[0]));
-            rest = after;
-            base = *row_cluster + 1;
-        }
+        let mut y_slots = work.y_hat.split_sorted_clusters(&off.far_rows);
+        let mut targets: Vec<(&[usize], MatMut<'_, T>)> = off
+            .far_by_row
+            .iter()
+            .map(Vec::as_slice)
+            .zip(y_slots.drain(..))
+            .collect();
         let flops = (off.far_stored * cols) as f64;
         let dispatch = Work::of(flops, APPLY_RATE.of::<T>());
         chunks_mut(&mut targets, 1, dispatch, |_, part| {
-            let mut local_scratch: Vec<T> = Vec::new();
+            let mut local_scratch = (Vec::new(), Vec::new());
             for (ids, dst) in part {
                 if dst.rows() == 0 {
                     continue;
@@ -963,8 +1372,8 @@ impl<T: Scalar> H2Lu<T> {
                     block.coupling.apply_add(
                         false,
                         minus_one,
-                        x_hat[block.col].as_ref(),
-                        dst.as_mut(),
+                        x_hat.slot(block.col),
+                        dst.rb_mut(),
                         &mut local_scratch,
                     );
                 }
@@ -978,73 +1387,54 @@ impl<T: Scalar> H2Lu<T> {
         (row_origin, col_origin): (usize, usize),
         src_x: MatRef<'_, T>,
         mut dst_x: MatMut<'_, T>,
+        wide: &mut Vec<T>,
     ) {
         let cols = src_x.cols();
         let minus_one = -T::one();
         for &near_idx in indices {
             let place = self.near_places[near_idx];
-            let leaf = &self.near_leaves[near_idx];
+            let held = &self.near_leaves[near_idx];
             let r_off = place.row - row_origin;
             let c_off = place.col - col_origin;
-            leaf.apply_add(
-                false,
-                minus_one,
-                src_x.sub(c_off, leaf.cols(), 0, cols),
-                dst_x.rb_mut().sub(r_off, leaf.rows(), 0, cols),
-            );
-        }
-    }
-
-    fn split_parent_children(
-        slice: &mut [Mat<T>],
-        cluster: usize,
-        c0: usize,
-        c1: usize,
-    ) -> (&mut Mat<T>, &mut Mat<T>, &mut Mat<T>) {
-        let (low, high) = if c0 < c1 { (c0, c1) } else { (c1, c0) };
-        let (_, rest) = slice.split_at_mut(cluster);
-        let (parent_slot, after_parent) = rest.split_at_mut(1);
-        let (mid, tail) = after_parent.split_at_mut(high - cluster - 1);
-        let parent = &mut parent_slot[0];
-        if c0 < c1 {
-            (parent, &mut mid[low - cluster - 1], &mut tail[0])
-        } else {
-            (parent, &mut tail[0], &mut mid[low - cluster - 1])
+            let x_sub = src_x.sub(c_off, held.cols(), 0, cols);
+            let y_sub = dst_x.rb_mut().sub(r_off, held.rows(), 0, cols);
+            match held {
+                Held::Full(leaf) => leaf.apply_add(false, minus_one, x_sub, y_sub),
+                Held::Low(Leaf::Dense(entries)) => {
+                    wide.clear();
+                    wide.extend(entries.col_major().iter().map(|&v| T::promote(v)));
+                    let mat = MatRef::from_col_major(wide, entries.rows(), entries.cols());
+                    gemm(y_sub, true, mat, x_sub, minus_one);
+                }
+                Held::Low(Leaf::LowRank(block)) => {
+                    LowRank::promoted(block).apply_add_to(false, minus_one, x_sub, y_sub);
+                }
+            }
         }
     }
 
     fn transfer_cluster(
-        &self,
+        basis: &ClusterBasis<T>,
         cluster: usize,
         c0: usize,
         c1: usize,
-        buf: &mut [Mat<T>],
+        buf: &mut BasisBuf<'_, T>,
         forward_up: bool,
     ) {
-        if buf[cluster].rows() == 0 || buf[cluster].cols() == 0 {
+        if basis.rank(cluster) == 0 || buf.cols() == 0 {
             return;
         }
-        let (parent, child0, child1) = Self::split_parent_children(buf, cluster, c0, c1);
+        let (mut parent, mut child0, mut child1) = buf.split_parent_children(cluster, c0, c1);
         if forward_up {
-            self.col_basis.forward_transfer_into(
-                cluster,
-                child0.as_ref(),
-                child1.as_ref(),
-                parent.as_mut(),
-            );
+            basis.forward_transfer_into(cluster, child0.rb(), child1.rb(), parent.rb_mut());
         } else {
-            self.row_basis.backward_transfer_add(
-                cluster,
-                parent.as_ref(),
-                child0.as_mut(),
-                child1.as_mut(),
-            );
+            basis.backward_transfer_add(cluster, parent.rb(), child0.rb_mut(), child1.rb_mut());
         }
     }
 
     fn collect_subtree_clusters(&self, cluster: usize, out: &mut Vec<usize>) {
         out.push(cluster);
-        if let Some((c0, c1)) = self.row_basis.tree().clusters()[cluster].children {
+        if let Some((c0, c1)) = self.l_row_basis.tree().clusters()[cluster].children {
             self.collect_subtree_clusters(c0, out);
             self.collect_subtree_clusters(c1, out);
         }
@@ -1056,8 +1446,9 @@ impl<T: Scalar> H2Lu<T> {
         cluster: usize,
         forward: bool,
         mut x: MatMut<'_, T>,
-        work: &mut SweepWork<T>,
+        work: &mut SweepWork<'_, T>,
     ) -> Result<(), RslabError> {
+        let (row_basis, col_basis) = self.sweep_bases(forward);
         let cols = x.cols();
         let n_groups = cols.div_ceil(SWEEP_GROUP_COLS);
         let mut col_ranges = Vec::with_capacity(n_groups);
@@ -1079,32 +1470,27 @@ impl<T: Scalar> H2Lu<T> {
 
         let mut subtree = Vec::new();
         self.collect_subtree_clusters(cluster, &mut subtree);
-        let n_clusters = self.row_basis.tree().clusters().len();
 
-        let mut work_items: Vec<(MatMut<'_, T>, SweepWork<T>)> = groups
+        let mut work_items: Vec<(MatMut<'_, T>, SweepWork<'_, T>)> = groups
             .into_iter()
             .zip(&col_ranges)
             .map(|(x_part, &(start, width))| {
-                let mut gx: Vec<Mat<T>> = (0..n_clusters).map(|_| Mat::zeros(0, 0)).collect();
-                let mut gy: Vec<Mat<T>> = (0..n_clusters).map(|_| Mat::zeros(0, 0)).collect();
+                let gx = BasisBuf::zeros_for_subtree(col_basis, cluster, &subtree, width);
+                let mut gy = BasisBuf::zeros_for_subtree(row_basis, cluster, &subtree, width);
                 for &c in &subtree {
-                    let kr = self.row_basis.rank(c);
-                    let kc = self.col_basis.rank(c);
-                    gx[c] = Mat::zeros(kc, width);
-                    let mut yh = Mat::zeros(kr, width);
+                    let kr = row_basis.rank(c);
                     if kr > 0 {
-                        for j in 0..width {
-                            yh.col_mut(j).copy_from_slice(work.y_hat[c].col(start + j));
-                        }
+                        let src = work.y_hat.slot_slice(c);
+                        let dst = gy.slot_slice_mut(c);
+                        dst.copy_from_slice(&src[start * kr..(start + width) * kr]);
                     }
-                    gy[c] = yh;
                 }
                 (
                     x_part,
                     SweepWork {
                         x_hat: gx,
                         y_hat: gy,
-                        scratch: Vec::new(),
+                        scratch: (Vec::new(), Vec::new()),
                     },
                 )
             })
@@ -1139,13 +1525,11 @@ impl<T: Scalar> H2Lu<T> {
 
         for ((_, gw), &(start, width)) in work_items.iter().zip(&col_ranges) {
             for &c in &subtree {
-                let kc = self.col_basis.rank(c);
+                let kc = col_basis.rank(c);
                 if kc > 0 {
-                    for j in 0..width {
-                        work.x_hat[c]
-                            .col_mut(start + j)
-                            .copy_from_slice(gw.x_hat[c].col(j));
-                    }
+                    let src = gw.x_hat.slot_slice(c);
+                    let dst = work.x_hat.slot_slice_mut(c);
+                    dst[start * kc..(start + width) * kc].copy_from_slice(src);
                 }
             }
         }
@@ -1159,17 +1543,17 @@ impl<T: Scalar> H2Lu<T> {
         forward: bool,
         grouped: bool,
         mut x: MatMut<'_, T>,
-        work: &mut SweepWork<T>,
+        work: &mut SweepWork<'_, T>,
     ) -> Result<(), RslabError> {
         let small = self.nodes[at].stored <= SWEEP_GROUP_SCALARS;
         if grouped && small && x.cols() > SWEEP_GROUP_COLS {
             return self.sweep_side_by_side(at, cluster, forward, x, work);
         }
-        let info = self.row_basis.tree().clusters()[cluster];
+        let (row_basis, col_basis) = self.sweep_bases(forward);
+        let info = row_basis.tree().clusters()[cluster];
         match (self.nodes[at].kind, info.children) {
             (Kind::Leaf(leaf), None) => {
-                self.row_basis
-                    .backward_leaf_add(cluster, work.y_hat[cluster].as_ref(), x.rb_mut());
+                row_basis.backward_leaf_add(cluster, work.y_hat.slot(cluster), x.rb_mut());
                 let lu = self.pivots[leaf].as_ref().ok_or_else(|| {
                     RslabError::InvalidInput("a solve with a leaf that is not factored".to_string())
                 })?;
@@ -1178,12 +1562,11 @@ impl<T: Scalar> H2Lu<T> {
                 } else {
                     lu.backward(x.rb_mut());
                 }
-                self.col_basis
-                    .forward_leaf_into(cluster, x.rb(), work.x_hat[cluster].as_mut());
+                col_basis.forward_leaf_into(cluster, x.rb(), work.x_hat.slot_mut(cluster));
                 Ok(())
             }
             (Kind::Split(kids), Some((c0, c1))) => {
-                self.transfer_cluster(cluster, c0, c1, &mut work.y_hat, false);
+                Self::transfer_cluster(row_basis, cluster, c0, c1, &mut work.y_hat, false);
                 let len0 = self.nodes[kids[0]].rows;
                 let (mut x0, mut x1) = x.split_rows(len0);
                 if forward {
@@ -1209,7 +1592,7 @@ impl<T: Scalar> H2Lu<T> {
                     );
                     self.sweep_node(kids[0], c0, false, grouped, x0, work)?;
                 }
-                self.transfer_cluster(cluster, c0, c1, &mut work.x_hat, true);
+                Self::transfer_cluster(col_basis, cluster, c0, c1, &mut work.x_hat, true);
                 Ok(())
             }
             _ => Err(RslabError::InvalidInput(
@@ -1225,25 +1608,21 @@ impl<T: Scalar> Preconditioner<T> for H2Lu<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        let n_clusters = self.row_basis.tree().clusters().len();
         apply_precond_block(&self.order, r, z, s, n, |x| {
-            let mut work = SweepWork {
-                x_hat: (0..n_clusters)
-                    .map(|c| Mat::zeros(self.col_basis.rank(c), s))
-                    .collect(),
-                y_hat: (0..n_clusters)
-                    .map(|c| Mat::zeros(self.row_basis.rank(c), s))
-                    .collect(),
-                scratch: Vec::new(),
+            let mut l_work = SweepWork {
+                x_hat: BasisBuf::zeros(&self.l_col_basis, s),
+                y_hat: BasisBuf::zeros(&self.l_row_basis, s),
+                scratch: (Vec::new(), Vec::new()),
             };
-            self.sweep_node(0, 0, true, true, x.as_mut(), &mut work)?;
-            for y in &mut work.y_hat {
-                y.col_major_mut().fill(T::zero());
-            }
-            for xh in &mut work.x_hat {
-                xh.col_major_mut().fill(T::zero());
-            }
-            self.sweep_node(0, 0, false, true, x.as_mut(), &mut work)
+            self.sweep_node(0, 0, true, true, x.as_mut(), &mut l_work)?;
+            let mut u_work = SweepWork {
+                x_hat: BasisBuf::zeros(&self.u_col_basis, s),
+                y_hat: BasisBuf::zeros(&self.u_row_basis, s),
+                scratch: l_work.scratch,
+            };
+            drop(l_work.x_hat);
+            drop(l_work.y_hat);
+            self.sweep_node(0, 0, false, true, x.as_mut(), &mut u_work)
         })
     }
 }

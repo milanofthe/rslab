@@ -18,6 +18,7 @@ use crate::error::RslabError;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, threads, Work};
 
+use super::low_rank::LowRank;
 use super::matrix::APPLY_RATE;
 use super::tree::ClusterTree;
 
@@ -122,6 +123,182 @@ pub struct ClusterBasis<T: Scalar> {
     tree: ClusterTree,
     nodes: Vec<BasisNode<T>>,
     levels: Vec<Vec<usize>>,
+    offsets: Vec<usize>,
+    leaf_order: Vec<usize>,
+    subtree_end: Option<Vec<usize>>,
+}
+
+#[derive(Clone)]
+enum SlotLayout<'a> {
+    Full {
+        offsets: &'a [usize],
+        base_rank: usize,
+    },
+    Compact {
+        clusters: Vec<usize>,
+        offsets: Vec<usize>,
+    },
+}
+
+impl SlotLayout<'_> {
+    fn rank_range(&self, cluster: usize) -> (usize, usize) {
+        match self {
+            SlotLayout::Full { offsets, base_rank } => {
+                (offsets[cluster] - base_rank, offsets[cluster + 1] - base_rank)
+            }
+            SlotLayout::Compact { clusters, offsets } => {
+                let idx = clusters
+                    .binary_search(&cluster)
+                    .expect("cluster present in subtree buffer");
+                (offsets[idx], offsets[idx + 1])
+            }
+        }
+    }
+}
+
+pub(super) struct BasisBuf<'a, T> {
+    data: Vec<T>,
+    layout: SlotLayout<'a>,
+    cols: usize,
+}
+
+impl<'a, T: Scalar> BasisBuf<'a, T> {
+    pub(super) fn zeros(basis: &'a ClusterBasis<T>, cols: usize) -> Self {
+        let total = basis.total_rank();
+        BasisBuf {
+            data: vec![T::zero(); total * cols],
+            layout: SlotLayout::Full {
+                offsets: &basis.offsets,
+                base_rank: 0,
+            },
+            cols,
+        }
+    }
+
+    pub(super) fn zeros_for_subtree(
+        basis: &'a ClusterBasis<T>,
+        root: usize,
+        subtree: &[usize],
+        cols: usize,
+    ) -> Self {
+        if let Some(end) = basis.subtree_end.as_ref().map(|ends| ends[root]) {
+            let base_rank = basis.offsets[root];
+            let total = basis.offsets[end] - base_rank;
+            return BasisBuf {
+                data: vec![T::zero(); total * cols],
+                layout: SlotLayout::Full {
+                    offsets: &basis.offsets,
+                    base_rank,
+                },
+                cols,
+            };
+        }
+        let mut clusters = subtree.to_vec();
+        clusters.sort_unstable();
+        let mut offsets = Vec::with_capacity(clusters.len() + 1);
+        offsets.push(0);
+        let mut total = 0usize;
+        for &c in &clusters {
+            total += basis.rank(c);
+            offsets.push(total);
+        }
+        BasisBuf {
+            data: vec![T::zero(); total * cols],
+            layout: SlotLayout::Compact { clusters, offsets },
+            cols,
+        }
+    }
+
+    pub(super) fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub(super) fn slot(&self, cluster: usize) -> MatRef<'_, T> {
+        let (r0, r1) = self.layout.rank_range(cluster);
+        let rows = r1 - r0;
+        MatRef::from_col_major(&self.data[r0 * self.cols..r1 * self.cols], rows, self.cols)
+    }
+
+    pub(super) fn slot_mut(&mut self, cluster: usize) -> MatMut<'_, T> {
+        let (r0, r1) = self.layout.rank_range(cluster);
+        let rows = r1 - r0;
+        let cols = self.cols;
+        MatMut::from_col_major(&mut self.data[r0 * cols..r1 * cols], rows, cols)
+    }
+
+    pub(super) fn slot_slice(&self, cluster: usize) -> &[T] {
+        let (r0, r1) = self.layout.rank_range(cluster);
+        &self.data[r0 * self.cols..r1 * self.cols]
+    }
+
+    pub(super) fn slot_slice_mut(&mut self, cluster: usize) -> &mut [T] {
+        let (r0, r1) = self.layout.rank_range(cluster);
+        &mut self.data[r0 * self.cols..r1 * self.cols]
+    }
+
+    pub(super) fn split_parent_children(
+        &mut self,
+        parent: usize,
+        c0: usize,
+        c1: usize,
+    ) -> (MatMut<'_, T>, MatMut<'_, T>, MatMut<'_, T>) {
+        let cols = self.cols;
+        let (p0, p1) = self.layout.rank_range(parent);
+        let (a0, a1) = self.layout.rank_range(c0);
+        let (b0, b1) = self.layout.rank_range(c1);
+        let swapped = c0 > c1;
+        let ((l0, l1), (h0, h1)) = if swapped {
+            ((b0, b1), (a0, a1))
+        } else {
+            ((a0, a1), (b0, b1))
+        };
+        let (_, rest) = self.data.split_at_mut(p0 * cols);
+        let (p_slice, after_p) = rest.split_at_mut((p1 - p0) * cols);
+        let (_, from_l) = after_p.split_at_mut((l0 - p1) * cols);
+        let (l_slice, after_l) = from_l.split_at_mut((l1 - l0) * cols);
+        let (_, from_h) = after_l.split_at_mut((h0 - l1) * cols);
+        let (h_slice, _) = from_h.split_at_mut((h1 - h0) * cols);
+        let p_mat = MatMut::from_col_major(p_slice, p1 - p0, cols);
+        let l_mat = MatMut::from_col_major(l_slice, l1 - l0, cols);
+        let h_mat = MatMut::from_col_major(h_slice, h1 - h0, cols);
+        if swapped {
+            (p_mat, h_mat, l_mat)
+        } else {
+            (p_mat, l_mat, h_mat)
+        }
+    }
+
+    pub(super) fn split_sorted_clusters(&mut self, clusters: &[usize]) -> Vec<MatMut<'_, T>> {
+        let cols = self.cols;
+        let mut out = Vec::with_capacity(clusters.len());
+        let mut rest = self.data.as_mut_slice();
+        let mut cursor = 0usize;
+        for &c in clusters {
+            let (r0, r1) = self.layout.rank_range(c);
+            let (_, from_r0) = rest.split_at_mut((r0 - cursor) * cols);
+            let (slot, after) = from_r0.split_at_mut((r1 - r0) * cols);
+            out.push(MatMut::from_col_major(slot, r1 - r0, cols));
+            rest = after;
+            cursor = r1;
+        }
+        out
+    }
+
+    pub(super) fn split_all(&mut self) -> Vec<MatMut<'_, T>> {
+        let SlotLayout::Full { offsets, base_rank } = self.layout else {
+            panic!("split_all requires a full cluster buffer");
+        };
+        let cols = self.cols;
+        let mut out = Vec::with_capacity(offsets.len().saturating_sub(1));
+        let mut rest = self.data.as_mut_slice();
+        for ends in offsets.windows(2) {
+            let rows = (ends[1] - base_rank) - (ends[0] - base_rank);
+            let (slot, after) = rest.split_at_mut(rows * cols);
+            out.push(MatMut::from_col_major(slot, rows, cols));
+            rest = after;
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +350,55 @@ fn tree_levels(tree: &ClusterTree) -> Vec<Vec<usize>> {
         current = next;
     }
     levels
+}
+
+fn compute_preorder_ends(tree: &ClusterTree) -> Option<Vec<usize>> {
+    let clusters = tree.clusters();
+    if clusters.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut ends = vec![0usize; clusters.len()];
+    fn visit(tree: &ClusterTree, c: usize, cursor: &mut usize, ends: &mut [usize]) -> bool {
+        if c != *cursor {
+            return false;
+        }
+        *cursor += 1;
+        if let Some((c0, c1)) = tree.clusters()[c].children {
+            if !visit(tree, c0, cursor, ends) || !visit(tree, c1, cursor, ends) {
+                return false;
+            }
+        }
+        ends[c] = *cursor;
+        true
+    }
+    let mut cursor = 0usize;
+    if visit(tree, 0, &mut cursor, &mut ends) && cursor == clusters.len() {
+        Some(ends)
+    } else {
+        None
+    }
+}
+
+fn compute_leaf_order(tree: &ClusterTree) -> Vec<usize> {
+    let clusters = tree.clusters();
+    let mut leaves: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(c, info)| info.children.is_none().then_some(c))
+        .collect();
+    leaves.sort_unstable_by_key(|&c| clusters[c].start);
+    leaves
+}
+
+fn compute_offsets<T: Scalar>(nodes: &[BasisNode<T>]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(nodes.len() + 1);
+    offsets.push(0);
+    let mut total = 0usize;
+    for node in nodes {
+        total += node.rank();
+        offsets.push(total);
+    }
+    offsets
 }
 
 fn orthonormal_basis<T: Scalar>(
@@ -303,11 +529,42 @@ fn project_inherited<'a, T: Scalar>(
         .collect()
 }
 
+pub(super) struct RawFar<T> {
+    pub(super) row: usize,
+    pub(super) col: usize,
+    pub(super) block: LowRank<T>,
+    pub(super) low_precision: bool,
+}
+
+struct SampleSource<'a, T> {
+    raw: &'a [RawFar<T>],
+    by_cluster: &'a [Vec<(usize, bool)>],
+    weight: BasisWeight,
+}
+
+impl<T: Scalar> SampleSource<'_, T> {
+    fn materialize(&self, cluster: usize) -> Vec<Mat<T>> {
+        let mut out = Vec::with_capacity(self.by_cluster[cluster].len());
+        for &(idx, use_v) in &self.by_cluster[cluster] {
+            let (u, v) = self.raw[idx].block.factors();
+            let sample = if use_v {
+                interaction_sample(v, u, self.weight)
+            } else {
+                interaction_sample(u, v, self.weight)
+            };
+            if let Some(m) = sample {
+                out.push(m);
+            }
+        }
+        out
+    }
+}
+
 type ProjectedPair<T> = (Vec<Mat<T>>, Vec<Mat<T>>);
 
 fn build_children<T: Scalar>(
     tree: &ClusterTree,
-    samples: &[Vec<Mat<T>>],
+    source: &SampleSource<'_, T>,
     bound: Bound,
     pair: [(usize, &[SliceRef<'_, T>]); 2],
     out: &[OnceLock<BasisNode<T>>],
@@ -320,7 +577,7 @@ fn build_children<T: Scalar>(
                 let (child, views) = pair[first + offset];
                 *dst = build_subtree(
                     tree,
-                    samples,
+                    source,
                     bound,
                     child,
                     views,
@@ -333,15 +590,15 @@ fn build_children<T: Scalar>(
         Ok((res0?, res1?))
     } else {
         Ok((
-            build_subtree(tree, samples, bound, pair[0].0, pair[0].1, out, 0)?,
-            build_subtree(tree, samples, bound, pair[1].0, pair[1].1, out, 0)?,
+            build_subtree(tree, source, bound, pair[0].0, pair[0].1, out, 0)?,
+            build_subtree(tree, source, bound, pair[1].0, pair[1].1, out, 0)?,
         ))
     }
 }
 
 fn build_subtree<T: Scalar>(
     tree: &ClusterTree,
-    samples: &[Vec<Mat<T>>],
+    source: &SampleSource<'_, T>,
     bound: Bound,
     cluster: usize,
     inherited: &[SliceRef<'_, T>],
@@ -349,7 +606,7 @@ fn build_subtree<T: Scalar>(
     parallel_depth: usize,
 ) -> Result<Vec<Mat<T>>, RslabError> {
     let info = tree.clusters()[cluster];
-    let local = &samples[cluster];
+    let local = source.materialize(cluster);
     let n_local = local.len();
     let n_all = n_local + inherited.len();
 
@@ -359,7 +616,7 @@ fn build_subtree<T: Scalar>(
             return Ok(Vec::new());
         }
         let mut refs: Vec<MatRef<'_, T>> = Vec::with_capacity(n_all);
-        for m in local {
+        for m in &local {
             refs.push(m.as_ref());
         }
         for s in inherited {
@@ -374,7 +631,7 @@ fn build_subtree<T: Scalar>(
     if n_all == 0 {
         let _ = build_children(
             tree,
-            samples,
+            source,
             bound,
             [(c0, &[]), (c1, &[])],
             out,
@@ -393,7 +650,7 @@ fn build_subtree<T: Scalar>(
     let len0 = tree.clusters()[c0].len;
     let mut left_views = Vec::with_capacity(n_all);
     let mut right_views = Vec::with_capacity(n_all);
-    for m in local {
+    for m in &local {
         let full = SliceRef {
             matrix: m,
             row_offset: 0,
@@ -411,7 +668,7 @@ fn build_subtree<T: Scalar>(
 
     let (proj0, proj1) = build_children(
         tree,
-        samples,
+        source,
         bound,
         [(c0, &left_views), (c1, &right_views)],
         out,
@@ -441,16 +698,17 @@ fn build_subtree<T: Scalar>(
 }
 
 impl<T: Scalar> ClusterBasis<T> {
-    pub(super) fn build(
+    pub(super) fn build_from_blocks(
         tree: ClusterTree,
-        samples: &[Vec<Mat<T>>],
-        bound: Bound,
+        raw: &[RawFar<T>],
+        by_cluster: &[Vec<(usize, bool)>],
+        opts: &H2Options,
     ) -> Result<Self, RslabError> {
         let n_clusters = tree.clusters().len();
-        if samples.len() != n_clusters {
+        if by_cluster.len() != n_clusters {
             return Err(RslabError::DimensionMismatch {
                 expected: n_clusters,
-                got: samples.len(),
+                got: by_cluster.len(),
             });
         }
         if n_clusters == 0 {
@@ -458,11 +716,19 @@ impl<T: Scalar> ClusterBasis<T> {
                 tree,
                 nodes: Vec::new(),
                 levels: Vec::new(),
+                offsets: vec![0],
+                leaf_order: Vec::new(),
+                subtree_end: Some(Vec::new()),
             });
         }
+        let source = SampleSource {
+            raw,
+            by_cluster,
+            weight: opts.weight,
+        };
         let slots: Vec<OnceLock<BasisNode<T>>> = (0..n_clusters).map(|_| OnceLock::new()).collect();
         let depth = (threads().next_power_of_two().trailing_zeros() as usize) + 1;
-        let _ = build_subtree(&tree, samples, bound, 0, &[], &slots, depth)?;
+        let _ = build_subtree(&tree, &source, opts.basis_bound, 0, &[], &slots, depth)?;
         let mut nodes = Vec::with_capacity(n_clusters);
         for slot in slots {
             let node = slot.into_inner().ok_or_else(|| {
@@ -471,11 +737,21 @@ impl<T: Scalar> ClusterBasis<T> {
             nodes.push(node);
         }
         let levels = tree_levels(&tree);
+        let offsets = compute_offsets(&nodes);
+        let leaf_order = compute_leaf_order(&tree);
+        let subtree_end = compute_preorder_ends(&tree);
         Ok(ClusterBasis {
             tree,
             nodes,
             levels,
+            offsets,
+            leaf_order,
+            subtree_end,
         })
+    }
+
+    pub(super) fn total_rank(&self) -> usize {
+        self.offsets.last().copied().unwrap_or(0)
     }
 
     /// The underlying [`ClusterTree`].
@@ -531,6 +807,9 @@ impl<T: Scalar> ClusterBasis<T> {
             tree: self.tree.clone(),
             nodes: self.nodes.iter().map(BasisNode::demoted).collect(),
             levels: self.levels.clone(),
+            offsets: self.offsets.clone(),
+            leaf_order: self.leaf_order.clone(),
+            subtree_end: self.subtree_end.clone(),
         }
     }
 
@@ -639,10 +918,9 @@ impl<T: Scalar> ClusterBasis<T> {
         }
     }
 
-    pub(super) fn forward(&self, x_ordered: MatRef<'_, T>) -> Vec<Mat<T>> {
-        let n_clusters = self.nodes.len();
+    pub(super) fn forward<'a>(&'a self, x_ordered: MatRef<'_, T>) -> BasisBuf<'a, T> {
         let cols = x_ordered.cols();
-        let mut x_hat: Vec<Mat<T>> = (0..n_clusters).map(|_| Mat::zeros(0, cols)).collect();
+        let mut x_hat = BasisBuf::zeros(self, cols);
         let clusters = self.tree.clusters();
 
         for level in self.levels.iter().rev() {
@@ -667,15 +945,15 @@ impl<T: Scalar> ClusterBasis<T> {
                         ),
                         Some((c0, c1)) => self.forward_transfer_into(
                             c,
-                            x_hat[c0].as_ref(),
-                            x_hat[c1].as_ref(),
+                            x_hat.slot(c0),
+                            x_hat.slot(c1),
                             dst.as_mut(),
                         ),
                     }
                 }
             });
-            for (&c, mat) in level.iter().zip(results) {
-                x_hat[c] = mat;
+            for (&c, mat) in level.iter().zip(&results) {
+                x_hat.slot_slice_mut(c).copy_from_slice(mat.col_major());
             }
         }
         x_hat
@@ -727,7 +1005,7 @@ impl<T: Scalar> ClusterBasis<T> {
         }
     }
 
-    pub(super) fn backward_add(&self, y_hat: &mut [Mat<T>], mut y_ordered: MatMut<'_, T>) {
+    pub(super) fn backward_add(&self, y_hat: &mut BasisBuf<'_, T>, mut y_ordered: MatMut<'_, T>) {
         let cols = y_ordered.cols();
         let clusters = self.tree.clusters();
 
@@ -736,31 +1014,18 @@ impl<T: Scalar> ClusterBasis<T> {
                 let Some((c0, c1)) = clusters[c].children else {
                     continue;
                 };
-                if y_hat[c].rows() == 0 || y_hat[c].cols() == 0 {
+                if self.nodes[c].rank() == 0 || cols == 0 {
                     continue;
                 }
-                let parent = std::mem::replace(&mut y_hat[c], Mat::zeros(0, cols));
-                let (low, high) = if c0 < c1 { (c0, c1) } else { (c1, c0) };
-                let (head, tail) = y_hat.split_at_mut(high);
-                let (y0, y1) = if c0 < c1 {
-                    (&mut head[low], &mut tail[0])
-                } else {
-                    (&mut tail[0], &mut head[low])
-                };
-                self.backward_transfer_add(c, parent.as_ref(), y0.as_mut(), y1.as_mut());
+                let (parent, mut y0, mut y1) = y_hat.split_parent_children(c, c0, c1);
+                self.backward_transfer_add(c, parent.rb(), y0.rb_mut(), y1.rb_mut());
             }
         }
 
-        let mut leaves: Vec<usize> = clusters
-            .iter()
-            .enumerate()
-            .filter_map(|(c, info)| info.children.is_none().then_some(c))
-            .collect();
-        leaves.sort_unstable_by_key(|&c| clusters[c].start);
-        let mut slices: Vec<(usize, MatMut<'_, T>)> = Vec::with_capacity(leaves.len());
+        let mut slices: Vec<(usize, MatMut<'_, T>)> = Vec::with_capacity(self.leaf_order.len());
         let mut rest = y_ordered.rb_mut();
         let mut cursor = 0usize;
-        for c in leaves {
+        for &c in &self.leaf_order {
             let info = clusters[c];
             if info.start > cursor {
                 let (_, after) = rest.split_rows(info.start - cursor);
@@ -779,7 +1044,7 @@ impl<T: Scalar> ClusterBasis<T> {
         let work = Work::of(leaf_flops, APPLY_RATE.of::<T>());
         chunks_mut(&mut slices, 1, work, |_, part| {
             for (c, slice) in part {
-                self.backward_leaf_add(*c, y_hat[*c].as_ref(), slice.rb_mut());
+                self.backward_leaf_add(*c, y_hat.slot(*c), slice.rb_mut());
             }
         });
     }

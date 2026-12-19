@@ -125,9 +125,9 @@ impl<L: ?Sized> Clone for Blocks<'_, L> {
 }
 impl<L: ?Sized> Copy for Blocks<'_, L> {}
 
-type Clusters = (usize, usize, bool);
+pub(super) type Clusters = (usize, usize, bool);
 
-fn shape(
+pub(super) fn shape(
     tree: &ClusterTree,
     admissible: &impl Fn(usize, usize) -> bool,
     (rows, cols): (usize, usize),
@@ -155,7 +155,7 @@ fn shape(
     at
 }
 
-fn between(
+pub(super) fn between(
     trees: (&ClusterTree, &ClusterTree),
     admissible: &impl Fn(usize, usize) -> bool,
     (rows, cols): (usize, usize),
@@ -184,7 +184,7 @@ fn between(
     }
 }
 
-fn leaf<T: Scalar>(
+pub(super) fn leaf<T: Scalar>(
     trees: (&ClusterTree, &ClusterTree),
     source: &impl BlockSource<T>,
     (rows, cols, admissible): Clusters,
@@ -292,11 +292,22 @@ impl<T: Scalar> Held<T> {
         )
     }
 
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         match self {
             Held::Full(leaf) => leaf.stored() * std::mem::size_of::<T>(),
             Held::Low(leaf) => leaf.stored() * std::mem::size_of::<T::Low>(),
         }
+    }
+
+    pub(super) fn frobenius(&self) -> f64 {
+        match self {
+            Held::Full(leaf) => leaf.frobenius(),
+            Held::Low(leaf) => leaf.frobenius(),
+        }
+    }
+
+    pub(super) fn is_low(&self) -> bool {
+        matches!(self, Held::Low(_))
     }
 
     pub(super) fn full(self) -> Leaf<T> {
@@ -307,7 +318,7 @@ impl<T: Scalar> Held<T> {
         }
     }
 
-    fn low(&self) -> Leaf<T::Low> {
+    pub(super) fn low(&self) -> Leaf<T::Low> {
         match self {
             Held::Full(leaf) => leaf.demoted(),
             Held::Low(leaf) => leaf.clone(),
@@ -316,7 +327,7 @@ impl<T: Scalar> Held<T> {
 }
 
 impl<T: Scalar> Leaf<T> {
-    fn demoted(&self) -> Leaf<T::Low> {
+    pub(super) fn demoted(&self) -> Leaf<T::Low> {
         match self {
             Leaf::Dense(entries) => Leaf::Dense(entries.demoted()),
             Leaf::LowRank(block) => Leaf::LowRank(block.demoted()),
