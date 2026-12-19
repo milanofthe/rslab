@@ -506,3 +506,131 @@ fn h2_compression_and_hybrid_couplings_on_larger_grid() {
         }
     }
 }
+
+fn h2_ulv_exact_and_approx<T: Sample>() {
+    let mut rng = Rng::new(71);
+    let aca_tol = T::UNIT_ROUNDOFF.sqrt();
+    let h2_tol = T::UNIT_ROUNDOFF.sqrt();
+    let opts = H2Options::new(h2_tol);
+    let approx_tol = T::UNIT_ROUNDOFF.powf(0.25);
+
+    for (nx, ny, leaf, symmetric) in [
+        (10usize, 10usize, 12usize, true),
+        (10usize, 10usize, 12usize, false),
+        (11usize, 9usize, 10usize, true),
+        (11usize, 9usize, 10usize, false),
+    ] {
+        let (tree, src) = if symmetric {
+            KernelSource::<T>::symmetric_grid(nx, ny, leaf, 1.5, aca_tol, 1.2)
+        } else {
+            KernelSource::<T>::unsymmetric_grid(nx, ny, leaf, 1.5, aca_tol, 1.2)
+        };
+        let n = tree.n();
+        let h2 = if symmetric {
+            H2Matrix::build_symmetric(&tree, &src, &opts).unwrap()
+        } else {
+            H2Matrix::build(&tree, &src, &opts).unwrap()
+        };
+
+        let exact_ulv = h2.lu(0.0, 0.0).unwrap();
+        assert_eq!(exact_ulv.n(), n);
+        assert_eq!(exact_ulv.raised(), 0);
+        assert!(exact_ulv.bytes() > 0);
+        assert_eq!(
+            exact_ulv.bytes(),
+            exact_ulv.rotation_bytes() + exact_ulv.factor_bytes()
+        );
+
+        let nrhs = 4usize;
+        let b: Mat<T> = random(n, nrhs, &mut rng);
+        let mut x = vec![T::zero(); n * nrhs];
+        exact_ulv
+            .apply_block(b.col_major(), &mut x, nrhs, n)
+            .unwrap();
+        let mut ax = vec![T::zero(); n * nrhs];
+        h2.apply_block(&x, &mut ax, nrhs);
+        let m_ax = Mat::from_col_major(n, nrhs, ax);
+        let exact_bound = LAPACK_THRESHOLD * (n as f64) * T::EPSILON;
+        let rel = distance(&m_ax, &b) / frobenius(&b);
+        assert!(
+            rel <= exact_bound,
+            "H2Ulv exact solve failed (sym={symmetric}, {nx}x{ny}): rel={rel:.3e} > {exact_bound:.3e}"
+        );
+
+        let mut x1 = vec![T::zero(); n];
+        exact_ulv.apply(b.col(0), &mut x1).unwrap();
+        let mut ax1 = vec![T::zero(); n];
+        h2.apply(&x1, &mut ax1);
+        let m_ax1 = Mat::from_col_major(n, 1, ax1);
+        let m_b1 = Mat::from_col_major(n, 1, b.col(0).to_vec());
+        let rel1 = distance(&m_ax1, &m_b1) / frobenius(&m_b1);
+        assert!(rel1 <= exact_bound);
+
+        let approx_ulv = h2.lu(approx_tol, 0.0).unwrap();
+        let settings = KrylovSettings::default()
+            .with_tol(T::UNIT_ROUNDOFF.sqrt())
+            .with_max_iter(40);
+        let res = gmres(&h2, b.col(0), &approx_ulv, &settings, None).unwrap();
+        assert!(
+            res.converged,
+            "H2Ulv approx GMRES did not converge (sym={symmetric}, {nx}x{ny})"
+        );
+        let blk =
+            gmres_block(&h2, b.col_major(), nrhs, &approx_ulv, &settings, None, None).unwrap();
+        assert!(
+            blk.converged,
+            "H2Ulv approx block GMRES did not converge (sym={symmetric}, {nx}x{ny})"
+        );
+    }
+}
+
+#[test]
+fn h2_ulv_exact_and_approx_on_every_scalar() {
+    on_every_scalar!(h2_ulv_exact_and_approx);
+}
+
+#[test]
+fn h2_ulv_thread_determinism_into_lu_and_demoted() {
+    type C = Complex<f64>;
+    let (tree, src) = KernelSource::<C>::symmetric_grid(16, 16, 16, 1.5, 1e-6, 1.8);
+    let n = tree.n();
+    let opts = H2Options::new(1e-4);
+    let h2 = H2Matrix::build_symmetric(&tree, &src, &opts).unwrap();
+    let ulv = h2.lu(1e-3, 0.0).unwrap();
+    let ulv_into = h2.clone().into_lu(1e-3, 0.0).unwrap();
+
+    let mut rng = Rng::new(83);
+    let x: Mat<C> = random(n, 8, &mut rng);
+    let mut z1 = vec![C::zero(); n * 8];
+    let mut z_into = vec![C::zero(); n * 8];
+    on(1, || {
+        ulv.apply_block(x.col_major(), &mut z1, 8, n).unwrap();
+        ulv_into
+            .apply_block(x.col_major(), &mut z_into, 8, n)
+            .unwrap();
+    });
+    assert_eq!(z1, z_into);
+
+    for &t in &THREADS {
+        let mut zt = vec![C::zero(); n * 8];
+        let ulv_t = on(t, || h2.lu(1e-3, 0.0).unwrap());
+        on(t, || {
+            ulv_t.apply_block(x.col_major(), &mut zt, 8, n).unwrap();
+        });
+        assert_eq!(z1, zt, "H2Ulv differed on {t} threads");
+    }
+
+    let ulv_low = ulv.demoted();
+    assert_eq!(ulv_low.bytes() * 2, ulv.bytes());
+    let mixed = MixedPrecision::new(ulv_low);
+    let b: Mat<C> = random(n, 1, &mut rng);
+    let res = gmres(
+        &h2,
+        b.col_major(),
+        &mixed,
+        &KrylovSettings::default().with_tol(1e-9),
+        None,
+    )
+    .unwrap();
+    assert!(res.converged, "MixedPrecision H2Ulv::demoted GMRES failed");
+}

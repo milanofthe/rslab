@@ -73,7 +73,7 @@ fn apply_factored_pair<T: Scalar>(
 }
 
 #[derive(Clone, Debug)]
-enum Coupling<T> {
+pub(super) enum Coupling<T> {
     Dense(Mat<T>),
     Factored(LowRank<T>),
 }
@@ -139,6 +139,20 @@ impl<T: Scalar> Coupling<T> {
         }
     }
 
+    fn to_dense(&self) -> Mat<T> {
+        match self {
+            Coupling::Dense(s) => s.clone(),
+            Coupling::Factored(lr) => {
+                let (u, v) = lr.factors();
+                let mut out = Mat::zeros(lr.rows(), lr.cols());
+                if lr.rank() > 0 {
+                    gemm(out.as_mut(), false, u, v.t(), T::one());
+                }
+                out
+            }
+        }
+    }
+
     fn demoted(&self) -> Coupling<T::Low> {
         match self {
             Coupling::Dense(s) => Coupling::Dense(s.demoted()),
@@ -148,7 +162,7 @@ impl<T: Scalar> Coupling<T> {
 }
 
 #[derive(Clone, Debug)]
-enum HeldCoupling<T: Scalar> {
+pub(super) enum HeldCoupling<T: Scalar> {
     Full(Coupling<T>),
     Low(Coupling<T::Low>),
 }
@@ -235,6 +249,16 @@ impl<T: Scalar> HeldCoupling<T> {
         }
     }
 
+    pub(super) fn to_dense(&self) -> Mat<T> {
+        match self {
+            HeldCoupling::Full(c) => c.to_dense(),
+            HeldCoupling::Low(c) => {
+                let low = c.to_dense();
+                Mat::from_fn(low.rows(), low.cols(), |i, j| T::promote(low[(i, j)]))
+            }
+        }
+    }
+
     fn demoted(&self) -> HeldCoupling<T::Low> {
         match self {
             HeldCoupling::Full(c) => HeldCoupling::Full(c.demoted()),
@@ -288,10 +312,10 @@ impl<T: Scalar> HeldCoupling<T> {
 }
 
 #[derive(Clone, Debug)]
-struct FarBlock<T: Scalar> {
-    row: usize,
-    col: usize,
-    coupling: HeldCoupling<T>,
+pub(super) struct FarBlock<T: Scalar> {
+    pub(super) row: usize,
+    pub(super) col: usize,
+    pub(super) coupling: HeldCoupling<T>,
 }
 
 impl<T: Scalar> FarBlock<T> {
@@ -880,6 +904,18 @@ impl<T: Scalar> H2Matrix<T> {
     /// cluster basis.
     pub fn is_symmetric(&self) -> bool {
         self.mirrored
+    }
+
+    pub(super) fn near_blocks(&self) -> (&[Place], &[Held<T>]) {
+        (&self.near_places, &self.near_leaves)
+    }
+
+    pub(super) fn far_blocks(&self) -> &[FarBlock<T>] {
+        &self.far
+    }
+
+    pub(super) fn has_distinct_col_basis(&self) -> bool {
+        self.col_basis.is_some()
     }
 
     /// Number of near-field dense leaf blocks.

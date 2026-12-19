@@ -496,52 +496,115 @@ impl<T: Scalar> Qr<T> {
         scale_mat_pow2(&mut upper, -self.scale_exp);
         upper
     }
+}
 
-    fn apply_reflectors(&self, x: &mut Mat<T>, forward: bool) {
-        let (m, nc, rank) = (x.rows(), x.cols(), self.rank());
-        if rank == 0 || nc == 0 {
-            return;
-        }
-        if nc < DENSE_TRI_DIRECT_COLS || rank <= DENSE_LU_BLOCK || m <= DENSE_LU_UNBLOCKED_MAX {
-            if forward {
-                for j in (0..rank).filter(|&j| self.reflects[j]) {
-                    reflect(&self.reduced.col(j)[j..], x.col_major_mut(), m);
-                }
-            } else {
-                for j in (0..rank).rev().filter(|&j| self.reflects[j]) {
-                    reflect(&self.reduced.col(j)[j..], x.col_major_mut(), m);
-                }
-            }
-            return;
-        }
+fn apply_householder_reflectors<T: Scalar>(
+    reduced: &Mat<T>,
+    reflects: &[bool],
+    x: &mut Mat<T>,
+    forward: bool,
+) {
+    let (m, nc, rank) = (x.rows(), x.cols(), reflects.len());
+    if rank == 0 || nc == 0 {
+        return;
+    }
+    if nc < DENSE_TRI_DIRECT_COLS || rank <= DENSE_LU_BLOCK || m <= DENSE_LU_UNBLOCKED_MAX {
         if forward {
-            let mut j0 = 0;
-            while j0 < rank {
-                let nb = DENSE_LU_BLOCK.min(rank - j0);
-                let (w, t) = build_wy_panel(&self.reduced, &self.reflects, j0, nb);
-                apply_wy(
-                    w.as_ref(),
-                    t.as_ref(),
-                    true,
-                    x.as_mut().sub(j0, m - j0, 0, nc),
-                );
-                j0 += nb;
+            for j in (0..rank).filter(|&j| reflects[j]) {
+                reflect(&reduced.col(j)[j..], x.col_major_mut(), m);
             }
         } else {
-            let mut j1 = rank;
-            while j1 > 0 {
-                let j0 = j1.saturating_sub(DENSE_LU_BLOCK);
-                let nb = j1 - j0;
-                let (w, t) = build_wy_panel(&self.reduced, &self.reflects, j0, nb);
-                apply_wy(
-                    w.as_ref(),
-                    t.as_ref(),
-                    false,
-                    x.as_mut().sub(j0, m - j0, 0, nc),
-                );
-                j1 = j0;
+            for j in (0..rank).rev().filter(|&j| reflects[j]) {
+                reflect(&reduced.col(j)[j..], x.col_major_mut(), m);
             }
         }
+        return;
+    }
+    if forward {
+        let mut j0 = 0;
+        while j0 < rank {
+            let nb = DENSE_LU_BLOCK.min(rank - j0);
+            let (w, t) = build_wy_panel(reduced, reflects, j0, nb);
+            apply_wy(
+                w.as_ref(),
+                t.as_ref(),
+                true,
+                x.as_mut().sub(j0, m - j0, 0, nc),
+            );
+            j0 += nb;
+        }
+    } else {
+        let mut j1 = rank;
+        while j1 > 0 {
+            let j0 = j1.saturating_sub(DENSE_LU_BLOCK);
+            let nb = j1 - j0;
+            let (w, t) = build_wy_panel(reduced, reflects, j0, nb);
+            apply_wy(
+                w.as_ref(),
+                t.as_ref(),
+                false,
+                x.as_mut().sub(j0, m - j0, 0, nc),
+            );
+            j1 = j0;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Reflectors<T> {
+    reduced: Mat<T>,
+    reflects: Vec<bool>,
+}
+
+impl<T: Scalar> Reflectors<T> {
+    pub(crate) fn identity(rows: usize) -> Self {
+        Reflectors {
+            reduced: Mat::zeros(rows, 0),
+            reflects: Vec::new(),
+        }
+    }
+
+    pub(crate) fn stored(&self) -> usize {
+        self.reduced.rows() * self.reduced.cols()
+    }
+
+    pub(crate) fn apply_qh(&self, x: &mut Mat<T>) {
+        apply_householder_reflectors(&self.reduced, &self.reflects, x, true);
+    }
+
+    pub(crate) fn apply_q(&self, x: &mut Mat<T>) {
+        apply_householder_reflectors(&self.reduced, &self.reflects, x, false);
+    }
+
+    pub(crate) fn apply_conj_q(&self, x: &mut Mat<T>) {
+        if self.reflects.is_empty() || x.cols() == 0 {
+            return;
+        }
+        x.col_major_mut().iter_mut().for_each(|v| *v = v.conj());
+        self.apply_q(x);
+        x.col_major_mut().iter_mut().for_each(|v| *v = v.conj());
+    }
+
+    pub(crate) fn demoted(&self) -> Reflectors<T::Low> {
+        Reflectors {
+            reduced: self.reduced.demoted(),
+            reflects: self.reflects.clone(),
+        }
+    }
+}
+
+impl<T: Scalar> Qr<T> {
+    pub(crate) fn into_reflectors(self) -> Reflectors<T> {
+        Reflectors {
+            reduced: self.reduced,
+            reflects: self.reflects,
+        }
+    }
+}
+
+impl<T: Scalar> Qr<T> {
+    fn apply_reflectors(&self, x: &mut Mat<T>, forward: bool) {
+        apply_householder_reflectors(&self.reduced, &self.reflects, x, forward);
     }
 
     pub(crate) fn least_squares(&self, b: MatRef<'_, T>) -> Mat<T> {

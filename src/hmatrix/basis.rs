@@ -814,6 +814,10 @@ impl<T: Scalar> ClusterBasis<T> {
         }
     }
 
+    pub(super) fn node(&self, cluster: usize) -> &BasisNode<T> {
+        &self.nodes[cluster]
+    }
+
     pub(super) fn project(&self, cluster: usize, a: MatRef<'_, T>) -> Mat<T> {
         match &self.nodes[cluster] {
             BasisNode::Leaf(v) => {
