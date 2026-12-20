@@ -109,6 +109,18 @@ impl<T: Scalar> LowRank<T> {
         LowRank { u, v }
     }
 
+    pub(super) fn into_factors(self) -> (Mat<T>, Mat<T>) {
+        (self.u, self.v)
+    }
+
+    pub(super) fn from_dense_truncated(entries: Mat<T>, bound: Bound) -> Result<Self, RslabError> {
+        if entries.rows() == 0 || entries.cols() == 0 {
+            return Ok(LowRank::zero(entries.rows(), entries.cols()));
+        }
+        let (u, v) = cut(&Qr::pivoted(entries, bound.halved()), bound, Norm::Spectral)?;
+        Ok(LowRank { u, v })
+    }
+
     pub(crate) fn promoted(low: &LowRank<T::Low>) -> Self {
         LowRank {
             u: Mat::promoted(&low.u),

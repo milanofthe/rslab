@@ -35,6 +35,7 @@ use crate::parallel::Ordered;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, threads, Work};
 
+use super::low_rank::LowRank;
 use super::matrix::{
     apply_precond_block, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
 };
@@ -79,6 +80,44 @@ impl<T, L: ?Sized> Clone for Factors<'_, T, L> {
     }
 }
 impl<T, L: ?Sized> Copy for Factors<'_, T, L> {}
+
+fn sweep_node<T: Scalar>(
+    nodes: &[Node],
+    pivots: &[OnceLock<Lu<T>>],
+    at: usize,
+    pass: Sweep,
+    x: MatMut<'_, T>,
+    mut recurse: impl FnMut(usize, Sweep, MatMut<'_, T>) -> Result<(), RslabError>,
+    apply_coupling: impl FnOnce(usize, bool, MatRef<'_, T>, MatMut<'_, T>),
+) -> Result<(), RslabError> {
+    let kids = match nodes[at].kind {
+        Kind::Leaf(leaf) => {
+            let lu = pivots[leaf].get().ok_or_else(|| {
+                RslabError::InvalidInput("a solve with a leaf that is not factored".to_string())
+            })?;
+            match pass {
+                Sweep::Forward => lu.forward(x),
+                Sweep::Backward => lu.backward(x),
+                Sweep::BackwardTransposed => lu.backward_transposed(x),
+            }
+            return Ok(());
+        }
+        Kind::Split(kids) => kids,
+    };
+    let (x0, x1) = x.split_rows(nodes[kids[0]].rows);
+    let (coupling, transposed) = match pass {
+        Sweep::Forward => (kids[2], false),
+        Sweep::Backward => (kids[1], false),
+        Sweep::BackwardTransposed => (kids[1], true),
+    };
+    let ((before, mut solved), (after, mut open)) = match pass {
+        Sweep::Backward => ((kids[3], x1), (kids[0], x0)),
+        Sweep::Forward | Sweep::BackwardTransposed => ((kids[0], x0), (kids[3], x1)),
+    };
+    recurse(before, pass, solved.rb_mut())?;
+    apply_coupling(coupling, transposed, solved.rb(), open.rb_mut());
+    recurse(after, pass, open)
+}
 
 impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
     fn side_by_side(
@@ -132,60 +171,161 @@ impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
         if self.grouped && small && x.cols() > SWEEP_GROUP_COLS {
             return self.side_by_side(at, pass, x, SWEEP_GROUP_COLS);
         }
-        let kids = match self.blocks.nodes[at].kind {
-            Kind::Leaf(leaf) => {
-                let lu = self.pivots[leaf].get().ok_or_else(|| {
-                    RslabError::InvalidInput("a solve with a leaf that is not factored".to_string())
-                })?;
-                match pass {
-                    Sweep::Forward => lu.forward(x),
-                    Sweep::Backward => lu.backward(x),
-                    Sweep::BackwardTransposed => lu.backward_transposed(x),
-                }
-                return Ok(());
-            }
-            Kind::Split(kids) => kids,
-        };
-        let (x0, x1) = x.split_rows(self.blocks.nodes[kids[0]].rows);
-        let (coupling, transposed) = match pass {
-            Sweep::Forward => (kids[2], false),
-            Sweep::Backward => (kids[1], false),
-            Sweep::BackwardTransposed => (kids[1], true),
-        };
-        let ((before, mut solved), (after, mut open)) = match pass {
-            Sweep::Backward => ((kids[3], x1), (kids[0], x0)),
-            Sweep::Forward | Sweep::BackwardTransposed => ((kids[0], x0), (kids[3], x1)),
-        };
-        self.sweep(before, pass, solved.rb_mut())?;
-        if !transposed {
-            if let Some(sched) = self.apply {
-                let enough_work = self.blocks.nodes[coupling]
-                    .stored
-                    .saturating_mul(solved.cols())
-                    >= COUPLING_SCHEDULE_MIN_SCALARS;
-                if enough_work {
-                    if let Some(schedule) = sched.schedules[coupling].as_deref() {
-                        schedule.apply_add(
-                            sched.places,
-                            sched.leaves,
-                            -T::one(),
-                            solved.rb(),
-                            open.rb_mut(),
-                        );
-                        return self.sweep(after, pass, open);
+        sweep_node(
+            self.blocks.nodes,
+            self.pivots,
+            at,
+            pass,
+            x,
+            |node, p, v| self.sweep(node, p, v),
+            |coupling, transposed, solved, open| {
+                if !transposed {
+                    if let Some(sched) = self.apply {
+                        let enough_work = self.blocks.nodes[coupling]
+                            .stored
+                            .saturating_mul(solved.cols())
+                            >= COUPLING_SCHEDULE_MIN_SCALARS;
+                        if enough_work {
+                            if let Some(schedule) = sched.schedules[coupling].as_deref() {
+                                schedule.apply_add(
+                                    sched.places,
+                                    sched.leaves,
+                                    -T::one(),
+                                    solved,
+                                    open,
+                                );
+                                return;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        self.blocks
-            .apply_add(coupling, transposed, -T::one(), solved.rb(), open.rb_mut());
-        self.sweep(after, pass, open)
+                self.blocks
+                    .apply_add(coupling, transposed, -T::one(), solved, open);
+            },
+        )
     }
 }
 
-struct Elimination<'a, T> {
-    plan: &'a Plan<'a>,
+#[derive(Clone, Copy)]
+pub(super) enum BlockKind {
+    Split,
+    Dense,
+    LowRank(usize),
+}
+
+pub(super) enum LowRankRef<'a, T> {
+    Borrowed(&'a LowRank<T>),
+    Owned(LowRank<T>),
+}
+
+impl<T> LowRankRef<'_, T> {
+    fn as_ref(&self) -> &LowRank<T> {
+        match self {
+            LowRankRef::Borrowed(l) => l,
+            LowRankRef::Owned(l) => l,
+        }
+    }
+}
+
+pub(super) trait FactorStore<T: Scalar>: Sync {
+    fn leaf_count(&self) -> usize;
+    fn apply_add(&self, at: usize, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>);
+    fn to_dense(&self, at: usize, transposed: bool, out: MatMut<'_, T>);
+    fn block_kind(&self, at: usize) -> BlockKind;
+    fn dense_leaf(&self, at: usize) -> Option<&Mat<T>>;
+    fn low_rank_leaf(&self, at: usize) -> Option<LowRankRef<'_, T>>;
+    fn take_for_factor(&self, leaf: usize) -> Result<Leaf<T>, RslabError>;
+    fn take_for_solve(&self, leaf: usize, bound: Bound) -> Result<Leaf<T>, RslabError>;
+    fn finish_solve(&self, block: usize, leaf: usize, solved: Leaf<T>) -> Result<(), RslabError>;
+    fn finish_done(&self, _at: usize) -> Result<(), RslabError> {
+        Ok(())
+    }
+}
+
+struct H1Store<'a, T> {
+    nodes: &'a [Node],
     leaves: Ordered<Leaf<T>>,
+}
+
+impl<T: Scalar> FactorStore<T> for H1Store<'_, T> {
+    fn leaf_count(&self) -> usize {
+        self.leaves.len()
+    }
+
+    fn apply_add(&self, at: usize, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>) {
+        let blocks = Blocks {
+            nodes: self.nodes,
+            leaves: &self.leaves,
+        };
+        blocks.apply_add(at, transposed, alpha, x, y);
+    }
+
+    fn to_dense(&self, at: usize, transposed: bool, out: MatMut<'_, T>) {
+        let blocks = Blocks {
+            nodes: self.nodes,
+            leaves: &self.leaves,
+        };
+        blocks.to_dense(at, transposed, out);
+    }
+
+    fn block_kind(&self, at: usize) -> BlockKind {
+        let Some(node) = self.nodes.get(at) else {
+            return BlockKind::Split;
+        };
+        let Kind::Leaf(leaf) = node.kind else {
+            return BlockKind::Split;
+        };
+        match self.leaves.read(leaf) {
+            Leaf::Dense(_) => BlockKind::Dense,
+            Leaf::LowRank(lr) => BlockKind::LowRank(lr.rank()),
+        }
+    }
+
+    fn dense_leaf(&self, at: usize) -> Option<&Mat<T>> {
+        let Kind::Leaf(leaf) = self.nodes.get(at)?.kind else {
+            return None;
+        };
+        match self.leaves.read(leaf) {
+            Leaf::Dense(m) => Some(m),
+            Leaf::LowRank(_) => None,
+        }
+    }
+
+    fn low_rank_leaf(&self, at: usize) -> Option<LowRankRef<'_, T>> {
+        let Kind::Leaf(leaf) = self.nodes.get(at)?.kind else {
+            return None;
+        };
+        match self.leaves.read(leaf) {
+            Leaf::LowRank(lr) => Some(LowRankRef::Borrowed(lr)),
+            Leaf::Dense(_) => None,
+        }
+    }
+
+    fn take_for_factor(&self, leaf: usize) -> Result<Leaf<T>, RslabError> {
+        // SAFETY: the graph runs Factor after all updates to leaf and before
+        // any downstream read of leaf.
+        let held = unsafe { self.leaves.write(leaf) };
+        Ok(std::mem::replace(held, Leaf::Dense(Mat::zeros(0, 0))))
+    }
+
+    fn take_for_solve(&self, leaf: usize, _bound: Bound) -> Result<Leaf<T>, RslabError> {
+        // SAFETY: the graph runs Solve after all updates to leaf and before
+        // any downstream read of leaf.
+        let held = unsafe { self.leaves.write(leaf) };
+        Ok(std::mem::replace(held, Leaf::Dense(Mat::zeros(0, 0))))
+    }
+
+    fn finish_solve(&self, _block: usize, leaf: usize, solved: Leaf<T>) -> Result<(), RslabError> {
+        // SAFETY: exclusive ownership of leaf during Solve.
+        let held = unsafe { self.leaves.write(leaf) };
+        *held = solved;
+        Ok(())
+    }
+}
+
+struct Elimination<'a, T, S> {
+    plan: &'a Plan<'a>,
+    store: &'a S,
     pivots: Vec<OnceLock<Lu<T>>>,
     sums: Vec<Mutex<Option<Box<Sum<T>>>>>,
     bound: Bound,
@@ -193,14 +333,7 @@ struct Elimination<'a, T> {
     raised: AtomicUsize,
 }
 
-impl<T: Scalar> Elimination<'_, T> {
-    fn blocks(&self) -> Blocks<'_, Ordered<Leaf<T>>> {
-        Blocks {
-            nodes: self.plan.nodes,
-            leaves: &self.leaves,
-        }
-    }
-
+impl<T: Scalar, S: FactorStore<T>> Elimination<'_, T, S> {
     fn taken(&self, at: usize) -> Option<Box<Sum<T>>> {
         lock(&self.sums[at]).take()
     }
@@ -213,13 +346,23 @@ impl<T: Scalar> Elimination<'_, T> {
         f(sum)
     }
 
+    fn sweep_pivot(&self, at: usize, pass: Sweep, x: MatMut<'_, T>) -> Result<(), RslabError> {
+        sweep_node(
+            self.plan.nodes,
+            &self.pivots,
+            at,
+            pass,
+            x,
+            |node, p, v| self.sweep_pivot(node, p, v),
+            |coupling, transposed, solved, open| {
+                self.store
+                    .apply_add(coupling, transposed, -T::one(), solved, open);
+            },
+        )
+    }
+
     fn product(&self, into: usize, left: usize, right: usize) -> Result<(), RslabError> {
         let (plan, one) = (self.plan, T::one());
-        let held = |at: usize| match plan.nodes.get(at)?.kind {
-            Kind::Leaf(leaf) => Some(self.leaves.read(leaf)),
-            Kind::Split(_) => None,
-        };
-        let (a, b) = (held(left), held(right));
         let (rows, inner, cols) = (
             plan.spots[left].rows as usize,
             plan.spots[left].cols as usize,
@@ -227,22 +370,12 @@ impl<T: Scalar> Elimination<'_, T> {
         );
         let left_times = |x: MatRef<'_, T>| {
             let mut product = Mat::zeros(rows, x.cols());
-            match a {
-                Some(leaf) => leaf.apply_add(false, one, x, product.as_mut()),
-                None => self
-                    .blocks()
-                    .apply_add(left, false, one, x, product.as_mut()),
-            }
+            self.store.apply_add(left, false, one, x, product.as_mut());
             product
         };
         let times_right = |x: MatRef<'_, T>| {
             let mut product = Mat::zeros(cols, x.cols());
-            match b {
-                Some(leaf) => leaf.apply_add(true, one, x, product.as_mut()),
-                None => self
-                    .blocks()
-                    .apply_add(right, true, one, x, product.as_mut()),
-            }
+            self.store.apply_add(right, true, one, x, product.as_mut());
             product
         };
         let add = |u: MatRef<'_, T>, v: MatRef<'_, T>| {
@@ -251,38 +384,71 @@ impl<T: Scalar> Elimination<'_, T> {
         };
         let dense_of = |at: usize, transposed: bool, r: usize, c: usize| {
             let mut out = Mat::zeros(r, c);
-            self.blocks().to_dense(at, transposed, out.as_mut());
+            self.store.to_dense(at, transposed, out.as_mut());
             out
         };
-        match (a, b) {
-            (Some(Leaf::LowRank(a)), Some(Leaf::LowRank(b))) if b.rank() < a.rank() => {
-                let (u, v) = b.factors();
+        match (self.store.block_kind(left), self.store.block_kind(right)) {
+            (BlockKind::LowRank(0), _) | (_, BlockKind::LowRank(0)) => Ok(()),
+            (BlockKind::LowRank(ra), BlockKind::LowRank(rb)) if rb < ra => {
+                let Some(b) = self.store.low_rank_leaf(right) else {
+                    return Ok(());
+                };
+                let (u, v) = b.as_ref().factors();
                 add(left_times(u).as_ref(), v)
             }
-            (Some(Leaf::LowRank(a)), _) => {
-                let (u, v) = a.factors();
+            (BlockKind::LowRank(_), _) => {
+                let Some(a) = self.store.low_rank_leaf(left) else {
+                    return Ok(());
+                };
+                let (u, v) = a.as_ref().factors();
                 add(u, times_right(v).as_ref())
             }
-            (_, Some(Leaf::LowRank(b))) => {
-                let (u, v) = b.factors();
+            (_, BlockKind::LowRank(_)) => {
+                let Some(b) = self.store.low_rank_leaf(right) else {
+                    return Ok(());
+                };
+                let (u, v) = b.as_ref().factors();
                 add(left_times(u).as_ref(), v)
             }
-            (Some(Leaf::Dense(a)), Some(Leaf::Dense(b))) => add(a.as_ref(), b.as_ref().t()),
-            (Some(Leaf::Dense(a)), None) if rows <= inner => add(
-                Mat::identity(rows).as_ref(),
-                times_right(a.as_ref().t()).as_ref(),
-            ),
-            (Some(Leaf::Dense(a)), None) => {
+            (BlockKind::Dense, BlockKind::Dense) => {
+                let (Some(a), Some(b)) =
+                    (self.store.dense_leaf(left), self.store.dense_leaf(right))
+                else {
+                    return Ok(());
+                };
+                add(a.as_ref(), b.as_ref().t())
+            }
+            (BlockKind::Dense, BlockKind::Split) if rows <= inner => {
+                let Some(a) = self.store.dense_leaf(left) else {
+                    return Ok(());
+                };
+                add(
+                    Mat::identity(rows).as_ref(),
+                    times_right(a.as_ref().t()).as_ref(),
+                )
+            }
+            (BlockKind::Dense, BlockKind::Split) => {
+                let Some(a) = self.store.dense_leaf(left) else {
+                    return Ok(());
+                };
                 add(a.as_ref(), dense_of(right, true, cols, inner).as_ref())
             }
-            (None, Some(Leaf::Dense(b))) if cols <= inner => add(
-                left_times(b.as_ref()).as_ref(),
-                Mat::identity(cols).as_ref(),
-            ),
-            (None, Some(Leaf::Dense(b))) => {
+            (BlockKind::Split, BlockKind::Dense) if cols <= inner => {
+                let Some(b) = self.store.dense_leaf(right) else {
+                    return Ok(());
+                };
+                add(
+                    left_times(b.as_ref()).as_ref(),
+                    Mat::identity(cols).as_ref(),
+                )
+            }
+            (BlockKind::Split, BlockKind::Dense) => {
+                let Some(b) = self.store.dense_leaf(right) else {
+                    return Ok(());
+                };
                 add(dense_of(left, false, rows, inner).as_ref(), b.as_ref().t())
             }
-            (None, None) => add(
+            (BlockKind::Split, BlockKind::Split) => add(
                 dense_of(left, false, rows, inner).as_ref(),
                 dense_of(right, true, cols, inner).as_ref(),
             ),
@@ -324,23 +490,18 @@ impl<T: Scalar> Elimination<'_, T> {
                 let _s = rsprobe::scope!(TRACE, "product");
                 self.product(into as usize, left as usize, right as usize)
             }
-            Op::Done(_) => Ok(()),
+            Op::Done(at) => self.store.finish_done(at as usize),
             Op::Factor { at, leaf } => {
                 let _s = rsprobe::scope!(TRACE, "leaf");
                 let (at, leaf) = (at as usize, leaf as usize);
-                // SAFETY: the graph runs this operation after those that
-                // updated the leaf and before those that read it.
-                let held = unsafe { self.leaves.write(leaf) };
+                let mut held = self.store.take_for_factor(leaf)?;
                 if let Some(sum) = self.taken(at) {
-                    sum.add_to(held, self.bound)?;
+                    sum.add_to(&mut held, self.bound)?;
                 }
-                let entries = match std::mem::replace(held, Leaf::Dense(Mat::zeros(0, 0))) {
-                    Leaf::Dense(entries) => entries,
-                    Leaf::LowRank(_) => {
-                        return Err(RslabError::InvalidInput(
-                            "a block of a cluster with itself is admissible".to_string(),
-                        ))
-                    }
+                let Leaf::Dense(entries) = held else {
+                    return Err(RslabError::InvalidInput(
+                        "a block of a cluster with itself is admissible".to_string(),
+                    ));
                 };
                 let (lu, raised) = Lu::factor_raising(entries, self.floor)
                     .ok_or(RslabError::NumericallyRankDeficient)?;
@@ -356,36 +517,102 @@ impl<T: Scalar> Elimination<'_, T> {
             } => {
                 let _s = rsprobe::scope!(TRACE, "solve");
                 let (pivot, block, leaf) = (pivot as usize, block as usize, leaf as usize);
-                // SAFETY: the graph runs this operation after those that
-                // updated the leaf and before those that read it.
-                let held = unsafe { self.leaves.write(leaf) };
+                let mut held = self.store.take_for_solve(leaf, self.bound)?;
                 if let Some(sum) = self.taken(block) {
-                    sum.add_to(held, self.bound)?;
+                    sum.add_to(&mut held, self.bound)?;
                 }
-                let factors = Factors {
-                    blocks: self.blocks(),
-                    pivots: &self.pivots[..],
-                    apply: None,
-                    grouped: false,
-                };
-                let _s = rsprobe::scope!(TRACE, "sweep");
-                match (held, side) {
-                    (Leaf::Dense(entries), Side::Lower) => {
-                        factors.sweep(pivot, Sweep::Forward, entries.as_mut())
-                    }
-                    (Leaf::LowRank(block), Side::Lower) => {
-                        factors.sweep(pivot, Sweep::Forward, block.factors_mut().0)
-                    }
-                    (Leaf::Dense(entries), Side::Upper) => {
-                        factors.sweep(pivot, Sweep::BackwardTransposed, entries.as_mut().t())
-                    }
-                    (Leaf::LowRank(block), Side::Upper) => {
-                        factors.sweep(pivot, Sweep::BackwardTransposed, block.factors_mut().1)
+                {
+                    let _s = rsprobe::scope!(TRACE, "sweep");
+                    match (&mut held, side) {
+                        (Leaf::Dense(entries), Side::Lower) => {
+                            self.sweep_pivot(pivot, Sweep::Forward, entries.as_mut())?;
+                        }
+                        (Leaf::LowRank(block), Side::Lower) => {
+                            self.sweep_pivot(pivot, Sweep::Forward, block.factors_mut().0)?;
+                        }
+                        (Leaf::Dense(entries), Side::Upper) => {
+                            self.sweep_pivot(
+                                pivot,
+                                Sweep::BackwardTransposed,
+                                entries.as_mut().t(),
+                            )?;
+                        }
+                        (Leaf::LowRank(block), Side::Upper) => {
+                            self.sweep_pivot(
+                                pivot,
+                                Sweep::BackwardTransposed,
+                                block.factors_mut().1,
+                            )?;
+                        }
                     }
                 }
+                self.store.finish_solve(block, leaf, held)
             }
         }
     }
+}
+
+pub(super) type Pivots<T> = Vec<OnceLock<Lu<T>>>;
+
+pub(super) fn run_elimination<T: Scalar, S: FactorStore<T>>(
+    plan: &Plan<'_>,
+    store: &S,
+    barriers: &[bool],
+    bound: Bound,
+    floor: f64,
+) -> Result<(Pivots<T>, usize), RslabError> {
+    let work = Elimination {
+        plan,
+        store,
+        pivots: (0..store.leaf_count()).map(|_| OnceLock::new()).collect(),
+        sums: (0..plan.spots.len()).map(|_| Mutex::new(None)).collect(),
+        bound,
+        floor,
+        raised: AtomicUsize::new(0),
+    };
+    if threads() == 1 {
+        plan.ops.iter().try_for_each(|&op| work.run(op))?;
+    } else {
+        let graph = {
+            let _s = rsprobe::scope!(DEBUG, "graph");
+            plan.graph_with_barriers(barriers)
+        };
+        let (failed, error) = (AtomicBool::new(false), Mutex::new(None));
+        let probed = rsprobe::active!();
+        let took: Vec<AtomicU64> = if probed {
+            plan.ops.iter().map(|_| AtomicU64::new(0)).collect()
+        } else {
+            Vec::new()
+        };
+        graph.run(&|at| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let started = probed.then(Instant::now);
+            if let Err(e) = work.run(plan.ops[at]) {
+                failed.store(true, Ordering::Relaxed);
+                lock(&error).get_or_insert(e);
+            }
+            if let Some(started) = started {
+                took[at].store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        });
+        if probed {
+            let took: Vec<u64> = took.iter().map(|ns| ns.load(Ordering::Relaxed)).collect();
+            let chain = graph.longest(&took);
+            rsprobe::add!(DEBUG, "work_ns", took.iter().sum::<u64>() as usize);
+            rsprobe::add!(
+                DEBUG,
+                "chain_ns",
+                chain.iter().map(|&at| took[at]).sum::<u64>() as usize
+            );
+        }
+        if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+    }
+    let raised = work.raised.into_inner();
+    Ok((work.pivots, raised))
 }
 
 /// The LU factorization of an [`HMatrix`] at a truncation tolerance
@@ -528,13 +755,7 @@ pub(super) fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
     }
 }
 
-fn build_coupling_schedules<T: Scalar>(
-    nodes: &[Node],
-    places: &[Place],
-    leaves: &[Leaf<T>],
-) -> Vec<Option<Box<Schedule>>> {
-    let mut schedules: Vec<Option<Box<Schedule>>> = (0..nodes.len()).map(|_| None).collect();
-    let mut subset = Vec::new();
+pub(super) fn for_each_off_diag_coupling(nodes: &[Node], mut f: impl FnMut(usize, (usize, usize))) {
     let mut stack = vec![(0usize, 0usize, 0usize)];
     while let Some((at, row0, col0)) = stack.pop() {
         let Kind::Split(kids) = nodes[at].kind else {
@@ -542,20 +763,30 @@ fn build_coupling_schedules<T: Scalar>(
         };
         let r0 = nodes[kids[0]].rows;
         let c0 = nodes[kids[0]].cols;
-        for &(coupling, origin) in &[(kids[2], (row0 + r0, col0)), (kids[1], (row0, col0 + c0))] {
-            if matches!(nodes[coupling].kind, Kind::Split(_)) && nodes[coupling].stored > 0 {
-                subset.clear();
-                collect_leaves(nodes, coupling, &mut subset);
-                let sched =
-                    Schedule::for_leaves(nodes[coupling].rows, origin, places, leaves, &subset);
-                if sched.slabs_len() > 1 {
-                    schedules[coupling] = Some(Box::new(sched));
-                }
-            }
-        }
+        f(kids[2], (row0 + r0, col0));
+        f(kids[1], (row0, col0 + c0));
         stack.push((kids[0], row0, col0));
         stack.push((kids[3], row0 + r0, col0 + c0));
     }
+}
+
+fn build_coupling_schedules<T: Scalar>(
+    nodes: &[Node],
+    places: &[Place],
+    leaves: &[Leaf<T>],
+) -> Vec<Option<Box<Schedule>>> {
+    let mut schedules: Vec<Option<Box<Schedule>>> = (0..nodes.len()).map(|_| None).collect();
+    let mut subset = Vec::new();
+    for_each_off_diag_coupling(nodes, |coupling, origin| {
+        if matches!(nodes[coupling].kind, Kind::Split(_)) && nodes[coupling].stored > 0 {
+            subset.clear();
+            collect_leaves(nodes, coupling, &mut subset);
+            let sched = Schedule::for_leaves(nodes[coupling].rows, origin, places, leaves, &subset);
+            if sched.slabs_len() > 1 {
+                schedules[coupling] = Some(Box::new(sched));
+            }
+        }
+    });
     schedules
 }
 
@@ -572,58 +803,12 @@ fn eliminated<T: Scalar>(
             let _s = rsprobe::scope!(DEBUG, "plan");
             Plan::new(&nodes)?
         };
-        let work = Elimination {
-            plan: &plan,
-            pivots: leaves.iter().map(|_| OnceLock::new()).collect(),
+        let store = H1Store {
+            nodes: &nodes,
             leaves: Ordered::new(leaves),
-            sums: (0..plan.spots.len()).map(|_| Mutex::new(None)).collect(),
-            bound,
-            floor,
-            raised: AtomicUsize::new(0),
         };
-        if threads() == 1 {
-            plan.ops.iter().try_for_each(|&op| work.run(op))?;
-        } else {
-            let graph = {
-                let _s = rsprobe::scope!(DEBUG, "graph");
-                plan.graph()
-            };
-            let (failed, error) = (AtomicBool::new(false), Mutex::new(None));
-            let probed = rsprobe::active!();
-            let took: Vec<AtomicU64> = if probed {
-                plan.ops.iter().map(|_| AtomicU64::new(0)).collect()
-            } else {
-                Vec::new()
-            };
-            graph.run(&|at| {
-                if failed.load(Ordering::Relaxed) {
-                    return;
-                }
-                let started = probed.then(Instant::now);
-                if let Err(e) = work.run(plan.ops[at]) {
-                    failed.store(true, Ordering::Relaxed);
-                    lock(&error).get_or_insert(e);
-                }
-                if let Some(started) = started {
-                    took[at].store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
-            });
-            if probed {
-                let took: Vec<u64> = took.iter().map(|ns| ns.load(Ordering::Relaxed)).collect();
-                let chain = graph.longest(&took);
-                rsprobe::add!(DEBUG, "work_ns", took.iter().sum::<u64>() as usize);
-                rsprobe::add!(
-                    DEBUG,
-                    "chain_ns",
-                    chain.iter().map(|&at| took[at]).sum::<u64>() as usize
-                );
-            }
-            if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                return Err(e);
-            }
-        }
-        let raised = work.raised.into_inner();
-        (work.leaves.into_inner(), work.pivots, raised)
+        let (pivots, raised) = run_elimination(&plan, &store, &[], bound, floor)?;
+        (store.leaves.into_inner(), pivots, raised)
     };
     for at in (0..nodes.len()).rev() {
         nodes[at].stored = match nodes[at].kind {

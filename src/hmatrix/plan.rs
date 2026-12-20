@@ -312,7 +312,7 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub(super) fn graph(&self) -> Graph {
+    pub(super) fn graph_with_barriers(&self, barriers: &[bool]) -> Graph {
         let sums = self.spots.len();
         let nodes = self.nodes.len();
         let resources = sums + nodes;
@@ -324,6 +324,7 @@ impl<'a> Plan<'a> {
         };
         let mut push_of = vec![NONE; nodes];
         let mut gate_idx = 0;
+        let mut desc_stack = Vec::new();
         for (op, &what) in self.ops.iter().enumerate() {
             let op = op as u32;
             if let Some(&(gop, gate)) = self.gates.get(gate_idx) {
@@ -374,10 +375,26 @@ impl<'a> Plan<'a> {
                 }
                 Op::Done(at) => {
                     let at = at as usize;
-                    for kid in self.spots[at].kids.into_iter().flatten() {
-                        uses.read(op, sums + kid as usize);
+                    if barriers.get(at).copied().unwrap_or(false) {
+                        desc_stack.clear();
+                        desc_stack.push(at);
+                        while let Some(cur) = desc_stack.pop() {
+                            uses.write(op, sums + cur);
+                            if let Some(kids) = self.spots[cur].kids {
+                                for kid in kids {
+                                    let kid = kid as usize;
+                                    if kid < nodes {
+                                        desc_stack.push(kid);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for kid in self.spots[at].kids.into_iter().flatten() {
+                            uses.read(op, sums + kid as usize);
+                        }
+                        uses.write(op, sums + at);
                     }
-                    uses.write(op, sums + at);
                 }
             }
         }

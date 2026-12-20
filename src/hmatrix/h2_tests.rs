@@ -508,7 +508,7 @@ fn h2_compression_and_hybrid_couplings_on_larger_grid() {
     }
 }
 
-fn h2_ulv_exact_and_approx<T: Sample>() {
+fn h2_native_lu_exact_and_approx<T: Sample>() {
     let mut rng = Rng::new(71);
     let aca_tol = T::UNIT_ROUNDOFF.sqrt();
     let h2_tol = T::UNIT_ROUNDOFF.sqrt();
@@ -533,19 +533,21 @@ fn h2_ulv_exact_and_approx<T: Sample>() {
             H2Matrix::build(&tree, &src, &opts).unwrap()
         };
 
-        let exact_ulv = h2.lu(0.0, 0.0).unwrap();
-        assert_eq!(exact_ulv.n(), n);
-        assert_eq!(exact_ulv.raised(), 0);
-        assert!(exact_ulv.bytes() > 0);
+        let exact_lu = h2.lu(0.0, 0.0).unwrap();
+        assert_eq!(exact_lu.raised(), 0);
+        assert!(exact_lu.bytes() > 0);
         assert_eq!(
-            exact_ulv.bytes(),
-            exact_ulv.rotation_bytes() + exact_ulv.factor_bytes()
+            exact_lu.bytes(),
+            exact_lu.basis_bytes()
+                + exact_lu.near_bytes()
+                + exact_lu.far_bytes()
+                + exact_lu.pivot_bytes()
         );
 
         let nrhs = 4usize;
         let b: Mat<T> = random(n, nrhs, &mut rng);
         let mut x = vec![T::zero(); n * nrhs];
-        exact_ulv
+        exact_lu
             .apply_block(b.col_major(), &mut x, nrhs, n)
             .unwrap();
         let mut ax = vec![T::zero(); n * nrhs];
@@ -555,11 +557,11 @@ fn h2_ulv_exact_and_approx<T: Sample>() {
         let rel = distance(&m_ax, &b) / frobenius(&b);
         assert!(
             rel <= exact_bound,
-            "H2Ulv exact solve failed (sym={symmetric}, {nx}x{ny}): rel={rel:.3e} > {exact_bound:.3e}"
+            "native H2Lu exact solve failed (sym={symmetric}, {nx}x{ny}): rel={rel:.3e} > {exact_bound:.3e}"
         );
 
         let mut x1 = vec![T::zero(); n];
-        exact_ulv.apply(b.col(0), &mut x1).unwrap();
+        exact_lu.apply(b.col(0), &mut x1).unwrap();
         let mut ax1 = vec![T::zero(); n];
         h2.apply(&x1, &mut ax1);
         let m_ax1 = Mat::from_col_major(n, 1, ax1);
@@ -567,46 +569,45 @@ fn h2_ulv_exact_and_approx<T: Sample>() {
         let rel1 = distance(&m_ax1, &m_b1) / frobenius(&m_b1);
         assert!(rel1 <= exact_bound);
 
-        let approx_ulv = h2.lu(approx_tol, 0.0).unwrap();
+        let approx_lu = h2.lu(approx_tol, 0.0).unwrap();
         let settings = KrylovSettings::default()
             .with_tol(T::UNIT_ROUNDOFF.sqrt())
             .with_max_iter(40);
-        let res = gmres(&h2, b.col(0), &approx_ulv, &settings, None).unwrap();
+        let res = gmres(&h2, b.col(0), &approx_lu, &settings, None).unwrap();
         assert!(
             res.converged,
-            "H2Ulv approx GMRES did not converge (sym={symmetric}, {nx}x{ny})"
+            "native H2Lu approx GMRES did not converge (sym={symmetric}, {nx}x{ny})"
         );
-        let blk =
-            gmres_block(&h2, b.col_major(), nrhs, &approx_ulv, &settings, None, None).unwrap();
+        let blk = gmres_block(&h2, b.col_major(), nrhs, &approx_lu, &settings, None, None).unwrap();
         assert!(
             blk.converged,
-            "H2Ulv approx block GMRES did not converge (sym={symmetric}, {nx}x{ny})"
+            "native H2Lu approx block GMRES did not converge (sym={symmetric}, {nx}x{ny})"
         );
     }
 }
 
 #[test]
-fn h2_ulv_exact_and_approx_on_every_scalar() {
-    on_every_scalar!(h2_ulv_exact_and_approx);
+fn h2_native_lu_exact_and_approx_on_every_scalar() {
+    on_every_scalar!(h2_native_lu_exact_and_approx);
 }
 
 #[test]
-fn h2_ulv_thread_determinism_into_lu_and_demoted() {
+fn h2_native_lu_thread_determinism_into_lu_and_demoted() {
     type C = Complex<f64>;
     let (tree, src) = KernelSource::<C>::symmetric_grid(16, 16, 16, 1.5, 1e-6, 1.8);
     let n = tree.n();
     let opts = H2Options::new(1e-4);
     let h2 = H2Matrix::build_symmetric(&tree, &src, &opts).unwrap();
-    let ulv = h2.lu(1e-3, 0.0).unwrap();
-    let ulv_into = h2.clone().into_lu(1e-3, 0.0).unwrap();
+    let fac = h2.lu(1e-3, 0.0).unwrap();
+    let fac_into = h2.clone().into_lu(1e-3, 0.0).unwrap();
 
     let mut rng = Rng::new(83);
     let x: Mat<C> = random(n, 8, &mut rng);
     let mut z1 = vec![C::zero(); n * 8];
     let mut z_into = vec![C::zero(); n * 8];
     on(1, || {
-        ulv.apply_block(x.col_major(), &mut z1, 8, n).unwrap();
-        ulv_into
+        fac.apply_block(x.col_major(), &mut z1, 8, n).unwrap();
+        fac_into
             .apply_block(x.col_major(), &mut z_into, 8, n)
             .unwrap();
     });
@@ -614,16 +615,16 @@ fn h2_ulv_thread_determinism_into_lu_and_demoted() {
 
     for &t in &THREADS {
         let mut zt = vec![C::zero(); n * 8];
-        let ulv_t = on(t, || h2.lu(1e-3, 0.0).unwrap());
+        let fac_t = on(t, || h2.lu(1e-3, 0.0).unwrap());
         on(t, || {
-            ulv_t.apply_block(x.col_major(), &mut zt, 8, n).unwrap();
+            fac_t.apply_block(x.col_major(), &mut zt, 8, n).unwrap();
         });
-        assert_eq!(z1, zt, "H2Ulv differed on {t} threads");
+        assert_eq!(z1, zt, "native H2Lu differed on {t} threads");
     }
 
-    let ulv_low = ulv.demoted();
-    assert_eq!(ulv_low.bytes() * 2, ulv.bytes());
-    let mixed = MixedPrecision::new(ulv_low);
+    let fac_low = fac.demoted();
+    assert_eq!(fac_low.bytes() * 2, fac.bytes());
+    let mixed = MixedPrecision::new(fac_low);
     let b: Mat<C> = random(n, 1, &mut rng);
     let res = gmres(
         &h2,
@@ -633,11 +634,11 @@ fn h2_ulv_thread_determinism_into_lu_and_demoted() {
         None,
     )
     .unwrap();
-    assert!(res.converged, "MixedPrecision H2Ulv::demoted GMRES failed");
+    assert!(res.converged, "MixedPrecision H2Lu::demoted GMRES failed");
 }
 
 #[test]
-fn h2_ulv_matched_unsymmetric_and_entry_cache_consistency() {
+fn h2_native_lu_matched_unsymmetric_and_entry_cache_consistency() {
     type C = Complex<f64>;
     let nx = 14usize;
     let ny = 14usize;
@@ -688,28 +689,28 @@ fn h2_ulv_matched_unsymmetric_and_entry_cache_consistency() {
     let opts = H2Options::new(1e-6);
     let h2 = H2Matrix::build(&tree, &src, &opts).unwrap();
 
-    let ulv_exact = h2.lu(0.0, 0.0).unwrap();
-    assert_eq!(ulv_exact.raised(), 0);
+    let lu_exact = h2.lu(0.0, 0.0).unwrap();
+    assert_eq!(lu_exact.raised(), 0);
     let mut rng = Rng::new(97);
     let b: Mat<C> = random(n, 4, &mut rng);
     let mut x = vec![C::zero(); n * 4];
-    ulv_exact.apply_block(b.col_major(), &mut x, 4, n).unwrap();
+    lu_exact.apply_block(b.col_major(), &mut x, 4, n).unwrap();
     let mut ax = vec![C::zero(); n * 4];
     h2.apply_block(&x, &mut ax, 4);
     let exact_bound = LAPACK_THRESHOLD * (n as f64) * C::EPSILON;
     let rel = distance(&Mat::from_col_major(n, 4, ax), &b) / frobenius(&b);
     assert!(
         rel <= exact_bound,
-        "matched-like H2Ulv exact solve rel={rel:.3e} > {exact_bound:.3e}"
+        "matched-like native H2Lu exact solve rel={rel:.3e} > {exact_bound:.3e}"
     );
 
-    let ulv_pc = h2.lu(1e-6, 0.0).unwrap();
-    assert_eq!(ulv_pc.raised(), 0);
+    let lu_pc = h2.lu(1e-6, 0.0).unwrap();
+    assert_eq!(lu_pc.raised(), 0);
     let res = gmres_block(
         &h2,
         b.col_major(),
         4,
-        &ulv_pc,
+        &lu_pc,
         &KrylovSettings::default().with_tol(1e-9).with_max_iter(15),
         None,
         None,
@@ -717,7 +718,7 @@ fn h2_ulv_matched_unsymmetric_and_entry_cache_consistency() {
     .unwrap();
     assert!(
         res.converged,
-        "matched-like H2Ulv(1e-6) GMRES did not converge in 15 iters (got {} iters)",
+        "matched-like native H2Lu(1e-6) GMRES did not converge in 15 iters (got {} iters)",
         res.iters
     );
 
@@ -883,12 +884,12 @@ fn h2_per_block_error_entries_trait_and_memory_plan() {
     assert!(lr_h.rank() > 0 && lr_h2.rank() > 0);
 
     let plan = h2.lu_memory_plan(tol, 4).unwrap();
-    let ulv = h2.lu(tol, 0.0).unwrap();
+    let native_lu = h2.lu(tol, 0.0).unwrap();
     assert_eq!(plan.analysis_bytes, h2.bytes() as u64);
-    assert!(plan.factor_bytes >= ulv.bytes() as u64);
+    assert!(plan.factor_bytes >= native_lu.bytes() as u64);
     assert!(plan.peak_bytes() >= plan.resident_bytes() + plan.solve_bytes);
-    assert!(ulv.apply_bytes(4) > 0);
-    assert_eq!(ulv.apply_bytes(0), 0);
+    assert!(native_lu.apply_bytes(4) > 0);
+    assert_eq!(native_lu.apply_bytes(0), 0);
 
     let hlu = h.lu(tol, 0.0).unwrap();
     let h2lu = hlu.into_h2(&tree, &H2Options::new(tol)).unwrap();
@@ -897,38 +898,86 @@ fn h2_per_block_error_entries_trait_and_memory_plan() {
 }
 
 #[test]
-fn h2_ulv_mid_level_deferral_and_schur_accuracy() {
+fn h2_native_lu_oscillatory_accuracy_matches_hlu() {
     type C = Complex<f64>;
-    let tol = 1e-4;
-    let (tree, mut src) = KernelSource::<C>::unsymmetric_grid(16, 16, 16, 1.5, tol, 3.0);
-    src.diagonal = C::new(4.0, 0.2);
-    let h2 = H2Matrix::build(&tree, &src, &H2Options::new(tol)).unwrap();
-    let ulv = h2.clone().into_lu(tol, 5.0).unwrap();
-    let n = tree.n();
-    let mut rng = Rng::new(71);
-    let rhs: Vec<C> = (0..n).map(|_| C::sample(&mut rng)).collect();
-    let settings = KrylovSettings::default().with_tol(1e-8).with_max_iter(60);
-    let res = gmres(&h2, &rhs, &ulv, &settings, None).unwrap();
-    assert!(
-        res.converged,
-        "deferred-pivot ULV failed to converge: iters={}, rel={:.3e}",
-        res.iters, res.final_res
-    );
-
     let rf_tol = 3e-4;
     let (rf_tree, mut rf_src) = KernelSource::<C>::unsymmetric_grid(16, 16, 16, 1.5, rf_tol, 8.0);
     rf_src.diagonal = C::new(2.5, 0.4);
+    let n = rf_tree.n();
+    let mut rng = Rng::new(71);
+    let rhs: Vec<C> = (0..n).map(|_| C::sample(&mut rng)).collect();
+    let settings = KrylovSettings::default().with_tol(1e-8).with_max_iter(60);
     let h_rf = HMatrix::build(&rf_tree, &rf_src).unwrap();
     let hlu_rf = h_rf.lu(rf_tol, 0.0).unwrap();
     let hlu_res = gmres(&h_rf, &rhs, &hlu_rf, &settings, None).unwrap();
     let h2_rf = H2Matrix::from_hmatrix(&rf_tree, &h_rf, &H2Options::new(rf_tol)).unwrap();
-    let ulv_rf = h2_rf.into_lu(rf_tol, 0.0).unwrap();
-    let rf_res = gmres(&h_rf, &rhs, &ulv_rf, &settings, None).unwrap();
+    let native_rf = h2_rf.into_lu(rf_tol, 0.0).unwrap();
+    let rf_res = gmres(&h_rf, &rhs, &native_rf, &settings, None).unwrap();
     assert!(
-        rf_res.converged && rf_res.iters <= hlu_res.iters + 4,
-        "oscillatory ULV degraded vs H-LU: ulv={} iters (rel={:.3e}), hlu={} iters",
+        rf_res.converged && rf_res.iters <= hlu_res.iters + 2,
+        "oscillatory native H2Lu degraded vs H-LU: native={} iters (rel={:.3e}), hlu={} iters",
         rf_res.iters,
         rf_res.final_res,
         hlu_res.iters
     );
+}
+
+#[test]
+fn h2_native_lu_is_scale_invariant() {
+    struct ScaledSource<'a, S> {
+        inner: &'a S,
+        scale: f64,
+    }
+    impl<S: Entries<f64>> Entries<f64> for ScaledSource<'_, S> {
+        fn entry(&self, row: usize, col: usize) -> f64 {
+            self.scale * self.inner.entry(row, col)
+        }
+    }
+    impl<S: BlockSource<f64>> BlockSource<f64> for ScaledSource<'_, S> {
+        fn admissible(&self, rows: usize, cols: usize) -> bool {
+            self.inner.admissible(rows, cols)
+        }
+        fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<f64>> {
+            let lr = self.inner.low_rank(rows, cols)?;
+            let (u, v) = lr.factors();
+            let u_scaled = Mat::from_fn(u.rows(), u.cols(), |i, j| self.scale * u.get(i, j));
+            Some(LowRank::from_mats(u_scaled, v.to_mat()))
+        }
+    }
+
+    let (tree, src) = KernelSource::<f64>::unsymmetric_grid(16, 16, 16, 1.5, 1e-4, 0.0);
+    let n = tree.n();
+    let mut rng = Rng::new(113);
+    let rhs: Mat<f64> = random(n, 1, &mut rng);
+    let opts = H2Options::new(1e-4);
+
+    let h2_base = H2Matrix::build(&tree, &src, &opts).unwrap();
+    let lu_base = h2_base.lu(1e-4, 0.0).unwrap();
+    let mut x_base = vec![0.0; n];
+    lu_base.apply(rhs.col_major(), &mut x_base).unwrap();
+    let mut r_base = vec![0.0; n];
+    h2_base.apply(&x_base, &mut r_base);
+    let rel_base = distance(&Mat::from_col_major(n, 1, r_base), &rhs) / frobenius(&rhs);
+
+    for scale in [1e-6, 1e6] {
+        let scaled = ScaledSource { inner: &src, scale };
+        let h2_s = H2Matrix::build(&tree, &scaled, &opts).unwrap();
+        let lu_s = h2_s.lu(1e-4, 0.0).unwrap();
+        assert_eq!(
+            lu_s.bytes(),
+            lu_base.bytes(),
+            "native H2Lu storage must be invariant under scalar scaling {scale}"
+        );
+        let rhs_s = Mat::from_fn(n, 1, |i, _| rhs[(i, 0)] * scale);
+        let mut x_s = vec![0.0; n];
+        lu_s.apply(rhs_s.col_major(), &mut x_s).unwrap();
+        let mut r_s = vec![0.0; n];
+        h2_s.apply(&x_s, &mut r_s);
+        let rel_s = distance(&Mat::from_col_major(n, 1, r_s), &rhs_s) / frobenius(&rhs_s);
+        let scale_bound = LAPACK_THRESHOLD * (n as f64) * f64::EPSILON;
+        assert!(
+            (rel_s - rel_base).abs() <= scale_bound,
+            "scale {scale}: rel_s={rel_s:.3e} diverged from rel_base={rel_base:.3e} (> {scale_bound:.3e})"
+        );
+    }
 }

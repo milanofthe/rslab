@@ -9,20 +9,19 @@ use std::sync::Mutex;
 
 use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
 use crate::dense::lu::Lu;
-use crate::dense::mat::{gemm, MatMut, MatRef};
+use crate::dense::mat::{MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, Work};
+use rspool::{chunks_mut, join, threads, Work};
 
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::coupling::{
     cluster_map, compress_far_blocks, coupling_apply_add, far_coupling_bytes, held_leaf_bytes,
-    lookup_cluster, promote_mat, round_far_blocks, round_held_leaves, rounding_threshold,
-    validate_tree_order, FarBlock,
+    lookup_cluster, round_far_blocks, round_held_leaves, rounding_threshold, validate_tree_order,
+    FarBlock,
 };
-use super::low_rank::LowRank;
-use super::lu::{collect_leaves, HLu};
+use super::lu::{collect_leaves, for_each_off_diag_coupling, HLu};
 use super::matrix::{apply_precond_block, Held, Kind, Leaf, Node, APPLY_RATE};
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -34,6 +33,7 @@ struct OffDiagBlock {
     near_stored: usize,
     far_rows: Vec<usize>,
     far_by_row: Vec<Vec<usize>>,
+    far_row_work: Vec<usize>,
     far_stored: usize,
 }
 
@@ -173,69 +173,120 @@ impl<T: Scalar> HLu<T> {
             }
         }
 
-        let mut off_diag: Vec<Option<OffDiagBlock>> = (0..self.nodes.len()).map(|_| None).collect();
-        let mut leaf_subset = Vec::new();
-        let mut stack = vec![(0usize, 0usize, 0usize)];
-        while let Some((at, row0, col0)) = stack.pop() {
-            let Kind::Split(kids) = self.nodes[at].kind else {
-                continue;
-            };
-            let r0 = self.nodes[kids[0]].rows;
-            let c0 = self.nodes[kids[0]].cols;
-            for &(coupling_node, origin) in
-                &[(kids[2], (row0 + r0, col0)), (kids[1], (row0, col0 + c0))]
-            {
-                leaf_subset.clear();
-                collect_leaves(&self.nodes, coupling_node, &mut leaf_subset);
-                let mut near_indices = Vec::new();
-                let mut near_stored = 0usize;
-                let mut far_map: HashMap<usize, Vec<usize>> = HashMap::new();
-                let mut far_stored = 0usize;
-                for &orig in &leaf_subset {
-                    if let Some(near_idx) = orig_to_near[orig] {
-                        near_stored += near_leaves[near_idx].stored();
-                        near_indices.push(near_idx);
-                    } else if let Some(far_idx) = orig_to_far[orig] {
-                        let block = &far_couplings[far_idx];
-                        far_stored += block.coupling.stored();
-                        far_map.entry(block.row).or_default().push(far_idx);
-                    }
-                }
-                let near_schedule = if !near_indices.is_empty() {
-                    let sched = Schedule::for_leaves(
-                        self.nodes[coupling_node].rows,
-                        origin,
-                        &near_places,
-                        &near_leaves,
-                        &near_indices,
-                    );
-                    (sched.slabs_len() > 1).then(|| Box::new(sched))
-                } else {
-                    None
-                };
-                let mut pairs: Vec<(usize, Vec<usize>)> = far_map.into_iter().collect();
-                pairs.sort_unstable_by_key(|(row_cluster, _)| *row_cluster);
-                let mut far_rows = Vec::with_capacity(pairs.len());
-                let mut far_by_row = Vec::with_capacity(pairs.len());
-                for (row_cluster, mut ids) in pairs {
-                    ids.sort_unstable();
-                    far_rows.push(row_cluster);
-                    far_by_row.push(ids);
-                }
-                off_diag[coupling_node] = Some(OffDiagBlock {
-                    near_indices,
-                    near_schedule,
-                    near_stored,
-                    far_rows,
-                    far_by_row,
-                    far_stored,
-                });
-            }
-            stack.push((kids[0], row0, col0));
-            stack.push((kids[3], row0 + r0, col0 + c0));
-        }
+        Ok(H2Lu::from_parts(H2LuParts {
+            order: self.order,
+            bases: [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
+            nodes: self.nodes,
+            pivots,
+            near_places,
+            near_leaves,
+            far_couplings,
+            orig_to_near: &orig_to_near,
+            orig_to_far: &orig_to_far,
+            raised: self.raised,
+        }))
+    }
+}
 
-        let mut nodes = self.nodes;
+pub(super) fn h2_lu_apply_bytes<T: Scalar>(n: usize, peak_ranks: usize, s: usize) -> usize {
+    if s == 0 {
+        return 0;
+    }
+    let group_factor = if s > SWEEP_GROUP_COLS { 2 } else { 1 };
+    (n + group_factor * peak_ranks) * s * std::mem::size_of::<T>()
+}
+
+pub(super) struct H2LuParts<'a, T: Scalar> {
+    pub(super) order: Vec<usize>,
+    pub(super) bases: [ClusterBasis<T>; 4],
+    pub(super) nodes: Vec<Node>,
+    pub(super) pivots: Vec<Option<Lu<T>>>,
+    pub(super) near_places: Vec<Place>,
+    pub(super) near_leaves: Vec<Held<T>>,
+    pub(super) far_couplings: Vec<FarBlock<T>>,
+    pub(super) orig_to_near: &'a [Option<usize>],
+    pub(super) orig_to_far: &'a [Option<usize>],
+    pub(super) raised: usize,
+}
+
+struct SweepWork<'a, T> {
+    x_hat: BasisBuf<'a, T>,
+    y_hat: BasisBuf<'a, T>,
+    scratch: (Vec<T>, Vec<T>),
+}
+
+impl<T: Scalar> H2Lu<T> {
+    pub(super) fn from_parts(parts: H2LuParts<'_, T>) -> Self {
+        let H2LuParts {
+            order,
+            bases,
+            mut nodes,
+            pivots,
+            near_places,
+            near_leaves,
+            far_couplings,
+            orig_to_near,
+            orig_to_far,
+            raised,
+        } = parts;
+        let [l_row_basis, l_col_basis, u_row_basis, u_col_basis] = bases;
+        let mut off_diag: Vec<Option<OffDiagBlock>> = (0..nodes.len()).map(|_| None).collect();
+        let mut leaf_subset = Vec::new();
+        for_each_off_diag_coupling(&nodes, |coupling_node, origin| {
+            leaf_subset.clear();
+            collect_leaves(&nodes, coupling_node, &mut leaf_subset);
+            let mut near_indices = Vec::new();
+            let mut near_stored = 0usize;
+            let mut far_map: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut far_stored = 0usize;
+            for &orig in &leaf_subset {
+                if let Some(near_idx) = orig_to_near[orig] {
+                    near_stored += near_leaves[near_idx].stored();
+                    near_indices.push(near_idx);
+                } else if let Some(far_idx) = orig_to_far[orig] {
+                    let block = &far_couplings[far_idx];
+                    far_stored += block.coupling.stored();
+                    far_map.entry(block.row).or_default().push(far_idx);
+                }
+            }
+            let near_schedule = if !near_indices.is_empty() {
+                let sched = Schedule::for_leaves(
+                    nodes[coupling_node].rows,
+                    origin,
+                    &near_places,
+                    &near_leaves,
+                    &near_indices,
+                );
+                (sched.slabs_len() > 1).then(|| Box::new(sched))
+            } else {
+                None
+            };
+            let mut pairs: Vec<(usize, Vec<usize>)> = far_map.into_iter().collect();
+            pairs.sort_unstable_by_key(|(row_cluster, _)| *row_cluster);
+            let mut far_rows = Vec::with_capacity(pairs.len());
+            let mut far_by_row = Vec::with_capacity(pairs.len());
+            let mut far_row_work = Vec::with_capacity(pairs.len());
+            for (row_cluster, mut ids) in pairs {
+                ids.sort_unstable();
+                let row_w: usize = ids
+                    .iter()
+                    .map(|&idx| far_couplings[idx].coupling.stored().max(1))
+                    .sum();
+                far_rows.push(row_cluster);
+                far_by_row.push(ids);
+                far_row_work.push(row_w);
+            }
+            off_diag[coupling_node] = Some(OffDiagBlock {
+                near_indices,
+                near_schedule,
+                near_stored,
+                far_rows,
+                far_by_row,
+                far_row_work,
+                far_stored,
+            });
+        });
+
         for at in (0..nodes.len()).rev() {
             nodes[at].stored = match nodes[at].kind {
                 Kind::Leaf(leaf) => {
@@ -253,8 +304,8 @@ impl<T: Scalar> HLu<T> {
             };
         }
 
-        Ok(H2Lu {
-            order: self.order,
+        H2Lu {
+            order,
             l_row_basis,
             l_col_basis,
             u_row_basis,
@@ -265,18 +316,10 @@ impl<T: Scalar> HLu<T> {
             near_leaves,
             far_couplings,
             off_diag,
-            raised: self.raised,
-        })
+            raised,
+        }
     }
-}
 
-struct SweepWork<'a, T> {
-    x_hat: BasisBuf<'a, T>,
-    y_hat: BasisBuf<'a, T>,
-    scratch: (Vec<T>, Vec<T>),
-}
-
-impl<T: Scalar> H2Lu<T> {
     /// The nested row cluster basis of the lower factor `L`.
     pub fn l_row_basis(&self) -> &ClusterBasis<T> {
         &self.l_row_basis
@@ -379,15 +422,9 @@ impl<T: Scalar> H2Lu<T> {
     /// Bytes that [`Preconditioner::apply_block`] allocates transiently for
     /// `s` right-hand sides beside the factorization.
     pub fn apply_bytes(&self, s: usize) -> usize {
-        if s == 0 {
-            return 0;
-        }
-        let n = self.order.len();
         let l_ranks = self.l_row_basis.total_rank() + self.l_col_basis.total_rank();
         let u_ranks = self.u_row_basis.total_rank() + self.u_col_basis.total_rank();
-        let peak_ranks = l_ranks.max(u_ranks);
-        let group_factor = if s > SWEEP_GROUP_COLS { 2 } else { 1 };
-        (n + group_factor * peak_ranks) * s * std::mem::size_of::<T>()
+        h2_lu_apply_bytes::<T>(self.order.len(), l_ranks.max(u_ranks), s)
     }
 
     /// Rounds weak off-diagonal near-field leaves and far-field couplings to
@@ -441,109 +478,184 @@ impl<T: Scalar> H2Lu<T> {
         }
     }
 
+    fn apply_far_row(
+        &self,
+        ids: &[usize],
+        x_hat: &BasisBuf<'_, T>,
+        (col_start, col_width): (usize, usize),
+        mut dst: MatMut<'_, T>,
+        scratch: &mut (Vec<T>, Vec<T>),
+    ) {
+        if dst.rows() == 0 || col_width == 0 {
+            return;
+        }
+        let minus_one = -T::one();
+        for &far_idx in ids {
+            let block = &self.far_couplings[far_idx];
+            let x_full = x_hat.slot(block.col);
+            let x_sub = x_full.sub(0, x_full.rows(), col_start, col_width);
+            coupling_apply_add(
+                &block.coupling,
+                false,
+                minus_one,
+                x_sub,
+                dst.rb_mut(),
+                scratch,
+            );
+        }
+    }
+
+    fn apply_near_part(
+        &self,
+        off: &OffDiagBlock,
+        origin: (usize, usize),
+        parallel: bool,
+        src_x: MatRef<'_, T>,
+        dst_x: MatMut<'_, T>,
+        scratch: &mut (Vec<T>, Vec<T>),
+    ) {
+        if off.near_indices.is_empty() {
+            return;
+        }
+        let cols = src_x.cols();
+        if parallel && off.near_stored.saturating_mul(cols) >= COUPLING_SCHEDULE_MIN_SCALARS {
+            if let Some(sched) = off.near_schedule.as_deref() {
+                sched.apply_add(
+                    &self.near_places,
+                    &self.near_leaves,
+                    -T::one(),
+                    src_x,
+                    dst_x,
+                );
+                return;
+            }
+        }
+        self.apply_near_serial(&off.near_indices, origin, src_x, dst_x, scratch);
+    }
+
+    fn apply_far_part(
+        &self,
+        off: &OffDiagBlock,
+        parallel: bool,
+        cols: usize,
+        x_hat: &BasisBuf<'_, T>,
+        y_hat: &mut BasisBuf<'_, T>,
+        scratch: &mut (Vec<T>, Vec<T>),
+    ) {
+        if off.far_rows.is_empty() || cols == 0 {
+            return;
+        }
+        let active = threads().max(1);
+        let far_work = off.far_stored.saturating_mul(cols);
+        let use_parallel = parallel
+            && active > 1
+            && far_work >= SWEEP_GROUP_SCALARS
+            && (off.far_rows.len() > 1 || cols > 1);
+        if !use_parallel {
+            for (&row_cluster, ids) in off.far_rows.iter().zip(&off.far_by_row) {
+                self.apply_far_row(ids, x_hat, (0, cols), y_hat.slot_mut(row_cluster), scratch);
+            }
+            return;
+        }
+
+        let y_slots = y_hat.split_sorted_clusters(&off.far_rows);
+        let dispatch = Work::of(far_work as f64, APPLY_RATE.of::<T>());
+        if off.far_rows.len() < active && cols > 1 {
+            let col_splits = (active / off.far_rows.len()).max(1).min(cols);
+            let mut tasks: Vec<(&[usize], usize, usize, MatMut<'_, T>)> =
+                Vec::with_capacity(off.far_rows.len() * col_splits);
+            for (ids, mut slot) in off.far_by_row.iter().zip(y_slots) {
+                let mut c0 = 0usize;
+                for p in 0..col_splits {
+                    let rem_cols = cols - c0;
+                    let rem_parts = col_splits - p;
+                    let w = rem_cols.div_ceil(rem_parts);
+                    if p + 1 < col_splits {
+                        let (left, right) = slot.split_cols(w);
+                        tasks.push((ids.as_slice(), c0, w, left));
+                        slot = right;
+                    } else {
+                        tasks.push((ids.as_slice(), c0, w, slot));
+                        break;
+                    }
+                    c0 += w;
+                }
+            }
+            chunks_mut(&mut tasks, 1, dispatch, |_, part| {
+                let mut local = (Vec::new(), Vec::new());
+                for (ids, c0, w, dst) in part {
+                    self.apply_far_row(ids, x_hat, (*c0, *w), dst.rb_mut(), &mut local);
+                }
+            });
+            return;
+        }
+
+        let n_buckets = active.min(off.far_rows.len());
+        let total_w: usize = off.far_row_work.iter().sum();
+        let target_w = total_w.div_ceil(n_buckets).max(1);
+        let mut buckets: Vec<Vec<(&[usize], MatMut<'_, T>)>> = Vec::with_capacity(n_buckets);
+        let mut current = Vec::new();
+        let mut cur_w = 0usize;
+        for ((ids, &w), slot) in off.far_by_row.iter().zip(&off.far_row_work).zip(y_slots) {
+            if !current.is_empty() && cur_w + w > target_w && buckets.len() + 1 < n_buckets {
+                buckets.push(current);
+                current = Vec::new();
+                cur_w = 0;
+            }
+            current.push((ids.as_slice(), slot));
+            cur_w += w;
+        }
+        if !current.is_empty() {
+            buckets.push(current);
+        }
+        chunks_mut(&mut buckets, 1, dispatch, |_, part| {
+            let mut local = (Vec::new(), Vec::new());
+            for bucket in part {
+                for (ids, dst) in bucket {
+                    self.apply_far_row(ids, x_hat, (0, cols), dst.rb_mut(), &mut local);
+                }
+            }
+        });
+    }
+
     fn apply_off_diag(
         &self,
         coupling_node: usize,
         origin: (usize, usize),
         parallel: bool,
         src_x: MatRef<'_, T>,
-        mut dst_x: MatMut<'_, T>,
+        dst_x: MatMut<'_, T>,
         work: &mut SweepWork<'_, T>,
     ) {
         let Some(off) = self.off_diag[coupling_node].as_ref() else {
             return;
         };
         let cols = src_x.cols();
-        let minus_one = -T::one();
-
-        if !off.near_indices.is_empty() {
-            let use_schedule =
-                parallel && off.near_stored.saturating_mul(cols) >= COUPLING_SCHEDULE_MIN_SCALARS;
-            if use_schedule {
-                if let Some(sched) = off.near_schedule.as_deref() {
-                    sched.apply_add(
-                        &self.near_places,
-                        &self.near_leaves,
-                        minus_one,
-                        src_x,
-                        dst_x.rb_mut(),
-                    );
-                } else {
-                    self.apply_near_serial(
-                        &off.near_indices,
-                        origin,
-                        src_x,
-                        dst_x.rb_mut(),
-                        &mut work.scratch.0,
-                    );
-                }
-            } else {
-                self.apply_near_serial(
-                    &off.near_indices,
-                    origin,
-                    src_x,
-                    dst_x.rb_mut(),
-                    &mut work.scratch.0,
-                );
-            }
+        let total_work = (off.near_stored + off.far_stored).saturating_mul(cols);
+        let both = parallel
+            && threads() > 1
+            && !off.near_indices.is_empty()
+            && !off.far_rows.is_empty()
+            && total_work >= SWEEP_GROUP_SCALARS;
+        if both {
+            let mut near_scratch = (Vec::new(), Vec::new());
+            let (x_hat, y_hat, far_scratch) = (&work.x_hat, &mut work.y_hat, &mut work.scratch);
+            join(
+                Work::of(total_work as f64, APPLY_RATE.of::<T>()),
+                || self.apply_near_part(off, origin, true, src_x, dst_x, &mut near_scratch),
+                || self.apply_far_part(off, true, cols, x_hat, y_hat, far_scratch),
+            );
+        } else {
+            self.apply_near_part(off, origin, parallel, src_x, dst_x, &mut work.scratch);
+            self.apply_far_part(
+                off,
+                parallel,
+                cols,
+                &work.x_hat,
+                &mut work.y_hat,
+                &mut work.scratch,
+            );
         }
-
-        if off.far_rows.is_empty() {
-            return;
-        }
-        let use_parallel_far = parallel
-            && off.far_rows.len() > 1
-            && off.far_stored.saturating_mul(cols) >= COUPLING_SCHEDULE_MIN_SCALARS;
-        if !use_parallel_far {
-            for (&row_cluster, ids) in off.far_rows.iter().zip(&off.far_by_row) {
-                let mut dst = work.y_hat.slot_mut(row_cluster);
-                if dst.rows() == 0 {
-                    continue;
-                }
-                for &far_idx in ids {
-                    let block = &self.far_couplings[far_idx];
-                    coupling_apply_add(
-                        &block.coupling,
-                        false,
-                        minus_one,
-                        work.x_hat.slot(block.col),
-                        dst.rb_mut(),
-                        &mut work.scratch,
-                    );
-                }
-            }
-            return;
-        }
-
-        let x_hat = &work.x_hat;
-        let mut y_slots = work.y_hat.split_sorted_clusters(&off.far_rows);
-        let mut targets: Vec<(&[usize], MatMut<'_, T>)> = off
-            .far_by_row
-            .iter()
-            .map(Vec::as_slice)
-            .zip(y_slots.drain(..))
-            .collect();
-        let flops = (off.far_stored * cols) as f64;
-        let dispatch = Work::of(flops, APPLY_RATE.of::<T>());
-        chunks_mut(&mut targets, 1, dispatch, |_, part| {
-            let mut local_scratch = (Vec::new(), Vec::new());
-            for (ids, dst) in part {
-                if dst.rows() == 0 {
-                    continue;
-                }
-                for &far_idx in *ids {
-                    let block = &self.far_couplings[far_idx];
-                    coupling_apply_add(
-                        &block.coupling,
-                        false,
-                        minus_one,
-                        x_hat.slot(block.col),
-                        dst.rb_mut(),
-                        &mut local_scratch,
-                    );
-                }
-            }
-        });
     }
 
     fn apply_near_serial(
@@ -552,7 +664,7 @@ impl<T: Scalar> H2Lu<T> {
         (row_origin, col_origin): (usize, usize),
         src_x: MatRef<'_, T>,
         mut dst_x: MatMut<'_, T>,
-        wide: &mut Vec<T>,
+        scratch: &mut (Vec<T>, Vec<T>),
     ) {
         let cols = src_x.cols();
         let minus_one = -T::one();
@@ -563,16 +675,7 @@ impl<T: Scalar> H2Lu<T> {
             let c_off = place.col - col_origin;
             let x_sub = src_x.sub(c_off, held.cols(), 0, cols);
             let y_sub = dst_x.rb_mut().sub(r_off, held.rows(), 0, cols);
-            match held {
-                Held::Full(leaf) => leaf.apply_add(false, minus_one, x_sub, y_sub),
-                Held::Low(Leaf::Dense(entries)) => {
-                    let mat = promote_mat(entries.as_ref(), wide);
-                    gemm(y_sub, true, mat, x_sub, minus_one);
-                }
-                Held::Low(Leaf::LowRank(block)) => {
-                    LowRank::promoted(block).apply_add_to(false, minus_one, x_sub, y_sub);
-                }
-            }
+            coupling_apply_add(held, false, minus_one, x_sub, y_sub, scratch);
         }
     }
 
@@ -583,16 +686,58 @@ impl<T: Scalar> H2Lu<T> {
         c1: usize,
         buf: &mut BasisBuf<'_, T>,
         forward_up: bool,
+        parallel: bool,
     ) {
-        if basis.rank(cluster) == 0 || buf.cols() == 0 {
+        let kp = basis.rank(cluster);
+        let cols = buf.cols();
+        if kp == 0 || cols == 0 {
             return;
         }
         let (mut parent, mut child0, mut child1) = buf.split_parent_children(cluster, c0, c1);
-        if forward_up {
-            basis.forward_transfer_into(cluster, child0.rb(), child1.rb(), parent.rb_mut());
+        let flops = kp
+            .saturating_mul(basis.rank(c0) + basis.rank(c1))
+            .saturating_mul(cols);
+        let n_parts = if parallel && cols > 1 && flops >= COUPLING_SCHEDULE_MIN_SCALARS {
+            threads().min(cols).max(1)
         } else {
-            basis.backward_transfer_add(cluster, parent.rb(), child0.rb_mut(), child1.rb_mut());
+            1
+        };
+        if n_parts == 1 {
+            if forward_up {
+                basis.forward_transfer_into(cluster, child0.rb(), child1.rb(), parent.rb_mut());
+            } else {
+                basis.backward_transfer_add(cluster, parent.rb(), child0.rb_mut(), child1.rb_mut());
+            }
+            return;
         }
+        let mut slices = Vec::with_capacity(n_parts);
+        let mut rem_cols = cols;
+        for p in 0..n_parts {
+            let w = rem_cols.div_ceil(n_parts - p);
+            if p + 1 < n_parts {
+                let (p_l, p_r) = parent.split_cols(w);
+                let (c0_l, c0_r) = child0.split_cols(w);
+                let (c1_l, c1_r) = child1.split_cols(w);
+                slices.push((p_l, c0_l, c1_l));
+                parent = p_r;
+                child0 = c0_r;
+                child1 = c1_r;
+            } else {
+                slices.push((parent, child0, child1));
+                break;
+            }
+            rem_cols -= w;
+        }
+        let work = Work::of(flops as f64, APPLY_RATE.of::<T>());
+        chunks_mut(&mut slices, 1, work, |_, part| {
+            for (p_s, c0_s, c1_s) in part {
+                if forward_up {
+                    basis.forward_transfer_into(cluster, c0_s.rb(), c1_s.rb(), p_s.rb_mut());
+                } else {
+                    basis.backward_transfer_add(cluster, p_s.rb(), c0_s.rb_mut(), c1_s.rb_mut());
+                }
+            }
+        });
     }
 
     fn collect_subtree_clusters(&self, cluster: usize, out: &mut Vec<usize>) {
@@ -634,50 +779,50 @@ impl<T: Scalar> H2Lu<T> {
         let mut subtree = Vec::new();
         self.collect_subtree_clusters(cluster, &mut subtree);
 
-        let mut work_items: Vec<(MatMut<'_, T>, SweepWork<'_, T>)> = groups
+        let mut work_items: Vec<_> = groups
             .into_iter()
             .zip(&col_ranges)
-            .map(|(x_part, &(start, width))| {
-                let gx = BasisBuf::zeros_for_subtree(col_basis, cluster, &subtree, width);
-                let mut gy = BasisBuf::zeros_for_subtree(row_basis, cluster, &subtree, width);
-                for &c in &subtree {
-                    let kr = row_basis.rank(c);
-                    if kr > 0 {
-                        let src = work.y_hat.slot_slice(c);
-                        let dst = gy.slot_slice_mut(c);
-                        dst.copy_from_slice(&src[start * kr..(start + width) * kr]);
-                    }
-                }
-                (
-                    x_part,
-                    SweepWork {
-                        x_hat: gx,
-                        y_hat: gy,
-                        scratch: (Vec::new(), Vec::new()),
-                    },
-                )
-            })
+            .map(|(x_part, &(start, width))| (x_part, start, width, None::<BasisBuf<'_, T>>))
             .collect();
 
         let flops = (self.nodes[at].stored * cols) as f64;
         let failed = AtomicBool::new(false);
         let error: Mutex<Option<RslabError>> = Mutex::new(None);
+        let parent_y_hat = &work.y_hat;
         chunks_mut(
             &mut work_items,
             1,
             Work::of(flops, APPLY_RATE.of::<T>()),
             |_, chunk| {
-                for (x_part, gw) in chunk {
+                for (x_part, start, width, out_x) in chunk {
                     if failed.load(Ordering::Relaxed) {
                         return;
                     }
-                    let res = self.sweep_node(at, cluster, forward, false, x_part.rb_mut(), gw);
+                    let gx = BasisBuf::zeros_for_subtree(col_basis, cluster, &subtree, *width);
+                    let mut gy = BasisBuf::zeros_for_subtree(row_basis, cluster, &subtree, *width);
+                    for &c in &subtree {
+                        let kr = row_basis.rank(c);
+                        if kr > 0 {
+                            let src = parent_y_hat.slot_slice(c);
+                            let dst = gy.slot_slice_mut(c);
+                            dst.copy_from_slice(&src[*start * kr..(*start + *width) * kr]);
+                        }
+                    }
+                    let mut gw = SweepWork {
+                        x_hat: gx,
+                        y_hat: gy,
+                        scratch: (Vec::new(), Vec::new()),
+                    };
+                    let res =
+                        self.sweep_node(at, cluster, forward, false, x_part.rb_mut(), &mut gw);
                     if let Err(e) = res {
                         failed.store(true, Ordering::Relaxed);
                         error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get_or_insert(e);
+                    } else {
+                        *out_x = Some(gw.x_hat);
                     }
                 }
             },
@@ -686,13 +831,16 @@ impl<T: Scalar> H2Lu<T> {
             return Err(e);
         }
 
-        for ((_, gw), &(start, width)) in work_items.iter().zip(&col_ranges) {
+        for (_, start, width, out_x) in &work_items {
+            let Some(gx) = out_x.as_ref() else {
+                continue;
+            };
             for &c in &subtree {
                 let kc = col_basis.rank(c);
                 if kc > 0 {
-                    let src = gw.x_hat.slot_slice(c);
+                    let src = gx.slot_slice(c);
                     let dst = work.x_hat.slot_slice_mut(c);
-                    dst[start * kc..(start + width) * kc].copy_from_slice(src);
+                    dst[*start * kc..(*start + *width) * kc].copy_from_slice(src);
                 }
             }
         }
@@ -708,11 +856,14 @@ impl<T: Scalar> H2Lu<T> {
         mut x: MatMut<'_, T>,
         work: &mut SweepWork<'_, T>,
     ) -> Result<(), RslabError> {
-        let small = self.nodes[at].stored <= SWEEP_GROUP_SCALARS;
+        let (row_basis, col_basis) = self.sweep_bases(forward);
+        let sub_stored = self.nodes[at].stored
+            + row_basis.subtree_stored(cluster)
+            + col_basis.subtree_stored(cluster);
+        let small = sub_stored <= SWEEP_GROUP_SCALARS;
         if grouped && small && x.cols() > SWEEP_GROUP_COLS {
             return self.sweep_side_by_side(at, cluster, forward, x, work);
         }
-        let (row_basis, col_basis) = self.sweep_bases(forward);
         let info = row_basis.tree().clusters()[cluster];
         match (self.nodes[at].kind, info.children) {
             (Kind::Leaf(leaf), None) => {
@@ -729,7 +880,7 @@ impl<T: Scalar> H2Lu<T> {
                 Ok(())
             }
             (Kind::Split(kids), Some((c0, c1))) => {
-                Self::transfer_cluster(row_basis, cluster, c0, c1, &mut work.y_hat, false);
+                Self::transfer_cluster(row_basis, cluster, c0, c1, &mut work.y_hat, false, grouped);
                 let len0 = self.nodes[kids[0]].rows;
                 let (mut x0, mut x1) = x.split_rows(len0);
                 if forward {
@@ -755,7 +906,7 @@ impl<T: Scalar> H2Lu<T> {
                     );
                     self.sweep_node(kids[0], c0, false, grouped, x0, work)?;
                 }
-                Self::transfer_cluster(col_basis, cluster, c0, c1, &mut work.x_hat, true);
+                Self::transfer_cluster(col_basis, cluster, c0, c1, &mut work.x_hat, true, grouped);
                 Ok(())
             }
             _ => Err(RslabError::InvalidInput(
@@ -779,12 +930,10 @@ impl<T: Scalar> Preconditioner<T> for H2Lu<T> {
             };
             self.sweep_node(0, 0, true, true, x.as_mut(), &mut l_work)?;
             let mut u_work = SweepWork {
-                x_hat: BasisBuf::zeros(&self.u_col_basis, s),
-                y_hat: BasisBuf::zeros(&self.u_row_basis, s),
+                x_hat: l_work.x_hat.reuse_for(&self.u_col_basis, s, false),
+                y_hat: l_work.y_hat.reuse_for(&self.u_row_basis, s, true),
                 scratch: l_work.scratch,
             };
-            drop(l_work.x_hat);
-            drop(l_work.y_hat);
             self.sweep_node(0, 0, false, true, x.as_mut(), &mut u_work)
         })
     }

@@ -193,28 +193,28 @@ fn run_case(
     let g_h2lu = gmres_block(&h, &x, nrhs, &h2lu, &gmres_settings, None, None)?;
 
     let t0 = Instant::now();
-    let ulv = h2.lu(1e-2, 0.0)?;
-    let t_ulv = t0.elapsed().as_secs_f64() * 1e3;
-    let mut z_ulv = vec![C::new(0.0, 0.0); n * nrhs];
-    ulv.apply_block(&x, &mut z_ulv, nrhs, n)?;
+    let native = h2.lu(1e-4, 0.0)?;
+    let t_native = t0.elapsed().as_secs_f64() * 1e3;
+    let mut z_native = vec![C::new(0.0, 0.0); n * nrhs];
+    native.apply_block(&x, &mut z_native, nrhs, n)?;
     let t0 = Instant::now();
     for _ in 0..5 {
-        ulv.apply_block(&x, &mut z_ulv, nrhs, n)?;
+        native.apply_block(&x, &mut z_native, nrhs, n)?;
     }
-    let t_ulv_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
-    let g_ulv = gmres_block(&h, &x, nrhs, &ulv, &gmres_settings, None, None)?;
+    let t_native_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+    let g_native = gmres_block(&h, &x, nrhs, &native, &gmres_settings, None, None)?;
 
     let t0 = Instant::now();
-    let ulv0 = h2.lu(1.0, 0.0)?;
-    let t_ulv0 = t0.elapsed().as_secs_f64() * 1e3;
-    let mut z_ulv0 = vec![C::new(0.0, 0.0); n * nrhs];
-    ulv0.apply_block(&x, &mut z_ulv0, nrhs, n)?;
+    let native_loose = h2.lu(1e-2, 0.0)?;
+    let t_native_loose = t0.elapsed().as_secs_f64() * 1e3;
+    let mut z_native_loose = vec![C::new(0.0, 0.0); n * nrhs];
+    native_loose.apply_block(&x, &mut z_native_loose, nrhs, n)?;
     let t0 = Instant::now();
     for _ in 0..5 {
-        ulv0.apply_block(&x, &mut z_ulv0, nrhs, n)?;
+        native_loose.apply_block(&x, &mut z_native_loose, nrhs, n)?;
     }
-    let t_ulv0_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
-    let g_ulv0 = gmres_block(&h, &x, nrhs, &ulv0, &gmres_settings, None, None)?;
+    let t_native_loose_apply = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+    let g_native_loose = gmres_block(&h, &x, nrhs, &native_loose, &gmres_settings, None, None)?;
 
     let sample_rows = 32usize.min(n);
     let row_list: Vec<usize> = (0..sample_rows).map(|r| (r * n) / sample_rows).collect();
@@ -239,17 +239,17 @@ fn run_case(
 
     let sym_tag = if symmetric { "sym" } else { "gen" };
     println!(
-        "CASE {sym_tag} n={n} leaf={leaf:3} k={k:.1} | OP H={:.2}MB ({t_h_build:.0}ms, apply {t_h_apply:.2}ms, blk {t_h_block:.1}ms) -> H2={:.2}MB (comp {t_h2_comp:.0}ms, apply {t_h2_apply:.2}ms, blk {t_h2_block:.1}ms, entry {t_h2_entry:.1}ms, err {op_err:.2e}) | HLu={:.2}MB ({t_hlu:.0}ms, apply {t_hlu_apply:.2}ms, {}it) | H2Lu={:.2}MB (comp {t_h2lu_comp:.0}ms, apply {t_h2lu_apply:.2}ms, err {lu_err:.2e}, {}it) | ULV(1e-2)={:.2}MB ({t_ulv:.0}ms, apply {t_ulv_apply:.2}ms, {}it) | ULV(zf)={:.2}MB ({t_ulv0:.0}ms, apply {t_ulv0_apply:.2}ms, {}it)",
+        "CASE {sym_tag} n={n} leaf={leaf:3} k={k:.1} | OP H={:.2}MB ({t_h_build:.0}ms, apply {t_h_apply:.2}ms, blk {t_h_block:.1}ms) -> H2={:.2}MB (comp {t_h2_comp:.0}ms, apply {t_h2_apply:.2}ms, blk {t_h2_block:.1}ms, entry {t_h2_entry:.1}ms, err {op_err:.2e}) | HLu={:.2}MB ({t_hlu:.0}ms, apply {t_hlu_apply:.2}ms, {}it) | H2Lu(conv)={:.2}MB (comp {t_h2lu_comp:.0}ms, apply {t_h2lu_apply:.2}ms, err {lu_err:.2e}, {}it) | H2Lu(1e-4)={:.2}MB ({t_native:.0}ms, apply {t_native_apply:.2}ms, {}it) | H2Lu(1e-2)={:.2}MB ({t_native_loose:.0}ms, apply {t_native_loose_apply:.2}ms, {}it)",
         h_bytes as f64 / 1e6,
         h2.bytes() as f64 / 1e6,
         hlu_bytes as f64 / 1e6,
         g_hlu.iters,
         h2lu.bytes() as f64 / 1e6,
         g_h2lu.iters,
-        ulv.bytes() as f64 / 1e6,
-        g_ulv.iters,
-        ulv0.bytes() as f64 / 1e6,
-        g_ulv0.iters,
+        native.bytes() as f64 / 1e6,
+        g_native.iters,
+        native_loose.bytes() as f64 / 1e6,
+        g_native_loose.iters,
     );
     Ok(())
 }

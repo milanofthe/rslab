@@ -306,6 +306,13 @@ impl<T: Scalar> Held<T> {
         }
     }
 
+    pub(super) fn write_to_dense(&self, transposed: bool, out: MatMut<'_, T>) {
+        match self {
+            Held::Full(leaf) => leaf.write_to_dense(transposed, out),
+            Held::Low(_) => self.clone().full().write_to_dense(transposed, out),
+        }
+    }
+
     pub(super) fn is_low(&self) -> bool {
         matches!(self, Held::Low(_))
     }
@@ -342,6 +349,36 @@ impl<T: Scalar> Leaf<T> {
         }
     }
 
+    pub(super) fn write_to_dense(&self, transposed: bool, mut out: MatMut<'_, T>) {
+        match self {
+            Leaf::Dense(entries) if transposed => {
+                for j in 0..entries.rows() {
+                    for i in 0..entries.cols() {
+                        out.set(i, j, entries[(j, i)]);
+                    }
+                }
+            }
+            Leaf::Dense(entries) => {
+                for j in 0..entries.cols() {
+                    for i in 0..entries.rows() {
+                        out.set(i, j, entries[(i, j)]);
+                    }
+                }
+            }
+            Leaf::LowRank(block) => {
+                if block.rank() == 0 {
+                    return;
+                }
+                let (u, v) = block.factors();
+                if transposed {
+                    gemm(out, false, v, u.t(), T::one());
+                } else {
+                    gemm(out, false, u, v.t(), T::one());
+                }
+            }
+        }
+    }
+
     pub(super) fn rows(&self) -> usize {
         match self {
             Leaf::Dense(entries) => entries.rows(),
@@ -370,12 +407,69 @@ impl<T: Scalar> Leaf<T> {
         }
     }
 
+    pub(super) fn transposed(self) -> Self {
+        match self {
+            Leaf::Dense(m) => Leaf::Dense(Mat::from_fn(m.cols(), m.rows(), |i, j| m[(j, i)])),
+            Leaf::LowRank(lr) => {
+                let (u, v) = lr.into_factors();
+                Leaf::LowRank(LowRank::from_mats(v, u))
+            }
+        }
+    }
+
     pub(super) fn frobenius(&self) -> f64 {
         match self {
             Leaf::Dense(entries) => norm(entries.col_major()),
             Leaf::LowRank(block) => block.frobenius(),
         }
     }
+}
+
+pub(super) fn split_apply_add<T: Scalar>(
+    nodes: &[Node],
+    kids: [usize; 4],
+    transposed: bool,
+    alpha: T,
+    x: MatRef<'_, T>,
+    y: MatMut<'_, T>,
+    f: &impl Fn(usize, bool, T, MatRef<'_, T>, MatMut<'_, T>),
+) {
+    let first = nodes[kids[0]];
+    let (from, onto) = if transposed {
+        (first.rows, first.cols)
+    } else {
+        (first.cols, first.rows)
+    };
+    let (x0, x1) = x.split_rows(from);
+    let (mut y0, mut y1) = y.split_rows(onto);
+    let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
+    f(kid(0, 0), transposed, alpha, x0, y0.rb_mut());
+    f(kid(0, 1), transposed, alpha, x1, y0);
+    f(kid(1, 0), transposed, alpha, x0, y1.rb_mut());
+    f(kid(1, 1), transposed, alpha, x1, y1);
+}
+
+pub(super) fn split_to_dense<T: Scalar>(
+    nodes: &[Node],
+    kids: [usize; 4],
+    transposed: bool,
+    out: MatMut<'_, T>,
+    f: &impl Fn(usize, bool, MatMut<'_, T>),
+) {
+    let first = nodes[kids[0]];
+    let (r, c) = if transposed {
+        (first.cols, first.rows)
+    } else {
+        (first.rows, first.cols)
+    };
+    let (top, bot) = out.split_rows(r);
+    let (tl, tr) = top.split_cols(c);
+    let (bl, br) = bot.split_cols(c);
+    let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
+    f(kid(0, 0), transposed, tl);
+    f(kid(0, 1), transposed, tr);
+    f(kid(1, 0), transposed, bl);
+    f(kid(1, 1), transposed, br);
 }
 
 impl<L: ?Sized> Blocks<'_, L> {
@@ -389,75 +483,36 @@ impl<L: ?Sized> Blocks<'_, L> {
     ) where
         L: Leaves<T>,
     {
-        let kids = match self.nodes[at].kind {
-            Kind::Leaf(leaf) => return self.leaves.get(leaf).apply_add(transposed, alpha, x, y),
-            Kind::Split(kids) => kids,
-        };
-        let first = self.nodes[kids[0]];
-        let (from, onto) = if transposed {
-            (first.rows, first.cols)
-        } else {
-            (first.cols, first.rows)
-        };
-        let (x0, x1) = x.split_rows(from);
-        let (y0, y1) = y.split_rows(onto);
-        let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
-        let onto_half = |i: usize, mut y: MatMut<'_, T>| {
-            self.apply_add(kid(i, 0), transposed, alpha, x0, y.rb_mut());
-            self.apply_add(kid(i, 1), transposed, alpha, x1, y);
-        };
-        onto_half(0, y0);
-        onto_half(1, y1);
+        match self.nodes[at].kind {
+            Kind::Leaf(leaf) => self.leaves.get(leaf).apply_add(transposed, alpha, x, y),
+            Kind::Split(kids) => {
+                split_apply_add(
+                    self.nodes,
+                    kids,
+                    transposed,
+                    alpha,
+                    x,
+                    y,
+                    &|c, t, a, x, y| {
+                        self.apply_add(c, t, a, x, y);
+                    },
+                );
+            }
+        }
     }
 
-    pub(super) fn to_dense<T: Scalar>(self, at: usize, transposed: bool, mut out: MatMut<'_, T>)
+    pub(super) fn to_dense<T: Scalar>(self, at: usize, transposed: bool, out: MatMut<'_, T>)
     where
         L: Leaves<T>,
     {
-        let kids = match self.nodes[at].kind {
-            Kind::Leaf(leaf) => {
-                match self.leaves.get(leaf) {
-                    Leaf::Dense(entries) if transposed => {
-                        for j in 0..entries.rows() {
-                            for i in 0..entries.cols() {
-                                out.set(i, j, entries[(j, i)]);
-                            }
-                        }
-                    }
-                    Leaf::Dense(entries) => {
-                        for j in 0..entries.cols() {
-                            for i in 0..entries.rows() {
-                                out.set(i, j, entries[(i, j)]);
-                            }
-                        }
-                    }
-                    Leaf::LowRank(block) => {
-                        let (u, v) = block.factors();
-                        if transposed {
-                            gemm(out, false, v, u.t(), T::one());
-                        } else {
-                            gemm(out, false, u, v.t(), T::one());
-                        }
-                    }
-                }
-                return;
+        match self.nodes[at].kind {
+            Kind::Leaf(leaf) => self.leaves.get(leaf).write_to_dense(transposed, out),
+            Kind::Split(kids) => {
+                split_to_dense(self.nodes, kids, transposed, out, &|c, t, o| {
+                    self.to_dense(c, t, o);
+                });
             }
-            Kind::Split(kids) => kids,
-        };
-        let first = self.nodes[kids[0]];
-        let (r, c) = if transposed {
-            (first.cols, first.rows)
-        } else {
-            (first.rows, first.cols)
-        };
-        let (top, bot) = out.split_rows(r);
-        let (tl, tr) = top.split_cols(c);
-        let (bl, br) = bot.split_cols(c);
-        let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
-        self.to_dense(kid(0, 0), transposed, tl);
-        self.to_dense(kid(0, 1), transposed, tr);
-        self.to_dense(kid(1, 0), transposed, bl);
-        self.to_dense(kid(1, 1), transposed, br);
+        }
     }
 }
 
