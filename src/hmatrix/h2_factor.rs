@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::constants::{BOOKKEEPING, H2_PANEL_MAX_SCALARS, H2_PANEL_MIN_FAR, H2_PANEL_MIN_SCALARS};
+use crate::constants::{BOOKKEEPING, H2_PANEL_MAX_SCALARS, H2_PANEL_MIN_SCALARS};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::dense::qr::{Bound, Qr};
@@ -151,27 +151,36 @@ impl<T: Scalar> PanelH2<T> {
         let Some(sides) = self.far_sides(far_idx, transposed) else {
             return;
         };
+        let src_rank = sides.src_basis.rank(sides.src_c);
         let dst_rank = sides.dst_basis.rank(sides.dst_c);
-        let x_hat = sides.src_basis.forward_cluster(tree, sides.src_c, x);
-        if x_hat.rows() == 0 {
-            return;
-        }
+        let x_need = src_rank * cols;
         let y_need = dst_rank * cols;
-        with_scalar_scratch((dst_rank + sides.c_rank) * cols, |buf| {
-            let (y_slice, inner_slice) = buf.split_at_mut(y_need);
+        let inner_need = sides.c_rank * cols;
+        let tree_need = sides
+            .src_basis
+            .cluster_scratch_ranks(sides.src_c)
+            .max(sides.dst_basis.cluster_scratch_ranks(sides.dst_c))
+            * cols;
+        with_scalar_scratch(x_need + y_need + inner_need.max(tree_need), |buf| {
+            let (x_slice, rest) = buf.split_at_mut(x_need);
+            let (y_slice, work_slice) = rest.split_at_mut(y_need);
+            let mut x_hat = MatMut::from_col_major(x_slice, src_rank, cols);
+            sides
+                .src_basis
+                .forward_cluster_into(tree, sides.src_c, x, x_hat.rb_mut(), work_slice);
             y_slice.fill(T::zero());
             let mut y_hat = MatMut::from_col_major(y_slice, dst_rank, cols);
             coupling_apply_add_buf(
                 sides.coupling,
                 transposed,
                 alpha,
-                x_hat.as_ref(),
+                x_hat.rb(),
                 y_hat.rb_mut(),
-                inner_slice,
+                &mut work_slice[..inner_need],
             );
             sides
                 .dst_basis
-                .backward_cluster_add(tree, sides.dst_c, y_hat.rb(), y);
+                .backward_cluster_add_into(tree, sides.dst_c, y_hat.rb(), y, work_slice);
         });
     }
 
@@ -316,6 +325,7 @@ impl BlockMaps {
         tree: &ClusterTree,
         row_basis: &ClusterBasis<T>,
         col_basis: &ClusterBasis<T>,
+        far: &[FarBlock<T>],
         (r_cl, c_cl): (usize, usize),
         out: &mut StructuralTree,
     ) -> usize {
@@ -336,7 +346,7 @@ impl BlockMaps {
         if near_hit.is_none() && far_hit.is_none() {
             if let (Some((r0, r1)), Some((c0, c1))) = (rc.children, cc.children) {
                 let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)]
-                    .map(|pair| self.visit_tree(tree, row_basis, col_basis, pair, out));
+                    .map(|pair| self.visit_tree(tree, row_basis, col_basis, far, pair, out));
                 out.nodes[at].kind = Kind::Split(kids);
                 return at;
             }
@@ -353,7 +363,9 @@ impl BlockMaps {
             out.leaf_sources.push(LeafSource::Near { idx, transposed });
             out.leaf_h1_scalars.push(0);
         } else if let Some((idx, transposed)) = far_hit {
-            let rank = row_basis.rank(r_cl).min(col_basis.rank(c_cl));
+            let rank = coupling_rank(&far[idx].coupling)
+                .min(row_basis.rank(r_cl))
+                .min(col_basis.rank(c_cl));
             out.leaf_sources.push(LeafSource::Far { idx, transposed });
             out.leaf_h1_scalars.push((rc.len + cc.len) * rank);
         } else {
@@ -445,7 +457,14 @@ fn build_structural_tree<T: Scalar>(matrix: &H2Matrix<T>) -> (StructuralTree, Bl
         leaf_sources: Vec::new(),
         leaf_h1_scalars: Vec::new(),
     };
-    maps.visit_tree(row_basis.tree(), row_basis, col_basis, (0, 0), &mut out);
+    maps.visit_tree(
+        row_basis.tree(),
+        row_basis,
+        col_basis,
+        matrix.far_blocks(),
+        (0, 0),
+        &mut out,
+    );
     (out, maps)
 }
 
@@ -517,7 +536,7 @@ fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<
             }
             return;
         }
-        if far_count < H2_PANEL_MIN_FAR && h1_sc < H2_PANEL_MIN_SCALARS {
+        if h1_sc < H2_PANEL_MIN_SCALARS {
             return;
         }
         barriers[at] = true;

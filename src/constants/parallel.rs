@@ -194,33 +194,19 @@ pub const PRODUCT_SLABS_MIN: usize = 48;
 /// native H2-LU before `plan_panels` splits the panel into its quadrants
 /// (scalars).
 /// Used by: `hmatrix::h2_factor`.
-/// Why: splitting panels at [`COUPLING_SCHEDULE_MIN_SCALARS`] (500 000
-/// scalars) produced 5 467 panels with an average of 8.3 far blocks per
-/// panel and 5 467 DAG barriers on the PA180b 180 GHz 64-thread benchmark
-/// (`chain_ns = 40.68 s`). Raising the split threshold to 4 000 000 scalars
-/// (64 MB per panel for `Complex<f64>`) cuts panel and barrier counts by
-/// roughly an order of magnitude while keeping concurrent active H1 panel
-/// storage bounded.
+/// Why: splitting panels above `250 000` actual low-rank scalars (4 MB for
+/// `Complex<f64>`) keeps each `Op::Done` panel compression fast on the
+/// elimination critical path, matches panel granularity to off-diagonal
+/// `apply_add` calls, and bounds concurrent unshared H1 storage across
+/// worker threads.
 /// Contract: timing.
-pub const H2_PANEL_MAX_SCALARS: usize = 4_000_000;
+pub const H2_PANEL_MAX_SCALARS: usize = 250_000;
 
-/// Minimum far-field blocks in an off-diagonal node below which `plan_panels`
-/// skips panel compression unless the node's unshared low-rank storage reaches
-/// [`H2_PANEL_MIN_SCALARS`] (blocks).
+/// Minimum unshared low-rank scalars inside an off-diagonal node before
+/// `plan_panels` compresses it into an H2 panel during elimination (scalars).
 /// Used by: `hmatrix::h2_factor`.
-/// Why: compressing a 2-to-7 block leaf-level off-diagonal node adds a DAG
-/// barrier and a tiny subtree basis that shares little rank, whereas leaving
-/// those leaves for the parallel post-elimination compression pass removes
-/// thousands of barriers on PA180b.
+/// Why: nodes below `65 536` low-rank scalars (1 MB for `Complex<f64>`) add
+/// barrier overhead without significant memory savings and are compressed in
+/// one parallel pass after elimination.
 /// Contract: timing.
-pub const H2_PANEL_MIN_FAR: usize = 8;
-
-/// Unshared low-rank scalar count above which an off-diagonal node with fewer
-/// than [`H2_PANEL_MIN_FAR`] far blocks is still compressed into its own H2
-/// panel during elimination (scalars).
-/// Used by: `hmatrix::h2_factor`.
-/// Why: coarse high-level off-diagonal blocks with few far leaves can still
-/// hold megabytes of unshared factors; capping them at 262 144 scalars (4 MB
-/// for `Complex<f64>`) keeps peak elimination memory bounded.
-/// Contract: timing.
-pub const H2_PANEL_MIN_SCALARS: usize = 262_144;
+pub const H2_PANEL_MIN_SCALARS: usize = 65_536;

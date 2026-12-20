@@ -136,6 +136,9 @@ struct OrderedMap<T> {
     col_ptr: Vec<usize>,
     tgt_pos: Vec<usize>,
     values: Vec<T>,
+    row_ptr: Vec<usize>,
+    src_pos_by_tgt: Vec<usize>,
+    row_values: Vec<T>,
     cluster_spans: Vec<Vec<Span>>,
 }
 
@@ -149,6 +152,7 @@ impl<T: Scalar> OrderedMap<T> {
     ) -> Self {
         let src_order = src_tree.order();
         let n_src = src_order.len();
+        let n_tgt = tgt_tree.n();
         let mut col_ptr = Vec::with_capacity(n_src + 1);
         let mut tgt_pos = Vec::with_capacity(map.values.len());
         let mut values = Vec::with_capacity(map.values.len());
@@ -180,6 +184,31 @@ impl<T: Scalar> OrderedMap<T> {
             col_ptr.push(tgt_pos.len());
         }
 
+        let nnz = tgt_pos.len();
+        let mut row_counts = vec![0usize; n_tgt];
+        for &tp in &tgt_pos {
+            row_counts[tp] += 1;
+        }
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0);
+        let mut acc = 0usize;
+        for &cnt in &row_counts {
+            acc += cnt;
+            row_ptr.push(acc);
+        }
+        let mut row_next = row_ptr[..n_tgt].to_vec();
+        let mut src_pos_by_tgt = vec![0usize; nnz];
+        let mut row_values = vec![T::zero(); nnz];
+        for sp in 0..n_src {
+            for k in col_ptr[sp]..col_ptr[sp + 1] {
+                let tp = tgt_pos[k];
+                let dst = row_next[tp];
+                src_pos_by_tgt[dst] = sp;
+                row_values[dst] = values[k];
+                row_next[tp] = dst + 1;
+            }
+        }
+
         let src_clusters = src_tree.clusters();
         let tgt_clusters = tgt_tree.clusters();
         let mut cluster_spans: Vec<Vec<Span>> = vec![Vec::new(); src_clusters.len()];
@@ -207,6 +236,9 @@ impl<T: Scalar> OrderedMap<T> {
             col_ptr,
             tgt_pos,
             values,
+            row_ptr,
+            src_pos_by_tgt,
+            row_values,
             cluster_spans,
         }
     }
@@ -215,6 +247,9 @@ impl<T: Scalar> OrderedMap<T> {
         vec_bytes(&self.col_ptr)
             + vec_bytes(&self.tgt_pos)
             + vec_bytes(&self.values)
+            + vec_bytes(&self.row_ptr)
+            + vec_bytes(&self.src_pos_by_tgt)
+            + vec_bytes(&self.row_values)
             + nested_bytes(&self.cluster_spans)
     }
 
@@ -243,13 +278,95 @@ impl<T: Scalar> OrderedMap<T> {
         tgt_start: usize,
         tgt_end: usize,
     ) -> (&[usize], &[T]) {
-        let a = self.col_ptr[src_pos];
-        let b = self.col_ptr[src_pos + 1];
-        let rows = &self.tgt_pos[a..b];
-        let lo = rows.partition_point(|&p| p < tgt_start);
-        let hi = lo + rows[lo..].partition_point(|&p| p < tgt_end);
-        (&rows[lo..hi], &self.values[a + lo..a + hi])
+        slice_range_entries(
+            &self.col_ptr,
+            &self.tgt_pos,
+            &self.values,
+            src_pos,
+            tgt_start,
+            tgt_end,
+        )
     }
+
+    fn entries_in_source(
+        &self,
+        tgt_pos: usize,
+        src_start: usize,
+        src_end: usize,
+    ) -> (&[usize], &[T]) {
+        slice_range_entries(
+            &self.row_ptr,
+            &self.src_pos_by_tgt,
+            &self.row_values,
+            tgt_pos,
+            src_start,
+            src_end,
+        )
+    }
+
+    fn count_mapped_targets_capped(
+        &self,
+        src_start: usize,
+        src_len: usize,
+        tgt_start: usize,
+        tgt_end: usize,
+        cap: usize,
+        buf: &mut Vec<usize>,
+    ) -> usize {
+        if cap == 0 || src_len == 0 || tgt_start >= tgt_end {
+            return 0;
+        }
+        let tgt_len = tgt_end - tgt_start;
+        let src_end = src_start + src_len;
+        if tgt_len <= src_len {
+            let mut count = 0usize;
+            for tp in tgt_start..tgt_end {
+                let a = self.row_ptr[tp];
+                let b = self.row_ptr[tp + 1];
+                let cols = &self.src_pos_by_tgt[a..b];
+                let lo = cols.partition_point(|&p| p < src_start);
+                if lo < cols.len() && cols[lo] < src_end {
+                    count += 1;
+                    if count >= cap {
+                        return cap;
+                    }
+                }
+            }
+            return count;
+        }
+        buf.clear();
+        let compact_at = cap.saturating_mul(2);
+        for sp in src_start..src_end {
+            let (rows, _) = self.entries_in_target(sp, tgt_start, tgt_end);
+            buf.extend_from_slice(rows);
+            if buf.len() >= compact_at {
+                buf.sort_unstable();
+                buf.dedup();
+                if buf.len() >= cap {
+                    return cap;
+                }
+            }
+        }
+        buf.sort_unstable();
+        buf.dedup();
+        buf.len().min(cap)
+    }
+}
+
+fn slice_range_entries<'a, T>(
+    ptr: &[usize],
+    indices: &'a [usize],
+    values: &'a [T],
+    outer: usize,
+    start: usize,
+    end: usize,
+) -> (&'a [usize], &'a [T]) {
+    let a = ptr[outer];
+    let b = ptr[outer + 1];
+    let slice = &indices[a..b];
+    let lo = slice.partition_point(|&p| p < start);
+    let hi = lo + slice[lo..].partition_point(|&p| p < end);
+    (&slice[lo..hi], &values[a + lo..a + hi])
 }
 
 fn merge_spans(spans: &mut Vec<Span>) {
@@ -546,12 +663,56 @@ fn compute_mapped_basis<T: Scalar>(
         };
     }
     let src_info = src_basis.tree().clusters()[src_cluster];
+    let src_end = src_info.start + src_info.len;
     let tgt_end = tgt_start + tgt_len;
+
+    if tgt_len < src_info.len {
+        let mut row_list: Vec<usize> = Vec::new();
+        let mut src_hits: Vec<usize> = Vec::new();
+        let mut triplets: Vec<(usize, usize, T)> = Vec::new();
+        for tp in tgt_start..tgt_end {
+            let (cols, vals) = map.entries_in_source(tp, src_info.start, src_end);
+            if cols.is_empty() {
+                continue;
+            }
+            let compact_r = row_list.len();
+            row_list.push(tp - tgt_start);
+            for (&sp, &val) in cols.iter().zip(vals) {
+                src_hits.push(sp);
+                triplets.push((compact_r, sp, val));
+            }
+        }
+        if triplets.is_empty() {
+            return MappedBasis {
+                rows: Vec::new(),
+                mat: Mat::zeros(0, 0),
+            };
+        }
+        src_hits.sort_unstable();
+        src_hits.dedup();
+        let hits: Vec<At> = src_hits
+            .iter()
+            .enumerate()
+            .map(|(i, &sp)| (sp, i))
+            .collect();
+        let v_sub = src_basis.eval_rows(src_cluster, &hits);
+        let mut out = Mat::zeros(row_list.len(), rank);
+        for &(compact_r, sp, val) in &triplets {
+            let hit_idx = src_hits.binary_search(&sp).unwrap_or(0);
+            for k in 0..rank {
+                out[(compact_r, k)] = out[(compact_r, k)] + val * v_sub[(hit_idx, k)];
+            }
+        }
+        return MappedBasis {
+            rows: row_list,
+            mat: out,
+        };
+    }
 
     let mut hits: Vec<At> = Vec::new();
     let mut triplets: Vec<(usize, usize, T)> = Vec::new();
     let mut row_list: Vec<usize> = Vec::new();
-    for sp in src_info.start..src_info.start + src_info.len {
+    for sp in src_info.start..src_end {
         let (rows, vals) = map.entries_in_target(sp, tgt_start, tgt_end);
         if rows.is_empty() {
             continue;
@@ -1619,11 +1780,10 @@ struct SideMemoryEstimate {
     direct_transform_scalars: u64,
     peak_transform_scalars: u64,
     spill_proj_scalars: u64,
-    worker_basis_scratch: u64,
-    max_src_rank: usize,
+    top_basis_scratch: Vec<u64>,
 }
 
-fn count_mapped_targets<T: Scalar>(
+fn collect_mapped_targets<T: Scalar>(
     omap: &OrderedMap<T>,
     src_start: usize,
     src_len: usize,
@@ -1641,21 +1801,112 @@ fn count_mapped_targets<T: Scalar>(
     buf.len()
 }
 
+fn eval_nested_source_node<T: Scalar>(
+    omap: &OrderedMap<T>,
+    sbasis: &ClusterBasis<T>,
+    node: usize,
+    sub: &[(usize, usize)],
+    tgt_start: usize,
+    tgt_end: usize,
+    buf: &mut Vec<usize>,
+) -> (usize, bool) {
+    let (in_set, eff_r, rest) = if sub.first().is_some_and(|&(s, _)| s == node) {
+        (true, sub[0].1, &sub[1..])
+    } else {
+        (false, 0, sub)
+    };
+    if rest.is_empty() {
+        return if in_set {
+            (eff_r, true)
+        } else {
+            (
+                0,
+                !spans_intersect(&omap.cluster_spans[node], tgt_start, tgt_end),
+            )
+        };
+    }
+    let src_clusters = sbasis.tree().clusters();
+    let Some((n0, n1)) = src_clusters[node].children else {
+        return (eff_r, true);
+    };
+    let split = src_clusters[n1].start;
+    let mid = rest.partition_point(|&(s, _)| src_clusters[s].start < split);
+    let (d0, cov0) =
+        eval_nested_source_node(omap, sbasis, n0, &rest[..mid], tgt_start, tgt_end, buf);
+    let (d1, cov1) =
+        eval_nested_source_node(omap, sbasis, n1, &rest[mid..], tgt_start, tgt_end, buf);
+    let d = d0.saturating_add(d1);
+    if !in_set {
+        return (d, cov0 && cov1);
+    }
+    if cov0 && cov1 {
+        return (d, true);
+    }
+    let k_src = sbasis.rank(node);
+    let add = if cov0 {
+        let i1 = src_clusters[n1];
+        k_src
+            .min(omap.count_mapped_targets_capped(i1.start, i1.len, tgt_start, tgt_end, k_src, buf))
+    } else if cov1 {
+        let i0 = src_clusters[n0];
+        k_src
+            .min(omap.count_mapped_targets_capped(i0.start, i0.len, tgt_start, tgt_end, k_src, buf))
+    } else {
+        eff_r
+    };
+    (d.saturating_add(add), true)
+}
+
+fn nested_source_rank_bound<T: Scalar>(
+    omap: &OrderedMap<T>,
+    sbasis: &ClusterBasis<T>,
+    live: &mut [(usize, usize)],
+    tgt_start: usize,
+    tgt_end: usize,
+    buf: &mut Vec<usize>,
+) -> usize {
+    if live.is_empty() {
+        return 0;
+    }
+    let src_clusters = sbasis.tree().clusters();
+    live.sort_unstable_by_key(|&(s, _)| {
+        (
+            src_clusters[s].start,
+            std::cmp::Reverse(src_clusters[s].len),
+            s,
+        )
+    });
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < live.len() {
+        let root = live[i].0;
+        let root_end = src_clusters[root].start + src_clusters[root].len;
+        let mut j = i + 1;
+        while j < live.len() && src_clusters[live[j].0].start < root_end {
+            j += 1;
+        }
+        let (dim, _) =
+            eval_nested_source_node(omap, sbasis, root, &live[i..j], tgt_start, tgt_end, buf);
+        total = total.saturating_add(dim);
+        i = j;
+    }
+    total
+}
+
 fn estimate_side_memory<T: Scalar>(
     plan: &H2ComposePlan<'_, T>,
     levels: &[Vec<usize>],
-    block_spill_rank: &[usize],
+    direct_spill_pos: &[Vec<usize>],
+    direct_spill_rank: &[usize],
     active_threads: usize,
     is_col: bool,
 ) -> SideMemoryEstimate {
     let clusters = plan.tree.clusters();
     let n_clusters = clusters.len();
     let mut direct_keys: Vec<Vec<(usize, usize)>> = (0..n_clusters).map(|_| Vec::new()).collect();
-    let mut direct_spill_rank = vec![0usize; n_clusters];
 
     for (fi, &(rc, cc)) in plan.grid.far_specs.iter().enumerate() {
         let tgt_c = if is_col { cc } else { rc };
-        direct_spill_rank[tgt_c] = direct_spill_rank[tgt_c].saturating_add(block_spill_rank[fi]);
         for rf in &plan.far_from_far[fi] {
             let fb = &plan.terms[rf.term].matrix.far_blocks()[rf.far_idx];
             let (r_src, c_src) = far_src_clusters(fb.row, fb.col, rf.transposed);
@@ -1669,8 +1920,9 @@ fn estimate_side_memory<T: Scalar>(
     }
 
     let mut active_keys: Vec<Vec<(usize, usize)>> = (0..n_clusters).map(|_| Vec::new()).collect();
+    let mut active_spill_pos: Vec<Vec<usize>> = (0..n_clusters).map(|_| Vec::new()).collect();
     let mut total_spill_rank = vec![0usize; n_clusters];
-    let mut active_rank_sum = vec![0usize; n_clusters];
+    let mut active_sample_cols = vec![0usize; n_clusters];
     let mut rank_bound = vec![0usize; n_clusters];
 
     for level in levels {
@@ -1678,14 +1930,84 @@ fn estimate_side_memory<T: Scalar>(
             active_keys[c].extend_from_slice(&direct_keys[c]);
             active_keys[c].sort_unstable();
             active_keys[c].dedup();
-            total_spill_rank[c] = total_spill_rank[c].saturating_add(direct_spill_rank[c]);
-            let mut sum_src = 0usize;
-            for &(term, src_c) in &active_keys[c] {
-                sum_src = sum_src.saturating_add(side_basis(&plan.terms[term], is_col).rank(src_c));
+            if !direct_spill_pos[c].is_empty() {
+                active_spill_pos[c].extend_from_slice(&direct_spill_pos[c]);
+                active_spill_pos[c].sort_unstable();
+                active_spill_pos[c].dedup();
             }
-            let total_r = sum_src.saturating_add(total_spill_rank[c]);
-            active_rank_sum[c] = total_r;
-            rank_bound[c] = clusters[c].len.min(total_r);
+            total_spill_rank[c] = total_spill_rank[c].saturating_add(direct_spill_rank[c]);
+        }
+
+        let work_items: usize = level.iter().map(|&c| active_keys[c].len().max(1)).sum();
+        let evaluated = map_init(
+            level.len(),
+            Work::of(work_items.max(1) as f64, COPY_RATE.of::<T>()),
+            || (Vec::new(), Vec::new()),
+            |(buf, live_term), idx| {
+                let c = level[idx];
+                let info = clusters[c];
+                let tgt_start = info.start;
+                let tgt_end = tgt_start + info.len;
+                let keys = &active_keys[c];
+                let mut kept = Vec::with_capacity(keys.len());
+                let mut src_dim_sum = 0usize;
+                let mut sample_cols = 0usize;
+
+                let mut i = 0usize;
+                while i < keys.len() {
+                    let term = keys[i].0;
+                    let mut j = i + 1;
+                    while j < keys.len() && keys[j].0 == term {
+                        j += 1;
+                    }
+                    let pt = &plan.terms[term];
+                    let omap = side_map(pt, is_col);
+                    let sbasis = side_basis(pt, is_col);
+                    let src_clusters = sbasis.tree().clusters();
+                    live_term.clear();
+                    for &(_, src_c) in &keys[i..j] {
+                        let k_src = sbasis.rank(src_c);
+                        if k_src == 0 {
+                            continue;
+                        }
+                        let s_info = src_clusters[src_c];
+                        let m_s = omap.count_mapped_targets_capped(
+                            s_info.start,
+                            s_info.len,
+                            tgt_start,
+                            tgt_end,
+                            k_src,
+                            buf,
+                        );
+                        if m_s > 0 {
+                            kept.push((term, src_c));
+                            live_term.push((src_c, k_src.min(m_s)));
+                            sample_cols = sample_cols.saturating_add(k_src);
+                        }
+                    }
+                    let term_dim =
+                        nested_source_rank_bound(omap, sbasis, live_term, tgt_start, tgt_end, buf);
+                    src_dim_sum = src_dim_sum.saturating_add(term_dim.min(info.len));
+                    i = j;
+                }
+
+                let spill_dim = active_spill_pos[c].len().min(total_spill_rank[c]);
+                let spill_cols = if active_spill_pos[c].is_empty() {
+                    0
+                } else {
+                    total_spill_rank[c]
+                };
+                sample_cols = sample_cols.saturating_add(spill_cols);
+                (kept, src_dim_sum, spill_dim, sample_cols)
+            },
+        );
+
+        for (&c, (kept, src_dim, spill_dim, sample_cols)) in level.iter().zip(evaluated) {
+            active_keys[c] = kept;
+            active_sample_cols[c] = sample_cols;
+            rank_bound[c] = clusters[c].len.min(src_dim.saturating_add(spill_dim));
+
+            let spill_pos = std::mem::take(&mut active_spill_pos[c]);
             if let Some((c0, c1)) = clusters[c].children {
                 let (i0, i1) = (clusters[c0], clusters[c1]);
                 for idx in 0..active_keys[c].len() {
@@ -1698,9 +2020,18 @@ fn estimate_side_memory<T: Scalar>(
                         active_keys[c1].push((term, src_c));
                     }
                 }
-                let sp_r = total_spill_rank[c];
-                total_spill_rank[c0] = total_spill_rank[c0].saturating_add(sp_r);
-                total_spill_rank[c1] = total_spill_rank[c1].saturating_add(sp_r);
+                if !spill_pos.is_empty() {
+                    let mid = spill_pos.partition_point(|&tp| tp < i1.start);
+                    let sp_r = total_spill_rank[c];
+                    if mid > 0 {
+                        active_spill_pos[c0].extend_from_slice(&spill_pos[..mid]);
+                        total_spill_rank[c0] = total_spill_rank[c0].saturating_add(sp_r);
+                    }
+                    if mid < spill_pos.len() {
+                        active_spill_pos[c1].extend_from_slice(&spill_pos[mid..]);
+                        total_spill_rank[c1] = total_spill_rank[c1].saturating_add(sp_r);
+                    }
+                }
             }
         }
     }
@@ -1718,7 +2049,6 @@ fn estimate_side_memory<T: Scalar>(
     let mut direct_transform_scalars = 0u64;
     let mut spill_proj_scalars = 0u64;
     let mut cluster_scratch = vec![0u64; n_clusters];
-    let mut max_src_rank = 0usize;
 
     for (c, info) in clusters.iter().enumerate() {
         let rc = rank_bound[c];
@@ -1735,31 +2065,34 @@ fn estimate_side_memory<T: Scalar>(
         };
         for &(term, src_c) in &active_keys[c] {
             let k_src = side_basis(&plan.terms[term], is_col).rank(src_c);
-            max_src_rank = max_src_rank.max(k_src);
             weight_scalars = weight_scalars.saturating_add((k_src * k_src) as u64);
-        }
-        for &(term, src_c) in &direct_keys[c] {
-            let k_src = side_basis(&plan.terms[term], is_col).rank(src_c);
-            direct_transform_scalars = direct_transform_scalars.saturating_add((rc * k_src) as u64);
+            if direct_keys[c].binary_search(&(term, src_c)).is_ok() {
+                direct_transform_scalars =
+                    direct_transform_scalars.saturating_add((rc * k_src) as u64);
+            }
         }
         spill_proj_scalars = spill_proj_scalars.saturating_add((rc * direct_spill_rank[c]) as u64);
 
-        let cols = active_rank_sum[c] as u64;
+        let cols = active_sample_cols[c] as u64;
         let r64 = rows as u64;
         cluster_scratch[c] = r64
             .saturating_mul(cols)
             .saturating_add(r64.saturating_mul(r64).saturating_mul(2));
     }
 
-    let mut worker_basis_scratch = 0u64;
+    let mut top_basis_scratch = vec![0u64; active_threads + 1];
     let mut level_buf = Vec::new();
     for level in levels {
         level_buf.clear();
         level_buf.extend(level.iter().map(|&c| cluster_scratch[c]));
         level_buf.sort_unstable_by(|a, b| b.cmp(a));
-        let concurrent = active_threads.min(level_buf.len());
-        let level_sum: u64 = level_buf.iter().take(concurrent).copied().sum();
-        worker_basis_scratch = worker_basis_scratch.max(level_sum);
+        let mut prefix = 0u64;
+        for (idx, slot) in top_basis_scratch.iter_mut().skip(1).enumerate() {
+            if let Some(&v) = level_buf.get(idx) {
+                prefix = prefix.saturating_add(v);
+            }
+            *slot = (*slot).max(prefix);
+        }
     }
 
     let mut level_inherited = Vec::with_capacity(levels.len());
@@ -1792,8 +2125,7 @@ fn estimate_side_memory<T: Scalar>(
         direct_transform_scalars,
         peak_transform_scalars,
         spill_proj_scalars,
-        worker_basis_scratch,
-        max_src_rank,
+        top_basis_scratch,
     }
 }
 
@@ -1825,26 +2157,33 @@ fn route_and_scatter<T: Scalar, R: Copy + Sync>(
     }
 }
 
-fn collect_near_basis_keys<T: Scalar>(
+fn cached_mapped_basis_scalars<T: Scalar>(
     terms: &[PreparedTerm<'_, T>],
-    near_specs: &[(usize, usize)],
-    near_from_far: &[Vec<RoutedFar>],
-) -> (HashMap<BasisMapKey, usize>, Vec<BasisMapKey>) {
-    let mut index: HashMap<BasisMapKey, usize> = HashMap::new();
-    let mut keys: Vec<BasisMapKey> = Vec::new();
-    for (ni, &(rc, cc)) in near_specs.iter().enumerate() {
-        for rf in &near_from_far[ni] {
-            let fb = &terms[rf.term].matrix.far_blocks()[rf.far_idx];
-            let src_pair = far_src_clusters(fb.row, fb.col, rf.transposed);
-            for key in far_basis_keys(rf.term, (rc, cc), src_pair) {
-                if let std::collections::hash_map::Entry::Vacant(entry) = index.entry(key) {
-                    entry.insert(keys.len());
-                    keys.push(key);
-                }
-            }
-        }
+    keys: &mut Vec<(usize, usize)>,
+    tgt_len: usize,
+    is_col: bool,
+) -> u64 {
+    keys.sort_unstable();
+    keys.dedup();
+    keys.iter()
+        .map(|&(term, src_c)| {
+            let b = side_basis(&terms[term], is_col);
+            let rows = tgt_len.min(b.tree().clusters()[src_c].len);
+            (rows * b.rank(src_c)) as u64
+        })
+        .sum()
+}
+
+fn group_near_by_row(n_clusters: usize, near_specs: &[(usize, usize)]) -> Vec<(usize, Vec<usize>)> {
+    let mut near_by_row: Vec<Vec<usize>> = (0..n_clusters).map(|_| Vec::new()).collect();
+    for (ni, &(rc, _)) in near_specs.iter().enumerate() {
+        near_by_row[rc].push(ni);
     }
-    (index, keys)
+    near_by_row
+        .into_iter()
+        .enumerate()
+        .filter(|(_, nis)| !nis.is_empty())
+        .collect()
 }
 
 impl<'a, T: Scalar> H2ComposePlan<'a, T> {
@@ -2117,9 +2456,16 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
             .map(|&(rc, cc)| (clusters[rc].len * clusters[cc].len) as u64)
             .sum();
 
-        let mut block_spill_rank = vec![0usize; self.grid.far_specs.len()];
+        let n_clusters = clusters.len();
+        let mut direct_spill_pos_row: Vec<Vec<usize>> =
+            (0..n_clusters).map(|_| Vec::new()).collect();
+        let mut direct_spill_pos_col: Vec<Vec<usize>> =
+            (0..n_clusters).map(|_| Vec::new()).collect();
+        let mut direct_spill_rank_row = vec![0usize; n_clusters];
+        let mut direct_spill_rank_col = vec![0usize; n_clusters];
         let mut spill_scalars = 0u64;
-        let mut target_buf = Vec::new();
+        let mut row_buf = Vec::new();
+        let mut col_buf = Vec::new();
         for (fi, &(rc, cc)) in self.grid.far_specs.iter().enumerate() {
             let (r_info, c_info) = (clusters[rc], clusters[cc]);
             let (m_t, n_s) = (r_info.len, c_info.len);
@@ -2132,50 +2478,88 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
                     &near_leaves[rn.near_idx],
                     rn.transposed,
                 );
-                let nr = count_mapped_targets(
+                let nr = collect_mapped_targets(
                     &pt.left,
                     sr_start,
                     sr_len,
                     r_info.start,
                     r_info.start + m_t,
-                    &mut target_buf,
+                    &mut row_buf,
                 );
-                let nc = count_mapped_targets(
+                let nc = collect_mapped_targets(
                     &pt.right,
                     sc_start,
                     sc_len,
                     c_info.start,
                     c_info.start + n_s,
-                    &mut target_buf,
+                    &mut col_buf,
                 );
                 let r = nr.min(nc);
                 if r == 0 {
                     continue;
                 }
+                direct_spill_pos_row[rc].extend_from_slice(&row_buf);
+                direct_spill_pos_col[cc].extend_from_slice(&col_buf);
                 r_sum = r_sum.saturating_add(r);
                 let sc_spill = ((nr + nc).saturating_mul(r) as u64)
                     .saturating_add((r.saturating_mul(r) as u64).saturating_mul(2));
                 spill_scalars = spill_scalars.saturating_add(sc_spill);
             }
             if !self.far_sparse[fi].is_empty() {
-                let nnz = self.far_sparse[fi].len();
-                let nr = nnz.min(m_t);
-                let nc = nnz.min(n_s);
+                row_buf.clear();
+                col_buf.clear();
+                for e in &self.far_sparse[fi] {
+                    row_buf.push(r_info.start + e.local_row);
+                    col_buf.push(c_info.start + e.local_col);
+                }
+                row_buf.sort_unstable();
+                row_buf.dedup();
+                col_buf.sort_unstable();
+                col_buf.dedup();
+                let nr = row_buf.len();
+                let nc = col_buf.len();
                 let r = nr.min(nc);
-                r_sum = r_sum.saturating_add(r);
-                let sc_spill = ((nr + nc).saturating_mul(r) as u64)
-                    .saturating_add((r.saturating_mul(r) as u64).saturating_mul(2));
-                spill_scalars = spill_scalars.saturating_add(sc_spill);
+                if r > 0 {
+                    direct_spill_pos_row[rc].extend_from_slice(&row_buf);
+                    direct_spill_pos_col[cc].extend_from_slice(&col_buf);
+                    r_sum = r_sum.saturating_add(r);
+                    let sc_spill = ((nr + nc).saturating_mul(r) as u64)
+                        .saturating_add((r.saturating_mul(r) as u64).saturating_mul(2));
+                    spill_scalars = spill_scalars.saturating_add(sc_spill);
+                }
             }
-            block_spill_rank[fi] = r_sum.min(m_t).min(n_s);
+            let block_r = r_sum.min(m_t).min(n_s);
+            direct_spill_rank_row[rc] = direct_spill_rank_row[rc].saturating_add(block_r);
+            direct_spill_rank_col[cc] = direct_spill_rank_col[cc].saturating_add(block_r);
+        }
+        for pos in &mut direct_spill_pos_row {
+            pos.sort_unstable();
+            pos.dedup();
+        }
+        for pos in &mut direct_spill_pos_col {
+            pos.sort_unstable();
+            pos.dedup();
         }
 
-        let row_est = estimate_side_memory(self, &levels, &block_spill_rank, active_threads, false);
-        let col_est = estimate_side_memory(self, &levels, &block_spill_rank, active_threads, true);
+        let row_est = estimate_side_memory(
+            self,
+            &levels,
+            &direct_spill_pos_row,
+            &direct_spill_rank_row,
+            active_threads,
+            false,
+        );
+        let col_est = estimate_side_memory(
+            self,
+            &levels,
+            &direct_spill_pos_col,
+            &direct_spill_rank_col,
+            active_threads,
+            true,
+        );
 
         let mut far_coupling_scalars = 0u64;
-        let mut max_kr_kc = 0u64;
-        let mut max_rk = 0usize;
+        let mut far_scratch_buf = Vec::with_capacity(self.grid.far_specs.len());
         for (fi, &(rc, cc)) in self.grid.far_specs.iter().enumerate() {
             if self.far_from_far[fi].is_empty()
                 && self.far_from_near[fi].is_empty()
@@ -2187,9 +2571,26 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
             let kc = col_est.rank_bound[cc];
             let prod = (kr as u64).saturating_mul(kc as u64);
             far_coupling_scalars = far_coupling_scalars.saturating_add(prod);
-            max_kr_kc = max_kr_kc.max(prod);
-            max_rk = max_rk.max(kr).max(kc);
+            let mut max_src_k = 0usize;
+            for rf in &self.far_from_far[fi] {
+                let pt = &self.terms[rf.term];
+                let fb = &pt.matrix.far_blocks()[rf.far_idx];
+                let (r_src, c_src) = far_src_clusters(fb.row, fb.col, rf.transposed);
+                max_src_k = max_src_k
+                    .max(pt.matrix.row_basis().rank(r_src))
+                    .max(pt.matrix.col_basis().rank(c_src));
+            }
+            let side_work = (kr.max(kc) as u64)
+                .saturating_mul(max_src_k as u64)
+                .saturating_mul(2);
+            let per_block = prod
+                .saturating_mul(2)
+                .saturating_add(prod.max(side_work).saturating_mul(2));
+            far_scratch_buf.push(per_block);
         }
+        far_scratch_buf.sort_unstable_by(|a, b| b.cmp(a));
+        let worker_coupling_scratch: u64 =
+            far_scratch_buf.iter().take(active_threads).copied().sum();
 
         let basis_scalars = row_est.basis_scalars.saturating_add(col_est.basis_scalars);
         let factor_bytes = near_scalars
@@ -2197,9 +2598,13 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
             .saturating_add(far_coupling_scalars)
             .saturating_mul(sb);
 
-        let worker_basis_scratch = row_est
-            .worker_basis_scratch
-            .saturating_add(col_est.worker_basis_scratch);
+        let worker_basis_scratch = (0..=active_threads)
+            .map(|kr| {
+                row_est.top_basis_scratch[kr]
+                    .saturating_add(col_est.top_basis_scratch[active_threads - kr])
+            })
+            .max()
+            .unwrap_or(0);
         let basis_phase_peak = spill_scalars
             .saturating_add(row_est.weight_scalars)
             .saturating_add(col_est.weight_scalars)
@@ -2211,14 +2616,6 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
             .saturating_add(worker_basis_scratch)
             .saturating_mul(sb);
 
-        let max_src_rank = row_est.max_src_rank.max(col_est.max_src_rank);
-        let per_worker_coupling = max_kr_kc.saturating_mul(2).saturating_add(
-            max_kr_kc
-                .max((max_rk as u64).saturating_mul(max_src_rank as u64))
-                .saturating_mul(2),
-        );
-        let worker_coupling_scratch = per_worker_coupling
-            .saturating_mul(active_threads.min(self.grid.far_specs.len().max(1)) as u64);
         let coupling_phase_peak = basis_scalars
             .saturating_add(row_est.direct_transform_scalars)
             .saturating_add(col_est.direct_transform_scalars)
@@ -2228,30 +2625,43 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
             .saturating_add(worker_coupling_scratch)
             .saturating_mul(sb);
 
-        let (_, near_mb_keys) =
-            collect_near_basis_keys(&self.terms, &self.grid.near_specs, &self.near_from_far);
-        let near_mb_scalars: u64 = near_mb_keys
+        let row_groups = group_near_by_row(n_clusters, &self.grid.near_specs);
+        let mut near_group_scratches: Vec<u64> = Vec::with_capacity(row_groups.len());
+        let mut seen_row_keys: Vec<(usize, usize)> = Vec::new();
+        let mut seen_col_keys: Vec<(usize, usize)> = Vec::new();
+        for (rc, nis) in &row_groups {
+            let r_len = clusters[*rc].len;
+            seen_row_keys.clear();
+            let mut max_block_scratch = 0u64;
+            for &ni in nis {
+                let (_, cc) = self.grid.near_specs[ni];
+                let c_len = clusters[cc].len;
+                seen_col_keys.clear();
+                for rf in &self.near_from_far[ni] {
+                    let fb = &self.terms[rf.term].matrix.far_blocks()[rf.far_idx];
+                    let (r_src, c_src) = far_src_clusters(fb.row, fb.col, rf.transposed);
+                    seen_row_keys.push((rf.term, r_src));
+                    seen_col_keys.push((rf.term, c_src));
+                }
+                let col_cache =
+                    cached_mapped_basis_scalars(&self.terms, &mut seen_col_keys, c_len, true);
+                let leaf_scratch = ((r_len * c_len) as u64).saturating_mul(2);
+                max_block_scratch = max_block_scratch.max(col_cache.saturating_add(leaf_scratch));
+            }
+            let row_cache =
+                cached_mapped_basis_scalars(&self.terms, &mut seen_row_keys, r_len, false);
+            near_group_scratches.push(row_cache.saturating_add(max_block_scratch));
+        }
+        near_group_scratches.sort_unstable_by(|a, b| b.cmp(a));
+        let near_worker_scratch: u64 = near_group_scratches
             .iter()
-            .map(|key| {
-                let rank = side_basis(&self.terms[key.term], key.is_col).rank(key.src_cluster);
-                (clusters[key.tgt_cluster].len * rank) as u64
-            })
+            .take(active_threads)
+            .copied()
             .sum();
-        let max_near_leaf: u64 = self
-            .grid
-            .near_specs
-            .iter()
-            .map(|&(rc, cc)| (clusters[rc].len * clusters[cc].len) as u64)
-            .max()
-            .unwrap_or(0);
         let near_phase_peak = basis_scalars
             .saturating_add(far_coupling_scalars)
             .saturating_add(near_scalars)
-            .saturating_add(near_mb_scalars)
-            .saturating_add(
-                max_near_leaf
-                    .saturating_mul(active_threads.min(self.grid.near_specs.len().max(1)) as u64),
-            )
+            .saturating_add(near_worker_scratch)
             .saturating_mul(sb);
 
         let factor_peak_bytes = basis_phase_peak
@@ -2586,111 +2996,113 @@ impl<'a, T: Scalar> H2ComposePlan<'a, T> {
             rsprobe::add!(DEBUG, "near_from_near", near_from_near_cnt);
             rsprobe::add!(DEBUG, "near_from_far", near_from_far_cnt);
 
-            let (near_mb_index, near_mb_keys) =
-                collect_near_basis_keys(&self.terms, &self.grid.near_specs, &self.near_from_far);
-            rsprobe::add!(DEBUG, "near_mapped_basis_keys", near_mb_keys.len());
-
-            let near_mb_flops: f64 = near_mb_keys
-                .iter()
-                .map(|k| {
-                    let basis = side_basis(&self.terms[k.term], k.is_col);
-                    (basis.tree().clusters()[k.src_cluster].len * basis.rank(k.src_cluster).max(1))
-                        as f64
-                })
-                .sum();
-            let near_mapped_bases: Vec<MappedBasis<T>> = map(
-                near_mb_keys.len(),
-                Work::of(near_mb_flops.max(1.0), APPLY_RATE.of::<T>()),
-                |idx| {
-                    let key = near_mb_keys[idx];
-                    let pt = &self.terms[key.term];
-                    let tgt_info = clusters[key.tgt_cluster];
-                    compute_mapped_basis(
-                        side_map(pt, key.is_col),
-                        side_basis(pt, key.is_col),
-                        key.src_cluster,
-                        tgt_info.start,
-                        tgt_info.len,
-                    )
-                },
-            );
-
+            let row_groups = group_near_by_row(clusters.len(), &self.grid.near_specs);
             let near_flops: f64 = (0..n_near)
                 .map(|ni| {
                     let (rc, cc) = self.grid.near_specs[ni];
                     (clusters[rc].len * clusters[cc].len) as f64
                 })
                 .sum();
-            map_init(
-                n_near,
+            let per_group: Vec<Vec<(Place, Held<T>)>> = map_init(
+                row_groups.len(),
                 Work::of(near_flops.max(1.0), APPLY_RATE.of::<T>()),
                 Vec::new,
-                |wide, ni| {
-                    let (rc, cc) = self.grid.near_specs[ni];
-                    let (r_info, c_info) = (clusters[rc], clusters[cc]);
-                    let mut out = Mat::zeros(r_info.len, c_info.len);
+                |wide, g_idx| {
+                    let (rc, ref nis) = row_groups[g_idx];
+                    let r_info = clusters[rc];
+                    let mut row_cache: HashMap<(usize, usize), MappedBasis<T>> = HashMap::new();
+                    let mut col_cache: HashMap<(usize, usize), MappedBasis<T>> = HashMap::new();
+                    let mut out_group = Vec::with_capacity(nis.len());
 
-                    for rn in &self.near_from_near[ni] {
-                        let pt = &self.terms[rn.term];
-                        let (_, leaves) = pt.matrix.near_blocks();
-                        let ((row_ids, row_entries), (_, col_entries)) = collect_near_maps(
-                            pt,
-                            *rn,
-                            (r_info.start, r_info.len),
-                            (c_info.start, c_info.len),
-                        );
-                        add_mapped_near_into_dense(
-                            &leaves[rn.near_idx],
-                            rn.transposed,
-                            pt.scale,
-                            &row_entries,
-                            &row_ids,
-                            &col_entries,
-                            &mut out,
-                        );
-                    }
+                    for &ni in nis {
+                        let (_, cc) = self.grid.near_specs[ni];
+                        let c_info = clusters[cc];
+                        let mut out = Mat::zeros(r_info.len, c_info.len);
 
-                    for rf in &self.near_from_far[ni] {
-                        let pt = &self.terms[rf.term];
-                        let fb = &pt.matrix.far_blocks()[rf.far_idx];
-                        let src_pair = far_src_clusters(fb.row, fb.col, rf.transposed);
-                        let [r_key, c_key] = far_basis_keys(rf.term, (rc, cc), src_pair);
-                        let row_mb = &near_mapped_bases[near_mb_index[&r_key]];
-                        let col_mb = &near_mapped_bases[near_mb_index[&c_key]];
-                        if row_mb.rows.is_empty() || col_mb.rows.is_empty() {
-                            continue;
+                        for rn in &self.near_from_near[ni] {
+                            let pt = &self.terms[rn.term];
+                            let (_, leaves) = pt.matrix.near_blocks();
+                            let ((row_ids, row_entries), (_, col_entries)) = collect_near_maps(
+                                pt,
+                                *rn,
+                                (r_info.start, r_info.len),
+                                (c_info.start, c_info.len),
+                            );
+                            add_mapped_near_into_dense(
+                                &leaves[rn.near_idx],
+                                rn.transposed,
+                                pt.scale,
+                                &row_entries,
+                                &row_ids,
+                                &col_entries,
+                                &mut out,
+                            );
                         }
-                        let (u_sub, v_sub) = if rf.transposed {
-                            (col_mb.mat.as_ref(), row_mb.mat.as_ref())
-                        } else {
-                            (row_mb.mat.as_ref(), col_mb.mat.as_ref())
-                        };
-                        let sub = coupling_eval_subblock(&fb.coupling, u_sub, v_sub, wide);
-                        for (ci, &lc) in col_mb.rows.iter().enumerate() {
-                            for (ri, &lr) in row_mb.rows.iter().enumerate() {
-                                let val = if rf.transposed {
-                                    sub[(ci, ri)]
-                                } else {
-                                    sub[(ri, ci)]
-                                };
-                                out[(lr, lc)] = out[(lr, lc)] + pt.scale * val;
+
+                        col_cache.clear();
+                        for rf in &self.near_from_far[ni] {
+                            let pt = &self.terms[rf.term];
+                            let fb = &pt.matrix.far_blocks()[rf.far_idx];
+                            let (r_src, c_src) = far_src_clusters(fb.row, fb.col, rf.transposed);
+                            let row_mb = row_cache.entry((rf.term, r_src)).or_insert_with(|| {
+                                compute_mapped_basis(
+                                    &pt.left,
+                                    pt.matrix.row_basis(),
+                                    r_src,
+                                    r_info.start,
+                                    r_info.len,
+                                )
+                            });
+                            if row_mb.rows.is_empty() {
+                                continue;
+                            }
+                            let col_mb = col_cache.entry((rf.term, c_src)).or_insert_with(|| {
+                                compute_mapped_basis(
+                                    &pt.right,
+                                    pt.matrix.col_basis(),
+                                    c_src,
+                                    c_info.start,
+                                    c_info.len,
+                                )
+                            });
+                            if col_mb.rows.is_empty() {
+                                continue;
+                            }
+                            let (u_sub, v_sub) = if rf.transposed {
+                                (col_mb.mat.as_ref(), row_mb.mat.as_ref())
+                            } else {
+                                (row_mb.mat.as_ref(), col_mb.mat.as_ref())
+                            };
+                            let sub = coupling_eval_subblock(&fb.coupling, u_sub, v_sub, wide);
+                            for (ci, &lc) in col_mb.rows.iter().enumerate() {
+                                for (ri, &lr) in row_mb.rows.iter().enumerate() {
+                                    let val = if rf.transposed {
+                                        sub[(ci, ri)]
+                                    } else {
+                                        sub[(ri, ci)]
+                                    };
+                                    out[(lr, lc)] = out[(lr, lc)] + pt.scale * val;
+                                }
                             }
                         }
-                    }
 
-                    for e in &self.near_sparse[ni] {
-                        out[(e.local_row, e.local_col)] = out[(e.local_row, e.local_col)] + e.value;
-                    }
+                        for e in &self.near_sparse[ni] {
+                            out[(e.local_row, e.local_col)] =
+                                out[(e.local_row, e.local_col)] + e.value;
+                        }
 
-                    (
-                        Place {
-                            row: r_info.start,
-                            col: c_info.start,
-                        },
-                        Held::Full(Leaf::Dense(out)),
-                    )
+                        out_group.push((
+                            Place {
+                                row: r_info.start,
+                                col: c_info.start,
+                            },
+                            Held::Full(Leaf::Dense(out)),
+                        ));
+                    }
+                    out_group
                 },
-            )
+            );
+            per_group.into_iter().flatten().collect()
         };
 
         let mut near_places = Vec::with_capacity(near_built.len());

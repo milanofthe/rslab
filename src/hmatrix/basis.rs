@@ -28,7 +28,7 @@ use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, threads, Work};
 
 use super::coupling::{coupling_gram_weight, FarBlock};
-use super::low_rank::LowRank;
+use super::low_rank::{with_scalar_scratch, LowRank};
 use super::matrix::{APPLY_RATE, COPY_RATE};
 use super::tree::ClusterTree;
 
@@ -1420,6 +1420,36 @@ impl<T: Scalar> ClusterBasis<T> {
     }
 }
 
+fn compute_cluster_scratch_ranks<T: Scalar>(
+    tree: &ClusterTree,
+    index: &SubtreeIndex,
+    nodes: &[BasisNode<T>],
+    levels: &[Vec<(usize, usize)>],
+) -> Vec<usize> {
+    let clusters = tree.clusters();
+    let mut scratch = vec![0usize; nodes.len()];
+    for level in levels.iter().rev() {
+        for &(c, local) in level {
+            if let (
+                Some((c0, c1)),
+                BasisNode::Transfer {
+                    left_rank,
+                    right_rank,
+                    ..
+                },
+            ) = (clusters[c].children, &nodes[local])
+            {
+                let child_max = index
+                    .get(c0)
+                    .map_or(0, |l0| scratch[l0])
+                    .max(index.get(c1).map_or(0, |l1| scratch[l1]));
+                scratch[local] = left_rank + right_rank + child_max;
+            }
+        }
+    }
+    scratch
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SubtreeBasis<T: Scalar> {
     index: SubtreeIndex,
@@ -1427,6 +1457,7 @@ pub(super) struct SubtreeBasis<T: Scalar> {
     offsets: Vec<usize>,
     levels: Vec<Vec<(usize, usize)>>,
     leaves: Vec<(usize, usize, usize)>,
+    cluster_scratch_ranks: Vec<usize>,
 }
 
 impl<T: Scalar> SubtreeBasis<T> {
@@ -1442,12 +1473,14 @@ impl<T: Scalar> SubtreeBasis<T> {
     pub(super) fn from_full_nodes(tree: &ClusterTree, nodes: Vec<BasisNode<T>>) -> Self {
         let (index, levels, leaves) = SubtreeIndex::of_subtree(tree, 0);
         let offsets = compute_offsets(&nodes);
+        let cluster_scratch_ranks = compute_cluster_scratch_ranks(tree, &index, &nodes, &levels);
         SubtreeBasis {
             index,
             nodes,
             offsets,
             levels,
             leaves,
+            cluster_scratch_ranks,
         }
     }
 
@@ -1483,12 +1516,14 @@ impl<T: Scalar> SubtreeBasis<T> {
         )?;
         let nodes = collect_basis_nodes(slots)?;
         let offsets = compute_offsets(&nodes);
+        let cluster_scratch_ranks = compute_cluster_scratch_ranks(tree, &index, &nodes, &levels);
         Ok(SubtreeBasis {
             index,
             nodes,
             offsets,
             levels,
             leaves,
+            cluster_scratch_ranks,
         })
     }
 
@@ -1529,7 +1564,14 @@ impl<T: Scalar> SubtreeBasis<T> {
             offsets: self.offsets.clone(),
             levels: self.levels.clone(),
             leaves: self.leaves.clone(),
+            cluster_scratch_ranks: self.cluster_scratch_ranks.clone(),
         }
+    }
+
+    pub(super) fn cluster_scratch_ranks(&self, global_c: usize) -> usize {
+        self.index
+            .get(global_c)
+            .map_or(0, |local| self.cluster_scratch_ranks[local])
     }
 
     pub(super) fn is_full_tree(&self, n_clusters: usize) -> bool {
@@ -1642,38 +1684,130 @@ impl<T: Scalar> SubtreeBasis<T> {
         out
     }
 
+    fn with_transfer_scratch<'s, 'd>(
+        &self,
+        tree: &ClusterTree,
+        global_c: usize,
+        dst: MatMut<'d, T>,
+        scratch: &'s mut [T],
+        on_leaf: impl FnOnce(&BasisNode<T>, MatMut<'d, T>),
+        on_transfer: impl FnOnce(
+            &BasisNode<T>,
+            (usize, usize),
+            (usize, usize),
+            MatMut<'d, T>,
+            MatMut<'s, T>,
+            MatMut<'s, T>,
+            &'s mut [T],
+        ),
+    ) {
+        let Some(local) = self.index.get(global_c) else {
+            return;
+        };
+        let node = &self.nodes[local];
+        let cols = dst.cols();
+        if node.rank() == 0 || cols == 0 {
+            return;
+        }
+        match node {
+            BasisNode::Leaf(_) => on_leaf(node, dst),
+            BasisNode::Transfer {
+                left_rank,
+                right_rank,
+                ..
+            } => {
+                if let Some((c0, c1)) = tree.clusters()[global_c].children {
+                    let (s0, rest) = scratch.split_at_mut(left_rank * cols);
+                    let (s1, sub) = rest.split_at_mut(right_rank * cols);
+                    on_transfer(
+                        node,
+                        (c0, c1),
+                        (*left_rank, *right_rank),
+                        dst,
+                        MatMut::from_col_major(s0, *left_rank, cols),
+                        MatMut::from_col_major(s1, *right_rank, cols),
+                        sub,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn forward_cluster_into(
+        &self,
+        tree: &ClusterTree,
+        global_c: usize,
+        x: MatRef<'_, T>,
+        out: MatMut<'_, T>,
+        scratch: &mut [T],
+    ) {
+        self.with_transfer_scratch(
+            tree,
+            global_c,
+            out,
+            scratch,
+            |node, dst| forward_leaf_node(node, x, dst),
+            |node, (c0, c1), (lr, rr), dst, mut f0, mut f1, sub| {
+                let (x0, x1) = x.split_rows(tree.clusters()[c0].len);
+                if lr > 0 {
+                    self.forward_cluster_into(tree, c0, x0, f0.rb_mut(), sub);
+                }
+                if rr > 0 {
+                    self.forward_cluster_into(tree, c1, x1, f1.rb_mut(), sub);
+                }
+                forward_transfer_node(node, f0.rb(), f1.rb(), dst);
+            },
+        );
+    }
+
     pub(super) fn forward_cluster(
         &self,
         tree: &ClusterTree,
         global_c: usize,
         x: MatRef<'_, T>,
     ) -> Mat<T> {
-        let Some(local) = self.index.get(global_c) else {
-            return Mat::zeros(0, x.cols());
-        };
-        let rank = self.nodes[local].rank();
-        let mut out = Mat::zeros(rank, x.cols());
-        if rank == 0 || x.cols() == 0 {
-            return out;
-        }
-        match &self.nodes[local] {
-            BasisNode::Leaf(_) => forward_leaf_node(&self.nodes[local], x, out.as_mut()),
-            BasisNode::Transfer { .. } => {
-                if let Some((c0, c1)) = tree.clusters()[global_c].children {
-                    let len0 = tree.clusters()[c0].len;
-                    let (x0, x1) = x.split_rows(len0);
-                    let f0 = self.forward_cluster(tree, c0, x0);
-                    let f1 = self.forward_cluster(tree, c1, x1);
-                    forward_transfer_node(
-                        &self.nodes[local],
-                        f0.as_ref(),
-                        f1.as_ref(),
-                        out.as_mut(),
-                    );
-                }
-            }
+        let rank = self.rank(global_c);
+        let cols = x.cols();
+        let mut out = Mat::zeros(rank, cols);
+        if rank > 0 && cols > 0 {
+            let need = self.cluster_scratch_ranks(global_c) * cols;
+            with_scalar_scratch(need, |scratch| {
+                self.forward_cluster_into(tree, global_c, x, out.as_mut(), scratch);
+            });
         }
         out
+    }
+
+    pub(super) fn backward_cluster_add_into(
+        &self,
+        tree: &ClusterTree,
+        global_c: usize,
+        y_hat: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+        scratch: &mut [T],
+    ) {
+        if y_hat.rows() == 0 {
+            return;
+        }
+        self.with_transfer_scratch(
+            tree,
+            global_c,
+            y,
+            scratch,
+            |node, dst| backward_leaf_node(node, y_hat, dst),
+            |node, (c0, c1), (lr, rr), dst, mut y0, mut y1, sub| {
+                y0.fill(T::zero());
+                y1.fill(T::zero());
+                backward_transfer_node(node, y_hat, y0.rb_mut(), y1.rb_mut());
+                let (top, bot) = dst.split_rows(tree.clusters()[c0].len);
+                if lr > 0 {
+                    self.backward_cluster_add_into(tree, c0, y0.rb(), top, sub);
+                }
+                if rr > 0 {
+                    self.backward_cluster_add_into(tree, c1, y1.rb(), bot, sub);
+                }
+            },
+        );
     }
 
     pub(super) fn backward_cluster_add(
@@ -1683,30 +1817,14 @@ impl<T: Scalar> SubtreeBasis<T> {
         y_hat: MatRef<'_, T>,
         y: MatMut<'_, T>,
     ) {
-        let Some(local) = self.index.get(global_c) else {
-            return;
-        };
-        if y_hat.rows() == 0 || y_hat.cols() == 0 {
+        let cols = y_hat.cols();
+        if y_hat.rows() == 0 || cols == 0 {
             return;
         }
-        match &self.nodes[local] {
-            BasisNode::Leaf(_) => backward_leaf_node(&self.nodes[local], y_hat, y),
-            BasisNode::Transfer {
-                left_rank,
-                right_rank,
-                ..
-            } => {
-                if let Some((c0, c1)) = tree.clusters()[global_c].children {
-                    let mut y0 = Mat::zeros(*left_rank, y_hat.cols());
-                    let mut y1 = Mat::zeros(*right_rank, y_hat.cols());
-                    backward_transfer_node(&self.nodes[local], y_hat, y0.as_mut(), y1.as_mut());
-                    let len0 = tree.clusters()[c0].len;
-                    let (top, bot) = y.split_rows(len0);
-                    self.backward_cluster_add(tree, c0, y0.as_ref(), top);
-                    self.backward_cluster_add(tree, c1, y1.as_ref(), bot);
-                }
-            }
-        }
+        let need = self.cluster_scratch_ranks(global_c) * cols;
+        with_scalar_scratch(need, |scratch| {
+            self.backward_cluster_add_into(tree, global_c, y_hat, y, scratch);
+        });
     }
 
     pub(super) fn forward_into_buf(
