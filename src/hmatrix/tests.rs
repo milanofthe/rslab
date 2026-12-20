@@ -1404,3 +1404,51 @@ fn noncontiguous_block_reads_for<T: Sample>() {
 fn noncontiguous_block_reads_match_entries() {
     on_every_scalar!(noncontiguous_block_reads_for);
 }
+
+#[test]
+fn cross_stops_when_remaining_entries_lie_at_single_precision_roundoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting {
+        u: Vec<Complex<f32>>,
+        v: Vec<Complex<f32>>,
+        m: usize,
+        reads: AtomicUsize,
+    }
+
+    impl Entries<Complex<f32>> for Counting {
+        fn entry(&self, i: usize, j: usize) -> Complex<f32> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let mut sum = Complex::new(0.0f32, 0.0f32);
+            for k in 0..2 {
+                sum += self.u[k * self.m + i] * self.v[k * self.m + j];
+            }
+            sum
+        }
+    }
+
+    let m = 256;
+    let mut u = Vec::with_capacity(2 * m);
+    let mut v = Vec::with_capacity(2 * m);
+    for k in 0..2 {
+        for i in 0..m {
+            let t = (i + 1) as f32 / m as f32;
+            u.push(Complex::new(10.0 * (t + 0.3 * k as f32), -5.0 * t));
+            v.push(Complex::new(10.0 * (1.0 - t + 0.2 * k as f32), 4.0 * t));
+        }
+    }
+    let src = Counting {
+        u,
+        v,
+        m,
+        reads: AtomicUsize::new(0),
+    };
+    let idx: Vec<usize> = (0..m).collect();
+    let lr = cross(&src, &idx, &idx, Bound::Absolute(1e-4)).expect("rank-2 block compresses");
+    assert_eq!(lr.rank(), 2);
+    assert!(
+        src.reads.load(Ordering::Relaxed) < m * m / 4,
+        "cross scanned {} entries on a rank-2 {m}x{m} block",
+        src.reads.load(Ordering::Relaxed)
+    );
+}
