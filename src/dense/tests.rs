@@ -374,3 +374,37 @@ fn dense_error_and_floor_handling() {
         least_squares(&[1.0; 5], 3, 2, &[1.0; 3], 1).map(drop)
     ));
 }
+
+#[test]
+fn qr_handles_subnormal_entries() {
+    fn check<T: Sample>() {
+        let tiny = T::SAFE_MIN * T::EPSILON;
+        let a = Mat::from_col_major(
+            3,
+            2,
+            vec![
+                T::of(tiny, -tiny),
+                T::of(1.0, -0.5),
+                T::of(0.25, 0.75),
+                T::of(tiny, 0.0),
+                T::of(0.0, tiny),
+                T::of(-tiny, tiny),
+            ],
+        );
+        let qr = Qr::of(a.clone());
+        let r = qr.r();
+        assert!(r.col_major().iter().all(|v| v.is_finite()));
+        let recon = qr.q_times(r.as_ref());
+        assert!(recon.col_major().iter().all(|v| v.is_finite()));
+        let residual = norm(
+            &recon
+                .col_major()
+                .iter()
+                .zip(a.col_major())
+                .map(|(&p, &q)| p - q)
+                .collect::<Vec<_>>(),
+        );
+        assert!(residual <= LAPACK_THRESHOLD * T::UNIT_ROUNDOFF * norm(a.col_major()));
+    }
+    on_every_scalar!(check);
+}

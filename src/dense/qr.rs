@@ -98,31 +98,26 @@ fn reflect<T: Scalar>(w: &[T], columns: &mut [T], rows: usize) {
     }
 }
 
-fn split_factor<T: Scalar>(factor: f64) -> (T, T) {
-    let root = factor.sqrt();
-    (T::from_real(root), T::from_real(factor / root))
-}
-
-fn times<T: Scalar>(x: T, factor: f64) -> T {
-    let (s1, s2) = split_factor(factor);
-    x * s1 * s2
-}
-
 fn make_reflector<T: Scalar>(x: &mut [T]) -> (T, bool) {
     let length = norm(x);
-    let head = x[0].magnitude();
-    let phase = if head > 0.0 {
-        times(x[0], 1.0 / head)
+    if length < T::SAFE_MIN {
+        return (T::zero(), false);
+    }
+    let m = x[0].real().abs().max(x[0].imag().abs());
+    let (phase, head_over_len) = if m > 0.0 {
+        let (r, i) = (x[0].real() / m, x[0].imag() / m);
+        let h = r.hypot(i);
+        (T::from_parts(r / h, i / h), (m / length) * h)
     } else {
-        T::one()
+        (T::one(), 0.0)
     };
     let on_diagonal = -(phase * T::from_real(length));
-    if length > 0.0 {
-        x[0] = x[0] - on_diagonal;
-        let (s1, s2) = split_factor(1.0 / (length * (length + head)).sqrt());
-        x.iter_mut().for_each(|entry| *entry = *entry * s1 * s2);
-    }
-    (on_diagonal, length > 0.0)
+    x[0] = x[0] - on_diagonal;
+    let inv_sqrt_len = 1.0 / length.sqrt();
+    let s1 = T::from_real(inv_sqrt_len);
+    let s2 = T::from_real(inv_sqrt_len / (1.0 + head_over_len).sqrt());
+    x.iter_mut().for_each(|entry| *entry = *entry * s1 * s2);
+    (on_diagonal, true)
 }
 
 fn swap_cols<T: Scalar>(a: &mut Mat<T>, i: usize, j: usize) {
