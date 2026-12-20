@@ -6,7 +6,7 @@ use num_complex::Complex;
 
 use super::{
     cross, BasisWeight, BlockSource, Bound, Bounds, ClusterBasis, ClusterTree, Entries, H2Matrix,
-    H2Options, HMatrix, Halving, LowRank,
+    H2Options, H2Term, HMatrix, Halving, LowRank, SparseMap,
 };
 use crate::dense::mat::{gemm_conj, Mat};
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, Sample};
@@ -980,4 +980,402 @@ fn h2_native_lu_is_scale_invariant() {
             "scale {scale}: rel_s={rel_s:.3e} diverged from rel_base={rel_base:.3e} (> {scale_bound:.3e})"
         );
     }
+}
+
+fn csc_from_triplets_rect<T: Scalar>(
+    cols: usize,
+    triplets: &[(usize, usize, T)],
+) -> (Vec<usize>, Vec<usize>, Vec<T>) {
+    let mut by_col: Vec<Vec<(usize, T)>> = (0..cols).map(|_| Vec::new()).collect();
+    for &(r, c, v) in triplets {
+        by_col[c].push((r, v));
+    }
+    let mut col_ptr = Vec::with_capacity(cols + 1);
+    let mut row_idx = Vec::new();
+    let mut values = Vec::new();
+    col_ptr.push(0);
+    for mut col in by_col {
+        col.sort_unstable_by_key(|&(r, _)| r);
+        for (r, v) in col {
+            row_idx.push(r);
+            values.push(v);
+        }
+        col_ptr.push(row_idx.len());
+    }
+    (col_ptr, row_idx, values)
+}
+
+fn dense_from_h2<T: Scalar>(h2: &H2Matrix<T>) -> Mat<T> {
+    let n = h2.n();
+    let idx: Vec<usize> = (0..n).collect();
+    let mut out = Mat::zeros(n, n);
+    h2.dense(&idx, &idx, out.col_major_mut());
+    out
+}
+
+fn dense_sparse_mul_h2_mul_sparse_t<T: Scalar>(
+    scale: T,
+    left: SparseMap<'_, T>,
+    h2: &H2Matrix<T>,
+    right: SparseMap<'_, T>,
+) -> Mat<T> {
+    let a = dense_from_h2(h2);
+    let mut tmp = Mat::zeros(left.rows, a.cols());
+    for j in 0..left.cols {
+        for k in left.col_ptr[j]..left.col_ptr[j + 1] {
+            let r = left.row_idx[k];
+            let lv = left.values[k];
+            for c in 0..a.cols() {
+                tmp[(r, c)] = tmp[(r, c)] + lv * a[(j, c)];
+            }
+        }
+    }
+    let mut out = Mat::zeros(left.rows, right.rows);
+    for c_src in 0..right.cols {
+        for k in right.col_ptr[c_src]..right.col_ptr[c_src + 1] {
+            let c_tgt = right.row_idx[k];
+            let rv = scale * right.values[k];
+            for r_tgt in 0..left.rows {
+                out[(r_tgt, c_tgt)] = out[(r_tgt, c_tgt)] + rv * tmp[(r_tgt, c_src)];
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn h2_compose_matches_explicit_product_with_restricted_cut_matched_and_far_sparse() {
+    type C = Complex<f64>;
+    let (nx, ny) = (16usize, 16usize);
+    let n = nx * ny;
+    let mut pts = Vec::with_capacity(n);
+    for iy in 0..ny {
+        for ix in 0..nx {
+            pts.push([ix as f64 / nx as f64, iy as f64 / ny as f64, 0.0]);
+        }
+    }
+    let supports: Vec<Bounds> = pts.iter().map(|&p| Bounds::point(p)).collect();
+    let fine_tree = ClusterTree::bisected(&supports, 8, Halving::Median).unwrap();
+    let target_tree = fine_tree.cut(16);
+
+    let mut l_local: Vec<Option<usize>> = vec![None; n];
+    let mut p_local: Vec<Option<usize>> = vec![None; n];
+    let mut l_pts = Vec::new();
+    let mut p_pts = Vec::new();
+    for i in 0..n {
+        if i % 3 != 0 {
+            l_local[i] = Some(l_pts.len());
+            l_pts.push(pts[i]);
+        }
+        if i % 2 == 0 {
+            p_local[i] = Some(p_pts.len());
+            p_pts.push(pts[i]);
+        }
+    }
+    let l_tree = fine_tree.restricted(|u| l_local[u]).unwrap();
+    let p_tree = fine_tree.restricted(|u| p_local[u]).unwrap();
+    let tol = 1e-6_f64;
+    let src_opts = H2Options::new(tol);
+
+    let l_src = KernelSource {
+        row_pts: l_pts.clone(),
+        col_pts: l_pts.clone(),
+        row_boxes: l_tree.bounds(|i| Bounds::point(l_pts[i])),
+        col_boxes: l_tree.bounds(|i| Bounds::point(l_pts[i])),
+        eta: 1.5,
+        tol,
+        diagonal: C::new(3.0, 0.25),
+        wavenumber: 1.8,
+        asymmetric: false,
+    };
+    let p_src = KernelSource {
+        row_pts: p_pts.clone(),
+        col_pts: p_pts.clone(),
+        row_boxes: p_tree.bounds(|i| Bounds::point(p_pts[i])),
+        col_boxes: p_tree.bounds(|i| Bounds::point(p_pts[i])),
+        eta: 1.5,
+        tol,
+        diagonal: C::new(2.0, -0.1),
+        wavenumber: 1.2,
+        asymmetric: false,
+    };
+    let h2_l = H2Matrix::build_symmetric(&l_tree, &l_src, &src_opts)
+        .unwrap()
+        .rounded(tol);
+    let h2_p = H2Matrix::build_symmetric(&p_tree, &p_src, &src_opts)
+        .unwrap()
+        .rounded(tol);
+
+    let mut row_perm: Vec<usize> = (0..n).collect();
+    let target_order = target_tree.order();
+    row_perm.swap(target_order[0], target_order[n - 1]);
+    row_perm.swap(target_order[17], target_order[35]);
+    row_perm.swap(target_order[48], target_order[50]);
+
+    let col_boxes = target_tree.bounds(|u| supports[u]);
+    let row_boxes = target_tree.bounds(|u| {
+        let orig = row_perm.iter().position(|&r| r == u).unwrap_or(u);
+        supports[orig]
+    });
+    let admissible = |rc: usize, cc: usize| row_boxes[rc].apart(&col_boxes[cc], 1.5);
+
+    let mut bl_trips = Vec::new();
+    let mut cl_trips = Vec::new();
+    for (u, loc) in l_local.iter().enumerate() {
+        if let Some(lu) = *loc {
+            bl_trips.push((row_perm[u], lu, C::new(1.0, 0.0)));
+            cl_trips.push((u, lu, C::new(1.0, 0.0)));
+        }
+    }
+    let mut bp_trips = Vec::new();
+    let mut cp_trips = Vec::new();
+    for (u, loc) in p_local.iter().enumerate() {
+        if let Some(pu) = *loc {
+            if pu % 7 == 0 {
+                continue;
+            }
+            bp_trips.push((row_perm[u], pu, C::new(1.0, 0.0)));
+            let partner = (u + 1) % n;
+            bp_trips.push((row_perm[partner], pu, C::new(-0.5, 0.2)));
+            cp_trips.push((u, pu, C::new(1.0, 0.0)));
+        }
+    }
+
+    let (bl_p, bl_r, bl_v) = csc_from_triplets_rect(l_pts.len(), &bl_trips);
+    let (cl_p, cl_r, cl_v) = csc_from_triplets_rect(l_pts.len(), &cl_trips);
+    let (bp_p, bp_r, bp_v) = csc_from_triplets_rect(p_pts.len(), &bp_trips);
+    let (cp_p, cp_r, cp_v) = csc_from_triplets_rect(p_pts.len(), &cp_trips);
+
+    let bl_map = SparseMap {
+        rows: n,
+        cols: l_pts.len(),
+        col_ptr: &bl_p,
+        row_idx: &bl_r,
+        values: &bl_v,
+    };
+    let cl_map = SparseMap {
+        rows: n,
+        cols: l_pts.len(),
+        col_ptr: &cl_p,
+        row_idx: &cl_r,
+        values: &cl_v,
+    };
+    let bp_map = SparseMap {
+        rows: n,
+        cols: p_pts.len(),
+        col_ptr: &bp_p,
+        row_idx: &bp_r,
+        values: &bp_v,
+    };
+    let cp_map = SparseMap {
+        rows: n,
+        cols: p_pts.len(),
+        col_ptr: &cp_p,
+        row_idx: &cp_r,
+        values: &cp_v,
+    };
+
+    let mut sp_rows = Vec::new();
+    let mut sp_cols = Vec::new();
+    let mut sp_vals = Vec::new();
+    for i in 0..n {
+        sp_rows.push(i);
+        sp_cols.push(i);
+        sp_vals.push(C::new(5.0, -0.3));
+    }
+    let mut far_pair = None;
+    for (rc, r_cl) in target_tree.clusters().iter().enumerate() {
+        if r_cl.children.is_some() || r_cl.len == 0 {
+            continue;
+        }
+        for (cc, c_cl) in target_tree.clusters().iter().enumerate() {
+            if c_cl.children.is_some() || c_cl.len == 0 {
+                continue;
+            }
+            if admissible(rc, cc) {
+                far_pair = Some((target_order[r_cl.start], target_order[c_cl.start]));
+                break;
+            }
+        }
+        if far_pair.is_some() {
+            break;
+        }
+    }
+    let (far_u0, far_u1) = far_pair.expect("expected at least one admissible target leaf pair");
+    sp_rows.push(far_u0);
+    sp_cols.push(far_u1);
+    sp_vals.push(C::new(0.75, -0.4));
+    let sparse = crate::GeneralCsc::from_triplets(n, &sp_rows, &sp_cols, &sp_vals).unwrap();
+
+    let scale_l = C::new(0.0, 2.0);
+    let scale_p = C::new(1.5, -0.5);
+    let terms = [
+        H2Term {
+            scale: scale_l,
+            matrix: &h2_l,
+            left: bl_map,
+            right: cl_map,
+        },
+        H2Term {
+            scale: scale_p,
+            matrix: &h2_p,
+            left: bp_map,
+            right: cp_map,
+        },
+    ];
+    let compose_opts = H2Options::with_bound(Bound::Absolute(tol)).with_weight(BasisWeight::Global);
+
+    let mem_plan = H2Matrix::compose_memory_plan(
+        &target_tree,
+        admissible,
+        &terms,
+        Some(&sparse),
+        &compose_opts,
+    )
+    .unwrap();
+    assert!(mem_plan.analysis_bytes > 0);
+    assert!(mem_plan.factor_peak_bytes >= mem_plan.factor_bytes);
+
+    let composed = H2Matrix::compose(
+        &target_tree,
+        admissible,
+        &terms,
+        Some(&sparse),
+        &compose_opts,
+    )
+    .unwrap();
+    assert!(!composed.is_symmetric());
+    assert!(composed.far_count() > 0);
+
+    let mut exact = dense_sparse_mul_h2_mul_sparse_t(scale_l, bl_map, &h2_l, cl_map);
+    let exact_p = dense_sparse_mul_h2_mul_sparse_t(scale_p, bp_map, &h2_p, cp_map);
+    for c in 0..n {
+        for r in 0..n {
+            exact[(r, c)] += exact_p[(r, c)];
+        }
+    }
+    for (c, cols) in sparse.col_ptr.windows(2).enumerate() {
+        for k in cols[0]..cols[1] {
+            exact[(sparse.row_idx[k], c)] += sparse.values[k];
+        }
+    }
+
+    let got = dense_from_h2(&composed);
+    let err = distance(&got, &exact);
+    let err_bound = (n as f64) * tol;
+    assert!(
+        err <= err_bound,
+        "composed error {err:.3e} exceeds absolute bound {err_bound:.3e}"
+    );
+    assert!((composed.entry(far_u0, far_u1) - exact[(far_u0, far_u1)]).magnitude() <= err_bound);
+
+    let mut rng = Rng::new(71);
+    let rhs: Mat<C> = random(n, 2, &mut rng);
+    let lu = composed.clone().into_lu(tol, 0.0).unwrap();
+    let mut x = vec![C::zero(); n * 2];
+    lu.apply_block(rhs.col_major(), &mut x, 2, n).unwrap();
+    let mut ax = vec![C::zero(); n * 2];
+    composed.apply_block(&x, &mut ax, 2);
+    let rel_res = distance(&Mat::from_col_major(n, 2, ax), &rhs) / frobenius(&rhs);
+    let solve_bound = (n as f64) * tol;
+    assert!(
+        rel_res <= solve_bound,
+        "composed into_lu rel_res={rel_res:.3e}"
+    );
+}
+
+#[test]
+fn h2_compose_handles_empty_terms_single_term_and_empty_columns() {
+    let empty_tree = ClusterTree::new(
+        Vec::new(),
+        vec![super::Cluster {
+            start: 0,
+            len: 0,
+            children: None,
+        }],
+    )
+    .unwrap();
+    let opts =
+        H2Options::with_bound(Bound::Absolute(f64::EPSILON)).with_weight(BasisWeight::Global);
+    let empty_h2 = H2Matrix::<f64>::compose(&empty_tree, |_, _| false, &[], None, &opts).unwrap();
+    assert_eq!(empty_h2.n(), 0);
+
+    let (tree, src) = KernelSource::<f64>::symmetric_grid(8, 8, 16, 1.5, 1e-6, 1.0);
+    let n = tree.n();
+    let h2_p = H2Matrix::build_symmetric(&tree, &src, &H2Options::new(1e-6)).unwrap();
+    let admissible = |rc: usize, cc: usize| src.admissible(rc, cc);
+
+    let zero_only = H2Matrix::<f64>::compose(&tree, admissible, &[], None, &opts).unwrap();
+    assert_eq!(frobenius(&dense_from_h2(&zero_only)), 0.0);
+
+    let order = tree.order();
+    let sp = crate::GeneralCsc::from_triplets(
+        n,
+        &[order[0], order[0], order[n - 1]],
+        &[order[0], order[n - 1], order[n - 1]],
+        &[2.0_f64, -3.5_f64, 4.0_f64],
+    )
+    .unwrap();
+    let sp_only = H2Matrix::compose(&tree, admissible, &[], Some(&sp), &opts).unwrap();
+    let sp_dense = dense_from_h2(&sp_only);
+    assert!(
+        (sp_dense[(order[0], order[n - 1])] - (-3.5_f64)).abs() <= LAPACK_THRESHOLD * f64::EPSILON
+    );
+    assert!((sp_dense[(order[0], order[0])] - 2.0_f64).abs() <= LAPACK_THRESHOLD * f64::EPSILON);
+
+    let mut left_trips = Vec::new();
+    let mut right_trips = Vec::new();
+    for j in (0..n).step_by(2) {
+        left_trips.push((j, j, 1.0_f64));
+        right_trips.push((j, j, 1.0_f64));
+    }
+    let (lp, lr, lv) = csc_from_triplets_rect(n, &left_trips);
+    let (rp, rr, rv) = csc_from_triplets_rect(n, &right_trips);
+    let term_p = H2Term {
+        scale: 2.5_f64,
+        matrix: &h2_p,
+        left: SparseMap {
+            rows: n,
+            cols: n,
+            col_ptr: &lp,
+            row_idx: &lr,
+            values: &lv,
+        },
+        right: SparseMap {
+            rows: n,
+            cols: n,
+            col_ptr: &rp,
+            row_idx: &rr,
+            values: &rv,
+        },
+    };
+    let term_zero = H2Term {
+        scale: 0.0,
+        ..term_p
+    };
+    let single = H2Matrix::compose(&tree, admissible, &[term_p, term_zero], None, &opts).unwrap();
+    let exact = dense_sparse_mul_h2_mul_sparse_t(2.5, term_p.left, &h2_p, term_p.right);
+    let err = distance(&dense_from_h2(&single), &exact);
+    assert!(err <= LAPACK_THRESHOLD * (n as f64) * f64::EPSILON * frobenius(&exact));
+
+    let bad_map = SparseMap {
+        rows: n + 1,
+        cols: n,
+        col_ptr: &lp,
+        row_idx: &lr,
+        values: &lv,
+    };
+    assert!(matches!(
+        H2Matrix::compose(
+            &tree,
+            admissible,
+            &[H2Term {
+                left: bad_map,
+                ..term_p
+            }],
+            None,
+            &opts
+        ),
+        Err(RslabError::DimensionMismatch { .. })
+    ));
 }

@@ -694,6 +694,35 @@ impl<T: Scalar> H2Matrix<T> {
         self.col_basis.is_some()
     }
 
+    pub(super) fn from_unsymmetric(
+        row_basis: ClusterBasis<T>,
+        col_basis: ClusterBasis<T>,
+        near_places: Vec<Place>,
+        near_leaves: Vec<Held<T>>,
+        far: Vec<FarBlock<T>>,
+    ) -> Self {
+        let tree = row_basis.tree();
+        let near_schedule = Schedule::new(tree.n(), &near_places, &near_leaves, false);
+        let far_by_row = group_by_cluster(
+            tree.clusters().len(),
+            far.iter().map(|b| (b.row, b.col)),
+            false,
+        );
+        let row_position = inverse(tree.order());
+        H2Matrix {
+            row_basis,
+            col_basis: Some(col_basis),
+            row_position,
+            mirrored: false,
+            near_places,
+            near_leaves,
+            near_schedule,
+            far,
+            far_by_row,
+            index: OnceLock::new(),
+        }
+    }
+
     pub(super) fn into_parts(self) -> H2Parts<T> {
         H2Parts {
             row_basis: self.row_basis,

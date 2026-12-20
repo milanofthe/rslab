@@ -36,7 +36,7 @@ pub(super) fn promote_mat<'a, T: Scalar>(
     MatRef::from_col_major(wide, src.rows(), src.cols())
 }
 
-fn promote_pair<'a, T: Scalar>(
+pub(super) fn promote_pair<'a, T: Scalar>(
     left: MatRef<'_, T::Low>,
     right: MatRef<'_, T::Low>,
     wide: &'a mut Vec<T>,
