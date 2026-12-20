@@ -115,39 +115,11 @@ impl EliminationTree {
         sizes
     }
 
-    /// Postorder traversal of the etree forest. Returns a Vec of
-    /// node indices in postorder (each subtree's children listed
-    /// before the subtree's root; roots of the forest come last).
-    ///
-    /// Iterative DFS using an explicit stack so deep trees don't
-    /// blow the call stack.
-    pub fn postorder(&self) -> Vec<usize> {
-        let n = self.n;
-        let mut out = Vec::with_capacity(n);
-        let (ptr, idx) = self.children_flat();
-        let mut next_child = ptr[..n].to_vec();
-        let mut stack: Vec<usize> = Vec::with_capacity(n);
-
-        for root in self.roots() {
-            stack.push(root);
-            while let Some(&node) = stack.last() {
-                let k = next_child[node];
-                if k < ptr[node + 1] {
-                    next_child[node] = k + 1;
-                    stack.push(idx[k]);
-                } else {
-                    out.push(node);
-                    stack.pop();
-                }
-            }
-        }
-        out
-    }
-
     /// First-descendant numbering used by the Gilbert-Ng-Peyton
     /// column-count algorithm.
     ///
-    /// Given a postorder `post` (as returned by [`postorder`]), the
+    /// Given a postorder `post` (as returned by
+    /// [`crate::ordering::postorder::postorder`]), the
     /// result `first[i]` is the smallest postorder number taken by
     /// any descendant of node i (including i itself). Leaves have
     /// `first[i]` equal to their own postorder index.
@@ -216,42 +188,9 @@ mod tests {
     }
 
     #[test]
-    fn test_postorder_chain() {
-        let et = chain_etree(5);
-        let post = et.postorder();
-        assert_eq!(post, vec![0, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn test_postorder_star() {
-        let parent = vec![Some(4), Some(4), Some(4), Some(4), None];
-        let et = EliminationTree { parent, n: 5 };
-        let post = et.postorder();
-        assert_eq!(*post.last().unwrap(), 4);
-        assert_eq!(post.len(), 5);
-        let mut leaves: Vec<_> = post[..4].to_vec();
-        leaves.sort_unstable();
-        assert_eq!(leaves, vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn test_postorder_two_roots() {
-        let parent = vec![Some(1), None, Some(3), None];
-        let et = EliminationTree { parent, n: 4 };
-        let post = et.postorder();
-        assert_eq!(post.len(), 4);
-        let p0 = post.iter().position(|&x| x == 0).unwrap();
-        let p1 = post.iter().position(|&x| x == 1).unwrap();
-        let p2 = post.iter().position(|&x| x == 2).unwrap();
-        let p3 = post.iter().position(|&x| x == 3).unwrap();
-        assert!(p0 < p1);
-        assert!(p2 < p3);
-    }
-
-    #[test]
     fn test_first_descendants_chain() {
         let et = chain_etree(5);
-        let post = et.postorder();
+        let (post, _) = crate::ordering::postorder::postorder(&et);
         let first = et.first_descendants(&post);
         assert_eq!(first, vec![0, 0, 0, 0, 0]);
     }
@@ -260,7 +199,7 @@ mod tests {
     fn test_first_descendants_leaves() {
         let parent = vec![Some(4), Some(4), Some(4), Some(4), None];
         let et = EliminationTree { parent, n: 5 };
-        let post = et.postorder();
+        let (post, _) = crate::ordering::postorder::postorder(&et);
         let first = et.first_descendants(&post);
         for leaf in 0..4 {
             let ppos = post.iter().position(|&x| x == leaf).unwrap();

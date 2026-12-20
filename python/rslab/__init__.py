@@ -24,6 +24,7 @@ from . import _rslab
 from ._rslab import (
     Auto,
     AutoSymbolic,
+    BoundSolve,
     Interrupt,
     Klu,
     KluSymbolic,
@@ -51,6 +52,7 @@ __all__ = [
     "Ldlt",
     "Lu",
     "Klu",
+    "BoundSolve",
     "analyze",
     "AutoSymbolic",
     "LdltSymbolic",
@@ -219,8 +221,9 @@ def gmres(
 
     Returns a :class:`KrylovResult` unpacking as ``(x, converged, iters, final_res, stop)``.
     """
-    extra = {} if M is None else {"recycle": recycle}
-    return _krylov("gmres", A, b, M, tol=tol, maxit=maxit, restart=restart, x0=x0, **extra)
+    return _krylov(
+        "gmres", A, b, M, tol=tol, maxit=maxit, restart=restart, x0=x0, recycle=recycle
+    )
 
 
 def gmres_block(

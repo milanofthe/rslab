@@ -88,10 +88,9 @@ f = rslab.lu(A, ordering="metis", pivot_threshold=0.5)
 s = rslab.Settings(preconditioner=1e-6, factor_dtype="complex64")
 ```
 
-Settings a path does not read are listed under
-`diagnostics()["warnings"]`. Every keyword, handle and method is documented
-in the generated reference [`docs/api.md`](docs/api.md) (`help(rslab.lu)`
-shows the same text).
+Settings that a path does not read are listed under
+`diagnostics()["warnings"]`. Every keyword, handle and method carries a
+docstring that is available through `help(rslab.lu)` and `pydoc rslab`.
 
 ## Logging
 

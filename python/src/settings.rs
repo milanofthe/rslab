@@ -140,7 +140,7 @@ fn scaling_name(s: &ScalingStrategy) -> &'static str {
 /// force_accept : bool, default False
 ///     Accept tiny pivots in exact mode instead of raising.
 /// factor_dtype : str or dtype, optional
-///     Lower-precision twin for storing the factor (``'float32'`` or ``'complex64'``).
+///     Lower-precision twin for storing an LDL^T or LU factor (``'float32'`` or ``'complex64'``).
 /// interrupt : Interrupt, optional
 ///     Cancellation flag polled by the numeric phase.
 /// serial : bool, default False

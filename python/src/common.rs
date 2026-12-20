@@ -233,6 +233,16 @@ impl Pattern {
         })
     }
 
+    pub fn into_csc<T: Scalar>(self, values: Vec<T>) -> PyResult<rslab::CscMatrix<T>> {
+        self.check_values(values.len())?;
+        Ok(rslab::CscMatrix {
+            n: self.n,
+            col_ptr: self.col_ptr,
+            row_idx: self.row_idx,
+            values,
+        })
+    }
+
     pub fn general<T: Scalar>(&self, values: Vec<T>) -> PyResult<rslab::GeneralCsc<T>> {
         self.check_values(values.len())?;
         Ok(rslab::GeneralCsc {
@@ -243,8 +253,18 @@ impl Pattern {
         })
     }
 
-    pub fn operator<T: Scalar>(&self, values: Vec<T>) -> PyResult<rslab::GeneralCsc<T>> {
-        let m = self.general(values)?;
+    pub fn into_general<T: Scalar>(self, values: Vec<T>) -> PyResult<rslab::GeneralCsc<T>> {
+        self.check_values(values.len())?;
+        Ok(rslab::GeneralCsc {
+            n: self.n,
+            col_ptr: self.col_ptr,
+            row_idx: self.row_idx,
+            values,
+        })
+    }
+
+    pub fn operator<T: Scalar>(self, values: Vec<T>) -> PyResult<rslab::GeneralCsc<T>> {
+        let m = self.into_general(values)?;
         m.validate().map_err(map_err)?;
         Ok(m)
     }

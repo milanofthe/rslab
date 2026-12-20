@@ -1,5 +1,3 @@
-markdown = ["python/docs/api.md"]
-
 [allow]
 environment = ['^src/matgen/download\.rs: .*"RLA_MATGEN_CACHE"']
 print = ['^python/src/logging\.rs: .*eprintln!\("rslab \{\}", event\.line\(&path\)\)']

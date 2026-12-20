@@ -15,7 +15,10 @@ use crate::common::{
     csc_bytes, heavy, map_err, memory_estimate_dict, memory_plan_dict, vector, with_dtype,
     with_dtype_name, Pattern, Values,
 };
-use crate::factor::{factor_maybe_mixed, Auto, FactorMeta, Field, Klu, Ldlt, Lu, OwnedCsc, Pair};
+use crate::factor::{
+    factor_maybe_mixed, reject_mixed_factor_dtype, Auto, FactorMeta, Field, Klu, Ldlt, Lu,
+    OwnedCsc, Pair,
+};
 use crate::settings::{settings_from, PySettings};
 
 type PyVal<'a, 'py> = &'a Bound<'py, PyAny>;
@@ -26,9 +29,18 @@ trait Analysis: Sized + Send + Sync {
     type Factor: PyClass;
     const LOWER: bool;
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<Self::Matrix<T>>;
+    fn into_matrix<T: Field>(p: Pattern, values: Vec<T>) -> PyResult<Self::Matrix<T>>;
     fn analyze_matrix<T: Field>(a: &Self::Matrix<T>, opts: &Settings) -> Result<Self, RslabError>;
     fn factor_matrix<T: Field>(
         &self,
+        py: Python<'_>,
+        a: Self::Matrix<T>,
+        opts: &Settings,
+        st: &PySettings,
+    ) -> PyResult<Py<Self::Factor>>
+    where
+        T::Low: Field;
+    fn one_shot<T: Field>(
         py: Python<'_>,
         a: Self::Matrix<T>,
         opts: &Settings,
@@ -63,7 +75,7 @@ trait SupernodalFactor: Analysis {
 }
 
 fn factor_supernodal<S: SupernodalFactor, T: Field>(
-    sym: &S,
+    sym: Option<&S>,
     py: Python<'_>,
     a: S::Matrix<T>,
     opts: &Settings,
@@ -77,8 +89,14 @@ where
         py,
         a,
         st.factor_dtype.as_deref(),
-        |m| sym.factor_typed(m, opts),
-        |m| sym.factor_typed(m, opts),
+        |m| match sym {
+            Some(s) => s.factor_typed(m, opts),
+            None => S::analyze_matrix(m, opts)?.factor_typed(m, opts),
+        },
+        |m| match sym {
+            Some(s) => s.factor_typed(m, opts),
+            None => S::analyze_matrix(m, opts)?.factor_typed(m, opts),
+        },
         S::wrap_full,
         S::wrap_mixed,
     )
@@ -97,6 +115,9 @@ impl Analysis for LdltSymbolic {
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<CscMatrix<T>> {
         p.csc(values)
     }
+    fn into_matrix<T: Field>(p: Pattern, values: Vec<T>) -> PyResult<CscMatrix<T>> {
+        p.into_csc(values)
+    }
     fn analyze_matrix<T: Field>(a: &CscMatrix<T>, opts: &Settings) -> Result<Self, RslabError> {
         Self::analyze(a, opts)
     }
@@ -110,7 +131,18 @@ impl Analysis for LdltSymbolic {
     where
         T::Low: Field,
     {
-        factor_supernodal(self, py, a, opts, st)
+        factor_supernodal(Some(self), py, a, opts, st)
+    }
+    fn one_shot<T: Field>(
+        py: Python<'_>,
+        a: CscMatrix<T>,
+        opts: &Settings,
+        st: &PySettings,
+    ) -> PyResult<Py<Ldlt>>
+    where
+        T::Low: Field,
+    {
+        factor_supernodal::<Self, T>(None, py, a, opts, st)
     }
     fn n(&self) -> usize {
         self.n()
@@ -174,6 +206,9 @@ impl Analysis for LuSymbolic {
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<GeneralCsc<T>> {
         p.general(values)
     }
+    fn into_matrix<T: Field>(p: Pattern, values: Vec<T>) -> PyResult<GeneralCsc<T>> {
+        p.into_general(values)
+    }
     fn analyze_matrix<T: Field>(a: &GeneralCsc<T>, opts: &Settings) -> Result<Self, RslabError> {
         Self::analyze(a, opts)
     }
@@ -187,7 +222,18 @@ impl Analysis for LuSymbolic {
     where
         T::Low: Field,
     {
-        factor_supernodal(self, py, a, opts, st)
+        factor_supernodal(Some(self), py, a, opts, st)
+    }
+    fn one_shot<T: Field>(
+        py: Python<'_>,
+        a: GeneralCsc<T>,
+        opts: &Settings,
+        st: &PySettings,
+    ) -> PyResult<Py<Lu>>
+    where
+        T::Low: Field,
+    {
+        factor_supernodal::<Self, T>(None, py, a, opts, st)
     }
     fn n(&self) -> usize {
         self.n()
@@ -251,6 +297,9 @@ impl Analysis for KluSymbolic {
     fn matrix<T: Field>(p: &Pattern, values: Vec<T>) -> PyResult<GeneralCsc<T>> {
         p.general(values)
     }
+    fn into_matrix<T: Field>(p: Pattern, values: Vec<T>) -> PyResult<GeneralCsc<T>> {
+        p.into_general(values)
+    }
     fn analyze_matrix<T: Field>(a: &GeneralCsc<T>, opts: &Settings) -> Result<Self, RslabError> {
         Self::analyze(a, opts)
     }
@@ -259,13 +308,23 @@ impl Analysis for KluSymbolic {
         py: Python<'_>,
         a: GeneralCsc<T>,
         opts: &Settings,
-        _st: &PySettings,
+        st: &PySettings,
     ) -> PyResult<Py<Klu>>
     where
         T::Low: Field,
     {
-        let s = heavy(py, || self.factor(&a, opts)).map_err(map_err)?;
-        Klu::new(py, Pair::new(s, a))
+        factor_klu(Some(self), py, a, opts, st)
+    }
+    fn one_shot<T: Field>(
+        py: Python<'_>,
+        a: GeneralCsc<T>,
+        opts: &Settings,
+        st: &PySettings,
+    ) -> PyResult<Py<Klu>>
+    where
+        T::Low: Field,
+    {
+        factor_klu(None, py, a, opts, st)
     }
     fn n(&self) -> usize {
         self.n()
@@ -284,6 +343,25 @@ impl Analysis for KluSymbolic {
     }
 }
 
+fn factor_klu<T: Field>(
+    sym: Option<&KluSymbolic>,
+    py: Python<'_>,
+    a: GeneralCsc<T>,
+    opts: &Settings,
+    st: &PySettings,
+) -> PyResult<Py<Klu>>
+where
+    T::Low: Field,
+{
+    reject_mixed_factor_dtype::<T>(st.factor_dtype.as_deref(), "klu")?;
+    let s = heavy(py, || match sym {
+        Some(sym) => sym.factor(&a, opts),
+        None => KluSymbolic::analyze(&a, opts)?.factor(&a, opts),
+    })
+    .map_err(map_err)?;
+    Klu::new(py, Pair::new(s, a))
+}
+
 struct Analyzed<S: Analysis> {
     sym: S,
     pattern: Pattern,
@@ -296,7 +374,9 @@ trait CscBuild: Sized {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self>;
+    ) -> PyResult<Self>
+    where
+        T::Low: Field;
 }
 
 fn from_csc<B: CscBuild>(
@@ -322,7 +402,10 @@ impl<S: Analysis> CscBuild for Analyzed<S> {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
         let a = S::matrix::<T>(&pattern, values)?;
         let opts = st.resolved();
         let sym = heavy(py, || S::analyze_matrix(&a, &opts)).map_err(map_err)?;
@@ -356,6 +439,24 @@ impl<S: Analysis> Analyzed<S> {
     }
 }
 
+struct OneShot<S: Analysis>(Py<S::Factor>);
+
+impl<S: Analysis> CscBuild for OneShot<S> {
+    fn build<T: Field>(
+        py: Python<'_>,
+        pattern: Pattern,
+        values: Vec<T>,
+        st: PySettings,
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
+        let opts = st.resolved();
+        let a = S::into_matrix::<T>(pattern, values)?;
+        Ok(Self(S::one_shot::<T>(py, a, &opts, &st)?))
+    }
+}
+
 fn factor_one_shot<S: Analysis>(
     py: Python<'_>,
     n: usize,
@@ -365,8 +466,7 @@ fn factor_one_shot<S: Analysis>(
     settings: Option<PySettings>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<S::Factor>> {
-    from_csc::<Analyzed<S>>(py, n, indptr, indices, data, settings, kwargs)?
-        .factor(py, data, None, None)
+    Ok(from_csc::<OneShot<S>>(py, n, indptr, indices, data, settings, kwargs)?.0)
 }
 
 struct SymbolicStats {
@@ -625,8 +725,11 @@ impl CscBuild for PyAutoSymbolic {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self> {
-        let a = pattern.general::<T>(values)?;
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
+        let a = pattern.into_general::<T>(values)?;
         let opts = st.resolved();
         let sym = heavy(py, || {
             rslab::AutoSymbolic::analyze(CscLayout::of(&a)?, &a.values, &opts)
@@ -645,8 +748,12 @@ impl CscBuild for Py<Auto> {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self> {
-        let a = pattern.general::<T>(values)?;
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
+        reject_mixed_factor_dtype::<T>(st.factor_dtype.as_deref(), "auto")?;
+        let a = pattern.into_general::<T>(values)?;
         let opts = st.resolved();
         let s = heavy(py, || rslab::AutoSolver::<T>::factor(&a, &opts)).map_err(map_err)?;
         Auto::new(py, Pair::new(s, opts))
@@ -704,6 +811,7 @@ impl PyAutoSymbolic {
         let layout = self.sym.layout();
         let values = Values::of(py, data, layout.col_ptr(), layout.row_idx(), false)?;
         with_dtype!(values.data(), |T| {
+            reject_mixed_factor_dtype::<T>(self.settings.factor_dtype.as_deref(), "auto")?;
             let d = values.read_exact::<T>(layout.nnz(), "the pattern")?;
             let mut s = rslab::AutoSolver::<T>::new(self.sym.clone());
             s.values_mut().copy_from_slice(&d);
@@ -739,7 +847,10 @@ impl CscBuild for Py<PyLdltSymbolic> {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
         new_supernodal(
             py,
             Analyzed::build(py, pattern, values, st)?,
@@ -755,7 +866,10 @@ impl CscBuild for Py<PyLuSymbolic> {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
         new_supernodal(
             py,
             Analyzed::build(py, pattern, values, st)?,
@@ -771,7 +885,10 @@ impl CscBuild for Py<PyKluSymbolic> {
         pattern: Pattern,
         values: Vec<T>,
         st: PySettings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Self>
+    where
+        T::Low: Field,
+    {
         let a = Box::new(Analyzed::build(py, pattern, values, st)?);
         Py::new(
             py,

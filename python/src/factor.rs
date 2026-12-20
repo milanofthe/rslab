@@ -65,8 +65,8 @@ impl<T: Field> RecycleOps for Recycle<T> {
     }
 }
 
-/// Deflation-subspace carrier for :meth:`Ldlt.gmres` / :meth:`Lu.gmres` /
-/// :meth:`Klu.gmres` / :meth:`Auto.gmres`, created by ``handle.recycle(k)``.
+/// Deflation-subspace carrier for :func:`rslab.gmres` and factor-handle ``gmres``,
+/// created directly as ``Recycle(k, dtype='float64')`` or via ``handle.recycle(k)``.
 #[pyclass(name = "Recycle", module = "rslab")]
 pub struct PyRecycle {
     pub inner: RefCell<Box<dyn RecycleOps>>,
@@ -74,6 +74,14 @@ pub struct PyRecycle {
 
 #[pymethods]
 impl PyRecycle {
+    /// Create a deflation-subspace workspace holding up to ``k`` vectors of ``dtype``.
+    #[new]
+    #[pyo3(signature = (k, dtype = "float64"))]
+    fn new(k: usize, dtype: &str) -> PyResult<Self> {
+        crate::common::with_dtype_name!(dtype, |T| Self {
+            inner: RefCell::new(Box::new(Recycle::<T>::new(k))),
+        })
+    }
     /// Target subspace dimension.
     #[getter]
     fn k(&self) -> usize {
@@ -257,6 +265,18 @@ where
         return wrap_mixed(py, Pair::new(MixedPrecision::new(s), a));
     }
     Err(no_twin(T::DTYPE, asked, T::LOW_DTYPE))
+}
+
+pub fn reject_mixed_factor_dtype<T: Field>(factor_dtype: Option<&str>, path: &str) -> PyResult<()> {
+    match factor_dtype {
+        None => Ok(()),
+        Some(asked) if asked == T::DTYPE => Ok(()),
+        Some(asked) => Err(PyValueError::new_err(format!(
+            "factor_dtype '{asked}' is not supported on the {path} path (matrix dtype is '{}'); \
+             use ldlt or lu for mixed-precision factors",
+            T::DTYPE
+        ))),
+    }
 }
 
 fn refine_policy(
@@ -714,7 +734,7 @@ impl FactorBase {
     }
 
     /// Solve ``A x = b`` for a 1-D right-hand side ``b``, with optional iterative refinement.
-    #[pyo3(signature = (b, refine = 0, target = None, measure = "normwise", system = "matrix"))]
+    #[pyo3(signature = (b, refine = 0, target = None, measure = "componentwise", system = "matrix"))]
     fn solve(
         &self,
         py: Python<'_>,
