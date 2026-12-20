@@ -1196,7 +1196,6 @@ fn update_row_schur<T: Scalar>(
     u_list: &[(usize, &Mat<T>)],
     diag_scales: &HashMap<usize, f64>,
     target_keep: &HashMap<usize, (usize, usize)>,
-    (info, far_index): (&TreeInfo, &FarIndex),
     symmetric: bool,
     tol: f64,
 ) {
@@ -1220,23 +1219,6 @@ fn update_row_schur<T: Scalar>(
                 u_tj.as_ref(),
                 -T::one(),
             );
-        } else if tol > 0.0 && find_far_ancestor(info, far_index, symmetric, i, j).is_some() {
-            let sr = s_r_i.min(bucket.l_it.rows());
-            let sc = target_keep
-                .get(&j)
-                .map_or(u_tj.cols(), |&(_, sc)| sc)
-                .min(u_tj.cols());
-            if sr > 0 && sc > 0 {
-                let mut fill_ss = Mat::zeros(sr, sc);
-                gemm(
-                    fill_ss.as_mut(),
-                    false,
-                    bucket.l_it.as_ref().sub(0, sr, 0, bucket.l_it.cols()),
-                    u_tj.as_ref().sub(0, u_tj.rows(), 0, sc),
-                    -T::one(),
-                );
-                bucket.deferred.push((j, fill_ss));
-            }
         } else {
             let mut fill = Mat::zeros(bucket.l_it.rows(), u_tj.cols());
             gemm(
@@ -1260,9 +1242,12 @@ fn update_row_schur<T: Scalar>(
                 let sr = s_r_i.min(fill.rows());
                 let sc = s_c_j.min(fill.cols());
                 if sr > 0 && sc > 0 {
-                    bucket
-                        .deferred
-                        .push((j, copy_sub(fill.as_ref(), 0, sr, 0, sc)));
+                    let sub = if sr == fill.rows() && sc == fill.cols() {
+                        fill
+                    } else {
+                        copy_sub(fill.as_ref(), 0, sr, 0, sc)
+                    };
+                    bucket.deferred.push((j, sub));
                 }
             }
         }
@@ -1271,7 +1256,6 @@ fn update_row_schur<T: Scalar>(
 
 fn eliminate_one_cluster<T: Scalar>(
     input: WaveInput<T>,
-    (info, far_index): (&TreeInfo, &FarIndex),
     (symmetric, parallel_rows): (bool, bool),
     tol: f64,
 ) -> WaveOutput<T> {
@@ -1376,15 +1360,7 @@ fn eliminate_one_cluster<T: Scalar>(
         let target_keep = &input.target_keep;
         chunks_mut(&mut buckets, 1, work, |_, part| {
             for bucket in part.iter_mut() {
-                update_row_schur(
-                    bucket,
-                    &u_list,
-                    diag_scales,
-                    target_keep,
-                    (info, far_index),
-                    symmetric,
-                    tol,
-                );
+                update_row_schur(bucket, &u_list, diag_scales, target_keep, symmetric, tol);
             }
         });
     } else {
@@ -1394,7 +1370,6 @@ fn eliminate_one_cluster<T: Scalar>(
                 &u_list,
                 &input.diag_scales,
                 &input.target_keep,
-                (info, far_index),
                 symmetric,
                 tol,
             );
@@ -1457,12 +1432,15 @@ fn apply_basis_projection<T: Scalar>(
         };
     }
     if from_left {
+        let rows = block.rows();
+        let b = basis_mat.sub(0, rows, 0, k);
         let mut out = Mat::zeros(k, block.cols());
-        gemm_conj(out.as_mut(), false, basis_mat.t(), block, T::one());
+        gemm_conj(out.as_mut(), false, b.t(), block, T::one());
         out
     } else {
+        let cols = block.cols();
         let mut out = Mat::zeros(block.rows(), k);
-        let conj_b = Mat::from_fn(basis_mat.rows(), k, |i, j| basis_mat.get(i, j).conj());
+        let conj_b = Mat::from_fn(cols, k, |i, j| basis_mat.get(i, j).conj());
         gemm(out.as_mut(), false, block, conj_b.as_ref(), T::one());
         out
     }
@@ -1854,14 +1832,7 @@ fn factor_ulv<T: Scalar>(
             let results: Vec<WaveOutput<T>> = if wave_inputs.len() <= 1 {
                 wave_inputs
                     .into_iter()
-                    .map(|inp| {
-                        eliminate_one_cluster(
-                            inp,
-                            (&info, &far_index),
-                            (symmetric, use_parallel_rows),
-                            tol,
-                        )
-                    })
+                    .map(|inp| eliminate_one_cluster(inp, (symmetric, use_parallel_rows), tol))
                     .collect()
             } else {
                 let mut out_slots: Vec<WaveSlot<T>> = wave_inputs
@@ -1874,12 +1845,8 @@ fn factor_ulv<T: Scalar>(
                 chunks_mut(&mut out_slots, 1, Work::ns(f64::INFINITY), |_, part| {
                     for slot in part.iter_mut() {
                         if let Some(item) = slot.input.take() {
-                            slot.output = Some(eliminate_one_cluster(
-                                item,
-                                (&info, &far_index),
-                                (symmetric, false),
-                                tol,
-                            ));
+                            slot.output =
+                                Some(eliminate_one_cluster(item, (symmetric, false), tol));
                         }
                     }
                 });
@@ -1900,8 +1867,21 @@ fn factor_ulv<T: Scalar>(
                     } else {
                         ((i, j), false)
                     };
+                    let (mr, mc) = if transposed {
+                        (mat.cols(), mat.rows())
+                    } else {
+                        (mat.rows(), mat.cols())
+                    };
                     match deferred_map.get_mut(&key) {
-                        Some(existing) => add_sub_into(existing, 0, 0, mat.as_ref(), transposed),
+                        Some(existing) => {
+                            if existing.rows() < mr || existing.cols() < mc {
+                                let mut grown =
+                                    Mat::zeros(existing.rows().max(mr), existing.cols().max(mc));
+                                add_sub_into(&mut grown, 0, 0, existing.as_ref(), false);
+                                *existing = grown;
+                            }
+                            add_sub_into(existing, 0, 0, mat.as_ref(), transposed);
+                        }
                         None => {
                             let block = if transposed {
                                 transpose_mat(mat.as_ref())
@@ -2346,12 +2326,11 @@ impl<T: Scalar> H2Matrix<T> {
                             if active_graph.contains(&(i, j)) {
                                 continue;
                             }
-                            if tol == 0.0
-                                || find_far_ancestor(&info, &far_index, symmetric, i, j).is_none()
-                            {
-                                active_graph.insert((i, j));
-                            } else {
+                            let both_skeleton = cur_rows[i] == s_row[i] && cur_cols[j] == s_col[j];
+                            if tol > 0.0 && both_skeleton {
                                 deferred_graph.insert((i, j));
+                            } else {
+                                active_graph.insert((i, j));
                             }
                         }
                     }

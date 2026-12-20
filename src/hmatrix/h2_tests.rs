@@ -895,3 +895,40 @@ fn h2_per_block_error_entries_trait_and_memory_plan() {
     assert!(h2lu.apply_bytes(4) > 0);
     assert_eq!(h2lu.apply_bytes(0), 0);
 }
+
+#[test]
+fn h2_ulv_mid_level_deferral_and_schur_accuracy() {
+    type C = Complex<f64>;
+    let tol = 1e-4;
+    let (tree, mut src) = KernelSource::<C>::unsymmetric_grid(16, 16, 16, 1.5, tol, 3.0);
+    src.diagonal = C::new(4.0, 0.2);
+    let h2 = H2Matrix::build(&tree, &src, &H2Options::new(tol)).unwrap();
+    let ulv = h2.clone().into_lu(tol, 5.0).unwrap();
+    let n = tree.n();
+    let mut rng = Rng::new(71);
+    let rhs: Vec<C> = (0..n).map(|_| C::sample(&mut rng)).collect();
+    let settings = KrylovSettings::default().with_tol(1e-8).with_max_iter(60);
+    let res = gmres(&h2, &rhs, &ulv, &settings, None).unwrap();
+    assert!(
+        res.converged,
+        "deferred-pivot ULV failed to converge: iters={}, rel={:.3e}",
+        res.iters, res.final_res
+    );
+
+    let rf_tol = 3e-4;
+    let (rf_tree, mut rf_src) = KernelSource::<C>::unsymmetric_grid(16, 16, 16, 1.5, rf_tol, 8.0);
+    rf_src.diagonal = C::new(2.5, 0.4);
+    let h_rf = HMatrix::build(&rf_tree, &rf_src).unwrap();
+    let hlu_rf = h_rf.lu(rf_tol, 0.0).unwrap();
+    let hlu_res = gmres(&h_rf, &rhs, &hlu_rf, &settings, None).unwrap();
+    let h2_rf = H2Matrix::from_hmatrix(&rf_tree, &h_rf, &H2Options::new(rf_tol)).unwrap();
+    let ulv_rf = h2_rf.into_lu(rf_tol, 0.0).unwrap();
+    let rf_res = gmres(&h_rf, &rhs, &ulv_rf, &settings, None).unwrap();
+    assert!(
+        rf_res.converged && rf_res.iters <= hlu_res.iters + 4,
+        "oscillatory ULV degraded vs H-LU: ulv={} iters (rel={:.3e}), hlu={} iters",
+        rf_res.iters,
+        rf_res.final_res,
+        hlu_res.iters
+    );
+}
