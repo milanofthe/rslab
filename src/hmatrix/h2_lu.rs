@@ -376,6 +376,20 @@ impl<T: Scalar> H2Lu<T> {
         self.basis_bytes() + self.near_bytes() + self.far_bytes() + self.pivot_bytes()
     }
 
+    /// Bytes that [`Preconditioner::apply_block`] allocates transiently for
+    /// `s` right-hand sides beside the factorization.
+    pub fn apply_bytes(&self, s: usize) -> usize {
+        if s == 0 {
+            return 0;
+        }
+        let n = self.order.len();
+        let l_ranks = self.l_row_basis.total_rank() + self.l_col_basis.total_rank();
+        let u_ranks = self.u_row_basis.total_rank() + self.u_col_basis.total_rank();
+        let peak_ranks = l_ranks.max(u_ranks);
+        let group_factor = if s > SWEEP_GROUP_COLS { 2 } else { 1 };
+        (n + group_factor * peak_ranks) * s * std::mem::size_of::<T>()
+    }
+
     /// Rounds weak off-diagonal near-field leaves and far-field couplings to
     /// `T::Low` while keeping diagonal pivots and cluster bases in `T`.
     pub fn rounded(mut self, tol: f64) -> Self {

@@ -15,14 +15,15 @@
 //! `tol` times the local diagonal scale is omitted so the near-field graph
 //! stays sparse.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::constants::{LU_PIVOT_THRESHOLD, SWEEP_GROUP_COLS};
+use crate::constants::{BOOKKEEPING, LU_PIVOT_THRESHOLD, SWEEP_GROUP_COLS};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, gemm_conj, norm, Mat, MatMut, MatRef};
 use crate::dense::qr::{Qr, Reflectors};
 use crate::dense::svd::dense_svd;
 use crate::error::RslabError;
+use crate::memory::MemoryPlan;
 use crate::numeric::krylov::Preconditioner;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, threads, Work};
@@ -36,6 +37,8 @@ use super::tree::ClusterTree;
 
 type BlockMap<T> = BTreeMap<(usize, usize), Mat<T>>;
 type SubRotations<T> = Vec<Option<(usize, Reflectors<T>)>>;
+type FarIndex = HashMap<(usize, usize), (usize, bool)>;
+type FarByLevel = Vec<Vec<(usize, usize)>>;
 
 struct ClusterRotation<T> {
     row_q: Reflectors<T>,
@@ -48,7 +51,7 @@ struct ClusterRotation<T> {
 
 struct WaveSlot<T> {
     input: Option<WaveInput<T>>,
-    output: Option<Result<WaveOutput<T>, RslabError>>,
+    output: Option<WaveOutput<T>>,
 }
 
 struct TreeInfo {
@@ -256,6 +259,28 @@ impl<T: Scalar> H2Ulv<T> {
     /// Total bytes occupied by all stored scalars in the factorization.
     pub fn bytes(&self) -> usize {
         self.rotation_bytes() + self.factor_bytes()
+    }
+
+    /// Bytes that [`Preconditioner::apply_block`] allocates transiently for
+    /// `s` right-hand sides beside the factorization on the active thread pool.
+    pub fn apply_bytes(&self, s: usize) -> usize {
+        if s == 0 || self.order.is_empty() {
+            return 0;
+        }
+        let group = SWEEP_GROUP_COLS;
+        let width = s.min(group);
+        let active_groups = s.div_ceil(group).min(threads().max(1));
+        let sum_rows: usize = self.cluster_rows.iter().sum();
+        let sum_cols: usize = self.cluster_cols.iter().sum();
+        let max_d = self
+            .levels
+            .iter()
+            .flat_map(|l| l.waves.iter())
+            .flat_map(|w| w.iter())
+            .map(|step| step.pivot.n())
+            .max()
+            .unwrap_or(0);
+        active_groups * (sum_rows + sum_cols + max_d) * width * std::mem::size_of::<T>()
     }
 
     /// Demotes the entire factorization to `T::Low` for
@@ -495,29 +520,22 @@ impl<T: Scalar> Preconditioner<T> for H2Ulv<T> {
                 got: z.len(),
             });
         }
-        if s == 1 || threads() <= 1 {
+        let group = SWEEP_GROUP_COLS;
+        if s <= group {
             self.apply_columns(r, z, s);
             return Ok(());
         }
-        let group = SWEEP_GROUP_COLS.min(s.div_ceil(threads())).max(1);
         let work = Work::of((self.stored() * s) as f64, APPLY_RATE.of::<T>());
-        let n_groups = s.div_ceil(group);
-        let mut out_groups: Vec<(usize, usize, Vec<T>)> = (0..n_groups)
-            .map(|g| {
-                let first = g * group;
-                let width = group.min(s - first);
-                (first, width, vec![T::zero(); n * width])
-            })
-            .collect();
-        chunks_mut(&mut out_groups, 1, work, |_, part| {
-            for (first, width, dst) in part.iter_mut() {
-                let src = &r[*first * n..(*first + *width) * n];
-                self.apply_columns(src, dst, *width);
+        let chunk_elems = n * group;
+        chunks_mut(z, chunk_elems, work, |first_chunk, dst_slice| {
+            let mut col = first_chunk * group;
+            for dst in dst_slice.chunks_mut(chunk_elems) {
+                let width = dst.len() / n;
+                let src = &r[col * n..(col + width) * n];
+                self.apply_columns(src, dst, width);
+                col += width;
             }
         });
-        for (first, width, src) in out_groups {
-            z[first * n..(first + width) * n].copy_from_slice(&src);
-        }
         Ok(())
     }
 }
@@ -742,6 +760,23 @@ impl<T: Scalar> FarSource<'_, T> {
     }
 }
 
+fn collect_block_leaves(
+    tree: &ClusterTree,
+    span_to_cluster: &HashMap<(usize, usize), usize>,
+    place: Place,
+    shape: (usize, usize),
+    r_leaves: &mut Vec<(usize, usize, usize)>,
+    c_leaves: &mut Vec<(usize, usize, usize)>,
+) -> (usize, usize) {
+    let r_cl = span_to_cluster[&(place.row, shape.0)];
+    let c_cl = span_to_cluster[&(place.col, shape.1)];
+    r_leaves.clear();
+    c_leaves.clear();
+    collect_descendant_leaves(tree, r_cl, place.row, r_leaves);
+    collect_descendant_leaves(tree, c_cl, place.col, c_leaves);
+    (r_cl, c_cl)
+}
+
 fn build_initial_active<T: Scalar>(
     tree: &ClusterTree,
     symmetric: bool,
@@ -765,12 +800,14 @@ fn build_initial_active<T: Scalar>(
     let mut r_leaves = Vec::new();
     let mut c_leaves = Vec::new();
     for (place, dense) in near {
-        let r_cl = span_to_cluster[&(place.row, dense.rows())];
-        let c_cl = span_to_cluster[&(place.col, dense.cols())];
-        r_leaves.clear();
-        c_leaves.clear();
-        collect_descendant_leaves(tree, r_cl, place.row, &mut r_leaves);
-        collect_descendant_leaves(tree, c_cl, place.col, &mut c_leaves);
+        let (r_cl, c_cl) = collect_block_leaves(
+            tree,
+            &span_to_cluster,
+            place,
+            (dense.rows(), dense.cols()),
+            &mut r_leaves,
+            &mut c_leaves,
+        );
         if r_leaves.len() == 1 && c_leaves.len() == 1 {
             let (rl, _, _) = r_leaves[0];
             let (cl, _, _) = c_leaves[0];
@@ -1014,12 +1051,12 @@ fn redundant_remainder_norm<T: Scalar>(f: &Mat<T>, s_r: usize, s_c: usize) -> f6
 
 fn build_adjacency(
     nc: usize,
-    active: &BlockMap<impl Scalar>,
+    pairs: impl Iterator<Item = (usize, usize)>,
     symmetric: bool,
 ) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
     let mut row_nbrs: Vec<Vec<usize>> = (0..nc).map(|_| Vec::new()).collect();
     let mut col_nbrs: Vec<Vec<usize>> = (0..nc).map(|_| Vec::new()).collect();
-    for &(r, c) in active.keys() {
+    for (r, c) in pairs {
         if r == c {
             continue;
         }
@@ -1043,9 +1080,11 @@ fn next_independent_wave(
     col_nbrs: &[Vec<usize>],
     nc: usize,
 ) -> Vec<usize> {
+    let mut ordered: Vec<usize> = remaining.to_vec();
+    ordered.sort_unstable_by_key(|&t| (row_nbrs[t].len() + col_nbrs[t].len(), t));
     let mut claimed = vec![false; nc];
     let mut wave = Vec::new();
-    for &t in remaining {
+    for t in ordered {
         let conflict = claimed[t]
             || row_nbrs[t].iter().any(|&j| claimed[j])
             || col_nbrs[t].iter().any(|&i| claimed[i]);
@@ -1063,11 +1102,28 @@ fn next_independent_wave(
     wave
 }
 
+fn take_next_wave(
+    nc: usize,
+    edges: impl Iterator<Item = (usize, usize)>,
+    symmetric: bool,
+    remaining: &mut Vec<usize>,
+) -> (Vec<usize>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let (row_nbrs, col_nbrs) = build_adjacency(nc, edges, symmetric);
+    let wave_ids = next_independent_wave(remaining, &row_nbrs, &col_nbrs, nc);
+    let mut in_wave = vec![false; nc];
+    for &t in &wave_ids {
+        in_wave[t] = true;
+    }
+    remaining.retain(|&c| !in_wave[c]);
+    (wave_ids, row_nbrs, col_nbrs)
+}
+
 struct WaveInput<T> {
     cluster: usize,
     s_row: usize,
     s_col: usize,
     d: usize,
+    pivot: Lu<T>,
     diag_block: Mat<T>,
     row_blocks: Vec<(usize, Mat<T>)>,
     col_blocks: Vec<(usize, Mat<T>)>,
@@ -1078,9 +1134,53 @@ struct WaveInput<T> {
 
 struct WaveOutput<T> {
     step: ElimStep<T>,
-    raised: usize,
     updated_blocks: Vec<(usize, usize, Mat<T>)>,
     deferred_ss: Vec<(usize, usize, Mat<T>)>,
+}
+
+fn find_far_ancestor(
+    info: &TreeInfo,
+    far_index: &FarIndex,
+    symmetric: bool,
+    mut a: usize,
+    mut b: usize,
+) -> Option<(usize, usize)> {
+    loop {
+        let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
+        if far_index.contains_key(&lookup) {
+            return Some(lookup);
+        }
+        if a == 0 && b == 0 {
+            return None;
+        }
+        if info.depth[a] >= info.depth[b] && a != 0 {
+            a = info.parent[a];
+        } else if b != 0 {
+            b = info.parent[b];
+        }
+    }
+}
+
+fn index_far_blocks(
+    info: &TreeInfo,
+    symmetric: bool,
+    len: usize,
+    coords: impl Fn(usize) -> (usize, usize),
+) -> (FarByLevel, FarIndex) {
+    let mut far_by_level: FarByLevel = (0..=info.max_depth).map(|_| Vec::new()).collect();
+    let mut far_index: FarIndex = HashMap::with_capacity(len);
+    for idx in 0..len {
+        let (row, col) = coords(idx);
+        let (r, c, flipped) = if symmetric && row > col {
+            (col, row, true)
+        } else {
+            (row, col, false)
+        };
+        let lvl = info.depth[r].max(info.depth[c]);
+        far_by_level[lvl].push((r, c));
+        far_index.insert((r, c), (idx, flipped));
+    }
+    (far_by_level, far_index)
 }
 
 struct RowSchurBucket<T> {
@@ -1096,6 +1196,7 @@ fn update_row_schur<T: Scalar>(
     u_list: &[(usize, &Mat<T>)],
     diag_scales: &HashMap<usize, f64>,
     target_keep: &HashMap<usize, (usize, usize)>,
+    (info, far_index): (&TreeInfo, &FarIndex),
     symmetric: bool,
     tol: f64,
 ) {
@@ -1119,6 +1220,23 @@ fn update_row_schur<T: Scalar>(
                 u_tj.as_ref(),
                 -T::one(),
             );
+        } else if tol > 0.0 && find_far_ancestor(info, far_index, symmetric, i, j).is_some() {
+            let sr = s_r_i.min(bucket.l_it.rows());
+            let sc = target_keep
+                .get(&j)
+                .map_or(u_tj.cols(), |&(_, sc)| sc)
+                .min(u_tj.cols());
+            if sr > 0 && sc > 0 {
+                let mut fill_ss = Mat::zeros(sr, sc);
+                gemm(
+                    fill_ss.as_mut(),
+                    false,
+                    bucket.l_it.as_ref().sub(0, sr, 0, bucket.l_it.cols()),
+                    u_tj.as_ref().sub(0, u_tj.rows(), 0, sc),
+                    -T::one(),
+                );
+                bucket.deferred.push((j, fill_ss));
+            }
         } else {
             let mut fill = Mat::zeros(bucket.l_it.rows(), u_tj.cols());
             gemm(
@@ -1129,9 +1247,13 @@ fn update_row_schur<T: Scalar>(
                 -T::one(),
             );
             let s_c_j = target_keep.get(&j).map_or(fill.cols(), |&(_, sc)| sc);
-            let red_norm = redundant_remainder_norm(&fill, s_r_i, s_c_j);
-            let scale = (scale_i * diag_scales.get(&j).copied().unwrap_or(0.0)).sqrt();
-            let keep_dense = tol == 0.0 || (red_norm > 0.0 && red_norm > tol * scale);
+            let keep_dense = if tol == 0.0 {
+                true
+            } else {
+                let red_norm = redundant_remainder_norm(&fill, s_r_i, s_c_j);
+                let scale = (scale_i * diag_scales.get(&j).copied().unwrap_or(0.0)).sqrt();
+                red_norm > 0.0 && red_norm > tol * scale
+            };
             if keep_dense {
                 bucket.new_dense.push((j, fill));
             } else {
@@ -1149,17 +1271,13 @@ fn update_row_schur<T: Scalar>(
 
 fn eliminate_one_cluster<T: Scalar>(
     input: WaveInput<T>,
-    symmetric: bool,
-    parallel_rows: bool,
+    (info, far_index): (&TreeInfo, &FarIndex),
+    (symmetric, parallel_rows): (bool, bool),
     tol: f64,
-    floor: f64,
-) -> Result<WaveOutput<T>, RslabError> {
+) -> WaveOutput<T> {
     let t = input.cluster;
     let (s_row, s_col, d) = (input.s_row, input.s_col, input.d);
-    let a_rr = copy_sub(input.diag_block.as_ref(), s_row, d, s_col, d);
-    let Some((pivot, raised)) = Lu::factor_raising(a_rr, floor) else {
-        return Err(RslabError::NumericallyRankDeficient);
-    };
+    let pivot = input.pivot;
 
     let mut total_u_cols = s_col;
     for (_, b) in &input.row_blocks {
@@ -1258,7 +1376,15 @@ fn eliminate_one_cluster<T: Scalar>(
         let target_keep = &input.target_keep;
         chunks_mut(&mut buckets, 1, work, |_, part| {
             for bucket in part.iter_mut() {
-                update_row_schur(bucket, &u_list, diag_scales, target_keep, symmetric, tol);
+                update_row_schur(
+                    bucket,
+                    &u_list,
+                    diag_scales,
+                    target_keep,
+                    (info, far_index),
+                    symmetric,
+                    tol,
+                );
             }
         });
     } else {
@@ -1268,6 +1394,7 @@ fn eliminate_one_cluster<T: Scalar>(
                 &u_list,
                 &input.diag_scales,
                 &input.target_keep,
+                (info, far_index),
                 symmetric,
                 tol,
             );
@@ -1300,7 +1427,7 @@ fn eliminate_one_cluster<T: Scalar>(
         l_self = Some(Mat::zeros(0, d));
     }
 
-    Ok(WaveOutput {
+    WaveOutput {
         step: ElimStep {
             cluster: t,
             s_row,
@@ -1311,10 +1438,9 @@ fn eliminate_one_cluster<T: Scalar>(
             l_self,
             l_nbrs,
         },
-        raised,
         updated_blocks,
         deferred_ss,
-    })
+    }
 }
 
 fn apply_basis_projection<T: Scalar>(
@@ -1459,21 +1585,9 @@ fn factor_ulv<T: Scalar>(
         cur_cols[c] = len;
     }
 
-    let mut far_by_level: Vec<Vec<(usize, usize)>> =
-        (0..=info.max_depth).map(|_| Vec::new()).collect();
-    let mut far_index: HashMap<(usize, usize), (usize, bool)> =
-        HashMap::with_capacity(far_source.len());
-    for idx in 0..far_source.len() {
-        let (row, col) = far_source.coords(idx);
-        let (r, c, flipped) = if symmetric && row > col {
-            (col, row, true)
-        } else {
-            (row, col, false)
-        };
-        let lvl = info.depth[r].max(info.depth[c]);
-        far_by_level[lvl].push((r, c));
-        far_index.insert((r, c), (idx, flipped));
-    }
+    let (far_by_level, far_index) = index_far_blocks(&info, symmetric, far_source.len(), |idx| {
+        far_source.coords(idx)
+    });
     let mut far_updates: HashMap<(usize, usize), Mat<T>> = HashMap::new();
 
     let mut r_row: Vec<Mat<T>> = (0..nc).map(|_| Mat::zeros(0, 0)).collect();
@@ -1640,22 +1754,33 @@ fn factor_ulv<T: Scalar>(
 
         let use_parallel_rows = threads() > 1;
         while !remaining.is_empty() {
-            let (row_nbrs, col_nbrs) = build_adjacency(nc, &active, symmetric);
-            let wave_ids = next_independent_wave(&remaining, &row_nbrs, &col_nbrs, nc);
-            let mut in_wave = vec![false; nc];
-            for &t in &wave_ids {
-                in_wave[t] = true;
-            }
-            remaining.retain(|&c| !in_wave[c]);
+            let (wave_ids, row_nbrs, col_nbrs) =
+                take_next_wave(nc, active.keys().copied(), symmetric, &mut remaining);
 
             let mut wave_inputs: Vec<WaveInput<T>> = Vec::with_capacity(wave_ids.len());
             for &t in &wave_ids {
-                let diag_block = active
-                    .remove(&(t, t))
-                    .unwrap_or_else(|| Mat::zeros(cur_rows[t], cur_cols[t]));
                 let sr = s_row[t];
                 let sc = s_col[t];
                 let d = cur_rows[t] - sr;
+                let a_rr = match active.get(&(t, t)) {
+                    Some(diag) => copy_sub(diag.as_ref(), sr, d, sc, d),
+                    None => Mat::zeros(d, d),
+                };
+                let pivot = match Lu::factor_raising(a_rr, floor) {
+                    Some((lu, 0)) => lu,
+                    _ => {
+                        s_row[t] = cur_rows[t];
+                        s_col[t] = cur_cols[t];
+                        pad_basis_rows(&mut r_row[t], cur_rows[t]);
+                        if !symmetric {
+                            pad_basis_rows(&mut r_col[t], cur_cols[t]);
+                        }
+                        continue;
+                    }
+                };
+                let diag_block = active
+                    .remove(&(t, t))
+                    .unwrap_or_else(|| Mat::zeros(cur_rows[t], cur_cols[t]));
                 let r_nbrs = &row_nbrs[t];
                 let c_nbrs = &col_nbrs[t];
 
@@ -1716,6 +1841,7 @@ fn factor_ulv<T: Scalar>(
                     s_row: sr,
                     s_col: sc,
                     d,
+                    pivot,
                     diag_block,
                     row_blocks,
                     col_blocks,
@@ -1725,10 +1851,17 @@ fn factor_ulv<T: Scalar>(
                 });
             }
 
-            let results: Vec<Result<WaveOutput<T>, RslabError>> = if wave_inputs.len() <= 1 {
+            let results: Vec<WaveOutput<T>> = if wave_inputs.len() <= 1 {
                 wave_inputs
                     .into_iter()
-                    .map(|inp| eliminate_one_cluster(inp, symmetric, use_parallel_rows, tol, floor))
+                    .map(|inp| {
+                        eliminate_one_cluster(
+                            inp,
+                            (&info, &far_index),
+                            (symmetric, use_parallel_rows),
+                            tol,
+                        )
+                    })
                     .collect()
             } else {
                 let mut out_slots: Vec<WaveSlot<T>> = wave_inputs
@@ -1741,8 +1874,12 @@ fn factor_ulv<T: Scalar>(
                 chunks_mut(&mut out_slots, 1, Work::ns(f64::INFINITY), |_, part| {
                     for slot in part.iter_mut() {
                         if let Some(item) = slot.input.take() {
-                            slot.output =
-                                Some(eliminate_one_cluster(item, symmetric, false, tol, floor));
+                            slot.output = Some(eliminate_one_cluster(
+                                item,
+                                (&info, &far_index),
+                                (symmetric, false),
+                                tol,
+                            ));
                         }
                     }
                 });
@@ -1750,10 +1887,8 @@ fn factor_ulv<T: Scalar>(
             };
 
             let mut wave_steps = Vec::with_capacity(results.len());
-            for res in results {
-                let out = res?;
+            for out in results {
                 let t = out.step.cluster;
-                total_raised += out.raised;
                 cur_rows[t] = s_row[t];
                 cur_cols[t] = s_col[t];
                 for (r, c, m) in out.updated_blocks {
@@ -1779,7 +1914,9 @@ fn factor_ulv<T: Scalar>(
                 }
                 wave_steps.push(out.step);
             }
-            waves.push(wave_steps);
+            if !wave_steps.is_empty() {
+                waves.push(wave_steps);
+            }
         }
 
         let mut merges = Vec::new();
@@ -1886,27 +2023,9 @@ fn factor_ulv<T: Scalar>(
             } else {
                 (pr, pc)
             };
-            let mut far_ancestor = None;
-            if !next_active.contains_key(&key) {
-                let mut a = pr;
-                let mut b = pc;
-                loop {
-                    let lookup = if symmetric && a > b { (b, a) } else { (a, b) };
-                    if far_index.contains_key(&lookup) {
-                        far_ancestor = Some(lookup);
-                        break;
-                    }
-                    if a == 0 && b == 0 {
-                        break;
-                    }
-                    if info.depth[a] >= info.depth[b] && a != 0 {
-                        a = info.parent[a];
-                    } else if b != 0 {
-                        b = info.parent[b];
-                    }
-                }
-            }
-            if far_ancestor.is_none() {
+            let has_far = !next_active.contains_key(&key)
+                && find_far_ancestor(&info, &far_index, symmetric, pr, pc).is_some();
+            if !has_far {
                 add_into_active(
                     &mut next_active,
                     (pr, pc),
@@ -2072,6 +2191,280 @@ impl<T: Scalar> H2Matrix<T> {
             tol,
             floor,
         )
+    }
+
+    /// Estimates the heap memory needed to factor this [`H2Matrix`] with
+    /// [`lu`](Self::lu) at truncation tolerance `tol` and apply the resulting
+    /// [`H2Ulv`] to `nrhs` right-hand sides, using a symbolic dry run over the
+    /// cluster tree and strong-admissibility block graph without performing
+    /// numeric factorization.
+    ///
+    /// Fails with [`RslabError::InvalidInput`] if `self` is rectangular or
+    /// `tol` is negative or non-finite.
+    pub fn lu_memory_plan(&self, tol: f64, nrhs: usize) -> Result<MemoryPlan, RslabError> {
+        let row_basis = self.row_basis();
+        let col_basis = self.col_basis();
+        validate_lu_inputs(row_basis, col_basis, tol, 0.0)?;
+        let tree = row_basis.tree();
+        let clusters = tree.clusters();
+        let nc = clusters.len();
+        let n = tree.n();
+        let scalar_bytes = std::mem::size_of::<T>() as u64;
+        let active_threads = threads().max(1);
+        if n == 0 {
+            return Ok(MemoryPlan {
+                threads: active_threads,
+                nrhs,
+                analysis_bytes: self.bytes() as u64,
+                analysis_growth_bytes: 0,
+                factor_bytes: 0,
+                factor_peak_bytes: BOOKKEEPING,
+                solve_bytes: 0,
+                kept_bytes: 0,
+            });
+        }
+
+        let symmetric = self.is_symmetric() && !self.has_distinct_col_basis();
+        let info = TreeInfo::of(tree);
+        let span_to_cluster = cluster_map(tree);
+        let mut cur_rows = vec![0usize; nc];
+        let mut cur_cols = vec![0usize; nc];
+        let mut cluster_rows = vec![0usize; nc];
+        let mut cluster_cols = vec![0usize; nc];
+        for (c, cl) in clusters.iter().enumerate() {
+            if cl.children.is_none() {
+                cur_rows[c] = cl.len;
+                cur_cols[c] = cl.len;
+                cluster_rows[c] = cl.len;
+                cluster_cols[c] = cl.len;
+            }
+        }
+
+        let mut active_graph: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let (near_places, near_leaves) = self.near_blocks();
+        let mut r_leaves = Vec::new();
+        let mut c_leaves = Vec::new();
+        for (&place, held) in near_places.iter().zip(near_leaves) {
+            collect_block_leaves(
+                tree,
+                &span_to_cluster,
+                place,
+                (held.rows(), held.cols()),
+                &mut r_leaves,
+                &mut c_leaves,
+            );
+            for &(rl, _, _) in &r_leaves {
+                for &(cl, _, _) in &c_leaves {
+                    let key = if symmetric && rl > cl {
+                        (cl, rl)
+                    } else {
+                        (rl, cl)
+                    };
+                    active_graph.insert(key);
+                }
+            }
+        }
+
+        let far_blocks = self.far_blocks();
+        let (far_by_level, far_index) =
+            index_far_blocks(&info, symmetric, far_blocks.len(), |idx| {
+                (far_blocks[idx].row, far_blocks[idx].col)
+            });
+
+        let mut s_row = cur_rows.clone();
+        let mut s_col = cur_cols.clone();
+        let mut factor_scalars = 0u64;
+        let mut peak_scalars = 0u64;
+        let mut far_upd_scalars = 0u64;
+        let mut far_upd_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut max_d = 0usize;
+
+        let graph_scalars = |graph: &BTreeSet<(usize, usize)>, r: &[usize], c: &[usize]| -> u64 {
+            graph
+                .iter()
+                .map(|&(i, j)| (r[i] as u64) * (c[j] as u64))
+                .sum()
+        };
+
+        for ell in (1..=info.max_depth).rev() {
+            let elim = &info.levels[ell];
+            let mut remaining = Vec::with_capacity(elim.len());
+            let mut r_level_scalars = 0u64;
+            for &c in elim {
+                let m_c = cur_rows[c];
+                let n_c = cur_cols[c];
+                let k_r = row_basis.rank(c);
+                let k_c = col_basis.rank(c);
+                let d_c = m_c.saturating_sub(k_r).min(n_c.saturating_sub(k_c));
+                s_row[c] = m_c - d_c;
+                s_col[c] = n_c - d_c;
+                if d_c > 0 {
+                    remaining.push(c);
+                    max_d = max_d.max(d_c);
+                    let kr_eff = k_r.min(m_c) as u64;
+                    factor_scalars += (m_c as u64) * kr_eff + kr_eff;
+                    if !symmetric {
+                        let kc_eff = k_c.min(n_c) as u64;
+                        factor_scalars += (n_c as u64) * kc_eff + kc_eff;
+                        factor_scalars += 2 * ((d_c as u64) * (d_c as u64) + d_c as u64);
+                    }
+                }
+                r_level_scalars += (s_row[c] as u64) * (k_r as u64);
+                if !symmetric {
+                    r_level_scalars += (s_col[c] as u64) * (k_c as u64);
+                }
+            }
+
+            let mut deferred_graph: BTreeSet<(usize, usize)> = BTreeSet::new();
+            while !remaining.is_empty() {
+                let (wave_ids, row_nbrs, col_nbrs) =
+                    take_next_wave(nc, active_graph.iter().copied(), symmetric, &mut remaining);
+
+                let mut wave_scratch = 0u64;
+                for &t in &wave_ids {
+                    let sr = s_row[t];
+                    let sc = s_col[t];
+                    let d = cur_rows[t] - sr;
+                    let u_cols: usize =
+                        sc + row_nbrs[t].iter().map(|&j| cur_cols[j]).sum::<usize>();
+                    let l_rows: usize =
+                        sr + col_nbrs[t].iter().map(|&i| cur_rows[i]).sum::<usize>();
+                    let u_scalars = (d as u64) * (u_cols as u64);
+                    let l_scalars = if symmetric {
+                        0
+                    } else {
+                        (d as u64) * (l_rows as u64)
+                    };
+                    factor_scalars += (d as u64) * (d as u64) + u_scalars + l_scalars;
+                    wave_scratch += 2 * u_scalars + l_scalars;
+
+                    for &i in &col_nbrs[t] {
+                        for &j in &row_nbrs[t] {
+                            if symmetric && i > j {
+                                continue;
+                            }
+                            if active_graph.contains(&(i, j)) {
+                                continue;
+                            }
+                            if tol == 0.0
+                                || find_far_ancestor(&info, &far_index, symmetric, i, j).is_none()
+                            {
+                                active_graph.insert((i, j));
+                            } else {
+                                deferred_graph.insert((i, j));
+                            }
+                        }
+                    }
+                    cur_rows[t] = sr;
+                    cur_cols[t] = sc;
+                }
+                let act_sc = graph_scalars(&active_graph, &cur_rows, &cur_cols);
+                let def_sc = graph_scalars(&deferred_graph, &s_row, &s_col);
+                peak_scalars = peak_scalars.max(
+                    factor_scalars
+                        + act_sc
+                        + def_sc
+                        + far_upd_scalars
+                        + wave_scratch
+                        + r_level_scalars,
+                );
+            }
+
+            for &p in &info.levels[ell - 1] {
+                if let Some((c0, c1)) = clusters[p].children {
+                    cur_rows[p] = s_row[c0] + s_row[c1];
+                    cur_cols[p] = s_col[c0] + s_col[c1];
+                    s_row[p] = cur_rows[p];
+                    s_col[p] = cur_cols[p];
+                    cluster_rows[p] = cur_rows[p];
+                    cluster_cols[p] = cur_cols[p];
+                }
+            }
+            let up = |c: usize| -> usize {
+                if info.depth[c] == ell {
+                    info.parent[c]
+                } else {
+                    c
+                }
+            };
+            let act_pre = graph_scalars(&active_graph, &cur_rows, &cur_cols);
+            let mut next_graph: BTreeSet<(usize, usize)> = BTreeSet::new();
+            for &(r, c) in &active_graph {
+                let (pr, pc) = (up(r), up(c));
+                next_graph.insert(if symmetric && pr > pc {
+                    (pc, pr)
+                } else {
+                    (pr, pc)
+                });
+            }
+            for &(r, c) in &far_by_level[ell] {
+                let (pr, pc) = (up(r), up(c));
+                next_graph.insert(if symmetric && pr > pc {
+                    (pc, pr)
+                } else {
+                    (pr, pc)
+                });
+                if far_upd_set.remove(&(r, c)) {
+                    let kr = row_basis.rank(r) as u64;
+                    let kc = col_basis.rank(c) as u64;
+                    far_upd_scalars = far_upd_scalars.saturating_sub(kr * kc);
+                }
+            }
+            let def_sc = graph_scalars(&deferred_graph, &s_row, &s_col);
+            for (i, j) in deferred_graph {
+                let (pr, pc) = (up(i), up(j));
+                let key = if symmetric && pr > pc {
+                    (pc, pr)
+                } else {
+                    (pr, pc)
+                };
+                if !next_graph.contains(&key) {
+                    if let Some(lookup) = find_far_ancestor(&info, &far_index, symmetric, pr, pc) {
+                        if far_upd_set.insert(lookup) {
+                            far_upd_scalars += (row_basis.rank(lookup.0) as u64)
+                                * (col_basis.rank(lookup.1) as u64);
+                        }
+                    }
+                }
+                next_graph.insert(key);
+            }
+            let next_sc = graph_scalars(&next_graph, &cur_rows, &cur_cols);
+            peak_scalars = peak_scalars.max(
+                factor_scalars + act_pre + next_sc + def_sc + far_upd_scalars + r_level_scalars,
+            );
+            active_graph = next_graph;
+        }
+
+        let m0 = if info.max_depth == 0 { n } else { cur_rows[0] };
+        let n0 = if info.max_depth == 0 { n } else { cur_cols[0] };
+        cluster_rows[0] = m0;
+        cluster_cols[0] = n0;
+        let root_scalars = (m0 as u64) * (n0 as u64);
+        factor_scalars += root_scalars;
+        peak_scalars = peak_scalars.max(factor_scalars + root_scalars);
+
+        let group = SWEEP_GROUP_COLS;
+        let solve_bytes = if nrhs == 0 {
+            0
+        } else {
+            let width = nrhs.min(group) as u64;
+            let active_groups = nrhs.div_ceil(group).min(active_threads) as u64;
+            let sum_rows: u64 = cluster_rows.iter().map(|&v| v as u64).sum();
+            let sum_cols: u64 = cluster_cols.iter().map(|&v| v as u64).sum();
+            let work_scalars = active_groups * (sum_rows + sum_cols + max_d as u64) * width;
+            (work_scalars + 2 * (n as u64) * (nrhs as u64)) * scalar_bytes
+        };
+
+        Ok(MemoryPlan {
+            threads: active_threads,
+            nrhs,
+            analysis_bytes: self.bytes() as u64,
+            analysis_growth_bytes: 0,
+            factor_bytes: factor_scalars * scalar_bytes,
+            factor_peak_bytes: peak_scalars * scalar_bytes + BOOKKEEPING,
+            solve_bytes,
+            kept_bytes: 0,
+        })
     }
 
     /// Consumes this square or symmetric [`H2Matrix`] and factors it directly

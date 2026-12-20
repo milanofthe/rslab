@@ -161,16 +161,17 @@ pub(super) fn sort_positions(position: &[usize], unknowns: &[usize]) -> Vec<At> 
     sorted
 }
 
-pub(super) fn scan_touched_bands<K: Ord + Copy>(
+pub(super) fn scan_touched_bands_into<K: Ord + Copy>(
     band_of: &[usize],
     across_bands: &[Vec<(usize, usize, K)>],
     rows: &[At],
     cols: &[At],
-) -> Vec<K> {
+    found: &mut Vec<K>,
+) {
+    found.clear();
     if rows.is_empty() || cols.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut found: Vec<K> = Vec::new();
     let mut prev_band = usize::MAX;
     for &(row_pos, _) in rows {
         let band = band_of[row_pos];
@@ -205,6 +206,16 @@ pub(super) fn scan_touched_bands<K: Ord + Copy>(
     }
     found.sort_unstable();
     found.dedup();
+}
+
+pub(super) fn scan_touched_bands<K: Ord + Copy>(
+    band_of: &[usize],
+    across_bands: &[Vec<(usize, usize, K)>],
+    rows: &[At],
+    cols: &[At],
+) -> Vec<K> {
+    let mut found = Vec::new();
+    scan_touched_bands_into(band_of, across_bands, rows, cols, &mut found);
     found
 }
 
