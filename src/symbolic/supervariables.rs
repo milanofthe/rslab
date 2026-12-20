@@ -76,68 +76,72 @@ impl Supervariables {
         by_key.sort_unstable_by_key(|&v| (keys[v], v));
 
         const NONE: usize = usize::MAX;
-        let mut runs: Vec<&mut [usize]> = Vec::new();
         let mut lead = vec![NONE; n];
-        let mut rest: &mut [usize] = &mut lead;
-        let mut run = 0;
-        while run < n {
-            let mut end = run + 1;
-            while end < n && keys[by_key[end]] == keys[by_key[run]] {
-                end += 1;
-            }
-            let (head, tail) = rest.split_at_mut(end - run);
-            runs.push(head);
-            rest = tail;
-            run = end;
-        }
-        let mut offsets = Vec::with_capacity(runs.len());
-        let mut at = 0;
-        for r in &runs {
-            offsets.push(at);
-            at += r.len();
-        }
-        let runs: Vec<(&mut [usize], usize)> = runs.into_iter().zip(offsets).collect();
-        let splits = rspool::Work::of(n as f64, &SORT_RATE);
-        crate::parallel::for_each_owned(runs, splits, |(lead, start)| {
-            let members = &by_key[start..start + lead.len()];
-            for i in 0..members.len() {
-                if lead[i] != NONE {
-                    continue;
+        {
+            let mut runs: Vec<(&mut [usize], usize)> = Vec::new();
+            let mut rest: &mut [usize] = &mut lead;
+            let mut run = 0;
+            while run < n {
+                let mut end = run + 1;
+                while end < n && keys[by_key[end]] == keys[by_key[run]] {
+                    end += 1;
                 }
-                lead[i] = members[i];
-                for k in i + 1..members.len() {
-                    if lead[k] == NONE && same(members[i], members[k]) {
-                        lead[k] = members[i];
+                let len = end - run;
+                let (head, tail) = rest.split_at_mut(len);
+                if len == 1 {
+                    head[0] = by_key[run];
+                } else {
+                    runs.push((head, run));
+                }
+                rest = tail;
+                run = end;
+            }
+            drop(keys);
+            if !runs.is_empty() {
+                let work_items: usize = runs.iter().map(|(h, _)| h.len()).sum();
+                let splits = rspool::Work::of(work_items as f64, &SORT_RATE);
+                crate::parallel::for_each_owned(runs, splits, |(lead, start)| {
+                    let members = &by_key[start..start + lead.len()];
+                    for i in 0..members.len() {
+                        if lead[i] != NONE {
+                            continue;
+                        }
+                        lead[i] = members[i];
+                        for k in i + 1..members.len() {
+                            if lead[k] == NONE && same(members[i], members[k]) {
+                                lead[k] = members[i];
+                            }
+                        }
                     }
-                }
+                });
             }
-        });
-        let mut leader = vec![NONE; n];
-        for (i, &v) in by_key.iter().enumerate() {
-            leader[v] = lead[i];
         }
 
         let mut group_of = vec![NONE; n];
-        let mut sizes: Vec<usize> = Vec::new();
+        for (&v, &l) in by_key.iter().zip(&lead) {
+            group_of[v] = l;
+        }
+
+        let mut ptr: Vec<usize> = vec![0];
         for v in 0..n {
-            debug_assert!(leader[v] <= v);
-            let g = if leader[v] == v {
-                sizes.push(0);
-                sizes.len() - 1
+            let l = group_of[v];
+            debug_assert!(l <= v);
+            let g = if l == v {
+                ptr.push(0);
+                ptr.len() - 2
             } else {
-                group_of[leader[v]]
+                group_of[l]
             };
             group_of[v] = g;
-            sizes[g] += 1;
+            ptr[g + 1] += 1;
         }
-        let ptr: Vec<usize> = std::iter::once(0)
-            .chain(sizes.iter().scan(0, |total, &s| {
-                *total += s;
-                Some(*total)
-            }))
-            .collect();
-        let mut fill = ptr[..sizes.len()].to_vec();
-        let mut members = vec![0; n];
+        let n_groups = ptr.len() - 1;
+        for g in 0..n_groups {
+            ptr[g + 1] += ptr[g];
+        }
+        let fill = &mut lead[..n_groups];
+        fill.copy_from_slice(&ptr[..n_groups]);
+        let mut members = by_key;
         for (v, &g) in group_of.iter().enumerate() {
             members[fill[g]] = v;
             fill[g] += 1;
@@ -268,5 +272,22 @@ mod tests {
         };
         assert_eq!(Supervariables::of(&with).len(), 1);
         assert_eq!(Supervariables::of(&without).len(), 1);
+    }
+
+    #[test]
+    fn empty_and_interleaved_twins_group_correctly() {
+        let empty = pattern(0, &[]);
+        let s_empty = Supervariables::of(&empty);
+        assert_eq!(s_empty.len(), 0);
+        assert_eq!(s_empty.ptr, vec![0]);
+        assert!(s_empty.group_of.is_empty());
+        assert!(s_empty.members.is_empty());
+
+        let p = pattern(5, &[(0, 3), (0, 2), (3, 2), (1, 4), (1, 2), (4, 2)]);
+        let s = Supervariables::of(&p);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.group_of, vec![0, 1, 2, 0, 1]);
+        assert_eq!(s.ptr, vec![0, 2, 4, 5]);
+        assert_eq!(s.members, vec![0, 3, 1, 4, 2]);
     }
 }

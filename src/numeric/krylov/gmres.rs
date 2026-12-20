@@ -12,26 +12,27 @@ use crate::scalar::Scalar;
 
 pub(super) type UpdateRecycleFn<T> = fn(&CycleSubspace<'_, T>) -> Option<(Vec<T>, Vec<T>, Vec<T>)>;
 
-/// **Flexible** right-preconditioned restarted **GMRES(`restart`)** (FGMRES,
-/// Saad 1993) for a general (unsymmetric) operator - the natural Krylov method
-/// for unsymmetric MoM/FEM systems where COCG/COCR do not apply. `op` may be
-/// matrix-free; `precond` supplies `M^-1` (e.g. an
-/// [`LuSolver`](crate::LuSolver) near-field factor).
-/// Solves `A x = b` from the optional initial guess `x0` (default `x_0 = 0`).
+/// Right-preconditioned restarted **GMRES(`restart`)** (flexible by default,
+/// FGMRES, Saad 1993) for a general (unsymmetric) operator - the natural Krylov
+/// method for unsymmetric MoM/FEM systems where COCG/COCR do not apply. `op`
+/// may be matrix-free; `precond` supplies `M^-1` (e.g. an
+/// [`LuSolver`](crate::LuSolver) near-field factor). Solves `A x = b` from the
+/// optional initial guess `x0` (default `x_0 = 0`).
 ///
 /// **Warm start:** pass `x0 = Some(prev)` to seed the iteration from a
 /// previous, related solution - on a sequence of slowly varying systems this
 /// often cuts the iteration count substantially. Convergence is still measured
 /// relative to ||b||.
 ///
-/// **Flexible variant:** the preconditioned Arnoldi vectors
-/// `z_j = M^-1 v_j` (already formed to build `w = A z_j`) are *kept* as a second
+/// **Settings:** delegates to [`gmres_block`] with `s = 1`, honoring
+/// [`KrylovSettings::flexible`], [`KrylovSettings::basis_single`],
+/// [`KrylovSettings::room_bytes`] and [`KrylovSettings::downgrade`]. With the
+/// default `flexible = true`, the preconditioned Arnoldi vectors
+/// `z_j = M^-1 v_j` (already formed to build `w = A z_j`) are kept as a second
 /// basis `Z = [z_0 ... z_{m-1}]`, and the restart update is `x += Z y` directly.
-/// This (a) removes the one extra `M^-1` solve per cycle that plain right-
-/// preconditioned GMRES spends rebuilding `M^-1(V y)`, and (b) makes the method
-/// flexible: `M` may **vary** between steps (an inner Krylov solve, or a
-/// preconditioner strengthened across iterations). Cost: one extra `n*(m+1)`
-/// basis of storage.
+/// This removes the extra `M^-1` solve per cycle and lets `M` vary between
+/// steps. With `flexible = false` (a fixed preconditioner), only `V` is kept
+/// and the solution is formed as `x0 + M^-1 (V y)` at half the basis memory.
 pub fn gmres<T, A, M>(
     op: &A,
     b: &[T],
@@ -44,12 +45,7 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
-    let mut single = settings.clone();
-    single.flexible = true;
-    single.basis_single = false;
-    single.room_bytes = None;
-    single.downgrade = false;
-    let r = gmres_block(op, b, 1, precond, &single, x0, None)?;
+    let r = gmres_block(op, b, 1, precond, settings, x0, None)?;
     Ok(KrylovResult {
         x: r.x,
         iters: r.iters,

@@ -122,10 +122,8 @@ pub fn find_supernodes(
         return Vec::new();
     }
 
-    let relax = if n >= RELAX_MIN_N { params.relax } else { None };
-    let relax_width = relax.map(|r| r.max_width);
-    let relax_rows = relax.map_or(0, |r| r.max_extra_rows);
-    let force_renumber = relax.is_some();
+    let relax = effective_relax(n, params);
+    let root_cap = root_width_cap(n);
 
     let fund = find_fundamental_supernodes(etree, col_counts);
     let snode_starts = fund.snode_starts;
@@ -141,67 +139,47 @@ pub fn find_supernodes(
         .map(|s| col_counts[snode_first_col[s]].max(snode_ncols[s]))
         .collect();
 
-    let reverse = force_renumber || matches!(params.strategy, AmalgamationStrategy::Renumber);
-    let order: Box<dyn Iterator<Item = usize>> = if reverse {
-        Box::new((0..n_snodes).rev())
-    } else {
-        Box::new(0..n_snodes)
-    };
+    let reverse = matches!(params.strategy, AmalgamationStrategy::Renumber);
+    for step in 0..n_snodes {
+        let s = if reverse { n_snodes - 1 - step } else { step };
+        let Some(p) = snode_parent[s] else {
+            continue;
+        };
+        if merged_into[s].is_some() {
+            continue;
+        }
 
-    for s in order {
-        let sp = snode_parent[s];
-        if let Some(p) = sp {
-            if find_root(s, &merged_into) != s {
-                continue;
-            }
+        let root_s = s;
+        let root_p = find_root(p, &mut merged_into);
+        if root_s == root_p {
+            continue;
+        }
 
-            let root_s = find_root(s, &merged_into);
-            let root_p = find_root(p, &merged_into);
-            if root_s == root_p {
-                continue;
-            }
+        let s_first = snode_first_col[root_s];
+        let child_ncol = snode_ncols[root_s];
+        let p_first = snode_first_col[root_p];
+        // https://github.com/milanofthe/rslab/issues/291
+        if s_first + child_ncol != p_first {
+            continue;
+        }
 
-            let s_first = snode_first_col[root_s];
-            let s_ncol = snode_ncols[root_s];
-            let p_first = snode_first_col[root_p];
-            // https://github.com/milanofthe/rslab/issues/291
-            if s_first + s_ncol != p_first {
-                continue;
-            }
+        let parent_ncol = snode_ncols[root_p];
+        let candidate = MergeCandidate {
+            child_ncol,
+            parent_ncol,
+            child_nrow: snode_nrow[root_s],
+            parent_nrow: snode_nrow[root_p],
+            child_last_count: col_counts[s_first + child_ncol - 1],
+            parent_first_count: col_counts[p_first],
+            parent_is_root: snode_parent[root_p].is_none(),
+        };
 
-            let child_ncol = snode_ncols[root_s];
-            let parent_ncol = snode_ncols[root_p];
-
-            let trivial_chain = parent_ncol == 1 && {
-                let child_last = s_first + s_ncol - 1;
-                col_counts[p_first] + 1 == col_counts[child_last]
-            };
-
-            let size_based = child_ncol < params.nemin && parent_ncol < params.nemin;
-
-            let parent_is_root = snode_parent[root_p].is_none();
-            let merged_ncol = child_ncol + parent_ncol;
-            // https://github.com/milanofthe/rslab/issues/291
-            let root_cap = if n >= ROOT_CAP_MIN_N {
-                ((n as f64 * ROOT_CAP_FRACTION) as usize).min(ROOT_CAP_MAX)
-            } else {
-                usize::MAX
-            };
-            let root_cap_exceeded = parent_is_root && merged_ncol > root_cap;
-
-            // https://github.com/milanofthe/rslab/issues/291
-            let relaxed = relax_width.is_some_and(|w| {
-                let extra = (snode_nrow[root_p] + child_ncol).saturating_sub(snode_nrow[root_s]);
-                merged_ncol <= w && extra <= relax_rows
-            });
-
-            if (trivial_chain || size_based || relaxed) && !root_cap_exceeded {
-                merged_into[root_s] = Some(root_p);
-                debug_assert!(s_first < p_first);
-                snode_ncols[root_p] = merged_ncol;
-                snode_first_col[root_p] = s_first;
-                snode_nrow[root_p] += child_ncol;
-            }
+        if should_merge(candidate, params.nemin, relax, root_cap) {
+            merged_into[root_s] = Some(root_p);
+            debug_assert!(s_first < p_first);
+            snode_ncols[root_p] = child_ncol + parent_ncol;
+            snode_first_col[root_p] = s_first;
+            snode_nrow[root_p] += child_ncol;
         }
     }
 
@@ -232,7 +210,7 @@ pub fn find_supernodes(
             continue;
         }
         if let Some(p) = snode_parent[s] {
-            let root_p = find_root(p, &merged_into);
+            let root_p = find_root(p, &mut merged_into);
             if root_p != s {
                 let new_child = new_snode_id[s];
                 let new_parent = new_snode_id[root_p];
@@ -244,12 +222,65 @@ pub fn find_supernodes(
     final_snodes
 }
 
-fn find_root(s: usize, merged_into: &[Option<usize>]) -> usize {
+struct MergeCandidate {
+    child_ncol: usize,
+    parent_ncol: usize,
+    child_nrow: usize,
+    parent_nrow: usize,
+    child_last_count: usize,
+    parent_first_count: usize,
+    parent_is_root: bool,
+}
+
+fn effective_relax(n: usize, params: &Amalgamation) -> Option<RelaxAmalgamation> {
+    if n >= RELAX_MIN_N {
+        params.relax
+    } else {
+        None
+    }
+}
+
+fn root_width_cap(n: usize) -> usize {
+    if n >= ROOT_CAP_MIN_N {
+        ((n as f64 * ROOT_CAP_FRACTION) as usize).min(ROOT_CAP_MAX)
+    } else {
+        usize::MAX
+    }
+}
+
+fn should_merge(
+    c: MergeCandidate,
+    nemin: usize,
+    relax: Option<RelaxAmalgamation>,
+    root_cap: usize,
+) -> bool {
+    let merged_ncol = c.child_ncol + c.parent_ncol;
+    if c.parent_is_root && merged_ncol > root_cap {
+        return false;
+    }
+    let trivial_chain = c.parent_ncol == 1 && c.parent_first_count + 1 == c.child_last_count;
+    let size_based = c.child_ncol < nemin && c.parent_ncol < nemin;
+    let relaxed = relax.is_some_and(|r| {
+        let extra = (c.parent_nrow + c.child_ncol).saturating_sub(c.child_nrow);
+        merged_ncol <= r.max_width && extra <= r.max_extra_rows
+    });
+    trivial_chain || size_based || relaxed
+}
+
+fn find_root(s: usize, merged_into: &mut [Option<usize>]) -> usize {
+    let mut root = s;
+    while let Some(parent) = merged_into[root] {
+        root = parent;
+    }
     let mut node = s;
     while let Some(parent) = merged_into[node] {
+        if parent == root {
+            break;
+        }
+        merged_into[node] = Some(root);
         node = parent;
     }
-    node
+    root
 }
 
 pub(crate) struct FundamentalSupernodes {
@@ -325,6 +356,8 @@ pub(crate) fn predict_merges(
     }
     let fund = find_fundamental_supernodes(etree, col_counts);
     let n_snodes = fund.snode_starts.len();
+    let relax = effective_relax(n, params);
+    let root_cap = root_width_cap(n);
 
     for s in 0..n_snodes {
         let p = match fund.snode_parent[s] {
@@ -336,11 +369,17 @@ pub(crate) fn predict_merges(
 
         let s_first = fund.snode_starts[s];
         let p_first = fund.snode_starts[p];
-        let child_last = s_first + child_ncol - 1;
-        let trivial_chain = parent_ncol == 1 && col_counts[p_first] + 1 == col_counts[child_last];
-        let size_based = child_ncol < params.nemin && parent_ncol < params.nemin;
+        let candidate = MergeCandidate {
+            child_ncol,
+            parent_ncol,
+            child_nrow: col_counts[s_first].max(child_ncol),
+            parent_nrow: col_counts[p_first].max(parent_ncol),
+            child_last_count: col_counts[s_first + child_ncol - 1],
+            parent_first_count: col_counts[p_first],
+            parent_is_root: fund.snode_parent[p].is_none(),
+        };
 
-        if trivial_chain || size_based {
+        if should_merge(candidate, params.nemin, relax, root_cap) {
             for b in bias.iter_mut().skip(s_first).take(child_ncol) {
                 *b = true;
             }
@@ -596,5 +635,143 @@ mod tests {
             owner(&s_loose, p),
             "10 added zero rows must merge under max_extra_rows = 15"
         );
+    }
+
+    #[test]
+    fn find_root_compresses_deep_chain() {
+        let n = 4096;
+        let mut merged_into: Vec<Option<usize>> =
+            (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+        assert_eq!(find_root(0, &mut merged_into), n - 1);
+        for (i, &p) in merged_into[..n - 1].iter().enumerate() {
+            assert_eq!(p, Some(n - 1), "node {i} was not compressed");
+        }
+        assert_eq!(merged_into[n - 1], None);
+    }
+
+    #[test]
+    fn deep_chain_amalgamation_preserves_children_and_columns() {
+        let m = 256;
+        let n = 2 * m;
+        let mut parent = vec![None; n];
+        for i in 0..m {
+            parent[i] = Some(m + i);
+            if i + 1 < m {
+                parent[m + i] = Some(m + i + 1);
+            }
+        }
+        let mut counts = vec![2usize; n];
+        counts[n - 1] = 1;
+        let etree = EliminationTree { n, parent };
+        let params = Amalgamation {
+            nemin: m + 1,
+            relax: None,
+            strategy: AmalgamationStrategy::Adjacency,
+        };
+        let snodes = find_supernodes(&etree, &counts, &params);
+        assert_eq!(snodes.len(), m + 1);
+        assert_eq!(snodes.iter().map(|s| s.ncol).sum::<usize>(), n);
+        assert_eq!(snodes[m].first_col, m);
+        assert_eq!(snodes[m].ncol, m);
+        assert_eq!(snodes[m].children, (0..m).collect::<Vec<usize>>());
+    }
+
+    #[test]
+    fn predict_merges_aligns_with_relax_root_cap_and_strategy() {
+        let n = RELAX_MIN_N;
+        let mut parent = vec![None; n];
+        for j in 0..n - 1 {
+            parent[j] = Some(j + 1);
+        }
+        let etree = EliminationTree { n, parent };
+        let mut counts = vec![2usize; n];
+        counts[n - 1] = 1;
+        let p = 20;
+        for k in 0..12 {
+            counts[p + k] = 12 - k;
+        }
+        let tight = Amalgamation {
+            nemin: 1,
+            relax: Some(RelaxAmalgamation {
+                max_width: 64,
+                max_extra_rows: 5,
+            }),
+            strategy: AmalgamationStrategy::Renumber,
+        };
+        let loose = Amalgamation {
+            nemin: 1,
+            relax: Some(RelaxAmalgamation {
+                max_width: 64,
+                max_extra_rows: 15,
+            }),
+            strategy: AmalgamationStrategy::Renumber,
+        };
+        let none = Amalgamation {
+            nemin: 1,
+            relax: None,
+            strategy: AmalgamationStrategy::Renumber,
+        };
+        assert!(!predict_merges(&etree, &counts, &tight)[p - 1]);
+        assert!(predict_merges(&etree, &counts, &loose)[p - 1]);
+        assert!(!predict_merges(&etree, &counts, &none)[p - 1]);
+
+        let cap_n = ROOT_CAP_MIN_N;
+        let root_w = 40;
+        let child_w = 20;
+        let root_start = cap_n - root_w;
+        let child_start = root_start - child_w;
+        let mut cap_parent = vec![None; cap_n];
+        for j in 0..cap_n - 1 {
+            cap_parent[j] = Some(j + 1);
+        }
+        cap_parent[0] = Some(root_start);
+        let cap_etree = EliminationTree {
+            n: cap_n,
+            parent: cap_parent,
+        };
+        let mut cap_counts = vec![2usize; cap_n];
+        for k in 0..root_w {
+            cap_counts[root_start + k] = root_w - k;
+        }
+        for k in 0..child_w {
+            cap_counts[child_start + k] = child_w + root_w - k;
+        }
+        let cap_params = Amalgamation {
+            nemin: root_w + child_w + 1,
+            relax: None,
+            strategy: AmalgamationStrategy::Renumber,
+        };
+        assert!(!predict_merges(&cap_etree, &cap_counts, &cap_params)[child_start]);
+        let cap_snodes = find_supernodes(&cap_etree, &cap_counts, &cap_params);
+        let root_sn = cap_snodes.last().unwrap();
+        assert_eq!(root_sn.first_col, root_start);
+        assert_eq!(root_sn.ncol, root_w);
+
+        let mut chain_counts = vec![2usize; n];
+        chain_counts[n - 1] = 1;
+        let relax = Some(RelaxAmalgamation {
+            max_width: 30,
+            max_extra_rows: 2,
+        });
+        let s_adj = find_supernodes(
+            &etree,
+            &chain_counts,
+            &Amalgamation {
+                nemin: 1,
+                relax,
+                strategy: AmalgamationStrategy::Adjacency,
+            },
+        );
+        let s_renum = find_supernodes(
+            &etree,
+            &chain_counts,
+            &Amalgamation {
+                nemin: 1,
+                relax,
+                strategy: AmalgamationStrategy::Renumber,
+            },
+        );
+        assert_eq!(s_adj[0].ncol, 30);
+        assert_eq!(s_renum[0].ncol, 3);
     }
 }

@@ -595,3 +595,43 @@ fn force_accept_floor_uses_scaled_magnitudes() {
     let xs = fs.solve(&[scale, scale, scale]).unwrap();
     assert!(xs.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn lu_heap_bytes_counts_pivots_and_releases_early_fronts() {
+    let a = grid2d_general(70, 4.5_f64, -1.0, -0.9, -1.0, -0.9);
+    let b: Vec<f64> = (0..a.n).map(|i| ((i * 7) % 13) as f64 - 6.0).collect();
+    let opts = Settings::default()
+        .with_ordering(crate::OrderingMethod::MetisND)
+        .tuned(|t| {
+            t.kernels.fork_min_flops = 0;
+            t.kernels.par_gemm = 0;
+        });
+    let sym = LuSymbolic::analyze(&a, &opts).unwrap();
+    let (inner_sym, _) = sym.symb.sym_and_levels().unwrap();
+    let sched = sym.symb.ll_schedule().unwrap();
+    let plan1 = crate::test_pool::on(1, || sym.memory_plan::<f64>(&opts, 1));
+    let (plan4, f) = crate::test_pool::on(4, || {
+        let targets = super::node::early_targets_lu::<f64>(
+            inner_sym,
+            sched,
+            &sym.structure,
+            &opts.kernel().k,
+            false,
+        );
+        assert!(!targets.is_empty());
+        let plan = sym.memory_plan::<f64>(&opts, 1);
+        let solver = sym.factor(&a, &opts).unwrap();
+        (plan, solver)
+    });
+    assert!(plan4.factor_peak_bytes > plan1.factor_peak_bytes);
+    assert!(plan4.factor_bytes >= f.heap_bytes());
+    let x = f.solve(&b).unwrap();
+    assert!(backward_error(&a, &x, &b) <= solve_backward_error(a.n, U64));
+
+    let mut cloned = f.clone();
+    let cloned_before = cloned.heap_bytes();
+    assert!(f.heap_bytes() > cloned_before);
+    crate::test_pool::on(4, || sym.refactor(&a, &opts, &mut cloned)).unwrap();
+    assert!(cloned.heap_bytes() > cloned_before);
+    assert!(plan4.factor_peak_bytes >= cloned.heap_bytes());
+}

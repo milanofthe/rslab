@@ -911,3 +911,31 @@ fn klu_refuses_to_solve_after_failed_refactor_until_refactored() {
     assert!(resid(&a, &x_recovered, &b) <= solve_backward_error(a.n, U64));
     assert!(solver.diagnostics().numeric.min_pivot.is_some());
 }
+
+#[test]
+fn klu_heap_bytes_counts_refactor_scratch_and_symbolic_fill() {
+    let (a, _) = grid_cd(24);
+    let opts = Settings::default();
+    let sym = KluSymbolic::analyze(&a, &opts).unwrap();
+    let sym_before = sym.heap_bytes();
+    let plan = sym.memory_plan::<f64>(&opts, 1);
+    assert!(sym.heap_bytes() > sym_before);
+    assert_eq!(plan.analysis_bytes, sym.heap_bytes());
+
+    let mut solver = sym.factor(&a, &opts).unwrap();
+    let factor_only = solver.heap_bytes();
+    assert!(plan.factor_bytes >= factor_only);
+
+    solver.refactor(&a).unwrap();
+    let after_serial_refactor = solver.heap_bytes();
+    assert!(after_serial_refactor > factor_only);
+
+    let pool: std::sync::Arc<dyn rspool::Pool> =
+        std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
+    for _ in 0..4 {
+        rspool::install(pool.clone(), || solver.refactor(&a)).unwrap();
+    }
+    let after_par_refactor = solver.heap_bytes();
+    assert!(after_par_refactor >= after_serial_refactor);
+    assert!(solver.clone().heap_bytes() < after_par_refactor);
+}

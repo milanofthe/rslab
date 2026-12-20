@@ -18,6 +18,7 @@ impl KluSymbolic {
             + (self.second.as_ref()).map_or(0, |s| {
                 vec_bytes(&s.pre_row_perm) + vec_bytes(&s.col_perm) + vec_bytes(&s.contested)
             })
+            + self.fill.get().map_or(0, |f| vec_bytes(&f.replay))
     }
 
     /// Analyze the pattern of `a`: BTF and AMD on every block. With

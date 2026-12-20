@@ -50,10 +50,8 @@ pub(super) struct LlEmit<T> {
     pub(super) row_pos_of_g: Cells<usize>,
     pub(super) floors: std::sync::Mutex<Vec<(usize, usize, T)>>,
     pub(super) early_map: Vec<u32>,
-    pub(super) early_slots: Vec<(
-        std::sync::atomic::AtomicBool,
-        std::sync::OnceLock<super::node::EarlyLuFront<T>>,
-    )>,
+    pub(super) early_slots:
+        crate::numeric::supernodal::analysis::EarlySlots<super::node::EarlyLuFront<T>>,
 }
 
 impl<T: Scalar> LlEmit<T> {
@@ -108,6 +106,7 @@ impl<T: Scalar> LlEmit<T> {
         };
         let (early_map, early_slots) =
             crate::numeric::supernodal::CmodPlan::early_slots(ns, early_targets);
+        let early_slots = crate::numeric::supernodal::analysis::EarlySlots::from_slots(early_slots);
         LlEmit {
             refcount,
             e_offset,
@@ -257,7 +256,12 @@ fn factor_lu_left_looking<T: Scalar>(
                          gate: &std::sync::atomic::AtomicUsize| {
         super::node::lu_advance_early(ctx, s, st, pools, &emit, done, gate)
     };
-    let factor_node = |s: usize| lu_ll_factor_node(ctx, s, st, pools, &emit);
+    let factor_node = |s: usize| {
+        let res = lu_ll_factor_node(ctx, s, st, pools, &emit);
+        // SAFETY: `factor_node(s)` finished after its early gate closed; no task accesses slot `s` again.
+        unsafe { emit.early_slots.release_node(&emit.early_map, s) };
+        res
+    };
     let emit_free = |k: usize| {
         if !emit.delays {
             emit_and_free(k, &emit, sym, st, &pools.finish)
@@ -276,6 +280,8 @@ fn factor_lu_left_looking<T: Scalar>(
         return Ok(None);
     }
     forest?;
+    #[cfg(test)]
+    debug_assert_eq!(emit.early_slots.populated_count(), 0);
     // SAFETY: the forest is factored, and every record is written and
     // visible after its join.
     let npiv = |s: usize| unsafe { emit.pivots.get(s) }.npiv;

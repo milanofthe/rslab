@@ -254,8 +254,9 @@ impl AutoSymbolic {
     /// [`MemoryPlan`](crate::MemoryPlan)), for `nrhs` right-hand sides per
     /// solve; `None` before the analysis. On the supernodal paths a solver
     /// keeps the LDL^T and the LU factor side by side once value sets of both
-    /// kinds came, so their footprints add (the LU's where it is analyzed),
-    /// and the peaks are the larger one's.
+    /// kinds came, so their resident footprints add (the LU's where it is
+    /// analyzed), and the factorization peak accounts for factoring one path
+    /// while the other path's resident factor and scratch remain allocated.
     pub fn memory_plan<T: Scalar>(
         &self,
         settings: &Settings,
@@ -277,23 +278,46 @@ impl AutoSymbolic {
                     kept_bytes: 0,
                 })
             }
-            Route::Klu(k) => Some(k.memory_plan::<T>(settings, nrhs)),
+            Route::Klu(k) => {
+                let mut plan = k.memory_plan::<T>(settings, nrhs);
+                plan.analysis_bytes = self.heap_bytes();
+                Some(plan)
+            }
             Route::Supernodal { ldlt, lu, .. } => {
                 let opts = settings;
-                let a = ldlt.as_ref().map(|c| c.sym.memory_plan::<T>(opts, nrhs));
+                let lower_bytes = ldlt.as_ref().map_or(0, |c| {
+                    (c.col_ptr.len() + c.row_idx.len()) * std::mem::size_of::<usize>()
+                        + c.row_idx.len() * std::mem::size_of::<T>()
+                }) as u64;
+                let a = ldlt.as_ref().map(|c| {
+                    let mut p = c.sym.memory_plan::<T>(opts, nrhs);
+                    p.factor_bytes += lower_bytes;
+                    p.factor_peak_bytes += lower_bytes;
+                    p
+                });
                 let b = lu.get().map(|s| s.memory_plan::<T>(opts, nrhs));
                 match (a, b) {
-                    (Some(a), Some(b)) => Some(crate::MemoryPlan {
-                        threads: a.threads.max(b.threads),
-                        nrhs,
-                        analysis_bytes: a.analysis_bytes + b.analysis_bytes,
-                        analysis_growth_bytes: a.analysis_growth_bytes + b.analysis_growth_bytes,
-                        factor_bytes: a.factor_bytes + b.factor_bytes,
-                        factor_peak_bytes: a.factor_peak_bytes.max(b.factor_peak_bytes),
-                        solve_bytes: a.solve_bytes.max(b.solve_bytes),
-                        kept_bytes: a.kept_bytes + b.kept_bytes,
-                    }),
-                    (a, b) => a.or(b),
+                    (Some(a), Some(b)) => {
+                        let a_held = a.analysis_growth_bytes + a.factor_bytes + a.kept_bytes;
+                        let b_held = b.analysis_growth_bytes + b.factor_bytes + b.kept_bytes;
+                        Some(crate::MemoryPlan {
+                            threads: a.threads.max(b.threads),
+                            nrhs,
+                            analysis_bytes: self.heap_bytes(),
+                            analysis_growth_bytes: a.analysis_growth_bytes
+                                + b.analysis_growth_bytes,
+                            factor_bytes: a.factor_bytes + b.factor_bytes,
+                            factor_peak_bytes: (a.factor_peak_bytes + b_held)
+                                .max(b.factor_peak_bytes + a_held),
+                            solve_bytes: a.solve_bytes.max(b.solve_bytes),
+                            kept_bytes: a.kept_bytes + b.kept_bytes,
+                        })
+                    }
+                    (Some(mut p), None) | (None, Some(mut p)) => {
+                        p.analysis_bytes = self.heap_bytes();
+                        Some(p)
+                    }
+                    (None, None) => None,
                 }
             }
         })
@@ -1302,5 +1326,41 @@ mod tests {
             assert_eq!(af_super.refactor(&serial_super).unwrap(), AutoBackend::Ldlt);
             let _ = af_super.solve_many(&b4, 4).unwrap();
         });
+    }
+
+    #[test]
+    fn supernodal_memory_plan_accounts_for_concurrent_ldlt_and_lu() {
+        let (rows, cols) = grid(40);
+        let n = 40 * 40;
+        let vals = laplacian(&rows, &cols);
+        let lay = CscLayout::new(n, &rows, &cols).unwrap();
+        let mut ref_vals = vec![0.0; lay.nnz()];
+        lay.scatter(&vals, &mut ref_vals);
+        let opts = Settings::default().with_zero_pivot(crate::ZeroPivotAction::ForceAccept);
+        let sym = AutoSymbolic::analyze(lay, &ref_vals, &opts).unwrap();
+        let plan = sym.memory_plan::<f64>(&opts, 1).unwrap();
+        assert_eq!(plan.analysis_bytes, sym.heap_bytes());
+        assert!(plan.peak_bytes() >= plan.resident_bytes() + plan.solve_bytes);
+
+        let Route::Supernodal {
+            ldlt: Some(cand),
+            lu,
+            ..
+        } = sym.route.get().unwrap()
+        else {
+            panic!("expected supernodal route with LDLT candidate");
+        };
+        let lu_sym = lu.get().unwrap();
+        let a = cand.sym.memory_plan::<f64>(&opts, 1);
+        let b = lu_sym.memory_plan::<f64>(&opts, 1);
+        assert!(plan.factor_peak_bytes > a.factor_peak_bytes.max(b.factor_peak_bytes));
+        assert!(
+            plan.factor_peak_bytes
+                >= a.factor_peak_bytes + b.analysis_growth_bytes + b.factor_bytes + b.kept_bytes
+        );
+        assert!(
+            plan.factor_peak_bytes
+                >= b.factor_peak_bytes + a.analysis_growth_bytes + a.factor_bytes + a.kept_bytes
+        );
     }
 }

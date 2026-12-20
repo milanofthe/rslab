@@ -83,4 +83,24 @@ fn scratch_grows_with_the_workers() {
     let (one, many) = (at(1), at(16));
     assert!(many.factor_peak_bytes > one.factor_peak_bytes);
     assert_eq!(many.factor_bytes, one.factor_bytes);
+
+    let early_opts = Settings::default()
+        .with_ordering(rslab::OrderingMethod::MetisND)
+        .tuned(|t| {
+            t.kernels.fork_min_flops = 0;
+            t.kernels.par_gemm = 0;
+        });
+    let wide_sym = grid2d_lower::<f64>(70, 4.5, -1.0);
+    let ldlt_sym = LdltSymbolic::analyze(&wide_sym, &early_opts).unwrap();
+    let ldlt_one = common::on(1, || ldlt_sym.memory_plan::<f64>(&early_opts, 1));
+    let ldlt_four = common::on(4, || ldlt_sym.memory_plan::<f64>(&early_opts, 1));
+    assert!(ldlt_four.factor_peak_bytes > ldlt_one.factor_peak_bytes);
+    assert_eq!(ldlt_four.factor_bytes, ldlt_one.factor_bytes);
+
+    let wide_gen = grid2d_general::<f64>(70, 4.5, -1.0, -0.9, -1.0, -0.9);
+    let lu_sym = LuSymbolic::analyze(&wide_gen, &early_opts).unwrap();
+    let lu_one = common::on(1, || lu_sym.memory_plan::<f64>(&early_opts, 1));
+    let lu_four = common::on(4, || lu_sym.memory_plan::<f64>(&early_opts, 1));
+    assert!(lu_four.factor_peak_bytes > lu_one.factor_peak_bytes);
+    assert_eq!(lu_four.factor_bytes, lu_one.factor_bytes);
 }

@@ -55,7 +55,7 @@ mod twosided;
 
 pub use transversal::{Matched, Transversal};
 
-pub(crate) use infnorm::compute_onepass;
+pub(crate) use infnorm::{compute_infnorm, compute_onepass};
 pub(crate) use twosided::equilibrate_general;
 
 // https://github.com/milanofthe/rslab/issues/291

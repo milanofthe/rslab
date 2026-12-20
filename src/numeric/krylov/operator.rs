@@ -1,13 +1,17 @@
 //! The operator and preconditioner interfaces of the Krylov solvers, with
 //! their implementations for the sparse matrices and every factor type.
 
+use crate::constants::{SCAN_NS_PER_ENTRY, SOLVE_RHS_TILE};
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltSolver;
 use crate::numeric::settings::Settings;
+use crate::parallel::ScalarRates;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
 use crate::sparse::general::GeneralCsc;
 use num_complex::Complex;
+use std::any::Any;
+use std::sync::Mutex;
 
 /// A linear operator `A`: applies `y = A x`. The Krylov solvers depend only on
 /// this trait, so the operator may be an explicit sparse matrix
@@ -33,6 +37,92 @@ pub trait LinearOperator<T: Scalar> {
     }
 }
 
+static SPMV_RATE: ScalarRates = ScalarRates::new(SCAN_NS_PER_ENTRY);
+
+#[inline]
+fn csc_apply_tile<T: Scalar, const SYM: bool, const W: usize>(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[T],
+    x: &[T],
+    y: &mut [T],
+) {
+    y.fill(T::zero());
+    let mut y_rest = y;
+    let mut y_cols: [&mut [T]; W] = std::array::from_fn(|_| {
+        let (col, tail) = std::mem::take(&mut y_rest).split_at_mut(n);
+        y_rest = tail;
+        col
+    });
+    let x_cols: [&[T]; W] = std::array::from_fn(|c| &x[c * n..(c + 1) * n]);
+    for j in 0..n {
+        let xj: [T; W] = std::array::from_fn(|c| x_cols[c][j]);
+        let mut acc = [T::zero(); W];
+        let range = col_ptr[j]..col_ptr[j + 1];
+        for (&i, &v) in row_idx[range.clone()].iter().zip(&values[range]) {
+            for (yc, &xjc) in y_cols.iter_mut().zip(&xj) {
+                yc[i] = yc[i] + v * xjc;
+            }
+            if SYM && i != j {
+                for (ac, xc) in acc.iter_mut().zip(&x_cols) {
+                    *ac = *ac + v * xc[i];
+                }
+            }
+        }
+        if SYM {
+            for (yc, &ac) in y_cols.iter_mut().zip(&acc) {
+                yc[j] = yc[j] + ac;
+            }
+        }
+    }
+}
+
+fn csc_apply_slice<T: Scalar, const SYM: bool>(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[T],
+    x: &[T],
+    y: &mut [T],
+) {
+    let cols = y.len() / n;
+    let mut c = 0;
+    while c + SOLVE_RHS_TILE <= cols {
+        let span = c * n..(c + SOLVE_RHS_TILE) * n;
+        csc_apply_tile::<T, SYM, SOLVE_RHS_TILE>(
+            n,
+            col_ptr,
+            row_idx,
+            values,
+            &x[span.clone()],
+            &mut y[span],
+        );
+        c += SOLVE_RHS_TILE;
+    }
+    let rest_x = &x[c * n..cols * n];
+    let rest_y = &mut y[c * n..cols * n];
+    match cols - c {
+        0 => {}
+        1 => csc_apply_tile::<T, SYM, 1>(n, col_ptr, row_idx, values, rest_x, rest_y),
+        2 => csc_apply_tile::<T, SYM, 2>(n, col_ptr, row_idx, values, rest_x, rest_y),
+        3 => csc_apply_tile::<T, SYM, 3>(n, col_ptr, row_idx, values, rest_x, rest_y),
+        _ => {
+            for col in c..cols {
+                let span = col * n..(col + 1) * n;
+                csc_apply_tile::<T, SYM, 1>(
+                    n,
+                    col_ptr,
+                    row_idx,
+                    values,
+                    &x[span.clone()],
+                    &mut y[span],
+                );
+            }
+        }
+    }
+}
+
 #[inline]
 fn csc_apply_block<T: Scalar, const SYM: bool>(
     n: usize,
@@ -43,25 +133,25 @@ fn csc_apply_block<T: Scalar, const SYM: bool>(
     y: &mut [T],
     s: usize,
 ) {
-    y.fill(T::zero());
-    for j in 0..n {
-        for k in col_ptr[j]..col_ptr[j + 1] {
-            let i = row_idx[k];
-            let v = values[k];
-            if SYM && i != j {
-                for c in 0..s {
-                    let cb = c * n;
-                    y[cb + i] = y[cb + i] + v * x[cb + j];
-                    y[cb + j] = y[cb + j] + v * x[cb + i];
-                }
-            } else {
-                for c in 0..s {
-                    let cb = c * n;
-                    y[cb + i] = y[cb + i] + v * x[cb + j];
-                }
-            }
-        }
+    if n == 0 || s == 0 {
+        return;
     }
+    let x = &x[..n * s];
+    let y = &mut y[..n * s];
+    if s == 1 {
+        csc_apply_tile::<T, SYM, 1>(n, col_ptr, row_idx, values, x, y);
+        return;
+    }
+    let ops_per_col = if SYM { 2 * values.len() } else { values.len() };
+    let work = rspool::Work::of(
+        ops_per_col.max(n).saturating_mul(s) as f64,
+        SPMV_RATE.of::<T>(),
+    );
+    rspool::chunks_mut(y, n, work, |c0, y_part| {
+        let cols = y_part.len() / n;
+        let x_part = &x[c0 * n..(c0 + cols) * n];
+        csc_apply_slice::<T, SYM>(n, col_ptr, row_idx, values, x_part, y_part);
+    });
 }
 
 impl<T: Scalar> LinearOperator<T> for CscMatrix<T> {
@@ -118,6 +208,11 @@ impl<T: Scalar> Preconditioner<T> for NoPreconditioner {
     }
 }
 
+struct MixedScratch<L> {
+    r: Vec<L>,
+    z: Vec<L>,
+}
+
 /// A factor computed in a lower-precision field, applied inside an iteration
 /// in the higher one: `F` factors `A` demoted to its twin [`H::Low`](Scalar::Low)
 /// and every solve demotes its right-hand side, solves and promotes the
@@ -145,12 +240,16 @@ impl<T: Scalar> Preconditioner<T> for NoPreconditioner {
 /// ```
 pub struct MixedPrecision<F> {
     factor: F,
+    scratch: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 impl<F> MixedPrecision<F> {
     /// Wrap a factor of the demoted matrix.
     pub fn new(factor: F) -> Self {
-        Self { factor }
+        Self {
+            factor,
+            scratch: Mutex::new(None),
+        }
     }
 
     /// The low-precision factor.
@@ -162,14 +261,58 @@ impl<F> MixedPrecision<F> {
     pub fn into_inner(self) -> F {
         self.factor
     }
-}
 
-fn through_low<H: Scalar>(
-    b: &[H],
-    solve: impl FnOnce(&[H::Low]) -> Result<Vec<H::Low>, RslabError>,
-) -> Result<Vec<H>, RslabError> {
-    let low: Vec<H::Low> = b.iter().map(|&v| v.demote()).collect();
-    Ok(solve(&low)?.into_iter().map(H::promote).collect())
+    fn take_scratch<L: Scalar>(&self) -> Box<MixedScratch<L>> {
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(boxed) = guard.take() {
+            match boxed.downcast::<MixedScratch<L>>() {
+                Ok(s) => return s,
+                Err(other) => {
+                    *guard = Some(other);
+                }
+            }
+        }
+        Box::new(MixedScratch {
+            r: Vec::new(),
+            z: Vec::new(),
+        })
+    }
+
+    fn put_scratch<L: Scalar>(&self, scratch: Box<MixedScratch<L>>) {
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let keep_existing = guard
+            .as_ref()
+            .and_then(|b| b.as_ref().downcast_ref::<MixedScratch<L>>())
+            .is_some_and(|existing| {
+                existing.r.capacity() + existing.z.capacity()
+                    >= scratch.r.capacity() + scratch.z.capacity()
+            });
+        if !keep_existing {
+            *guard = Some(scratch as Box<dyn Any + Send>);
+        }
+    }
+
+    fn solve_through_low<H: Scalar>(
+        &self,
+        b: &[H],
+        solve: impl FnOnce(&[H::Low]) -> Result<Vec<H::Low>, RslabError>,
+    ) -> Result<Vec<H>, RslabError> {
+        let mut scratch = self.take_scratch::<H::Low>();
+        scratch.r.clear();
+        scratch.r.extend(b.iter().map(|&v| v.demote()));
+        let res = solve(&scratch.r);
+        self.put_scratch(scratch);
+        Ok(res?.into_iter().map(H::promote).collect())
+    }
+
+    #[cfg(test)]
+    pub(super) fn scratch_ptrs<L: Scalar>(&self) -> Option<(usize, usize)> {
+        let guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|b| b.as_ref().downcast_ref::<MixedScratch<L>>())
+            .map(|s| (s.r.as_ptr() as usize, s.z.as_ptr() as usize))
+    }
 }
 
 impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<F> {
@@ -177,13 +320,20 @@ impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<
         self.apply_block(r, z, 1, r.len())
     }
     fn apply_block(&self, r: &[H], z: &mut [H], s: usize, n: usize) -> Result<(), RslabError> {
-        let solved = through_low(&r[..n * s], |r| {
-            let mut z = vec![H::Low::zero(); r.len()];
-            self.factor.apply_block(r, &mut z, s, n)?;
-            Ok(z)
-        })?;
-        z[..n * s].copy_from_slice(&solved);
-        Ok(())
+        let len = n * s;
+        let mut scratch = self.take_scratch::<H::Low>();
+        scratch.r.clear();
+        scratch.r.extend(r[..len].iter().map(|&v| v.demote()));
+        scratch.z.clear();
+        scratch.z.resize(len, H::Low::zero());
+        let res = self.factor.apply_block(&scratch.r, &mut scratch.z, s, n);
+        if res.is_ok() {
+            for (dst, &src) in z[..len].iter_mut().zip(&scratch.z) {
+                *dst = H::promote(src);
+            }
+        }
+        self.put_scratch(scratch);
+        res
     }
 }
 
@@ -192,13 +342,13 @@ impl<H: Scalar, F: Factorization<H::Low>> Factorization<H> for MixedPrecision<F>
         self.factor.n()
     }
     fn solve(&self, b: &[H]) -> Result<Vec<H>, RslabError> {
-        through_low(b, |b| self.factor.solve(b))
+        self.solve_through_low(b, |b| self.factor.solve(b))
     }
     fn solve_many(&self, b: &[H], nrhs: usize) -> Result<Vec<H>, RslabError> {
-        through_low(b, |b| self.factor.solve_many(b, nrhs))
+        self.solve_through_low(b, |b| self.factor.solve_many(b, nrhs))
     }
     fn solve_transpose(&self, b: &[H]) -> Result<Vec<H>, RslabError> {
-        through_low(b, |b| self.factor.solve_transpose(b))
+        self.solve_through_low(b, |b| self.factor.solve_transpose(b))
     }
     fn solve_refined(
         &self,
@@ -232,7 +382,7 @@ impl<H: Scalar, F: Factorization<H::Low>> Factorization<H> for MixedPrecision<F>
         Ok(phase * H::from_real(log_abs.exp()))
     }
     fn inverse(&self) -> Result<Vec<H>, RslabError> {
-        through_low(&[], |_| self.factor.inverse())
+        Ok(self.factor.inverse()?.into_iter().map(H::promote).collect())
     }
     fn diagnostics(&self) -> crate::diagnostics::Diagnostics {
         self.factor.diagnostics()

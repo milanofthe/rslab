@@ -98,10 +98,8 @@ pub(super) struct LlEmitLdlt<T> {
     pub(super) input_max: AtomicU64,
     pub(super) floors: std::sync::Mutex<Vec<(usize, T)>>,
     pub(super) early_map: Vec<u32>,
-    pub(super) early_slots: Vec<(
-        std::sync::atomic::AtomicBool,
-        std::sync::OnceLock<super::node::EarlyLdltFront<T>>,
-    )>,
+    pub(super) early_slots:
+        crate::numeric::supernodal::analysis::EarlySlots<super::node::EarlyLdltFront<T>>,
 }
 
 impl<T: Scalar> LlEmitLdlt<T> {
@@ -137,6 +135,7 @@ impl<T: Scalar> LlEmitLdlt<T> {
         };
         let (early_map, early_slots) =
             crate::numeric::supernodal::CmodPlan::early_slots(nsuper, early_targets);
+        let early_slots = crate::numeric::supernodal::analysis::EarlySlots::from_slots(early_slots);
         LlEmitLdlt {
             refcount,
             e_offset,
@@ -227,7 +226,12 @@ fn factor_left_looking<T: Scalar>(
                          gate: &std::sync::atomic::AtomicUsize| {
         emit.advance_early(s, ctx, pools, done, gate)
     };
-    let factor_node = |s: usize| emit.factor_node(s, ctx, pools);
+    let factor_node = |s: usize| {
+        let res = emit.factor_node(s, ctx, pools);
+        // SAFETY: `factor_node(s)` finished after its early gate closed; no task accesses slot `s` again.
+        unsafe { emit.early_slots.release_node(&emit.early_map, s) };
+        res
+    };
     let emit_free = |k: usize| ldlt_emit_and_free(k, &emit, sym, sched, pools);
     // https://github.com/milanofthe/rslab/issues/288
     crate::numeric::supernodal::ll_forest(
@@ -239,6 +243,8 @@ fn factor_left_looking<T: Scalar>(
         &factor_node,
         &emit_free,
     )?;
+    #[cfg(test)]
+    debug_assert_eq!(emit.early_slots.populated_count(), 0);
     let kept: Vec<bool> = sym.supernodes.iter().map(|sn| sn.ncol > 0).collect();
     let supernode_parent = crate::symbolic::supernode_parents(&sym.supernodes, &kept);
     let LlEmitLdlt {

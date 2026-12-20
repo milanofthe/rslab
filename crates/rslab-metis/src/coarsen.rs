@@ -81,6 +81,93 @@ fn sort_by_degree(fine: &Graph, order: &[i32], sorted: &mut Vec<i32>, count: &mu
     }
 }
 
+#[derive(Default)]
+struct MergeTable {
+    ht: Vec<[i32; 2]>,
+    used: Vec<usize>,
+}
+
+struct EdgeBuf<'a> {
+    adj: &'a mut [i32],
+    wgt: &'a mut [i32],
+    len: usize,
+}
+
+impl MergeTable {
+    fn merge(
+        &mut self,
+        fine: &Graph,
+        cmap: &[i32],
+        head: &[i32],
+        next: &[i32],
+        c: usize,
+        out: &mut EdgeBuf<'_>,
+    ) {
+        let first = head[c];
+        let mut d_c = 0usize;
+        let mut v = first;
+        while v >= 0 {
+            let vu = v as usize;
+            d_c += (fine.xadj[vu + 1] - fine.xadj[vu]) as usize;
+            v = next[vu];
+        }
+        if d_c == 0 {
+            return;
+        }
+        let local_cap = d_c
+            .min(head.len())
+            .saturating_mul(2)
+            .max(2)
+            .next_power_of_two();
+        if self.ht.len() < local_cap {
+            self.ht.resize(local_cap, [-1i32, 0]);
+        }
+        let mask = local_cap - 1;
+        let shift = local_cap.trailing_zeros();
+        let unit = fine.adjwgt.is_empty();
+        let ci = c as i32;
+        let mut v = first;
+        while v >= 0 {
+            let vu = v as usize;
+            let lo = fine.xadj[vu] as usize;
+            let hi = fine.xadj[vu + 1] as usize;
+            for k in lo..hi {
+                let cn2 = cmap[fine.adjncy[k] as usize];
+                if cn2 == ci {
+                    continue;
+                }
+                let w = if unit { 1 } else { fine.adjwgt[k] };
+                let key = cn2 as usize;
+                let q = key >> shift;
+                let mut h = (key ^ q ^ (q >> shift)) & mask;
+                loop {
+                    let entry = self.ht[h];
+                    if entry[0] == -1 {
+                        let pos = out.len;
+                        out.adj[pos] = cn2;
+                        out.wgt[pos] = w;
+                        out.len = pos + 1;
+                        self.ht[h] = [cn2, pos as i32];
+                        self.used.push(h);
+                        break;
+                    }
+                    if entry[0] == cn2 {
+                        let pos = entry[1] as usize;
+                        out.wgt[pos] = out.wgt[pos].saturating_add(w);
+                        break;
+                    }
+                    h = (h + 1) & mask;
+                }
+            }
+            v = next[vu];
+        }
+        for &h in &self.used {
+            self.ht[h][0] = -1;
+        }
+        self.used.clear();
+    }
+}
+
 struct CoarsenScratch {
     match_: Vec<i32>,
     order: Vec<i32>,
@@ -88,8 +175,7 @@ struct CoarsenScratch {
     count: Vec<usize>,
     head: Vec<i32>,
     next: Vec<i32>,
-    slot: Vec<[i32; 2]>,
-    touched: Vec<i32>,
+    table: MergeTable,
 }
 
 impl CoarsenScratch {
@@ -101,8 +187,7 @@ impl CoarsenScratch {
             count: Vec::new(),
             head: Vec::new(),
             next: Vec::new(),
-            slot: Vec::new(),
-            touched: Vec::new(),
+            table: MergeTable::default(),
         }
     }
 }
@@ -294,60 +379,6 @@ fn two_hop_pass(fine: &Graph, match_: &mut [i32], cmap: &mut [i32]) -> i32 {
     cnvtxs
 }
 
-fn merge_coarse_neighbors(
-    fine: &Graph,
-    cmap: &[i32],
-    next: &[i32],
-    c: i32,
-    mut v: i32,
-    slot: &mut [[i32; 2]],
-    touched: &mut Vec<i32>,
-) {
-    touched.clear();
-    if fine.adjwgt.is_empty() {
-        while v >= 0 {
-            let vu = v as usize;
-            let lo = fine.xadj[vu] as usize;
-            let hi = fine.xadj[vu + 1] as usize;
-            for &nbr in &fine.adjncy[lo..hi] {
-                let cn2 = cmap[nbr as usize];
-                if cn2 == c {
-                    continue;
-                }
-                let sl = &mut slot[cn2 as usize];
-                if sl[0] != c {
-                    *sl = [c, 1];
-                    touched.push(cn2);
-                } else {
-                    sl[1] = sl[1].saturating_add(1);
-                }
-            }
-            v = next[vu];
-        }
-    } else {
-        while v >= 0 {
-            let vu = v as usize;
-            let lo = fine.xadj[vu] as usize;
-            let hi = fine.xadj[vu + 1] as usize;
-            for k in lo..hi {
-                let cn2 = cmap[fine.adjncy[k] as usize];
-                if cn2 == c {
-                    continue;
-                }
-                let w = fine.adjwgt[k];
-                let sl = &mut slot[cn2 as usize];
-                if sl[0] != c {
-                    *sl = [c, w];
-                    touched.push(cn2);
-                } else {
-                    sl[1] = sl[1].saturating_add(w);
-                }
-            }
-            v = next[vu];
-        }
-    }
-}
-
 // https://github.com/milanofthe/rslab/issues/291
 fn contract(
     fine: &Graph,
@@ -379,28 +410,22 @@ fn contract(
         1
     };
     if blocks <= 1 {
-        sc.slot.clear();
-        sc.slot.resize(cn, [-1i32, 0]);
         let mut xadj: Vec<i32> = Vec::with_capacity(cn + 1);
         xadj.push(0);
-        let mut adjncy: Vec<i32> = Vec::with_capacity(fine.adjncy.len());
-        let mut adjwgt: Vec<i32> = Vec::with_capacity(fine.adjncy.len());
-        for (c, &first) in head.iter().enumerate() {
-            merge_coarse_neighbors(
-                fine,
-                cmap,
-                next,
-                c as i32,
-                first,
-                &mut sc.slot,
-                &mut sc.touched,
-            );
-            for &tgt in &sc.touched {
-                adjncy.push(tgt);
-                adjwgt.push(sc.slot[tgt as usize][1]);
-            }
-            xadj.push(adjncy.len() as i32);
+        let mut adjncy = vec![0i32; fine.adjncy.len()];
+        let mut adjwgt = vec![0i32; fine.adjncy.len()];
+        let mut out = EdgeBuf {
+            adj: &mut adjncy,
+            wgt: &mut adjwgt,
+            len: 0,
+        };
+        for c in 0..cn {
+            sc.table.merge(fine, cmap, head, next, c, &mut out);
+            xadj.push(out.len as i32);
         }
+        let len = out.len;
+        adjncy.truncate(len);
+        adjwgt.truncate(len);
         return Graph {
             nvtxs: cnvtxs,
             xadj,
@@ -409,65 +434,83 @@ fn contract(
             adjwgt,
         };
     }
-    let block = |(slot, touched): &mut (Vec<[i32; 2]>, Vec<i32>),
-                 (c0, c1, adj, wgt): &mut (usize, usize, &mut [i32], &mut [i32])| {
-        let (c0, c1) = (*c0, *c1);
-        let mut ends = Vec::with_capacity(c1 - c0);
-        let mut len = 0;
-        for (c, &first) in head.iter().enumerate().take(c1).skip(c0) {
-            merge_coarse_neighbors(fine, cmap, next, c as i32, first, slot, touched);
-            for &tgt in touched.iter() {
-                adj[len] = tgt;
-                wgt[len] = slot[tgt as usize][1];
-                len += 1;
-            }
-            ends.push(len);
-        }
-        (ends, len)
-    };
     let first = |b: usize| b * cn / blocks;
-    let bounds: Vec<usize> = (0..blocks)
-        .map(|b| {
-            let mut bound = 0usize;
-            for &f in &head[first(b)..first(b + 1)] {
-                let mut v = f;
-                while v >= 0 {
-                    let vu = v as usize;
-                    bound += (fine.xadj[vu + 1] - fine.xadj[vu]) as usize;
-                    v = next[vu];
-                }
+    let mut block_starts: Vec<usize> = Vec::with_capacity(blocks + 1);
+    block_starts.push(0);
+    for b in 0..blocks {
+        let mut bound = 0usize;
+        for &f in &head[first(b)..first(b + 1)] {
+            let mut v = f;
+            while v >= 0 {
+                let vu = v as usize;
+                bound += (fine.xadj[vu + 1] - fine.xadj[vu]) as usize;
+                v = next[vu];
             }
-            bound
-        })
-        .collect();
+        }
+        block_starts.push(block_starts[b] + bound);
+    }
+    struct ContractJob<'a> {
+        c0: usize,
+        c1: usize,
+        deg: &'a mut [i32],
+        adj: &'a mut [i32],
+        wgt: &'a mut [i32],
+        count: usize,
+    }
+    let mut xadj: Vec<i32> = vec![0; cn + 1];
     let mut adjncy = vec![0i32; fine.adjncy.len()];
     let mut adjwgt = vec![0i32; fine.adjncy.len()];
-    let mut pieces = Vec::with_capacity(blocks);
-    let (mut adj_rest, mut wgt_rest) = (&mut adjncy[..], &mut adjwgt[..]);
-    for (b, &bound) in bounds.iter().enumerate() {
-        let (adj, a_rest) = std::mem::take(&mut adj_rest).split_at_mut(bound);
-        let (wgt, w_rest) = std::mem::take(&mut wgt_rest).split_at_mut(bound);
-        (adj_rest, wgt_rest) = (a_rest, w_rest);
-        pieces.push((first(b), first(b + 1), adj, wgt));
+    let mut jobs = Vec::with_capacity(blocks);
+    let mut x_rest = &mut xadj[1..];
+    let mut a_rest = adjncy.as_mut_slice();
+    let mut w_rest = adjwgt.as_mut_slice();
+    for b in 0..blocks {
+        let (c0, c1) = (first(b), first(b + 1));
+        let (e0, e1) = (block_starts[b], block_starts[b + 1]);
+        let (deg, xr) = x_rest.split_at_mut(c1 - c0);
+        let (adj, ar) = a_rest.split_at_mut(e1 - e0);
+        let (wgt, wr) = w_rest.split_at_mut(e1 - e0);
+        x_rest = xr;
+        a_rest = ar;
+        w_rest = wr;
+        jobs.push(ContractJob {
+            c0,
+            c1,
+            deg,
+            adj,
+            wgt,
+            count: 0,
+        });
     }
-    let init = || (vec![[-1i32, 0]; cn], Vec::new());
-    let pieces: Vec<std::sync::Mutex<_>> = pieces.into_iter().map(std::sync::Mutex::new).collect();
     let work = rspool::Work::ns(f64::INFINITY);
-    let parts: Vec<(Vec<usize>, usize)> = rspool::map_init(blocks, work, init, |state, b| {
-        block(
-            state,
-            &mut pieces[b].lock().unwrap_or_else(|e| e.into_inner()),
-        )
+    rspool::chunks_mut(&mut jobs, 1, work, |_, part| {
+        let mut table = MergeTable::default();
+        for job in part.iter_mut() {
+            let mut out = EdgeBuf {
+                adj: job.adj,
+                wgt: job.wgt,
+                len: 0,
+            };
+            for c in job.c0..job.c1 {
+                let before = out.len;
+                table.merge(fine, cmap, head, next, c, &mut out);
+                job.deg[c - job.c0] = (out.len - before) as i32;
+            }
+            job.count = out.len;
+        }
     });
-    let mut xadj: Vec<i32> = Vec::with_capacity(cn + 1);
-    xadj.push(0);
-    let (mut src, mut len) = (0, 0);
-    for ((ends, count), bound) in parts.into_iter().zip(bounds) {
-        adjncy.copy_within(src..src + count, len);
-        adjwgt.copy_within(src..src + count, len);
-        xadj.extend(ends.iter().map(|&e| (len + e) as i32));
+    let counts: Vec<usize> = jobs.into_iter().map(|job| job.count).collect();
+    let mut len = 0usize;
+    for (b, count) in counts.into_iter().enumerate() {
+        let src = block_starts[b];
+        if src != len {
+            adjncy.copy_within(src..src + count, len);
+            adjwgt.copy_within(src..src + count, len);
+        }
         len += count;
-        src += bound;
+    }
+    for c in 0..cn {
+        xadj[c + 1] += xadj[c];
     }
     adjncy.truncate(len);
     adjwgt.truncate(len);
@@ -500,6 +543,60 @@ mod tests {
             rspool::install(std::sync::Arc::new(workers), run)
         };
         let (a, b) = (level(1), level(4));
+        assert_eq!(a.cmap, b.cmap);
+        assert_eq!(a.graph.nvtxs, b.graph.nvtxs);
+        assert_eq!(a.graph.xadj, b.graph.xadj);
+        assert_eq!(a.graph.adjncy, b.graph.adjncy);
+        assert_eq!(a.graph.adjwgt, b.graph.adjwgt);
+        assert_eq!(a.graph.vwgt, b.graph.vwgt);
+    }
+
+    #[test]
+    fn parallel_contract_weighted_hub_matches_serial() {
+        let n = 512usize;
+        let mut adj: Vec<Vec<(i32, i32)>> = vec![Vec::new(); n];
+        let mut add = |u: usize, v: usize| {
+            let w = ((u + v) % 7 + 1) as i32;
+            adj[u].push((v as i32, w));
+            adj[v].push((u as i32, w));
+        };
+        for i in 1..n {
+            add(0, i);
+            let next = if i + 1 < n { i + 1 } else { 1 };
+            add(i, next);
+            let hop = if i + 2 < n { i + 2 } else { i + 2 - (n - 1) };
+            add(i, hop);
+        }
+        let mut xadj = Vec::with_capacity(n + 1);
+        let mut adjncy = Vec::new();
+        let mut adjwgt = Vec::new();
+        xadj.push(0);
+        for list in &mut adj {
+            list.sort_unstable_by_key(|&(u, _)| u);
+            list.dedup_by_key(|e| e.0);
+            for &(u, w) in list.iter() {
+                adjncy.push(u);
+                adjwgt.push(w);
+            }
+            xadj.push(adjncy.len() as i32);
+        }
+        let g = Graph {
+            nvtxs: n as i32,
+            xadj,
+            adjncy,
+            vwgt: vec![1; n],
+            adjwgt,
+        };
+        let level = |threads: usize| {
+            let run = || {
+                let mut rng = SplitMix::new(7);
+                coarsen_level(&g, &mut rng, 0.95, 0, &mut CoarsenCounters::default())
+            };
+            let workers = rspool::Workers::new(threads).expect("the workers start");
+            rspool::install(std::sync::Arc::new(workers), run)
+        };
+        let (a, b) = (level(1), level(4));
+        assert_valid_coarse(&g, &b);
         assert_eq!(a.cmap, b.cmap);
         assert_eq!(a.graph.nvtxs, b.graph.nvtxs);
         assert_eq!(a.graph.xadj, b.graph.xadj);

@@ -166,16 +166,11 @@ pub(super) fn race(
     let makes_nd_count =
         |px: &Prefix| n > r.nd_min_n && prefix_work(px, RACE_ASSUMED_WORKERS) >= r.nd_min_work;
     let is_amd = |m: &OrderingMethod| *m == OrderingMethod::Amd;
-    let active: &[OrderingMethod] = if n > r.nd_min_n && r.candidates.iter().any(is_amd) {
-        &[OrderingMethod::Amd]
-    } else {
-        &r.candidates
-    };
     let ordering_ns =
         graph.pattern.row_idx.len() as f64 * super::ordering_graph::ORDER_RATE.ns_per_op();
-    let amd = amd.filter(|_| active.iter().any(is_amd));
+    let amd = amd.filter(|_| r.candidates.iter().any(is_amd));
     let seeded = amd.is_some();
-    let k = active.len() - usize::from(seeded);
+    let k = r.candidates.len() - usize::from(seeded);
     let ensemble = RACE_ENSEMBLE_SIZE;
     let parts = Parts::new(k, k + usize::from(seeded), n > r.nd_min_n, ensemble);
     let known = match amd {
@@ -193,7 +188,7 @@ pub(super) fn race(
             None
         }
     };
-    let todo: Vec<OrderingMethod> = (active.iter())
+    let todo: Vec<OrderingMethod> = (r.candidates.iter())
         .filter(|m| !(seeded && is_amd(m)))
         .copied()
         .collect();
@@ -247,7 +242,7 @@ pub(super) fn race(
             None => Vec::new(),
         };
         let (mut known, mut ran) = (known.map(Ok), ran.into_iter());
-        let results = (active.iter()).filter_map(|m| {
+        let results = (r.candidates.iter()).filter_map(|m| {
             if seeded && is_amd(m) {
                 known.take()
             } else {
@@ -339,5 +334,60 @@ fn relabel(etree: &EliminationTree, post: &[usize], post_inv: &[usize]) -> Elimi
             .map(|&old| etree.parent[old].map(|p| post_inv[p]))
             .collect(),
         n: etree.n,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn star_pattern(n: usize) -> CscPattern<i32> {
+        let mut col_ptr = Vec::with_capacity(n + 1);
+        let mut row_idx = Vec::with_capacity(3 * n - 2);
+        col_ptr.push(0);
+        for r in 0..n {
+            row_idx.push(r as i32);
+        }
+        col_ptr.push(row_idx.len() as i32);
+        for j in 1..n {
+            row_idx.push(0);
+            row_idx.push(j as i32);
+            col_ptr.push(row_idx.len() as i32);
+        }
+        CscPattern {
+            n,
+            col_ptr,
+            row_idx,
+        }
+    }
+
+    #[test]
+    fn race_keeps_amf_and_rcm_candidates_above_nd_min_n() {
+        let n = 32;
+        let full = star_pattern(n);
+        let graph = OrderingGraph::new(&full);
+        let hub_first: Vec<usize> = (0..n).collect();
+        let mut settings = Settings::default();
+        settings.tuning.race.nd_min_n = 0;
+        settings.tuning.race.nd_min_work = u64::MAX;
+
+        settings.tuning.race.candidates = vec![OrderingMethod::Amd, OrderingMethod::Amf];
+        let amf = race(&graph, &settings, Some(&hub_first)).unwrap();
+        assert_eq!(amf.method, OrderingMethod::Amf);
+        assert_eq!(amf.factor_nnz, 2 * n - 1);
+
+        settings.tuning.race.candidates = vec![OrderingMethod::Amd, OrderingMethod::Rcm];
+        let rcm = race(&graph, &settings, Some(&hub_first)).unwrap();
+        assert_eq!(rcm.method, OrderingMethod::Rcm);
+        assert_eq!(rcm.factor_nnz, 2 * n - 1);
+
+        settings.tuning.race.candidates = vec![
+            OrderingMethod::Amd,
+            OrderingMethod::Amf,
+            OrderingMethod::Rcm,
+        ];
+        let all = race(&graph, &settings, Some(&hub_first)).unwrap();
+        assert_ne!(all.method, OrderingMethod::Amd);
+        assert_eq!(all.factor_nnz, 2 * n - 1);
     }
 }

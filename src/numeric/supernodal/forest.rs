@@ -137,6 +137,15 @@ pub(crate) fn ll_forest(
         }
     } else {
         let ns = sym.supernodes.len();
+        let has_early = !early_targets.is_empty();
+        let mut early_idx = if has_early {
+            vec![NONE_U32; ns]
+        } else {
+            Vec::new()
+        };
+        for (ei, &s) in early_targets.iter().enumerate() {
+            early_idx[s] = ei as u32;
+        }
         let mut sub_first = vec![0usize; ns];
         let mut sub_count = vec![0usize; ns];
         let mut sub_work = vec![0.0f64; ns];
@@ -156,6 +165,7 @@ pub(crate) fn ll_forest(
             sub_count[s] = count;
             sub_work[s] = work;
             fused[s] = contig
+                && (!has_early || early_idx[s] == NONE_U32)
                 && s + 1 - first == count
                 && rspool::Work::ns(work * crate::constants::GEMM_NS_PER_FLOP as f64).width(2) == 1;
         }
@@ -172,15 +182,6 @@ pub(crate) fn ll_forest(
             } else if !fused[s] && sym.supernodes[s].children.is_empty() {
                 roots.push((s, s));
             }
-        }
-        let has_early = !early_targets.is_empty();
-        let mut early_idx = if has_early {
-            vec![NONE_U32; ns]
-        } else {
-            Vec::new()
-        };
-        for (ei, &s) in early_targets.iter().enumerate() {
-            early_idx[s] = ei as u32;
         }
         let early_gate: Vec<AtomicUsize> = (0..early_targets.len())
             .map(|_| AtomicUsize::new(0))

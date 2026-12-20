@@ -33,15 +33,16 @@ pub struct KrylovSettings {
     /// Default 1 GiB.
     pub basis_budget_bytes: usize,
     /// The preconditioner may differ from step to step (flexible GMRES): every
-    /// column of a block GMRES keeps its preconditioned basis `Z = M^-1 V`
-    /// beside `V` and forms its solution `x0 + Z y` from it. `false`, for a
-    /// preconditioner that is one fixed operator (a factorization): only `V` is
-    /// kept and the solution formed as `x0 + M^-1 (V y)`, one batched
-    /// preconditioner apply per residual check; the bases take half the memory.
-    /// With [`downgrade`](Self::downgrade) `Z` is kept while it fits.
-    /// Default `true`.
+    /// column of [`gmres`](super::gmres) and [`gmres_block`](super::gmres_block)
+    /// keeps its preconditioned basis `Z = M^-1 V` beside `V` and forms its
+    /// solution `x0 + Z y` from it. `false`, for a preconditioner that is one
+    /// fixed operator (a factorization): only `V` is kept and the solution
+    /// formed as `x0 + M^-1 (V y)`, one batched preconditioner apply per
+    /// residual check; the bases take half the memory. With
+    /// [`downgrade`](Self::downgrade) `Z` is kept while it fits. Default `true`.
     pub flexible: bool,
-    /// A block GMRES stores its bases `V` and `Z` in the single-precision twin of
+    /// [`gmres`](super::gmres) and [`gmres_block`](super::gmres_block) store
+    /// their bases `V` and `Z` in the single-precision twin of
     /// its scalar ([`Stored`](crate::Stored): `Complex<f32>` for `Complex<f64>`,
     /// `f32` for `f64`), half their memory, and reads them through the full
     /// precision: every product, the Hessenberg matrices, the rotations, the
@@ -59,7 +60,8 @@ pub struct KrylovSettings {
     /// the bytes stored. Without effect for the single fields (their own twin).
     /// Default `false`.
     pub basis_single: bool,
-    /// The memory a block GMRES may hold (bytes, [`block_bytes`](Self::block_bytes)):
+    /// The memory [`gmres`](super::gmres) and [`gmres_block`](super::gmres_block)
+    /// may hold (bytes, [`block_bytes`](Self::block_bytes)):
     /// where the bases would outgrow it, the columns with the worst residual
     /// estimates close their cycles and wait while the others run on, and start
     /// again once those finished ([`BlockGmres::solve`](super::BlockGmres::solve)).
@@ -67,7 +69,8 @@ pub struct KrylovSettings {
     /// A live bound, the memory the process has left, is
     /// [`BlockGmres::within`](super::BlockGmres::within). `None` (default): no bound.
     pub room_bytes: Option<u64>,
-    /// The preconditioner is one fixed operator, so a block GMRES may lower its bases
+    /// The preconditioner is one fixed operator, so [`gmres`](super::gmres) and
+    /// [`gmres_block`](super::gmres_block) may lower their bases
     /// where they would outgrow the memory, before any column closes its cycle for
     /// room: a [`flexible`](Self::flexible) one first drops `Z` from every column (its
     /// open cycles carry on, their solutions formed as `x0 + M^-1 (V y)` from then
@@ -204,17 +207,17 @@ impl KrylovSettings {
         self.flexible = flexible;
         self
     }
-    /// Store the bases of a block GMRES in single precision ([`basis_single`](Self::basis_single)).
+    /// Store GMRES bases in single precision ([`basis_single`](Self::basis_single)).
     pub fn with_basis_single(mut self, single: bool) -> Self {
         self.basis_single = single;
         self
     }
-    /// Bound the memory of a block GMRES ([`room_bytes`](Self::room_bytes)).
+    /// Bound the memory of GMRES ([`room_bytes`](Self::room_bytes)).
     pub fn with_room(mut self, bytes: u64) -> Self {
         self.room_bytes = Some(bytes);
         self
     }
-    /// Let a block GMRES lower its bases where the memory runs out
+    /// Let GMRES lower its bases where the memory runs out
     /// ([`downgrade`](Self::downgrade)): the preconditioner is one fixed operator.
     pub fn with_downgrade(mut self, downgrade: bool) -> Self {
         self.downgrade = downgrade;
