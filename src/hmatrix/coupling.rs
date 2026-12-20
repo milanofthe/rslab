@@ -107,7 +107,7 @@ fn eval_factored_coupling_subblock<T: Scalar>(
     gemm(out, false, ua.as_ref(), vb.as_ref().t(), T::one());
 }
 
-fn coupling_from_projected<T: Scalar>(
+pub(super) fn coupling_from_projected<T: Scalar>(
     u_hat: Mat<T>,
     v_hat: Mat<T>,
     low_precision: bool,
@@ -404,6 +404,66 @@ pub(super) fn rounding_threshold<T: Scalar>(
     let rms = ((near_sq + far_sq) / total as f64).sqrt();
     let rounding = SINGLE_MARGIN * <T::Low as Scalar>::EPSILON / 2.0;
     Some(tol * rms / rounding)
+}
+
+pub(super) fn transform_coupling<T: Scalar>(
+    coupling: &Held<T>,
+    t_row: MatRef<'_, T>,
+    t_col: MatRef<'_, T>,
+) -> Held<T> {
+    let low_precision = matches!(coupling, Held::Low(_));
+    let (kr, kc) = (t_row.rows(), t_col.rows());
+    if kr == 0 || kc == 0 {
+        return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+    }
+    match coupling.clone().full() {
+        Leaf::Dense(s) => {
+            if s.rows() == 0 || s.cols() == 0 {
+                return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+            }
+            if s.cols() <= s.rows() {
+                let mut u_hat = Mat::zeros(kr, s.cols());
+                gemm(u_hat.as_mut(), false, t_row, s.as_ref(), T::one());
+                coupling_from_projected(u_hat, t_col.to_mat(), low_precision)
+            } else {
+                let mut v_hat = Mat::zeros(kc, s.rows());
+                gemm(v_hat.as_mut(), false, t_col, s.as_ref().t(), T::one());
+                coupling_from_projected(t_row.to_mat(), v_hat, low_precision)
+            }
+        }
+        Leaf::LowRank(lr) => {
+            let (a, b) = lr.factors();
+            let r = lr.rank();
+            if r == 0 {
+                return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+            }
+            let mut u_hat = Mat::zeros(kr, r);
+            gemm(u_hat.as_mut(), false, t_row, a, T::one());
+            let mut v_hat = Mat::zeros(kc, r);
+            gemm(v_hat.as_mut(), false, t_col, b, T::one());
+            coupling_from_projected(u_hat, v_hat, low_precision)
+        }
+    }
+}
+
+pub(super) fn coupling_gram_weight<T: Scalar>(coupling: &Held<T>, use_col: bool) -> Option<Mat<T>> {
+    match coupling.clone().full() {
+        Leaf::Dense(s) => {
+            if s.rows() == 0 || s.cols() == 0 {
+                return None;
+            }
+            if use_col {
+                Some(Mat::from_fn(s.cols(), s.rows(), |i, j| s[(j, i)]))
+            } else {
+                Some(s)
+            }
+        }
+        Leaf::LowRank(lr) => {
+            let (a, b) = lr.factors();
+            let (left, right) = if use_col { (b, a) } else { (a, b) };
+            super::basis::interaction_sample(left, right, super::basis::BasisWeight::Global)
+        }
+    }
 }
 
 pub(super) struct CompressedFar<T: Scalar> {

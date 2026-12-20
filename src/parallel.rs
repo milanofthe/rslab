@@ -134,6 +134,10 @@ impl<T> Ordered<T> {
         Ordered(items.into_iter().map(std::cell::UnsafeCell::new).collect())
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub(crate) fn read(&self, at: usize) -> &T {
         // SAFETY: a mutable borrow of the item lives only under the
         // contract of `write`, which excludes this one.

@@ -22,7 +22,7 @@ use super::coupling::{
     validate_tree_order, FarBlock,
 };
 use super::low_rank::LowRank;
-use super::lu::{collect_leaves, HLu};
+use super::lu::{collect_leaves, for_each_off_diag_coupling, HLu};
 use super::matrix::{apply_precond_block, Held, Kind, Leaf, Node, APPLY_RATE};
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
@@ -173,69 +173,96 @@ impl<T: Scalar> HLu<T> {
             }
         }
 
-        let mut off_diag: Vec<Option<OffDiagBlock>> = (0..self.nodes.len()).map(|_| None).collect();
-        let mut leaf_subset = Vec::new();
-        let mut stack = vec![(0usize, 0usize, 0usize)];
-        while let Some((at, row0, col0)) = stack.pop() {
-            let Kind::Split(kids) = self.nodes[at].kind else {
-                continue;
-            };
-            let r0 = self.nodes[kids[0]].rows;
-            let c0 = self.nodes[kids[0]].cols;
-            for &(coupling_node, origin) in
-                &[(kids[2], (row0 + r0, col0)), (kids[1], (row0, col0 + c0))]
-            {
-                leaf_subset.clear();
-                collect_leaves(&self.nodes, coupling_node, &mut leaf_subset);
-                let mut near_indices = Vec::new();
-                let mut near_stored = 0usize;
-                let mut far_map: HashMap<usize, Vec<usize>> = HashMap::new();
-                let mut far_stored = 0usize;
-                for &orig in &leaf_subset {
-                    if let Some(near_idx) = orig_to_near[orig] {
-                        near_stored += near_leaves[near_idx].stored();
-                        near_indices.push(near_idx);
-                    } else if let Some(far_idx) = orig_to_far[orig] {
-                        let block = &far_couplings[far_idx];
-                        far_stored += block.coupling.stored();
-                        far_map.entry(block.row).or_default().push(far_idx);
-                    }
-                }
-                let near_schedule = if !near_indices.is_empty() {
-                    let sched = Schedule::for_leaves(
-                        self.nodes[coupling_node].rows,
-                        origin,
-                        &near_places,
-                        &near_leaves,
-                        &near_indices,
-                    );
-                    (sched.slabs_len() > 1).then(|| Box::new(sched))
-                } else {
-                    None
-                };
-                let mut pairs: Vec<(usize, Vec<usize>)> = far_map.into_iter().collect();
-                pairs.sort_unstable_by_key(|(row_cluster, _)| *row_cluster);
-                let mut far_rows = Vec::with_capacity(pairs.len());
-                let mut far_by_row = Vec::with_capacity(pairs.len());
-                for (row_cluster, mut ids) in pairs {
-                    ids.sort_unstable();
-                    far_rows.push(row_cluster);
-                    far_by_row.push(ids);
-                }
-                off_diag[coupling_node] = Some(OffDiagBlock {
-                    near_indices,
-                    near_schedule,
-                    near_stored,
-                    far_rows,
-                    far_by_row,
-                    far_stored,
-                });
-            }
-            stack.push((kids[0], row0, col0));
-            stack.push((kids[3], row0 + r0, col0 + c0));
-        }
+        Ok(H2Lu::from_parts(
+            self.order,
+            [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
+            self.nodes,
+            pivots,
+            (near_places, near_leaves),
+            far_couplings,
+            (&orig_to_near, &orig_to_far),
+            self.raised,
+        ))
+    }
+}
 
-        let mut nodes = self.nodes;
+pub(super) fn h2_lu_apply_bytes<T: Scalar>(n: usize, peak_ranks: usize, s: usize) -> usize {
+    if s == 0 {
+        return 0;
+    }
+    let group_factor = if s > SWEEP_GROUP_COLS { 2 } else { 1 };
+    (n + group_factor * peak_ranks) * s * std::mem::size_of::<T>()
+}
+
+struct SweepWork<'a, T> {
+    x_hat: BasisBuf<'a, T>,
+    y_hat: BasisBuf<'a, T>,
+    scratch: (Vec<T>, Vec<T>),
+}
+
+impl<T: Scalar> H2Lu<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_parts(
+        order: Vec<usize>,
+        bases: [ClusterBasis<T>; 4],
+        mut nodes: Vec<Node>,
+        pivots: Vec<Option<Lu<T>>>,
+        (near_places, near_leaves): (Vec<Place>, Vec<Held<T>>),
+        far_couplings: Vec<FarBlock<T>>,
+        (orig_to_near, orig_to_far): (&[Option<usize>], &[Option<usize>]),
+        raised: usize,
+    ) -> Self {
+        let [l_row_basis, l_col_basis, u_row_basis, u_col_basis] = bases;
+        let mut off_diag: Vec<Option<OffDiagBlock>> = (0..nodes.len()).map(|_| None).collect();
+        let mut leaf_subset = Vec::new();
+        for_each_off_diag_coupling(&nodes, |coupling_node, origin| {
+            leaf_subset.clear();
+            collect_leaves(&nodes, coupling_node, &mut leaf_subset);
+            let mut near_indices = Vec::new();
+            let mut near_stored = 0usize;
+            let mut far_map: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut far_stored = 0usize;
+            for &orig in &leaf_subset {
+                if let Some(near_idx) = orig_to_near[orig] {
+                    near_stored += near_leaves[near_idx].stored();
+                    near_indices.push(near_idx);
+                } else if let Some(far_idx) = orig_to_far[orig] {
+                    let block = &far_couplings[far_idx];
+                    far_stored += block.coupling.stored();
+                    far_map.entry(block.row).or_default().push(far_idx);
+                }
+            }
+            let near_schedule = if !near_indices.is_empty() {
+                let sched = Schedule::for_leaves(
+                    nodes[coupling_node].rows,
+                    origin,
+                    &near_places,
+                    &near_leaves,
+                    &near_indices,
+                );
+                (sched.slabs_len() > 1).then(|| Box::new(sched))
+            } else {
+                None
+            };
+            let mut pairs: Vec<(usize, Vec<usize>)> = far_map.into_iter().collect();
+            pairs.sort_unstable_by_key(|(row_cluster, _)| *row_cluster);
+            let mut far_rows = Vec::with_capacity(pairs.len());
+            let mut far_by_row = Vec::with_capacity(pairs.len());
+            for (row_cluster, mut ids) in pairs {
+                ids.sort_unstable();
+                far_rows.push(row_cluster);
+                far_by_row.push(ids);
+            }
+            off_diag[coupling_node] = Some(OffDiagBlock {
+                near_indices,
+                near_schedule,
+                near_stored,
+                far_rows,
+                far_by_row,
+                far_stored,
+            });
+        });
+
         for at in (0..nodes.len()).rev() {
             nodes[at].stored = match nodes[at].kind {
                 Kind::Leaf(leaf) => {
@@ -253,8 +280,8 @@ impl<T: Scalar> HLu<T> {
             };
         }
 
-        Ok(H2Lu {
-            order: self.order,
+        H2Lu {
+            order,
             l_row_basis,
             l_col_basis,
             u_row_basis,
@@ -265,18 +292,10 @@ impl<T: Scalar> HLu<T> {
             near_leaves,
             far_couplings,
             off_diag,
-            raised: self.raised,
-        })
+            raised,
+        }
     }
-}
 
-struct SweepWork<'a, T> {
-    x_hat: BasisBuf<'a, T>,
-    y_hat: BasisBuf<'a, T>,
-    scratch: (Vec<T>, Vec<T>),
-}
-
-impl<T: Scalar> H2Lu<T> {
     /// The nested row cluster basis of the lower factor `L`.
     pub fn l_row_basis(&self) -> &ClusterBasis<T> {
         &self.l_row_basis
@@ -379,15 +398,9 @@ impl<T: Scalar> H2Lu<T> {
     /// Bytes that [`Preconditioner::apply_block`] allocates transiently for
     /// `s` right-hand sides beside the factorization.
     pub fn apply_bytes(&self, s: usize) -> usize {
-        if s == 0 {
-            return 0;
-        }
-        let n = self.order.len();
         let l_ranks = self.l_row_basis.total_rank() + self.l_col_basis.total_rank();
         let u_ranks = self.u_row_basis.total_rank() + self.u_col_basis.total_rank();
-        let peak_ranks = l_ranks.max(u_ranks);
-        let group_factor = if s > SWEEP_GROUP_COLS { 2 } else { 1 };
-        (n + group_factor * peak_ranks) * s * std::mem::size_of::<T>()
+        h2_lu_apply_bytes::<T>(self.order.len(), l_ranks.max(u_ranks), s)
     }
 
     /// Rounds weak off-diagonal near-field leaves and far-field couplings to

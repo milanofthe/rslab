@@ -550,58 +550,6 @@ fn apply_householder_reflectors<T: Scalar>(
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Reflectors<T> {
-    reduced: Mat<T>,
-    reflects: Vec<bool>,
-}
-
-impl<T: Scalar> Reflectors<T> {
-    pub(crate) fn identity(rows: usize) -> Self {
-        Reflectors {
-            reduced: Mat::zeros(rows, 0),
-            reflects: Vec::new(),
-        }
-    }
-
-    pub(crate) fn stored(&self) -> usize {
-        self.reduced.rows() * self.reduced.cols()
-    }
-
-    pub(crate) fn apply_qh(&self, x: &mut Mat<T>) {
-        apply_householder_reflectors(&self.reduced, &self.reflects, x, true);
-    }
-
-    pub(crate) fn apply_q(&self, x: &mut Mat<T>) {
-        apply_householder_reflectors(&self.reduced, &self.reflects, x, false);
-    }
-
-    pub(crate) fn apply_conj_q(&self, x: &mut Mat<T>) {
-        if self.reflects.is_empty() || x.cols() == 0 {
-            return;
-        }
-        x.col_major_mut().iter_mut().for_each(|v| *v = v.conj());
-        self.apply_q(x);
-        x.col_major_mut().iter_mut().for_each(|v| *v = v.conj());
-    }
-
-    pub(crate) fn demoted(&self) -> Reflectors<T::Low> {
-        Reflectors {
-            reduced: self.reduced.demoted(),
-            reflects: self.reflects.clone(),
-        }
-    }
-}
-
-impl<T: Scalar> Qr<T> {
-    pub(crate) fn into_reflectors(self) -> Reflectors<T> {
-        Reflectors {
-            reduced: self.reduced,
-            reflects: self.reflects,
-        }
-    }
-}
-
 impl<T: Scalar> Qr<T> {
     fn apply_reflectors(&self, x: &mut Mat<T>, forward: bool) {
         apply_householder_reflectors(&self.reduced, &self.reflects, x, forward);

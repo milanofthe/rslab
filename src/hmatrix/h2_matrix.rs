@@ -387,7 +387,7 @@ impl H2Index {
     }
 }
 
-pub(super) struct H2UlvParts<T: Scalar> {
+pub(super) struct H2Parts<T: Scalar> {
     pub(super) row_basis: ClusterBasis<T>,
     pub(super) col_basis: Option<ClusterBasis<T>>,
     pub(super) mirrored: bool,
@@ -695,8 +695,8 @@ impl<T: Scalar> H2Matrix<T> {
         self.col_basis.is_some()
     }
 
-    pub(super) fn into_ulv_parts(self) -> H2UlvParts<T> {
-        H2UlvParts {
+    pub(super) fn into_parts(self) -> H2Parts<T> {
+        H2Parts {
             row_basis: self.row_basis,
             col_basis: self.col_basis,
             mirrored: self.mirrored,

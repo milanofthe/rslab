@@ -71,42 +71,45 @@ impl BlockSource<Complex64> for GridKernel {
 }
 
 #[test]
-fn h2_ulv_plan_bounds_factorization_peak() {
-    common::on(1, || {
-        for symmetric in [true, false] {
-            let (tree, src) = GridKernel::new(16, 16, 16, !symmetric);
-            let opts = H2Options::new(1e-4);
-            let h2 = if symmetric {
-                H2Matrix::build_symmetric(&tree, &src, &opts).unwrap()
-            } else {
-                H2Matrix::build(&tree, &src, &opts).unwrap()
-            };
-            for tol in [0.0, 1e-4] {
-                let ctx = Context::builder().build();
-                let _on = ctx.enter();
-                let plan = h2.lu_memory_plan(tol, 4).unwrap();
-                let ulv = {
-                    let _s = rsprobe::scope!(ERROR, "h2 ulv factor");
-                    h2.lu(tol, 0.0).unwrap()
+fn h2_lu_plan_bounds_factorization_peak() {
+    for n_threads in [1usize, 4] {
+        common::on(n_threads, || {
+            for symmetric in [true, false] {
+                let (tree, src) = GridKernel::new(16, 16, 16, !symmetric);
+                let opts = H2Options::new(1e-4);
+                let h2 = if symmetric {
+                    H2Matrix::build_symmetric(&tree, &src, &opts).unwrap()
+                } else {
+                    H2Matrix::build(&tree, &src, &opts).unwrap()
                 };
-                let r = ctx.record();
-                let at = r.find(&["h2 ulv factor"]).expect("the scope");
-                let peak = r.nodes[at as usize].get("peak");
-                assert!(
-                    peak <= plan.factor_peak_bytes,
-                    "sym={symmetric} tol={tol}: peak {peak} above plan {}",
-                    plan.factor_peak_bytes
-                );
-                assert!(
-                    plan.factor_bytes >= ulv.bytes() as u64,
-                    "sym={symmetric} tol={tol}: factor_bytes {} below built {}",
-                    plan.factor_bytes,
-                    ulv.bytes()
-                );
-                assert!(plan.solve_bytes >= ulv.apply_bytes(4) as u64);
+                for tol in [0.0, 1e-4] {
+                    let plan = h2.lu_memory_plan(tol, 4).unwrap();
+                    let h2_copy = h2.clone();
+                    let ctx = Context::builder().build();
+                    let _on = ctx.enter();
+                    let fac = {
+                        let _s = rsprobe::scope!(ERROR, "h2 lu factor");
+                        h2_copy.into_lu(tol, 0.0).unwrap()
+                    };
+                    let r = ctx.record();
+                    let at = r.find(&["h2 lu factor"]).expect("the scope");
+                    let peak = r.nodes[at as usize].get("peak");
+                    assert!(
+                        peak <= plan.factor_peak_bytes,
+                        "threads={n_threads} sym={symmetric} tol={tol}: peak {peak} above plan {}",
+                        plan.factor_peak_bytes
+                    );
+                    assert!(
+                        plan.factor_bytes >= fac.bytes() as u64,
+                        "threads={n_threads} sym={symmetric} tol={tol}: factor_bytes {} below built {}",
+                        plan.factor_bytes,
+                        fac.bytes()
+                    );
+                    assert!(plan.solve_bytes >= fac.apply_bytes(4) as u64);
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 #[test]

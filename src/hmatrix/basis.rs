@@ -9,6 +9,7 @@
 //! so every cluster basis has orthonormal columns without ever materializing
 //! the full `|t| x k_t` matrices at internal nodes.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -23,8 +24,9 @@ use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::svd_left;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, threads, Work};
+use rspool::{chunks_mut, map, threads, Work};
 
+use super::coupling::{coupling_gram_weight, FarBlock};
 use super::low_rank::LowRank;
 use super::matrix::APPLY_RATE;
 use super::tree::ClusterTree;
@@ -411,14 +413,10 @@ fn compute_offsets<T: Scalar>(nodes: &[BasisNode<T>]) -> Vec<usize> {
     offsets
 }
 
-fn orthonormal_basis<T: Scalar>(
-    rows: usize,
-    blocks: &[MatRef<'_, T>],
-    bound: Bound,
-) -> Result<Mat<T>, RslabError> {
+fn gram_factor<T: Scalar>(rows: usize, blocks: &[MatRef<'_, T>]) -> Mat<T> {
     let total_cols: usize = blocks.iter().map(|b| b.cols()).sum();
     if rows == 0 || total_cols == 0 {
-        return Ok(Mat::zeros(rows, 0));
+        return Mat::zeros(rows, 0);
     }
 
     let mut acc_r = Mat::<T>::zeros(0, rows);
@@ -456,9 +454,20 @@ fn orthonormal_basis<T: Scalar>(
 
     let r_rows = acc_r.rows();
     if r_rows == 0 {
+        return Mat::zeros(rows, 0);
+    }
+    Mat::from_fn(rows, r_rows, |i, j| acc_r[(j, i)].conj())
+}
+
+fn orthonormal_basis<T: Scalar>(
+    rows: usize,
+    blocks: &[MatRef<'_, T>],
+    bound: Bound,
+) -> Result<Mat<T>, RslabError> {
+    let r_adj = gram_factor(rows, blocks);
+    if r_adj.cols() == 0 {
         return Ok(Mat::zeros(rows, 0));
     }
-    let r_adj = Mat::from_fn(rows, r_rows, |i, j| acc_r[(j, i)].conj());
     let svd = svd_left(r_adj.as_ref())?;
     let total = svd.s.iter().fold(0.0_f64, |acc, &s| acc.hypot(s));
     if total == 0.0 {
@@ -546,16 +555,102 @@ pub(super) struct RawFar<T> {
     pub(super) low_precision: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum SubtreeIndex {
+    Contiguous { base: usize, len: usize },
+    Map(HashMap<usize, usize>),
+}
+
+type SubtreeLayout = (
+    SubtreeIndex,
+    Vec<Vec<(usize, usize)>>,
+    Vec<(usize, usize, usize)>,
+);
+type ChildRanges = ((usize, usize), (usize, usize), (usize, usize));
+type MergedBases<T> = (ClusterBasis<T>, Vec<Vec<Mat<T>>>);
+type ClusterMerge<T> = (usize, BasisNode<T>, Vec<(usize, usize, Mat<T>)>);
+
+impl SubtreeIndex {
+    fn of_subtree(tree: &ClusterTree, root: usize) -> SubtreeLayout {
+        let clusters = tree.clusters();
+        let root_start = clusters[root].start;
+        let mut order = Vec::new();
+        let mut stack = vec![root];
+        while let Some(c) = stack.pop() {
+            order.push(c);
+            if let Some((c0, c1)) = clusters[c].children {
+                stack.push(c1);
+                stack.push(c0);
+            }
+        }
+        let contiguous = order.iter().enumerate().all(|(i, &c)| c == root + i);
+        let index = if contiguous {
+            SubtreeIndex::Contiguous {
+                base: root,
+                len: order.len(),
+            }
+        } else {
+            let mut map = HashMap::with_capacity(order.len());
+            for (i, &c) in order.iter().enumerate() {
+                map.insert(c, i);
+            }
+            SubtreeIndex::Map(map)
+        };
+        let mut levels: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut current = vec![(root, index.get(root).unwrap_or(0))];
+        while !current.is_empty() {
+            let mut next = Vec::new();
+            for &(c, _) in &current {
+                if let Some((c0, c1)) = clusters[c].children {
+                    next.push((c0, index.get(c0).unwrap_or(0)));
+                    next.push((c1, index.get(c1).unwrap_or(0)));
+                }
+            }
+            levels.push(current);
+            current = next;
+        }
+        let mut leaves: Vec<(usize, usize, usize)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(local, &c)| {
+                let info = clusters[c];
+                info.children
+                    .is_none()
+                    .then_some((c, local, info.start - root_start))
+            })
+            .collect();
+        leaves.sort_unstable_by_key(|&(_, _, off)| off);
+        (index, levels, leaves)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            SubtreeIndex::Contiguous { len, .. } => *len,
+            SubtreeIndex::Map(map) => map.len(),
+        }
+    }
+
+    pub(super) fn get(&self, global_c: usize) -> Option<usize> {
+        match self {
+            SubtreeIndex::Contiguous { base, len } => {
+                (global_c >= *base && global_c < *base + *len).then(|| global_c - *base)
+            }
+            SubtreeIndex::Map(map) => map.get(&global_c).copied(),
+        }
+    }
+}
+
 struct SampleSource<'a, T> {
     raw: &'a [RawFar<T>],
-    by_cluster: &'a [Vec<(usize, bool)>],
+    by_local: &'a [Vec<(usize, bool)>],
+    index: &'a SubtreeIndex,
     weight: BasisWeight,
 }
 
 impl<T: Scalar> SampleSource<'_, T> {
-    fn materialize(&self, cluster: usize) -> Vec<Mat<T>> {
-        let mut out = Vec::with_capacity(self.by_cluster[cluster].len());
-        for &(idx, use_v) in &self.by_cluster[cluster] {
+    fn materialize(&self, local: usize) -> Vec<Mat<T>> {
+        let mut out = Vec::with_capacity(self.by_local[local].len());
+        for &(idx, use_v) in &self.by_local[local] {
             let (u, v) = self.raw[idx].block.factors();
             let sample = if use_v {
                 interaction_sample(v, u, self.weight)
@@ -616,13 +711,16 @@ fn build_subtree<T: Scalar>(
     parallel_depth: usize,
 ) -> Result<Vec<Mat<T>>, RslabError> {
     let info = tree.clusters()[cluster];
-    let local = source.materialize(cluster);
+    let local_id = source.index.get(cluster).ok_or_else(|| {
+        RslabError::InvalidInput("cluster outside subtree basis index".to_string())
+    })?;
+    let local = source.materialize(local_id);
     let n_local = local.len();
     let n_all = n_local + inherited.len();
 
     let Some((c0, c1)) = info.children else {
         if n_all == 0 {
-            let _ = out[cluster].set(BasisNode::Leaf(Mat::zeros(info.len, 0)));
+            let _ = out[local_id].set(BasisNode::Leaf(Mat::zeros(info.len, 0)));
             return Ok(Vec::new());
         }
         let mut refs: Vec<MatRef<'_, T>> = Vec::with_capacity(n_all);
@@ -634,9 +732,16 @@ fn build_subtree<T: Scalar>(
         }
         let basis = orthonormal_basis(info.len, &refs, bound)?;
         let projected = project_inherited(basis.as_ref(), inherited.iter().map(|s| s.as_ref()));
-        let _ = out[cluster].set(BasisNode::Leaf(basis));
+        let _ = out[local_id].set(BasisNode::Leaf(basis));
         return Ok(projected);
     };
+
+    let l0 = source.index.get(c0).ok_or_else(|| {
+        RslabError::InvalidInput("left child outside subtree basis index".to_string())
+    })?;
+    let l1 = source.index.get(c1).ok_or_else(|| {
+        RslabError::InvalidInput("right child outside subtree basis index".to_string())
+    })?;
 
     if n_all == 0 {
         let _ = build_children(
@@ -647,9 +752,9 @@ fn build_subtree<T: Scalar>(
             out,
             parallel_depth,
         )?;
-        let left_rank = out[c0].get().map_or(0, BasisNode::rank);
-        let right_rank = out[c1].get().map_or(0, BasisNode::rank);
-        let _ = out[cluster].set(BasisNode::Transfer {
+        let left_rank = out[l0].get().map_or(0, BasisNode::rank);
+        let right_rank = out[l1].get().map_or(0, BasisNode::rank);
+        let _ = out[local_id].set(BasisNode::Transfer {
             matrix: Mat::zeros(left_rank + right_rank, 0),
             left_rank,
             right_rank,
@@ -685,8 +790,8 @@ fn build_subtree<T: Scalar>(
         parallel_depth,
     )?;
 
-    let left_rank = out[c0].get().map_or(0, BasisNode::rank);
-    let right_rank = out[c1].get().map_or(0, BasisNode::rank);
+    let left_rank = out[l0].get().map_or(0, BasisNode::rank);
+    let right_rank = out[l1].get().map_or(0, BasisNode::rank);
     let stacked: Vec<Mat<T>> = proj0
         .iter()
         .zip(&proj1)
@@ -699,12 +804,192 @@ fn build_subtree<T: Scalar>(
         stacked[n_local..].iter().map(Mat::as_ref),
     );
 
-    let _ = out[cluster].set(BasisNode::Transfer {
+    let _ = out[local_id].set(BasisNode::Transfer {
         matrix: transfer,
         left_rank,
         right_rank,
     });
     Ok(projected)
+}
+
+fn scale_bound(bound: Bound, height: usize) -> Bound {
+    let scale = (2.0 * height.max(1) as f64).sqrt();
+    match bound {
+        Bound::Relative(tol) => Bound::Relative(tol / scale),
+        Bound::Absolute(eps) => Bound::Absolute(eps / scale),
+    }
+}
+
+fn collect_basis_nodes<T: Scalar>(
+    slots: Vec<OnceLock<BasisNode<T>>>,
+) -> Result<Vec<BasisNode<T>>, RslabError> {
+    let mut nodes = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let node = slot.into_inner().ok_or_else(|| {
+            RslabError::InvalidInput("cluster basis did not visit every cluster".to_string())
+        })?;
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+fn project_indexed<T: Scalar>(
+    tree: &ClusterTree,
+    index: &SubtreeIndex,
+    nodes: &[BasisNode<T>],
+    cluster: usize,
+    a: MatRef<'_, T>,
+) -> Mat<T> {
+    let Some(local) = index.get(cluster) else {
+        return Mat::zeros(0, a.cols());
+    };
+    match &nodes[local] {
+        BasisNode::Leaf(v) => {
+            let rank = v.cols();
+            let mut out = Mat::zeros(rank, a.cols());
+            if rank > 0 && a.cols() > 0 {
+                gemm_conj(out.as_mut(), false, v.as_ref().t(), a, T::one());
+            }
+            out
+        }
+        BasisNode::Transfer {
+            matrix,
+            left_rank,
+            right_rank,
+        } => {
+            let rank = matrix.cols();
+            if rank == 0 || a.cols() == 0 {
+                return Mat::zeros(rank, a.cols());
+            }
+            let Some((c0, c1)) = tree.clusters()[cluster].children else {
+                return Mat::zeros(rank, a.cols());
+            };
+            let len0 = tree.clusters()[c0].len;
+            let (a0, a1) = a.split_rows(len0);
+            let p0 = project_indexed(tree, index, nodes, c0, a0);
+            let p1 = project_indexed(tree, index, nodes, c1, a1);
+            let mut out = Mat::zeros(rank, a.cols());
+            let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
+            debug_assert_eq!(e1.rows(), *right_rank);
+            if *left_rank > 0 {
+                gemm_conj(out.as_mut(), false, e0.t(), p0.as_ref(), T::one());
+            }
+            if *right_rank > 0 {
+                gemm_conj(out.as_mut(), *left_rank > 0, e1.t(), p1.as_ref(), T::one());
+            }
+            out
+        }
+    }
+}
+
+fn expand_indexed<T: Scalar>(
+    tree: &ClusterTree,
+    index: &SubtreeIndex,
+    nodes: &[BasisNode<T>],
+    cluster: usize,
+) -> Mat<T> {
+    let info = tree.clusters()[cluster];
+    let Some(local) = index.get(cluster) else {
+        return Mat::zeros(info.len, 0);
+    };
+    match &nodes[local] {
+        BasisNode::Leaf(v) => v.clone(),
+        BasisNode::Transfer {
+            matrix,
+            left_rank,
+            right_rank,
+        } => {
+            let rank = matrix.cols();
+            let Some((c0, c1)) = info.children else {
+                return Mat::zeros(info.len, rank);
+            };
+            let v0 = expand_indexed(tree, index, nodes, c0);
+            let v1 = expand_indexed(tree, index, nodes, c1);
+            let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
+            debug_assert_eq!(e1.rows(), *right_rank);
+            let mut out = Mat::zeros(info.len, rank);
+            let (top, bot) = out.as_mut().split_rows(v0.rows());
+            if *left_rank > 0 && rank > 0 {
+                gemm(top, false, v0.as_ref(), e0, T::one());
+            }
+            if *right_rank > 0 && rank > 0 {
+                gemm(bot, false, v1.as_ref(), e1, T::one());
+            }
+            out
+        }
+    }
+}
+
+fn forward_leaf_node<T: Scalar>(node: &BasisNode<T>, x_c: MatRef<'_, T>, out: MatMut<'_, T>) {
+    if let BasisNode::Leaf(v) = node {
+        if v.cols() > 0 && x_c.cols() > 0 {
+            gemm(out, false, v.as_ref().t(), x_c, T::one());
+        }
+    }
+}
+
+fn forward_transfer_node<T: Scalar>(
+    node: &BasisNode<T>,
+    x0: MatRef<'_, T>,
+    x1: MatRef<'_, T>,
+    mut out: MatMut<'_, T>,
+) {
+    if let BasisNode::Transfer {
+        matrix,
+        left_rank,
+        right_rank,
+    } = node
+    {
+        if matrix.cols() == 0 || x0.cols() == 0 {
+            return;
+        }
+        let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
+        if *left_rank > 0 {
+            gemm(out.rb_mut(), false, e0.t(), x0, T::one());
+        }
+        if *right_rank > 0 {
+            gemm(out, *left_rank > 0, e1.t(), x1, T::one());
+        }
+    }
+}
+
+fn backward_transfer_node<T: Scalar>(
+    node: &BasisNode<T>,
+    parent: MatRef<'_, T>,
+    mut left: MatMut<'_, T>,
+    mut right: MatMut<'_, T>,
+) {
+    if parent.cols() == 0 {
+        return;
+    }
+    if let BasisNode::Transfer {
+        matrix,
+        left_rank,
+        right_rank,
+    } = node
+    {
+        if matrix.cols() == 0 {
+            return;
+        }
+        let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
+        if *left_rank > 0 {
+            gemm(left.rb_mut(), true, e0, parent, T::one());
+        }
+        if *right_rank > 0 {
+            gemm(right.rb_mut(), true, e1, parent, T::one());
+        }
+    }
+}
+
+fn backward_leaf_node<T: Scalar>(node: &BasisNode<T>, y_hat_c: MatRef<'_, T>, y_c: MatMut<'_, T>) {
+    if y_hat_c.cols() == 0 {
+        return;
+    }
+    if let BasisNode::Leaf(v) = node {
+        if v.cols() > 0 {
+            gemm(y_c, true, v.as_ref(), y_hat_c, T::one());
+        }
+    }
 }
 
 impl<T: Scalar> ClusterBasis<T> {
@@ -734,27 +1019,21 @@ impl<T: Scalar> ClusterBasis<T> {
             });
         }
         let levels = tree_levels(&tree);
-        let height = levels.len().max(1);
-        let scale = (2.0 * height as f64).sqrt();
-        let level_bound = match opts.basis_bound {
-            Bound::Relative(tol) => Bound::Relative(tol / scale),
-            Bound::Absolute(eps) => Bound::Absolute(eps / scale),
+        let level_bound = scale_bound(opts.basis_bound, levels.len());
+        let full_index = SubtreeIndex::Contiguous {
+            base: 0,
+            len: n_clusters,
         };
         let source = SampleSource {
             raw,
-            by_cluster,
+            by_local: by_cluster,
+            index: &full_index,
             weight: opts.weight,
         };
         let slots: Vec<OnceLock<BasisNode<T>>> = (0..n_clusters).map(|_| OnceLock::new()).collect();
         let depth = (threads().next_power_of_two().trailing_zeros() as usize) + 1;
         let _ = build_subtree(&tree, &source, level_bound, 0, &[], &slots, depth)?;
-        let mut nodes = Vec::with_capacity(n_clusters);
-        for slot in slots {
-            let node = slot.into_inner().ok_or_else(|| {
-                RslabError::InvalidInput("cluster basis did not visit every cluster".to_string())
-            })?;
-            nodes.push(node);
-        }
+        let nodes = collect_basis_nodes(slots)?;
         let offsets = compute_offsets(&nodes);
         let leaf_order = compute_leaf_order(&tree);
         let subtree_end = compute_preorder_ends(&tree);
@@ -840,79 +1119,19 @@ impl<T: Scalar> ClusterBasis<T> {
         }
     }
 
-    pub(super) fn node(&self, cluster: usize) -> &BasisNode<T> {
-        &self.nodes[cluster]
+    fn full_index(&self) -> SubtreeIndex {
+        SubtreeIndex::Contiguous {
+            base: 0,
+            len: self.nodes.len(),
+        }
     }
 
     pub(super) fn project(&self, cluster: usize, a: MatRef<'_, T>) -> Mat<T> {
-        match &self.nodes[cluster] {
-            BasisNode::Leaf(v) => {
-                let rank = v.cols();
-                let mut out = Mat::zeros(rank, a.cols());
-                if rank > 0 && a.cols() > 0 {
-                    gemm_conj(out.as_mut(), false, v.as_ref().t(), a, T::one());
-                }
-                out
-            }
-            BasisNode::Transfer {
-                matrix,
-                left_rank,
-                right_rank,
-            } => {
-                let rank = matrix.cols();
-                if rank == 0 || a.cols() == 0 {
-                    return Mat::zeros(rank, a.cols());
-                }
-                let Some((c0, c1)) = self.tree.clusters()[cluster].children else {
-                    return Mat::zeros(rank, a.cols());
-                };
-                let len0 = self.tree.clusters()[c0].len;
-                let (a0, a1) = a.split_rows(len0);
-                let p0 = self.project(c0, a0);
-                let p1 = self.project(c1, a1);
-                let mut out = Mat::zeros(rank, a.cols());
-                let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
-                debug_assert_eq!(e1.rows(), *right_rank);
-                if *left_rank > 0 {
-                    gemm_conj(out.as_mut(), false, e0.t(), p0.as_ref(), T::one());
-                }
-                if *right_rank > 0 {
-                    gemm_conj(out.as_mut(), *left_rank > 0, e1.t(), p1.as_ref(), T::one());
-                }
-                out
-            }
-        }
+        project_indexed(&self.tree, &self.full_index(), &self.nodes, cluster, a)
     }
 
-    #[cfg(test)]
     pub(super) fn expand(&self, cluster: usize) -> Mat<T> {
-        match &self.nodes[cluster] {
-            BasisNode::Leaf(v) => v.clone(),
-            BasisNode::Transfer {
-                matrix,
-                left_rank,
-                right_rank,
-            } => {
-                let rank = matrix.cols();
-                let info = self.tree.clusters()[cluster];
-                let Some((c0, c1)) = info.children else {
-                    return Mat::zeros(info.len, rank);
-                };
-                let v0 = self.expand(c0);
-                let v1 = self.expand(c1);
-                let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
-                debug_assert_eq!(e1.rows(), *right_rank);
-                let mut out = Mat::zeros(info.len, rank);
-                let (top, bot) = out.as_mut().split_rows(v0.rows());
-                if *left_rank > 0 && rank > 0 {
-                    gemm(top, false, v0.as_ref(), e0, T::one());
-                }
-                if *right_rank > 0 && rank > 0 {
-                    gemm(bot, false, v1.as_ref(), e1, T::one());
-                }
-                out
-            }
-        }
+        expand_indexed(&self.tree, &self.full_index(), &self.nodes, cluster)
     }
 
     pub(super) fn eval_rows(&self, cluster: usize, hits: &[super::access::At]) -> Mat<T> {
@@ -1021,11 +1240,7 @@ impl<T: Scalar> ClusterBasis<T> {
     }
 
     pub(super) fn forward_leaf_into(&self, cluster: usize, x_c: MatRef<'_, T>, out: MatMut<'_, T>) {
-        if let BasisNode::Leaf(v) = &self.nodes[cluster] {
-            if v.cols() > 0 && x_c.cols() > 0 {
-                gemm(out, false, v.as_ref().t(), x_c, T::one());
-            }
-        }
+        forward_leaf_node(&self.nodes[cluster], x_c, out);
     }
 
     pub(super) fn forward_transfer_into(
@@ -1033,25 +1248,9 @@ impl<T: Scalar> ClusterBasis<T> {
         cluster: usize,
         x0: MatRef<'_, T>,
         x1: MatRef<'_, T>,
-        mut out: MatMut<'_, T>,
+        out: MatMut<'_, T>,
     ) {
-        if let BasisNode::Transfer {
-            matrix,
-            left_rank,
-            right_rank,
-        } = &self.nodes[cluster]
-        {
-            if matrix.cols() == 0 || x0.cols() == 0 {
-                return;
-            }
-            let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
-            if *left_rank > 0 {
-                gemm(out.rb_mut(), false, e0.t(), x0, T::one());
-            }
-            if *right_rank > 0 {
-                gemm(out, *left_rank > 0, e1.t(), x1, T::one());
-            }
-        }
+        forward_transfer_node(&self.nodes[cluster], x0, x1, out);
     }
 
     pub(super) fn forward<'a>(&'a self, x_ordered: MatRef<'_, T>) -> BasisBuf<'a, T> {
@@ -1099,30 +1298,10 @@ impl<T: Scalar> ClusterBasis<T> {
         &self,
         cluster: usize,
         parent: MatRef<'_, T>,
-        mut left: MatMut<'_, T>,
-        mut right: MatMut<'_, T>,
+        left: MatMut<'_, T>,
+        right: MatMut<'_, T>,
     ) {
-        let cols = parent.cols();
-        if cols == 0 {
-            return;
-        }
-        if let BasisNode::Transfer {
-            matrix,
-            left_rank,
-            right_rank,
-        } = &self.nodes[cluster]
-        {
-            if matrix.cols() == 0 {
-                return;
-            }
-            let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
-            if *left_rank > 0 {
-                gemm(left.rb_mut(), true, e0, parent, T::one());
-            }
-            if *right_rank > 0 {
-                gemm(right.rb_mut(), true, e1, parent, T::one());
-            }
-        }
+        backward_transfer_node(&self.nodes[cluster], parent, left, right);
     }
 
     pub(super) fn backward_leaf_add(
@@ -1131,14 +1310,7 @@ impl<T: Scalar> ClusterBasis<T> {
         y_hat_c: MatRef<'_, T>,
         y_c: MatMut<'_, T>,
     ) {
-        if y_hat_c.cols() == 0 {
-            return;
-        }
-        if let BasisNode::Leaf(v) = &self.nodes[cluster] {
-            if v.cols() > 0 {
-                gemm(y_c, true, v.as_ref(), y_hat_c, T::one());
-            }
-        }
+        backward_leaf_node(&self.nodes[cluster], y_hat_c, y_c);
     }
 
     pub(super) fn backward_add(&self, y_hat: &mut BasisBuf<'_, T>, mut y_ordered: MatMut<'_, T>) {
@@ -1184,4 +1356,500 @@ impl<T: Scalar> ClusterBasis<T> {
             }
         });
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SubtreeBasis<T: Scalar> {
+    index: SubtreeIndex,
+    nodes: Vec<BasisNode<T>>,
+    offsets: Vec<usize>,
+    levels: Vec<Vec<(usize, usize)>>,
+    leaves: Vec<(usize, usize, usize)>,
+}
+
+impl<T: Scalar> SubtreeBasis<T> {
+    pub(super) fn build_from_blocks(
+        tree: &ClusterTree,
+        root: usize,
+        raw: &[RawFar<T>],
+        use_col: bool,
+        opts: &H2Options,
+    ) -> Result<Self, RslabError> {
+        let (index, levels, leaves) = SubtreeIndex::of_subtree(tree, root);
+        let m_sub = index.len();
+        let mut by_local: Vec<Vec<(usize, bool)>> = (0..m_sub).map(|_| Vec::new()).collect();
+        for (idx, item) in raw.iter().enumerate() {
+            let c = if use_col { item.col } else { item.row };
+            if let Some(local) = index.get(c) {
+                by_local[local].push((idx, use_col));
+            }
+        }
+        let level_bound = scale_bound(opts.basis_bound, levels.len());
+        let source = SampleSource {
+            raw,
+            by_local: &by_local,
+            index: &index,
+            weight: opts.weight,
+        };
+        let slots: Vec<OnceLock<BasisNode<T>>> = (0..m_sub).map(|_| OnceLock::new()).collect();
+        let _ = build_subtree(tree, &source, level_bound, root, &[], &slots, 0)?;
+        let nodes = collect_basis_nodes(slots)?;
+        let offsets = compute_offsets(&nodes);
+        Ok(SubtreeBasis {
+            index,
+            nodes,
+            offsets,
+            levels,
+            leaves,
+        })
+    }
+
+    pub(super) fn local_of(&self, global_c: usize) -> Option<usize> {
+        self.index.get(global_c)
+    }
+
+    pub(super) fn total_rank(&self) -> usize {
+        self.offsets.last().copied().unwrap_or(0)
+    }
+
+    pub(super) fn slot_range(&self, local: usize) -> (usize, usize) {
+        (self.offsets[local], self.offsets[local + 1])
+    }
+
+    fn child_ranges(
+        &self,
+        clusters: &[super::Cluster],
+        c: usize,
+        local: usize,
+    ) -> Option<ChildRanges> {
+        let (c0, c1) = clusters[c].children?;
+        let r = self.slot_range(local);
+        if r.1 == r.0 {
+            return None;
+        }
+        let l0 = self.index.get(c0)?;
+        let l1 = self.index.get(c1)?;
+        Some((r, self.slot_range(l0), self.slot_range(l1)))
+    }
+
+    fn leaf_span(&self, local: usize) -> Option<(usize, usize, usize)> {
+        let (r0, r1) = self.slot_range(local);
+        if r1 == r0 {
+            return None;
+        }
+        let BasisNode::Leaf(v) = &self.nodes[local] else {
+            return None;
+        };
+        Some((r0, r1, v.rows()))
+    }
+
+    pub(super) fn project(&self, tree: &ClusterTree, global_c: usize, a: MatRef<'_, T>) -> Mat<T> {
+        project_indexed(tree, &self.index, &self.nodes, global_c, a)
+    }
+
+    pub(super) fn expand(&self, tree: &ClusterTree, global_c: usize) -> Mat<T> {
+        expand_indexed(tree, &self.index, &self.nodes, global_c)
+    }
+
+    pub(super) fn forward_cluster(
+        &self,
+        tree: &ClusterTree,
+        global_c: usize,
+        x: MatRef<'_, T>,
+    ) -> Mat<T> {
+        let Some(local) = self.index.get(global_c) else {
+            return Mat::zeros(0, x.cols());
+        };
+        let rank = self.nodes[local].rank();
+        let mut out = Mat::zeros(rank, x.cols());
+        if rank == 0 || x.cols() == 0 {
+            return out;
+        }
+        match &self.nodes[local] {
+            BasisNode::Leaf(_) => forward_leaf_node(&self.nodes[local], x, out.as_mut()),
+            BasisNode::Transfer { .. } => {
+                if let Some((c0, c1)) = tree.clusters()[global_c].children {
+                    let len0 = tree.clusters()[c0].len;
+                    let (x0, x1) = x.split_rows(len0);
+                    let f0 = self.forward_cluster(tree, c0, x0);
+                    let f1 = self.forward_cluster(tree, c1, x1);
+                    forward_transfer_node(
+                        &self.nodes[local],
+                        f0.as_ref(),
+                        f1.as_ref(),
+                        out.as_mut(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn backward_cluster_add(
+        &self,
+        tree: &ClusterTree,
+        global_c: usize,
+        y_hat: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+    ) {
+        let Some(local) = self.index.get(global_c) else {
+            return;
+        };
+        if y_hat.rows() == 0 || y_hat.cols() == 0 {
+            return;
+        }
+        match &self.nodes[local] {
+            BasisNode::Leaf(_) => backward_leaf_node(&self.nodes[local], y_hat, y),
+            BasisNode::Transfer {
+                left_rank,
+                right_rank,
+                ..
+            } => {
+                if let Some((c0, c1)) = tree.clusters()[global_c].children {
+                    let mut y0 = Mat::zeros(*left_rank, y_hat.cols());
+                    let mut y1 = Mat::zeros(*right_rank, y_hat.cols());
+                    backward_transfer_node(&self.nodes[local], y_hat, y0.as_mut(), y1.as_mut());
+                    let len0 = tree.clusters()[c0].len;
+                    let (top, bot) = y.split_rows(len0);
+                    self.backward_cluster_add(tree, c0, y0.as_ref(), top);
+                    self.backward_cluster_add(tree, c1, y1.as_ref(), bot);
+                }
+            }
+        }
+    }
+
+    pub(super) fn forward_into(&self, tree: &ClusterTree, x: MatRef<'_, T>) -> Vec<T> {
+        let cols = x.cols();
+        let total = self.total_rank();
+        let mut buf = vec![T::zero(); total * cols];
+        if total == 0 || cols == 0 {
+            return buf;
+        }
+        let clusters = tree.clusters();
+        for &(_, local, start_off) in &self.leaves {
+            let Some((r0, r1, len)) = self.leaf_span(local) else {
+                continue;
+            };
+            let out = MatMut::from_col_major(&mut buf[r0 * cols..r1 * cols], r1 - r0, cols);
+            forward_leaf_node(&self.nodes[local], x.sub(start_off, len, 0, cols), out);
+        }
+        for level in self.levels.iter().rev() {
+            for &(c, local) in level {
+                let Some(((r0, r1), (a0, a1), (b0, b1))) = self.child_ranges(clusters, c, local)
+                else {
+                    continue;
+                };
+                let x0 = MatRef::from_col_major(&buf[a0 * cols..a1 * cols], a1 - a0, cols);
+                let x1 = MatRef::from_col_major(&buf[b0 * cols..b1 * cols], b1 - b0, cols);
+                let mut tmp = Mat::zeros(r1 - r0, cols);
+                forward_transfer_node(&self.nodes[local], x0, x1, tmp.as_mut());
+                buf[r0 * cols..r1 * cols].copy_from_slice(tmp.col_major());
+            }
+        }
+        buf
+    }
+
+    pub(super) fn backward_add(&self, tree: &ClusterTree, y_hat: &mut [T], mut y: MatMut<'_, T>) {
+        let cols = y.cols();
+        if self.total_rank() == 0 || cols == 0 {
+            return;
+        }
+        let clusters = tree.clusters();
+        for level in &self.levels {
+            for &(c, local) in level {
+                let Some(((r0, r1), (a0, a1), (b0, b1))) = self.child_ranges(clusters, c, local)
+                else {
+                    continue;
+                };
+                let parent =
+                    Mat::from_col_major(r1 - r0, cols, y_hat[r0 * cols..r1 * cols].to_vec());
+                let mut left = Mat::zeros(a1 - a0, cols);
+                let mut right = Mat::zeros(b1 - b0, cols);
+                backward_transfer_node(
+                    &self.nodes[local],
+                    parent.as_ref(),
+                    left.as_mut(),
+                    right.as_mut(),
+                );
+                for (dst, &val) in y_hat[a0 * cols..a1 * cols].iter_mut().zip(left.col_major()) {
+                    *dst = *dst + val;
+                }
+                for (dst, &val) in y_hat[b0 * cols..b1 * cols]
+                    .iter_mut()
+                    .zip(right.col_major())
+                {
+                    *dst = *dst + val;
+                }
+            }
+        }
+        for &(_, local, start_off) in &self.leaves {
+            let Some((r0, r1, len)) = self.leaf_span(local) else {
+                continue;
+            };
+            let y_hat_c = MatRef::from_col_major(&y_hat[r0 * cols..r1 * cols], r1 - r0, cols);
+            backward_leaf_node(
+                &self.nodes[local],
+                y_hat_c,
+                y.rb_mut().sub(start_off, len, 0, cols),
+            );
+        }
+    }
+
+    pub(super) fn compute_coupling_weights(
+        &self,
+        tree: &ClusterTree,
+        far: &[FarBlock<T>],
+        use_col: bool,
+    ) -> Vec<Mat<T>> {
+        let m_sub = self.nodes.len();
+        let mut buckets: Vec<Vec<Mat<T>>> = (0..m_sub).map(|_| Vec::new()).collect();
+        for fb in far {
+            let c = if use_col { fb.col } else { fb.row };
+            let Some(local) = self.index.get(c) else {
+                continue;
+            };
+            if let Some(w) = coupling_gram_weight(&fb.coupling, use_col) {
+                buckets[local].push(w);
+            }
+        }
+        let mut weights: Vec<Mat<T>> = (0..m_sub).map(|_| Mat::zeros(0, 0)).collect();
+        let clusters = tree.clusters();
+        for level in &self.levels {
+            for &(c, local) in level {
+                let rank = self.nodes[local].rank();
+                if rank == 0 {
+                    continue;
+                }
+                let refs: Vec<MatRef<'_, T>> = buckets[local].iter().map(Mat::as_ref).collect();
+                let r_mat = gram_factor(rank, &refs);
+                if r_mat.cols() > 0 {
+                    if let (
+                        Some((c0, c1)),
+                        BasisNode::Transfer {
+                            matrix,
+                            left_rank,
+                            right_rank,
+                        },
+                    ) = (clusters[c].children, &self.nodes[local])
+                    {
+                        let (e0, e1) = matrix.as_ref().split_rows(*left_rank);
+                        if *left_rank > 0 {
+                            if let Some(l0) = self.index.get(c0) {
+                                let mut w0 = Mat::zeros(*left_rank, r_mat.cols());
+                                gemm(w0.as_mut(), false, e0, r_mat.as_ref(), T::one());
+                                buckets[l0].push(w0);
+                            }
+                        }
+                        if *right_rank > 0 {
+                            if let Some(l1) = self.index.get(c1) {
+                                let mut w1 = Mat::zeros(*right_rank, r_mat.cols());
+                                gemm(w1.as_mut(), false, e1, r_mat.as_ref(), T::one());
+                                buckets[l1].push(w1);
+                            }
+                        }
+                    }
+                }
+                buckets[local].clear();
+                weights[local] = r_mat;
+            }
+        }
+        weights
+    }
+}
+
+fn project_panel_basis<T: Scalar>(merged: MatRef<'_, T>, panel: MatRef<'_, T>) -> Mat<T> {
+    let (km, kp) = (merged.cols(), panel.cols());
+    let mut t_mat = Mat::zeros(km, kp);
+    if km > 0 && kp > 0 {
+        gemm_conj(t_mat.as_mut(), false, merged.t(), panel, T::one());
+    }
+    t_mat
+}
+
+pub(super) fn merge_subtree_bases<T: Scalar>(
+    tree: ClusterTree,
+    panels: &[&SubtreeBasis<T>],
+    weights: &[Vec<Mat<T>>],
+    bound: Bound,
+) -> Result<MergedBases<T>, RslabError> {
+    let n_clusters = tree.clusters().len();
+    if n_clusters == 0 {
+        return Ok((
+            ClusterBasis {
+                id: next_basis_id(),
+                tree,
+                nodes: Vec::new(),
+                levels: Vec::new(),
+                offsets: vec![0],
+                leaf_order: Vec::new(),
+                subtree_end: Some(Vec::new()),
+                max_rank: 0,
+            },
+            Vec::new(),
+        ));
+    }
+    let levels = tree_levels(&tree);
+    let level_bound = scale_bound(bound, levels.len());
+    let mut panels_at: Vec<Vec<(usize, usize)>> = (0..n_clusters).map(|_| Vec::new()).collect();
+    for (p_idx, panel) in panels.iter().enumerate() {
+        for level in &panel.levels {
+            for &(c, local) in level {
+                panels_at[c].push((p_idx, local));
+            }
+        }
+    }
+    let mut transforms: Vec<Vec<Mat<T>>> = panels
+        .iter()
+        .map(|p| (0..p.nodes.len()).map(|_| Mat::zeros(0, 0)).collect())
+        .collect();
+    let mut nodes: Vec<BasisNode<T>> = (0..n_clusters)
+        .map(|c| BasisNode::Leaf(Mat::zeros(tree.clusters()[c].len, 0)))
+        .collect();
+    let clusters = tree.clusters();
+
+    for level in levels.iter().rev() {
+        let level_flops: usize = level
+            .iter()
+            .map(|&c| {
+                let len = clusters[c].len;
+                let cols: usize = panels_at[c]
+                    .iter()
+                    .map(|&(p_idx, local)| weights[p_idx][local].cols())
+                    .sum();
+                len.saturating_mul(cols).saturating_mul(cols.max(1))
+            })
+            .sum();
+        let level_work = Work::of(level_flops.max(1) as f64, APPLY_RATE.of::<T>());
+        let level_out: Vec<Result<ClusterMerge<T>, RslabError>> =
+            map(level.len(), level_work, |idx| {
+                let c = level[idx];
+                let info = clusters[c];
+                let touching = &panels_at[c];
+                match info.children {
+                    None => {
+                        let mut samples: Vec<Mat<T>> = Vec::with_capacity(touching.len());
+                        for &(p_idx, local) in touching {
+                            let BasisNode::Leaf(v_p) = &panels[p_idx].nodes[local] else {
+                                continue;
+                            };
+                            let r_p = &weights[p_idx][local];
+                            if v_p.cols() > 0 && r_p.cols() > 0 {
+                                let mut s = Mat::zeros(info.len, r_p.cols());
+                                gemm(s.as_mut(), false, v_p.as_ref(), r_p.as_ref(), T::one());
+                                samples.push(s);
+                            }
+                        }
+                        let refs: Vec<MatRef<'_, T>> = samples.iter().map(Mat::as_ref).collect();
+                        let v_m = orthonormal_basis(info.len, &refs, level_bound)?;
+                        let mut out_t = Vec::with_capacity(touching.len());
+                        for &(p_idx, local) in touching {
+                            let BasisNode::Leaf(v_p) = &panels[p_idx].nodes[local] else {
+                                continue;
+                            };
+                            out_t.push((
+                                p_idx,
+                                local,
+                                project_panel_basis(v_m.as_ref(), v_p.as_ref()),
+                            ));
+                        }
+                        Ok((c, BasisNode::Leaf(v_m), out_t))
+                    }
+                    Some((c0, c1)) => {
+                        let k0 = nodes[c0].rank();
+                        let k1 = nodes[c1].rank();
+                        let mut lifted: Vec<(usize, usize, Mat<T>)> =
+                            Vec::with_capacity(touching.len());
+                        let mut samples: Vec<Mat<T>> = Vec::with_capacity(touching.len());
+                        for &(p_idx, local) in touching {
+                            let BasisNode::Transfer {
+                                matrix: e_p,
+                                left_rank,
+                                right_rank,
+                            } = &panels[p_idx].nodes[local]
+                            else {
+                                continue;
+                            };
+                            let kp = e_p.cols();
+                            let mut e_lifted = Mat::zeros(k0 + k1, kp);
+                            if kp > 0 {
+                                let (e0, e1) = e_p.as_ref().split_rows(*left_rank);
+                                if *left_rank > 0 && k0 > 0 {
+                                    if let Some(l0) = panels[p_idx].local_of(c0) {
+                                        gemm(
+                                            e_lifted.as_mut().sub(0, k0, 0, kp),
+                                            false,
+                                            transforms[p_idx][l0].as_ref(),
+                                            e0,
+                                            T::one(),
+                                        );
+                                    }
+                                }
+                                if *right_rank > 0 && k1 > 0 {
+                                    if let Some(l1) = panels[p_idx].local_of(c1) {
+                                        gemm(
+                                            e_lifted.as_mut().sub(k0, k1, 0, kp),
+                                            false,
+                                            transforms[p_idx][l1].as_ref(),
+                                            e1,
+                                            T::one(),
+                                        );
+                                    }
+                                }
+                            }
+                            let r_p = &weights[p_idx][local];
+                            if kp > 0 && r_p.cols() > 0 {
+                                let mut s = Mat::zeros(k0 + k1, r_p.cols());
+                                gemm(s.as_mut(), false, e_lifted.as_ref(), r_p.as_ref(), T::one());
+                                samples.push(s);
+                            }
+                            lifted.push((p_idx, local, e_lifted));
+                        }
+                        let refs: Vec<MatRef<'_, T>> = samples.iter().map(Mat::as_ref).collect();
+                        let e_m = orthonormal_basis(k0 + k1, &refs, level_bound)?;
+                        let mut out_t = Vec::with_capacity(lifted.len());
+                        for (p_idx, local, e_lifted) in lifted {
+                            out_t.push((
+                                p_idx,
+                                local,
+                                project_panel_basis(e_m.as_ref(), e_lifted.as_ref()),
+                            ));
+                        }
+                        Ok((
+                            c,
+                            BasisNode::Transfer {
+                                matrix: e_m,
+                                left_rank: k0,
+                                right_rank: k1,
+                            },
+                            out_t,
+                        ))
+                    }
+                }
+            });
+        for item in level_out {
+            let (c, node, out_t) = item?;
+            nodes[c] = node;
+            for (p_idx, local, t_mat) in out_t {
+                transforms[p_idx][local] = t_mat;
+            }
+        }
+    }
+
+    let offsets = compute_offsets(&nodes);
+    let leaf_order = compute_leaf_order(&tree);
+    let subtree_end = compute_preorder_ends(&tree);
+    let max_rank = nodes.iter().map(BasisNode::rank).max().unwrap_or(0);
+    Ok((
+        ClusterBasis {
+            id: next_basis_id(),
+            tree,
+            nodes,
+            levels,
+            offsets,
+            leaf_order,
+            subtree_end,
+            max_rank,
+        },
+        transforms,
+    ))
 }

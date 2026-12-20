@@ -27,6 +27,7 @@ mod basis;
 mod coupling;
 mod cross;
 mod geometry;
+mod h2_factor;
 mod h2_lu;
 mod h2_matrix;
 #[cfg(test)]
@@ -40,7 +41,6 @@ mod sum;
 #[cfg(test)]
 mod tests;
 mod tree;
-mod ulv;
 
 pub use crate::dense::qr::Bound;
 pub use basis::{BasisWeight, ClusterBasis, H2Options};
@@ -52,4 +52,3 @@ pub use low_rank::LowRank;
 pub use lu::HLu;
 pub use matrix::{BlockSource, Entries, HMatrix};
 pub use tree::{Cluster, ClusterTree};
-pub use ulv::H2Ulv;
