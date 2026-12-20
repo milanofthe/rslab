@@ -148,9 +148,8 @@ impl<S: ?Sized> Block<'_, S> {
         if mr == 0 || nc == 0 {
             return None;
         }
-        let limit_sq = self
-            .limit_sq(norm_sq)
-            .max(T::EPSILON * T::EPSILON * norm_sq);
+        let roundoff_sq = T::EPSILON * T::EPSILON * norm_sq;
+        let limit_sq = self.limit_sq(norm_sq).max(roundoff_sq);
         let (mut worst, mut estimate) = ((0, 0.0), 0.0);
         if mr.saturating_mul(nc) <= CROSS_PROBE_ENTRIES {
             let row_ids: Vec<usize> = open_rows.iter().map(|&i| self.rows[i]).collect();
@@ -158,13 +157,15 @@ impl<S: ?Sized> Block<'_, S> {
             let mut sampled = vec![T::zero(); mr * nc];
             self.source.dense(&row_ids, &col_ids, &mut sampled);
             for (ri, &i) in open_rows.iter().enumerate() {
-                let mut row_sum = 0.0;
+                let (mut row_sum, mut row_max) = (0.0, 0.0f64);
                 for (cj, &j) in open_cols.iter().enumerate() {
                     let entry = sampled[cj * mr + ri];
-                    row_sum += (entry - factors.entry(i, j)).magnitude_sq();
+                    let res = (entry - factors.entry(i, j)).magnitude_sq();
+                    row_sum += res;
+                    row_max = row_max.max(res);
                 }
                 estimate += row_sum;
-                if row_sum > worst.1 {
+                if row_max > roundoff_sq && row_sum > worst.1 {
                     worst = (i, row_sum);
                 }
             }
@@ -195,13 +196,15 @@ impl<S: ?Sized> Block<'_, S> {
                     }
                     self.source
                         .row(self.rows[i], &col_ids, &mut row_buf[..count]);
-                    let mut row_sum = 0.0;
+                    let (mut row_sum, mut row_max) = (0.0, 0.0f64);
                     for (&j, &entry) in col_idx.iter().zip(&row_buf[..count]) {
-                        row_sum += (entry - factors.entry(i, j)).magnitude_sq();
+                        let res = (entry - factors.entry(i, j)).magnitude_sq();
+                        row_sum += res;
+                        row_max = row_max.max(res);
                     }
                     let row_est = (nc as f64 / count as f64) * row_sum;
                     estimate += row_est;
-                    if row_est > worst.1 {
+                    if row_max > roundoff_sq && row_est > worst.1 {
                         worst = (i, row_est);
                     }
                 }
@@ -212,7 +215,7 @@ impl<S: ?Sized> Block<'_, S> {
                     let (i, j) = (open_rows[s], open_cols[s % nc]);
                     let (_, residual) = self.misfit(factors, i, j);
                     sum += residual;
-                    if residual > worst.1 {
+                    if residual > roundoff_sq && residual > worst.1 {
                         worst = (i, residual);
                     }
                 }

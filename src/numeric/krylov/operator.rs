@@ -320,17 +320,26 @@ impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<
         self.apply_block(r, z, 1, r.len())
     }
     fn apply_block(&self, r: &[H], z: &mut [H], s: usize, n: usize) -> Result<(), RslabError> {
+        static COPY_RATE: crate::parallel::ScalarRates =
+            crate::parallel::ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
         let len = n * s;
         let mut scratch = self.take_scratch::<H::Low>();
-        scratch.r.clear();
-        scratch.r.extend(r[..len].iter().map(|&v| v.demote()));
-        scratch.z.clear();
+        scratch.r.resize(len, H::Low::zero());
         scratch.z.resize(len, H::Low::zero());
+        let work = rspool::Work::of(len as f64, COPY_RATE.of::<H>());
+        rspool::chunks_mut(&mut scratch.r, 1, work, |first, dst| {
+            for (d, &src) in dst.iter_mut().zip(&r[first..]) {
+                *d = src.demote();
+            }
+        });
+        rspool::chunks_mut(&mut scratch.z, 1, work, |_, dst| dst.fill(H::Low::zero()));
         let res = self.factor.apply_block(&scratch.r, &mut scratch.z, s, n);
         if res.is_ok() {
-            for (dst, &src) in z[..len].iter_mut().zip(&scratch.z) {
-                *dst = H::promote(src);
-            }
+            rspool::chunks_mut(&mut z[..len], 1, work, |first, dst| {
+                for (d, &src) in dst.iter_mut().zip(&scratch.z[first..]) {
+                    *d = H::promote(src);
+                }
+            });
         }
         self.put_scratch(scratch);
         res
