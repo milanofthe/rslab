@@ -35,6 +35,7 @@ use crate::parallel::Ordered;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, threads, Work};
 
+use super::low_rank::LowRank;
 use super::matrix::{
     apply_precond_block, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
 };
@@ -205,16 +206,23 @@ impl<T: Scalar, L: Leaves<T> + ?Sized> Factors<'_, T, L> {
     }
 }
 
-pub(super) enum LeafRef<'a, T> {
-    Borrowed(&'a Leaf<T>),
-    Owned(Leaf<T>),
+#[derive(Clone, Copy)]
+pub(super) enum BlockKind {
+    Split,
+    Dense,
+    LowRank(usize),
 }
 
-impl<T> LeafRef<'_, T> {
-    fn as_ref(&self) -> &Leaf<T> {
+pub(super) enum LowRankRef<'a, T> {
+    Borrowed(&'a LowRank<T>),
+    Owned(LowRank<T>),
+}
+
+impl<T> LowRankRef<'_, T> {
+    fn as_ref(&self) -> &LowRank<T> {
         match self {
-            LeafRef::Borrowed(l) => l,
-            LeafRef::Owned(l) => l,
+            LowRankRef::Borrowed(l) => l,
+            LowRankRef::Owned(l) => l,
         }
     }
 }
@@ -223,7 +231,9 @@ pub(super) trait FactorStore<T: Scalar>: Sync {
     fn leaf_count(&self) -> usize;
     fn apply_add(&self, at: usize, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>);
     fn to_dense(&self, at: usize, transposed: bool, out: MatMut<'_, T>);
-    fn leaf_view(&self, at: usize) -> Option<LeafRef<'_, T>>;
+    fn block_kind(&self, at: usize) -> BlockKind;
+    fn dense_leaf(&self, at: usize) -> Option<&Mat<T>>;
+    fn low_rank_leaf(&self, at: usize) -> Option<LowRankRef<'_, T>>;
     fn take_for_factor(&self, leaf: usize) -> Result<Leaf<T>, RslabError>;
     fn take_for_solve(&self, leaf: usize, bound: Bound) -> Result<Leaf<T>, RslabError>;
     fn finish_solve(&self, block: usize, leaf: usize, solved: Leaf<T>) -> Result<(), RslabError>;
@@ -258,11 +268,37 @@ impl<T: Scalar> FactorStore<T> for H1Store<'_, T> {
         blocks.to_dense(at, transposed, out);
     }
 
-    fn leaf_view(&self, at: usize) -> Option<LeafRef<'_, T>> {
+    fn block_kind(&self, at: usize) -> BlockKind {
+        let Some(node) = self.nodes.get(at) else {
+            return BlockKind::Split;
+        };
+        let Kind::Leaf(leaf) = node.kind else {
+            return BlockKind::Split;
+        };
+        match self.leaves.read(leaf) {
+            Leaf::Dense(_) => BlockKind::Dense,
+            Leaf::LowRank(lr) => BlockKind::LowRank(lr.rank()),
+        }
+    }
+
+    fn dense_leaf(&self, at: usize) -> Option<&Mat<T>> {
         let Kind::Leaf(leaf) = self.nodes.get(at)?.kind else {
             return None;
         };
-        Some(LeafRef::Borrowed(self.leaves.read(leaf)))
+        match self.leaves.read(leaf) {
+            Leaf::Dense(m) => Some(m),
+            Leaf::LowRank(_) => None,
+        }
+    }
+
+    fn low_rank_leaf(&self, at: usize) -> Option<LowRankRef<'_, T>> {
+        let Kind::Leaf(leaf) = self.nodes.get(at)?.kind else {
+            return None;
+        };
+        match self.leaves.read(leaf) {
+            Leaf::LowRank(lr) => Some(LowRankRef::Borrowed(lr)),
+            Leaf::Dense(_) => None,
+        }
     }
 
     fn take_for_factor(&self, leaf: usize) -> Result<Leaf<T>, RslabError> {
@@ -327,7 +363,6 @@ impl<T: Scalar, S: FactorStore<T>> Elimination<'_, T, S> {
 
     fn product(&self, into: usize, left: usize, right: usize) -> Result<(), RslabError> {
         let (plan, one) = (self.plan, T::one());
-        let (a, b) = (self.store.leaf_view(left), self.store.leaf_view(right));
         let (rows, inner, cols) = (
             plan.spots[left].rows as usize,
             plan.spots[left].cols as usize,
@@ -352,38 +387,68 @@ impl<T: Scalar, S: FactorStore<T>> Elimination<'_, T, S> {
             self.store.to_dense(at, transposed, out.as_mut());
             out
         };
-        match (
-            a.as_ref().map(LeafRef::as_ref),
-            b.as_ref().map(LeafRef::as_ref),
-        ) {
-            (Some(Leaf::LowRank(a)), Some(Leaf::LowRank(b))) if b.rank() < a.rank() => {
-                let (u, v) = b.factors();
+        match (self.store.block_kind(left), self.store.block_kind(right)) {
+            (BlockKind::LowRank(0), _) | (_, BlockKind::LowRank(0)) => Ok(()),
+            (BlockKind::LowRank(ra), BlockKind::LowRank(rb)) if rb < ra => {
+                let Some(b) = self.store.low_rank_leaf(right) else {
+                    return Ok(());
+                };
+                let (u, v) = b.as_ref().factors();
                 add(left_times(u).as_ref(), v)
             }
-            (Some(Leaf::LowRank(a)), _) => {
-                let (u, v) = a.factors();
+            (BlockKind::LowRank(_), _) => {
+                let Some(a) = self.store.low_rank_leaf(left) else {
+                    return Ok(());
+                };
+                let (u, v) = a.as_ref().factors();
                 add(u, times_right(v).as_ref())
             }
-            (_, Some(Leaf::LowRank(b))) => {
-                let (u, v) = b.factors();
+            (_, BlockKind::LowRank(_)) => {
+                let Some(b) = self.store.low_rank_leaf(right) else {
+                    return Ok(());
+                };
+                let (u, v) = b.as_ref().factors();
                 add(left_times(u).as_ref(), v)
             }
-            (Some(Leaf::Dense(a)), Some(Leaf::Dense(b))) => add(a.as_ref(), b.as_ref().t()),
-            (Some(Leaf::Dense(a)), None) if rows <= inner => add(
-                Mat::identity(rows).as_ref(),
-                times_right(a.as_ref().t()).as_ref(),
-            ),
-            (Some(Leaf::Dense(a)), None) => {
+            (BlockKind::Dense, BlockKind::Dense) => {
+                let (Some(a), Some(b)) =
+                    (self.store.dense_leaf(left), self.store.dense_leaf(right))
+                else {
+                    return Ok(());
+                };
+                add(a.as_ref(), b.as_ref().t())
+            }
+            (BlockKind::Dense, BlockKind::Split) if rows <= inner => {
+                let Some(a) = self.store.dense_leaf(left) else {
+                    return Ok(());
+                };
+                add(
+                    Mat::identity(rows).as_ref(),
+                    times_right(a.as_ref().t()).as_ref(),
+                )
+            }
+            (BlockKind::Dense, BlockKind::Split) => {
+                let Some(a) = self.store.dense_leaf(left) else {
+                    return Ok(());
+                };
                 add(a.as_ref(), dense_of(right, true, cols, inner).as_ref())
             }
-            (None, Some(Leaf::Dense(b))) if cols <= inner => add(
-                left_times(b.as_ref()).as_ref(),
-                Mat::identity(cols).as_ref(),
-            ),
-            (None, Some(Leaf::Dense(b))) => {
+            (BlockKind::Split, BlockKind::Dense) if cols <= inner => {
+                let Some(b) = self.store.dense_leaf(right) else {
+                    return Ok(());
+                };
+                add(
+                    left_times(b.as_ref()).as_ref(),
+                    Mat::identity(cols).as_ref(),
+                )
+            }
+            (BlockKind::Split, BlockKind::Dense) => {
+                let Some(b) = self.store.dense_leaf(right) else {
+                    return Ok(());
+                };
                 add(dense_of(left, false, rows, inner).as_ref(), b.as_ref().t())
             }
-            (None, None) => add(
+            (BlockKind::Split, BlockKind::Split) => add(
                 dense_of(left, false, rows, inner).as_ref(),
                 dense_of(right, true, cols, inner).as_ref(),
             ),

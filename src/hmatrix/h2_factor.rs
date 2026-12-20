@@ -3,10 +3,11 @@
 //! intermediate [`HMatrix`](super::HMatrix) or [`HLu`](super::HLu).
 //!
 //! Unprocessed far-field blocks remain compressed as H2 couplings until
-//! `Op::Solve` consumes them. Completed off-diagonal sub-panels are compressed
-//! immediately into immutable subtree H2 panels at their `Op::Done` barriers,
-//! bounding live unshared low-rank factors across parallel workers. Once the
-//! left-looking [`Plan`] finishes, the panel bases are merged purely in
+//! `Op::Solve` truncates them in coupling space and projects only the kept
+//! columns through the nested transfers. Completed multi-leaf off-diagonal
+//! sub-panels compress into immutable subtree H2 panels at their `Op::Done`
+//! barriers, bounding live unshared low-rank factors across parallel workers.
+//! Once the left-looking [`Plan`] finishes, the panel bases are merged in
 //! coupling space into the four nested [`ClusterBasis`] trees of [`H2Lu`].
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::sync::OnceLock;
 
 use crate::constants::{BOOKKEEPING, COUPLING_SCHEDULE_MIN_SCALARS};
 use crate::dense::lu::Lu;
-use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
+use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::parallel::Ordered;
@@ -22,17 +23,16 @@ use crate::scalar::Scalar;
 use crate::MemoryPlan;
 use rspool::{map, map_owned, threads, Work};
 
-use super::basis::{
-    merge_subtree_bases, BasisWeight, ClusterBasis, H2Options, RawFar, SubtreeBasis,
-};
+use super::basis::{merge_subtree_bases, BasisBuf, ClusterBasis, H2Options, RawFar, SubtreeBasis};
 use super::coupling::{
-    cluster_map, coupling_apply_add, coupling_from_projected, transform_coupling,
-    validate_tree_order, FarBlock,
+    cluster_map, coupling_apply_add, coupling_from_projected, coupling_rank,
+    coupling_to_low_rank_with, transform_coupling, truncate_coupling, validate_tree_order,
+    FarBlock,
 };
-use super::h2_lu::{h2_lu_apply_bytes, H2Lu};
+use super::h2_lu::{h2_lu_apply_bytes, H2Lu, H2LuParts};
 use super::h2_matrix::{H2Matrix, H2Parts};
 use super::low_rank::LowRank;
-use super::lu::{run_elimination, FactorStore, LeafRef};
+use super::lu::{collect_leaves, run_elimination, BlockKind, FactorStore, LowRankRef};
 use super::matrix::{split_apply_add, split_to_dense, Held, Kind, Leaf, Node, APPLY_RATE};
 use super::plan::{Op, Plan};
 use super::product::Place;
@@ -40,18 +40,25 @@ use super::tree::ClusterTree;
 
 enum BlockLeaf<T: Scalar> {
     Empty,
-    Dense(Held<T>),
+    InputNear(Held<T>),
     InputFar {
         row: usize,
         col: usize,
         coupling: Held<T>,
         transposed: bool,
     },
-    SolvedLowRank(Leaf<T>),
+    Solved(Leaf<T>),
     PanelFar {
         panel: usize,
         far_idx: usize,
     },
+}
+
+#[derive(Clone, Copy)]
+enum LeafSource {
+    Near { idx: usize, transposed: bool },
+    Far { idx: usize, transposed: bool },
+    Unbalanced,
 }
 
 struct PanelSpec {
@@ -72,11 +79,20 @@ struct PanelH2<T: Scalar> {
 }
 
 impl<T: Scalar> PanelH2<T> {
+    fn far_rank(&self, far_idx: usize) -> usize {
+        coupling_rank(&self.far[far_idx].coupling)
+    }
+
     fn far_low_rank(&self, tree: &ClusterTree, far_idx: usize) -> LowRank<T> {
         let fb = &self.far[far_idx];
-        let u_basis = self.row_basis.expand(tree, fb.row);
-        let v_basis = self.col_basis.expand(tree, fb.col);
-        coupling_to_low_rank(u_basis, v_basis, &fb.coupling, false)
+        coupling_to_low_rank_with(
+            &fb.coupling,
+            false,
+            |a| self.row_basis.apply_cluster(tree, fb.row, a),
+            |b| self.col_basis.apply_cluster(tree, fb.col, b),
+            || self.row_basis.expand(tree, fb.row),
+            || self.col_basis.expand(tree, fb.col),
+        )
     }
 
     fn apply_single_far(
@@ -97,15 +113,12 @@ impl<T: Scalar> PanelH2<T> {
         } else {
             (&self.col_basis, &self.row_basis, fb.col, fb.row)
         };
+        let dst_rank = dst_basis.rank(dst_c);
+        if dst_rank == 0 || src_basis.rank(src_c) == 0 {
+            return;
+        }
         let x_hat = src_basis.forward_cluster(tree, src_c, x);
-        let dst_rank = dst_basis
-            .local_of(dst_c)
-            .map(|l| {
-                let (a, b) = dst_basis.slot_range(l);
-                b - a
-            })
-            .unwrap_or(0);
-        if x_hat.rows() == 0 || dst_rank == 0 {
+        if x_hat.rows() == 0 {
             return;
         }
         let mut y_hat = Mat::zeros(dst_rank, x.cols());
@@ -140,8 +153,8 @@ impl<T: Scalar> PanelH2<T> {
             (&self.col_basis, &self.row_basis)
         };
         if !self.far.is_empty() && src_basis.total_rank() > 0 && dst_basis.total_rank() > 0 {
-            let x_hat = src_basis.forward_into(tree, x);
-            let mut y_hat = vec![T::zero(); dst_basis.total_rank() * cols];
+            let x_hat = src_basis.forward_buf(tree, x);
+            let mut y_hat = BasisBuf::zeros_for_core(dst_basis, cols);
             let mut scratch = (Vec::new(), Vec::new());
             for fb in &self.far {
                 let (src_c, dst_c) = if transposed {
@@ -149,18 +162,11 @@ impl<T: Scalar> PanelH2<T> {
                 } else {
                     (fb.col, fb.row)
                 };
-                let (Some(sl), Some(dl)) = (src_basis.local_of(src_c), dst_basis.local_of(dst_c))
-                else {
-                    continue;
-                };
-                let (s0, s1) = src_basis.slot_range(sl);
-                let (d0, d1) = dst_basis.slot_range(dl);
-                if s1 == s0 || d1 == d0 {
+                let x_slot = x_hat.slot(src_c);
+                let y_slot = y_hat.slot_mut(dst_c);
+                if x_slot.rows() == 0 || y_slot.rows() == 0 {
                     continue;
                 }
-                let x_slot = MatRef::from_col_major(&x_hat[s0 * cols..s1 * cols], s1 - s0, cols);
-                let y_slot =
-                    MatMut::from_col_major(&mut y_hat[d0 * cols..d1 * cols], d1 - d0, cols);
                 coupling_apply_add(
                     &fb.coupling,
                     transposed,
@@ -173,14 +179,13 @@ impl<T: Scalar> PanelH2<T> {
             dst_basis.backward_add(tree, &mut y_hat, y.rb_mut());
         }
         for &(leaf_idx, row_off, col_off) in &self.near_leaves {
-            if let BlockLeaf::Dense(held) = leaves.read(leaf_idx) {
+            if let BlockLeaf::Solved(leaf) = leaves.read(leaf_idx) {
                 let (xr, yr, x_len, y_len) = if transposed {
-                    (row_off, col_off, held.rows(), held.cols())
+                    (row_off, col_off, leaf.rows(), leaf.cols())
                 } else {
-                    (col_off, row_off, held.cols(), held.rows())
+                    (col_off, row_off, leaf.cols(), leaf.rows())
                 };
-                held_apply_add(
-                    held,
+                leaf.apply_add(
                     transposed,
                     alpha,
                     x.sub(xr, x_len, 0, cols),
@@ -188,26 +193,6 @@ impl<T: Scalar> PanelH2<T> {
                 );
             }
         }
-    }
-}
-
-fn held_apply_add<T: Scalar>(
-    held: &Held<T>,
-    transposed: bool,
-    alpha: T,
-    x: MatRef<'_, T>,
-    y: MatMut<'_, T>,
-) {
-    match held {
-        Held::Full(leaf) => leaf.apply_add(transposed, alpha, x, y),
-        Held::Low(_) => held.clone().full().apply_add(transposed, alpha, x, y),
-    }
-}
-
-fn held_write_to_dense<T: Scalar>(held: &Held<T>, transposed: bool, out: MatMut<'_, T>) {
-    match held {
-        Held::Full(leaf) => leaf.write_to_dense(transposed, out),
-        Held::Low(_) => held.clone().full().write_to_dense(transposed, out),
     }
 }
 
@@ -223,65 +208,6 @@ fn lookup_mirrored(
         map.get(&(c_cl, r_cl)).map(|&idx| (idx, true))
     } else {
         None
-    }
-}
-
-fn coupling_to_low_rank<T: Scalar>(
-    u_basis: Mat<T>,
-    v_basis: Mat<T>,
-    coupling: &Held<T>,
-    transposed: bool,
-) -> LowRank<T> {
-    let (m, n) = (u_basis.rows(), v_basis.rows());
-    let (kr, kc) = (u_basis.cols(), v_basis.cols());
-    if m == 0 || n == 0 || kr == 0 || kc == 0 {
-        return LowRank::zero(m, n);
-    }
-    match coupling.clone().full() {
-        Leaf::Dense(s) => {
-            let s_mat = if transposed {
-                Mat::from_fn(s.cols(), s.rows(), |i, j| s[(j, i)])
-            } else {
-                s
-            };
-            if s_mat.rows() == 0 || s_mat.cols() == 0 {
-                return LowRank::zero(m, n);
-            }
-            if s_mat.cols() <= s_mat.rows() {
-                let mut u = Mat::zeros(m, s_mat.cols());
-                gemm(
-                    u.as_mut(),
-                    false,
-                    u_basis.as_ref(),
-                    s_mat.as_ref(),
-                    T::one(),
-                );
-                LowRank::from_mats(u, v_basis)
-            } else {
-                let mut v = Mat::zeros(n, s_mat.rows());
-                gemm(
-                    v.as_mut(),
-                    false,
-                    v_basis.as_ref(),
-                    s_mat.as_ref().t(),
-                    T::one(),
-                );
-                LowRank::from_mats(u_basis, v)
-            }
-        }
-        Leaf::LowRank(lr) => {
-            let (a, b) = lr.factors();
-            let (left, right) = if transposed { (b, a) } else { (a, b) };
-            let r = lr.rank();
-            if r == 0 {
-                return LowRank::zero(m, n);
-            }
-            let mut u = Mat::zeros(m, r);
-            gemm(u.as_mut(), false, u_basis.as_ref(), left, T::one());
-            let mut v = Mat::zeros(n, r);
-            gemm(v.as_mut(), false, v_basis.as_ref(), right, T::one());
-            LowRank::from_mats(u, v)
-        }
     }
 }
 
@@ -304,56 +230,43 @@ fn validate_square<T: Scalar>(matrix: &H2Matrix<T>) -> Result<(), RslabError> {
     Ok(())
 }
 
-struct StructuralTree {
-    nodes: Vec<Node>,
-    node_clusters: Vec<(usize, usize)>,
-    places: Vec<Place>,
-    leaf_clusters: Vec<(usize, usize)>,
-    leaf_is_far: Vec<bool>,
-    leaf_h1_scalars: Vec<usize>,
+struct BlockMaps {
+    near: HashMap<(usize, usize), usize>,
+    far: HashMap<(usize, usize), usize>,
+    mirrored: bool,
 }
 
-fn build_structural_tree<T: Scalar>(matrix: &H2Matrix<T>) -> Result<StructuralTree, RslabError> {
-    let row_basis = matrix.row_basis();
-    let col_basis = matrix.col_basis();
-    let tree = row_basis.tree();
-    let clusters = tree.clusters();
-    let cmap = cluster_map(tree);
-    let mirrored = matrix.is_symmetric();
-    let (near_places, near_leaves) = matrix.near_blocks();
-    let far = matrix.far_blocks();
+impl BlockMaps {
+    fn from_matrix<T: Scalar>(matrix: &H2Matrix<T>) -> Self {
+        let tree = matrix.row_basis().tree();
+        let cmap = cluster_map(tree);
+        let (near_places, near_leaves) = matrix.near_blocks();
+        let far = matrix.far_blocks();
 
-    let mut near_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(near_leaves.len());
-    for (idx, (p, l)) in near_places.iter().zip(near_leaves).enumerate() {
-        let r_cl = cmap[&(p.row, l.rows())];
-        let c_cl = cmap[&(p.col, l.cols())];
-        near_map.insert((r_cl, c_cl), idx);
+        let mut near_map = HashMap::with_capacity(near_leaves.len());
+        for (idx, (p, l)) in near_places.iter().zip(near_leaves).enumerate() {
+            near_map.insert((cmap[&(p.row, l.rows())], cmap[&(p.col, l.cols())]), idx);
+        }
+        let mut far_map = HashMap::with_capacity(far.len());
+        for (idx, fb) in far.iter().enumerate() {
+            far_map.insert((fb.row, fb.col), idx);
+        }
+        BlockMaps {
+            near: near_map,
+            far: far_map,
+            mirrored: matrix.is_symmetric(),
+        }
     }
-    let mut far_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(far.len());
-    for (idx, fb) in far.iter().enumerate() {
-        far_map.insert((fb.row, fb.col), idx);
-    }
 
-    let mut out = StructuralTree {
-        nodes: Vec::new(),
-        node_clusters: Vec::new(),
-        places: Vec::new(),
-        leaf_clusters: Vec::new(),
-        leaf_is_far: Vec::new(),
-        leaf_h1_scalars: Vec::new(),
-    };
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit<T: Scalar>(
-        clusters: &[super::Cluster],
+    fn visit_tree<T: Scalar>(
+        &self,
+        tree: &ClusterTree,
         row_basis: &ClusterBasis<T>,
         col_basis: &ClusterBasis<T>,
-        mirrored: bool,
-        near_map: &HashMap<(usize, usize), usize>,
-        far_map: &HashMap<(usize, usize), usize>,
         (r_cl, c_cl): (usize, usize),
         out: &mut StructuralTree,
     ) -> usize {
+        let clusters = tree.clusters();
         let at = out.nodes.len();
         let (rc, cc) = (clusters[r_cl], clusters[c_cl]);
         out.nodes.push(Node {
@@ -364,16 +277,13 @@ fn build_structural_tree<T: Scalar>(matrix: &H2Matrix<T>) -> Result<StructuralTr
         });
         out.node_clusters.push((r_cl, c_cl));
 
-        let near_hit = lookup_mirrored(near_map, mirrored, r_cl, c_cl).is_some();
-        let far_hit = lookup_mirrored(far_map, mirrored, r_cl, c_cl).is_some();
+        let near_hit = lookup_mirrored(&self.near, self.mirrored, r_cl, c_cl);
+        let far_hit = lookup_mirrored(&self.far, self.mirrored, r_cl, c_cl);
 
-        if !near_hit && !far_hit {
+        if near_hit.is_none() && far_hit.is_none() {
             if let (Some((r0, r1)), Some((c0, c1))) = (rc.children, cc.children) {
-                let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)].map(|pair| {
-                    visit(
-                        clusters, row_basis, col_basis, mirrored, near_map, far_map, pair, out,
-                    )
-                });
+                let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)]
+                    .map(|pair| self.visit_tree(tree, row_basis, col_basis, pair, out));
                 out.nodes[at].kind = Kind::Split(kids);
                 return at;
             }
@@ -386,93 +296,179 @@ fn build_structural_tree<T: Scalar>(matrix: &H2Matrix<T>) -> Result<StructuralTr
             col: cc.start,
         });
         out.leaf_clusters.push((r_cl, c_cl));
-        if far_hit {
+        if let Some((idx, transposed)) = near_hit {
+            out.leaf_sources.push(LeafSource::Near { idx, transposed });
+            out.leaf_h1_scalars.push(0);
+        } else if let Some((idx, transposed)) = far_hit {
             let rank = row_basis.rank(r_cl).min(col_basis.rank(c_cl));
-            out.leaf_is_far.push(true);
+            out.leaf_sources.push(LeafSource::Far { idx, transposed });
             out.leaf_h1_scalars.push((rc.len + cc.len) * rank);
         } else {
-            out.leaf_is_far.push(false);
+            out.leaf_sources.push(LeafSource::Unbalanced);
             out.leaf_h1_scalars.push(0);
         }
         at
     }
 
-    visit(
-        clusters,
-        row_basis,
-        col_basis,
-        mirrored,
-        &near_map,
-        &far_map,
-        (0, 0),
-        &mut out,
-    );
-    Ok(out)
-}
-
-fn collect_far_summary(
-    nodes: &[Node],
-    leaf_is_far: &[bool],
-    leaf_h1_scalars: &[usize],
-    at: usize,
-) -> (usize, usize) {
-    match nodes[at].kind {
-        Kind::Leaf(leaf) => (usize::from(leaf_is_far[leaf]), leaf_h1_scalars[leaf]),
-        Kind::Split(kids) => {
-            let mut count = 0usize;
-            let mut sc = 0usize;
-            for kid in kids {
-                let (c, s) = collect_far_summary(nodes, leaf_is_far, leaf_h1_scalars, kid);
-                count += c;
-                sc += s;
+    fn assemble_unbalanced<T: Scalar>(
+        &self,
+        tree: &ClusterTree,
+        row_basis: &ClusterBasis<T>,
+        col_basis: &ClusterBasis<T>,
+        near_slots: &[Option<Held<T>>],
+        far_slots: &[Option<FarBlock<T>>],
+        (r_cl, c_cl): (usize, usize),
+    ) -> Leaf<T> {
+        let clusters = tree.clusters();
+        let (rc, cc) = (clusters[r_cl], clusters[c_cl]);
+        let mut out = Mat::zeros(rc.len, cc.len);
+        let mut stack = vec![(r_cl, c_cl, 0usize, 0usize)];
+        while let Some((r, c, ro, co)) = stack.pop() {
+            let (ri, ci) = (clusters[r], clusters[c]);
+            if let Some((idx, transposed)) = lookup_mirrored(&self.near, self.mirrored, r, c) {
+                if let Some(held) = &near_slots[idx] {
+                    held.write_to_dense(transposed, out.as_mut().sub(ro, ri.len, co, ci.len));
+                    continue;
+                }
             }
-            (count, sc)
+            if let Some((idx, transposed)) = lookup_mirrored(&self.far, self.mirrored, r, c) {
+                if let Some(fb) = &far_slots[idx] {
+                    let lr = coupling_to_low_rank_with(
+                        &fb.coupling,
+                        transposed,
+                        |a| row_basis.apply_cluster(r, a),
+                        |b| col_basis.apply_cluster(c, b),
+                        || row_basis.expand(r),
+                        || col_basis.expand(c),
+                    );
+                    Leaf::LowRank(lr)
+                        .write_to_dense(false, out.as_mut().sub(ro, ri.len, co, ci.len));
+                    continue;
+                }
+            }
+            match (ri.children, ci.children) {
+                (Some((r0, r1)), None) => {
+                    let len0 = clusters[r0].len;
+                    stack.push((r0, c, ro, co));
+                    stack.push((r1, c, ro + len0, co));
+                }
+                (None, Some((c0, c1))) => {
+                    let len0 = clusters[c0].len;
+                    stack.push((r, c0, ro, co));
+                    stack.push((r, c1, ro, co + len0));
+                }
+                (Some((r0, r1)), Some((c0, c1))) => {
+                    let (rl0, cl0) = (clusters[r0].len, clusters[c0].len);
+                    stack.push((r0, c0, ro, co));
+                    stack.push((r0, c1, ro, co + cl0));
+                    stack.push((r1, c0, ro + rl0, co));
+                    stack.push((r1, c1, ro + rl0, co + cl0));
+                }
+                (None, None) => {}
+            }
         }
+        Leaf::Dense(out)
     }
 }
 
-fn collect_all_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
-    match nodes[at].kind {
-        Kind::Leaf(leaf) => out.push(leaf),
-        Kind::Split(kids) => {
-            for kid in kids {
-                collect_all_leaves(nodes, kid, out);
+struct StructuralTree {
+    nodes: Vec<Node>,
+    node_clusters: Vec<(usize, usize)>,
+    places: Vec<Place>,
+    leaf_clusters: Vec<(usize, usize)>,
+    leaf_sources: Vec<LeafSource>,
+    leaf_h1_scalars: Vec<usize>,
+}
+
+fn build_structural_tree<T: Scalar>(matrix: &H2Matrix<T>) -> (StructuralTree, BlockMaps) {
+    let maps = BlockMaps::from_matrix(matrix);
+    let row_basis = matrix.row_basis();
+    let col_basis = matrix.col_basis();
+    let mut out = StructuralTree {
+        nodes: Vec::new(),
+        node_clusters: Vec::new(),
+        places: Vec::new(),
+        leaf_clusters: Vec::new(),
+        leaf_sources: Vec::new(),
+        leaf_h1_scalars: Vec::new(),
+    };
+    maps.visit_tree(row_basis.tree(), row_basis, col_basis, (0, 0), &mut out);
+    (out, maps)
+}
+
+fn tree_height(tree: &ClusterTree) -> usize {
+    let clusters = tree.clusters();
+    if clusters.is_empty() {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut current = vec![0usize];
+    while !current.is_empty() {
+        depth += 1;
+        let mut next = Vec::new();
+        for &c in &current {
+            if let Some((c0, c1)) = clusters[c].children {
+                next.push(c0);
+                next.push(c1);
             }
         }
+        current = next;
     }
+    depth
 }
 
 fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<bool>) {
+    let n_nodes = st.nodes.len();
+    let mut summary = vec![(0usize, 0usize); n_nodes];
+    for at in (0..n_nodes).rev() {
+        summary[at] = match st.nodes[at].kind {
+            Kind::Leaf(leaf) => (
+                usize::from(matches!(st.leaf_sources[leaf], LeafSource::Far { .. })),
+                st.leaf_h1_scalars[leaf],
+            ),
+            Kind::Split(kids) => {
+                let mut count = 0usize;
+                let mut sc = 0usize;
+                for kid in kids {
+                    count += summary[kid].0;
+                    sc += summary[kid].1;
+                }
+                (count, sc)
+            }
+        };
+    }
+
     let mut specs = Vec::new();
-    let mut panel_of_node = vec![None; st.nodes.len()];
-    let mut barriers = vec![false; st.nodes.len()];
+    let mut panel_of_node = vec![None; n_nodes];
+    let mut barriers = vec![false; n_nodes];
 
     fn mark(
         st: &StructuralTree,
+        summary: &[(usize, usize)],
         at: usize,
         is_lower: bool,
         specs: &mut Vec<PanelSpec>,
         panel_of_node: &mut [Option<usize>],
         barriers: &mut [bool],
     ) {
-        let (far_count, h1_sc) =
-            collect_far_summary(&st.nodes, &st.leaf_is_far, &st.leaf_h1_scalars, at);
-        if far_count == 0 {
+        let (far_count, h1_sc) = summary[at];
+        if far_count <= 1 {
             return;
         }
-        if let Kind::Split(kids) = st.nodes[at].kind {
-            if far_count > 1 && h1_sc > COUPLING_SCHEDULE_MIN_SCALARS {
-                for kid in kids {
-                    mark(st, kid, is_lower, specs, panel_of_node, barriers);
-                }
-                return;
+        let Kind::Split(kids) = st.nodes[at].kind else {
+            return;
+        };
+        if h1_sc > COUPLING_SCHEDULE_MIN_SCALARS && kids.iter().any(|&kid| summary[kid].0 > 1) {
+            for kid in kids {
+                mark(st, summary, kid, is_lower, specs, panel_of_node, barriers);
             }
-            barriers[at] = true;
+            return;
         }
+        barriers[at] = true;
         let id = specs.len();
         let (row_root, col_root) = st.node_clusters[at];
         let mut leaves = Vec::new();
-        collect_all_leaves(&st.nodes, at, &mut leaves);
+        collect_leaves(&st.nodes, at, &mut leaves);
         panel_of_node[at] = Some(id);
         specs.push(PanelSpec {
             row_root,
@@ -490,6 +486,7 @@ fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<
         };
         mark(
             st,
+            &summary,
             kids[1],
             false,
             &mut specs,
@@ -498,6 +495,7 @@ fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<
         );
         mark(
             st,
+            &summary,
             kids[2],
             true,
             &mut specs,
@@ -510,16 +508,6 @@ fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<
     (specs, panel_of_node, barriers)
 }
 
-fn transpose_leaf<T: Scalar>(leaf: Leaf<T>) -> Leaf<T> {
-    match leaf {
-        Leaf::Dense(m) => Leaf::Dense(Mat::from_fn(m.cols(), m.rows(), |i, j| m[(j, i)])),
-        Leaf::LowRank(lr) => {
-            let (u, v) = lr.factors();
-            Leaf::LowRank(LowRank::from_mats(v.to_mat(), u.to_mat()))
-        }
-    }
-}
-
 struct BuiltLeaves<T: Scalar> {
     row_basis: ClusterBasis<T>,
     col_basis: Option<ClusterBasis<T>>,
@@ -527,90 +515,75 @@ struct BuiltLeaves<T: Scalar> {
     diag_sq: f64,
 }
 
-type BlockLookup<'a, V> = (&'a HashMap<(usize, usize), usize>, &'a [Option<V>]);
-type MergedSide<T> = (ClusterBasis<T>, ClusterBasis<T>, Vec<(usize, FarBlock<T>)>);
-
 fn build_block_leaves<T: Scalar>(
     parts: H2Parts<T>,
     st: &StructuralTree,
+    maps: &BlockMaps,
 ) -> Result<BuiltLeaves<T>, RslabError> {
     let H2Parts {
         row_basis,
         col_basis,
         mirrored,
-        near_places,
         near_leaves,
         far,
     } = parts;
     let tree = row_basis.tree();
-    let cmap = cluster_map(tree);
-
     let mut near_slots: Vec<Option<Held<T>>> = near_leaves.into_iter().map(Some).collect();
-    let mut near_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(near_slots.len());
-    for (idx, (p, slot)) in near_places.iter().zip(&near_slots).enumerate() {
-        if let Some(l) = slot {
-            near_map.insert((cmap[&(p.row, l.rows())], cmap[&(p.col, l.cols())]), idx);
-        }
-    }
-
     let mut far_slots: Vec<Option<FarBlock<T>>> = far.into_iter().map(Some).collect();
-    let mut far_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(far_slots.len());
-    for (idx, slot) in far_slots.iter().enumerate() {
-        if let Some(fb) = slot {
-            far_map.insert((fb.row, fb.col), idx);
-        }
-    }
 
     let missing = || RslabError::InvalidInput("duplicate or missing H2 block leaf".to_string());
     let mut leaves: Vec<BlockLeaf<T>> = Vec::with_capacity(st.leaf_clusters.len());
     let mut diag_sq = 0.0_f64;
 
-    for &(r_cl, c_cl) in &st.leaf_clusters {
-        if let Some((idx, transposed)) = lookup_mirrored(&near_map, mirrored, r_cl, c_cl) {
-            let held = if transposed {
-                let orig = near_slots[idx].as_ref().ok_or_else(missing)?.clone().full();
-                Held::Full(transpose_leaf(orig))
-            } else if mirrored && r_cl != c_cl {
-                near_slots[idx].as_ref().ok_or_else(missing)?.clone()
-            } else {
-                near_slots[idx].take().ok_or_else(missing)?
-            };
-            if r_cl == c_cl {
-                let f = held.frobenius();
-                diag_sq += f * f;
+    for (&(r_cl, c_cl), &src) in st.leaf_clusters.iter().zip(&st.leaf_sources) {
+        match src {
+            LeafSource::Near { idx, transposed } => {
+                let held = if transposed {
+                    let orig = near_slots[idx].as_ref().ok_or_else(missing)?.clone().full();
+                    Held::Full(orig.transposed())
+                } else if mirrored && r_cl != c_cl {
+                    near_slots[idx].as_ref().ok_or_else(missing)?.clone()
+                } else {
+                    near_slots[idx].take().ok_or_else(missing)?
+                };
+                if r_cl == c_cl {
+                    let f = held.frobenius();
+                    diag_sq += f * f;
+                }
+                leaves.push(BlockLeaf::InputNear(held));
             }
-            leaves.push(BlockLeaf::Dense(held));
-        } else if let Some((idx, transposed)) = lookup_mirrored(&far_map, mirrored, r_cl, c_cl) {
-            let coupling = if transposed || (mirrored && r_cl != c_cl) {
-                far_slots[idx]
-                    .as_ref()
-                    .ok_or_else(missing)?
-                    .coupling
-                    .clone()
-            } else {
-                far_slots[idx].take().ok_or_else(missing)?.coupling
-            };
-            leaves.push(BlockLeaf::InputFar {
-                row: r_cl,
-                col: c_cl,
-                coupling,
-                transposed,
-            });
-        } else {
-            let dense = assemble_unbalanced_leaf(
-                tree,
-                &row_basis,
-                col_basis.as_ref().unwrap_or(&row_basis),
-                mirrored,
-                (&near_map, &near_slots),
-                (&far_map, &far_slots),
-                (r_cl, c_cl),
-            );
-            if r_cl == c_cl {
-                let f = dense.frobenius();
-                diag_sq += f * f;
+            LeafSource::Far { idx, transposed } => {
+                let coupling = if transposed || (mirrored && r_cl != c_cl) {
+                    far_slots[idx]
+                        .as_ref()
+                        .ok_or_else(missing)?
+                        .coupling
+                        .clone()
+                } else {
+                    far_slots[idx].take().ok_or_else(missing)?.coupling
+                };
+                leaves.push(BlockLeaf::InputFar {
+                    row: r_cl,
+                    col: c_cl,
+                    coupling,
+                    transposed,
+                });
             }
-            leaves.push(BlockLeaf::Dense(Held::Full(dense)));
+            LeafSource::Unbalanced => {
+                let dense = maps.assemble_unbalanced(
+                    tree,
+                    &row_basis,
+                    col_basis.as_ref().unwrap_or(&row_basis),
+                    &near_slots,
+                    &far_slots,
+                    (r_cl, c_cl),
+                );
+                if r_cl == c_cl {
+                    let f = dense.frobenius();
+                    diag_sq += f * f;
+                }
+                leaves.push(BlockLeaf::InputNear(Held::Full(dense)));
+            }
         }
     }
 
@@ -622,62 +595,61 @@ fn build_block_leaves<T: Scalar>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assemble_unbalanced_leaf<T: Scalar>(
+fn compress_raw_into_panel<T: Scalar>(
     tree: &ClusterTree,
-    row_basis: &ClusterBasis<T>,
-    col_basis: &ClusterBasis<T>,
-    mirrored: bool,
-    (near_map, near_slots): BlockLookup<'_, Held<T>>,
-    (far_map, far_slots): BlockLookup<'_, FarBlock<T>>,
-    (r_cl, c_cl): (usize, usize),
-) -> Leaf<T> {
-    let clusters = tree.clusters();
-    let (rc, cc) = (clusters[r_cl], clusters[c_cl]);
-    let mut out = Mat::zeros(rc.len, cc.len);
-    let mut stack = vec![(r_cl, c_cl, 0usize, 0usize)];
-    while let Some((r, c, ro, co)) = stack.pop() {
-        let (ri, ci) = (clusters[r], clusters[c]);
-        if let Some((idx, transposed)) = lookup_mirrored(near_map, mirrored, r, c) {
-            if let Some(held) = &near_slots[idx] {
-                held_write_to_dense(held, transposed, out.as_mut().sub(ro, ri.len, co, ci.len));
-                continue;
-            }
-        }
-        if let Some((idx, transposed)) = lookup_mirrored(far_map, mirrored, r, c) {
-            if let Some(fb) = &far_slots[idx] {
-                let lr = coupling_to_low_rank(
-                    row_basis.expand(r),
-                    col_basis.expand(c),
-                    &fb.coupling,
-                    transposed,
-                );
-                Leaf::LowRank(lr).write_to_dense(false, out.as_mut().sub(ro, ri.len, co, ci.len));
-                continue;
-            }
-        }
-        match (ri.children, ci.children) {
-            (Some((r0, r1)), None) => {
-                let len0 = clusters[r0].len;
-                stack.push((r0, c, ro, co));
-                stack.push((r1, c, ro + len0, co));
-            }
-            (None, Some((c0, c1))) => {
-                let len0 = clusters[c0].len;
-                stack.push((r, c0, ro, co));
-                stack.push((r, c1, ro, co + len0));
-            }
-            (Some((r0, r1)), Some((c0, c1))) => {
-                let (rl0, cl0) = (clusters[r0].len, clusters[c0].len);
-                stack.push((r0, c0, ro, co));
-                stack.push((r0, c1, ro, co + cl0));
-                stack.push((r1, c0, ro + rl0, co));
-                stack.push((r1, c1, ro + rl0, co + cl0));
-            }
-            (None, None) => {}
-        }
+    (row_root, col_root): (usize, usize),
+    is_lower: bool,
+    raw: Vec<RawFar<T>>,
+    far_orig_leaves: Vec<usize>,
+    near_leaves: Vec<(usize, usize, usize)>,
+    (opts, height_hint, parallel_depth): (&H2Options, usize, usize),
+) -> Result<PanelH2<T>, RslabError> {
+    let row_basis = SubtreeBasis::build_from_blocks(
+        tree,
+        row_root,
+        &raw,
+        false,
+        opts,
+        Some(height_hint),
+        parallel_depth,
+    )?;
+    let col_basis = SubtreeBasis::build_from_blocks(
+        tree,
+        col_root,
+        &raw,
+        true,
+        opts,
+        Some(height_hint),
+        parallel_depth,
+    )?;
+
+    let mut far = Vec::with_capacity(raw.len());
+    for item in raw {
+        let (u, v) = item.block.factors();
+        let u_hat = row_basis.project(tree, item.row, u);
+        let v_hat = col_basis.project(tree, item.col, v);
+        drop(item.block);
+        let r = u_hat.cols();
+        let coupling = if r > 0 && r < u_hat.rows().min(v_hat.rows()) {
+            Held::Full(Leaf::LowRank(LowRank::from_mats(u_hat, v_hat)))
+        } else {
+            coupling_from_projected(u_hat, v_hat, false)
+        };
+        far.push(FarBlock {
+            row: item.row,
+            col: item.col,
+            coupling,
+        });
     }
-    Leaf::Dense(out)
+
+    Ok(PanelH2 {
+        is_lower,
+        row_basis,
+        col_basis,
+        far,
+        far_orig_leaves,
+        near_leaves,
+    })
 }
 
 struct H2Store<'a, T: Scalar> {
@@ -685,15 +657,14 @@ struct H2Store<'a, T: Scalar> {
     tree: &'a ClusterTree,
     places: &'a [Place],
     leaf_clusters: &'a [(usize, usize)],
-    leaf_is_far: &'a [bool],
     input_row_basis: &'a ClusterBasis<T>,
     input_col_basis: &'a ClusterBasis<T>,
     panel_specs: &'a [PanelSpec],
     panel_of_node: &'a [Option<usize>],
     panels: Vec<OnceLock<PanelH2<T>>>,
     leaves: Ordered<BlockLeaf<T>>,
-    l_bound: Bound,
-    u_bound: Bound,
+    basis_opts: H2Options,
+    full_height: usize,
 }
 
 impl<T: Scalar> H2Store<'_, T> {
@@ -713,9 +684,10 @@ impl<T: Scalar> H2Store<'_, T> {
             // and no external op reads any leaf of this panel until it returns.
             let slot = unsafe { self.leaves.write(leaf_idx) };
             match slot {
-                BlockLeaf::SolvedLowRank(_) => {
-                    let prev = std::mem::replace(slot, BlockLeaf::Empty);
-                    if let BlockLeaf::SolvedLowRank(Leaf::LowRank(block)) = prev {
+                BlockLeaf::Solved(Leaf::LowRank(_)) => {
+                    if let BlockLeaf::Solved(Leaf::LowRank(block)) =
+                        std::mem::replace(slot, BlockLeaf::Empty)
+                    {
                         let (row, col) = self.leaf_clusters[leaf_idx];
                         far_orig_leaves.push(leaf_idx);
                         raw.push(RawFar {
@@ -726,7 +698,7 @@ impl<T: Scalar> H2Store<'_, T> {
                         });
                     }
                 }
-                BlockLeaf::Dense(_) => {
+                BlockLeaf::Solved(Leaf::Dense(_)) => {
                     let place = self.places[leaf_idx];
                     near_leaves.push((leaf_idx, place.row - row_origin, place.col - col_origin));
                 }
@@ -734,34 +706,17 @@ impl<T: Scalar> H2Store<'_, T> {
             }
         }
 
-        let panel_bound = if spec.is_lower {
-            self.l_bound
-        } else {
-            self.u_bound
-        };
-        let opts = H2Options::with_bound(panel_bound).with_weight(BasisWeight::Global);
-        let row_basis =
-            SubtreeBasis::build_from_blocks(self.tree, spec.row_root, &raw, false, &opts)?;
-        let col_basis =
-            SubtreeBasis::build_from_blocks(self.tree, spec.col_root, &raw, true, &opts)?;
+        let panel = compress_raw_into_panel(
+            self.tree,
+            (spec.row_root, spec.col_root),
+            spec.is_lower,
+            raw,
+            far_orig_leaves.clone(),
+            near_leaves,
+            (&self.basis_opts, self.full_height, 0),
+        )?;
 
-        let mut far = Vec::with_capacity(raw.len());
-        for (far_idx, (item, &orig_leaf)) in raw.into_iter().zip(&far_orig_leaves).enumerate() {
-            let (u, v) = item.block.factors();
-            let u_hat = row_basis.project(self.tree, item.row, u);
-            let v_hat = col_basis.project(self.tree, item.col, v);
-            drop(item.block);
-            let r = u_hat.cols();
-            let coupling = if r > 0 && r < u_hat.rows().min(v_hat.rows()) {
-                Held::Full(Leaf::LowRank(LowRank::from_mats(u_hat, v_hat)))
-            } else {
-                coupling_from_projected(u_hat, v_hat, false)
-            };
-            far.push(FarBlock {
-                row: item.row,
-                col: item.col,
-                coupling,
-            });
+        for (far_idx, &orig_leaf) in far_orig_leaves.iter().enumerate() {
             // SAFETY: same barrier exclusivity as above.
             let slot = unsafe { self.leaves.write(orig_leaf) };
             *slot = BlockLeaf::PanelFar {
@@ -770,14 +725,7 @@ impl<T: Scalar> H2Store<'_, T> {
             };
         }
 
-        let _ = self.panels[panel_id].set(PanelH2 {
-            is_lower: spec.is_lower,
-            row_basis,
-            col_basis,
-            far,
-            far_orig_leaves,
-            near_leaves,
-        });
+        let _ = self.panels[panel_id].set(panel);
         Ok(())
     }
 }
@@ -796,14 +744,13 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
         }
         match self.nodes[at].kind {
             Kind::Leaf(leaf) => match self.leaves.read(leaf) {
-                BlockLeaf::Dense(held) => held_apply_add(held, transposed, alpha, x, y),
-                BlockLeaf::SolvedLowRank(l) => l.apply_add(transposed, alpha, x, y),
+                BlockLeaf::Solved(l) => l.apply_add(transposed, alpha, x, y),
                 BlockLeaf::PanelFar { panel, far_idx } => {
                     if let Some(p) = self.panels[*panel].get() {
                         p.apply_single_far(self.tree, *far_idx, transposed, alpha, x, y);
                     }
                 }
-                BlockLeaf::Empty | BlockLeaf::InputFar { .. } => {}
+                BlockLeaf::Empty | BlockLeaf::InputNear(_) | BlockLeaf::InputFar { .. } => {}
             },
             Kind::Split(kids) => {
                 split_apply_add(
@@ -824,15 +771,14 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
     fn to_dense(&self, at: usize, transposed: bool, out: MatMut<'_, T>) {
         match self.nodes[at].kind {
             Kind::Leaf(leaf) => match self.leaves.read(leaf) {
-                BlockLeaf::Dense(held) => held_write_to_dense(held, transposed, out),
-                BlockLeaf::SolvedLowRank(l) => l.write_to_dense(transposed, out),
+                BlockLeaf::Solved(l) => l.write_to_dense(transposed, out),
                 BlockLeaf::PanelFar { panel, far_idx } => {
                     if let Some(p) = self.panels[*panel].get() {
                         Leaf::LowRank(p.far_low_rank(self.tree, *far_idx))
                             .write_to_dense(transposed, out);
                     }
                 }
-                BlockLeaf::Empty | BlockLeaf::InputFar { .. } => {}
+                BlockLeaf::Empty | BlockLeaf::InputNear(_) | BlockLeaf::InputFar { .. } => {}
             },
             Kind::Split(kids) => {
                 split_to_dense(self.nodes, kids, transposed, out, &|c, t, o| {
@@ -842,31 +788,57 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
         }
     }
 
-    fn leaf_view(&self, at: usize) -> Option<LeafRef<'_, T>> {
+    fn block_kind(&self, at: usize) -> BlockKind {
+        let Some(node) = self.nodes.get(at) else {
+            return BlockKind::Split;
+        };
+        let Kind::Leaf(leaf) = node.kind else {
+            return BlockKind::Split;
+        };
+        match self.leaves.read(leaf) {
+            BlockLeaf::Solved(Leaf::Dense(_)) => BlockKind::Dense,
+            BlockLeaf::Solved(Leaf::LowRank(lr)) => BlockKind::LowRank(lr.rank()),
+            BlockLeaf::PanelFar { panel, far_idx } => {
+                self.panels[*panel].get().map_or(BlockKind::Split, |p| {
+                    BlockKind::LowRank(p.far_rank(*far_idx))
+                })
+            }
+            BlockLeaf::Empty | BlockLeaf::InputNear(_) | BlockLeaf::InputFar { .. } => {
+                BlockKind::Split
+            }
+        }
+    }
+
+    fn dense_leaf(&self, at: usize) -> Option<&Mat<T>> {
         let Kind::Leaf(leaf) = self.nodes.get(at)?.kind else {
             return None;
         };
         match self.leaves.read(leaf) {
-            BlockLeaf::Dense(Held::Full(l)) | BlockLeaf::SolvedLowRank(l) => {
-                Some(LeafRef::Borrowed(l))
-            }
-            BlockLeaf::Dense(held) => Some(LeafRef::Owned(held.clone().full())),
+            BlockLeaf::Solved(Leaf::Dense(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn low_rank_leaf(&self, at: usize) -> Option<LowRankRef<'_, T>> {
+        let Kind::Leaf(leaf) = self.nodes.get(at)?.kind else {
+            return None;
+        };
+        match self.leaves.read(leaf) {
+            BlockLeaf::Solved(Leaf::LowRank(lr)) => Some(LowRankRef::Borrowed(lr)),
             BlockLeaf::PanelFar { panel, far_idx } => {
                 let p = self.panels[*panel].get()?;
-                Some(LeafRef::Owned(Leaf::LowRank(
-                    p.far_low_rank(self.tree, *far_idx),
-                )))
+                Some(LowRankRef::Owned(p.far_low_rank(self.tree, *far_idx)))
             }
-            BlockLeaf::Empty | BlockLeaf::InputFar { .. } => None,
+            _ => None,
         }
     }
 
     fn take_for_factor(&self, leaf: usize) -> Result<Leaf<T>, RslabError> {
-        // SAFETY: Plan::graph schedules Factor after all updates to leaf
-        // and before all downstream reads of leaf.
+        // SAFETY: Plan::graph_with_barriers schedules Factor after all updates
+        // to leaf and before all downstream reads of leaf.
         let slot = unsafe { self.leaves.write(leaf) };
         match std::mem::replace(slot, BlockLeaf::Empty) {
-            BlockLeaf::Dense(held) => Ok(held.full()),
+            BlockLeaf::InputNear(held) => Ok(held.full()),
             _ => Err(RslabError::InvalidInput(
                 "a block of a cluster with itself is admissible".to_string(),
             )),
@@ -874,23 +846,25 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
     }
 
     fn take_for_solve(&self, leaf: usize, bound: Bound) -> Result<Leaf<T>, RslabError> {
-        // SAFETY: Plan::graph schedules Solve after all updates to leaf
-        // and before all reads of leaf.
+        // SAFETY: Plan::graph_with_barriers schedules Solve after all updates
+        // to leaf and before all reads of leaf.
         let slot = unsafe { self.leaves.write(leaf) };
         match std::mem::replace(slot, BlockLeaf::Empty) {
-            BlockLeaf::Dense(held) => Ok(held.full()),
+            BlockLeaf::InputNear(held) => Ok(held.full()),
             BlockLeaf::InputFar {
                 row,
                 col,
                 coupling,
                 transposed,
             } => {
-                let u_basis = self.input_row_basis.expand(row);
-                let v_basis = self.input_col_basis.expand(col);
-                let mut lr = coupling_to_low_rank(u_basis, v_basis, &coupling, transposed);
-                drop(coupling);
-                lr.truncate_to(bound)?;
-                Ok(Leaf::LowRank(lr))
+                let clusters = self.tree.clusters();
+                let (m, n) = (clusters[row].len, clusters[col].len);
+                let Some((u_c, v_c)) = truncate_coupling(coupling, transposed, bound)? else {
+                    return Ok(Leaf::LowRank(LowRank::zero(m, n)));
+                };
+                let u = self.input_row_basis.apply_cluster(row, u_c.as_ref());
+                let v = self.input_col_basis.apply_cluster(col, v_c.as_ref());
+                Ok(Leaf::LowRank(LowRank::from_mats(u, v)))
             }
             _ => Err(RslabError::InvalidInput(
                 "unexpected leaf state during H2 LU solve".to_string(),
@@ -898,16 +872,10 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
         }
     }
 
-    fn finish_solve(&self, block: usize, leaf: usize, solved: Leaf<T>) -> Result<(), RslabError> {
+    fn finish_solve(&self, _block: usize, leaf: usize, solved: Leaf<T>) -> Result<(), RslabError> {
         // SAFETY: exclusive ownership of leaf during Solve.
         let slot = unsafe { self.leaves.write(leaf) };
-        *slot = match solved {
-            Leaf::LowRank(_) if self.leaf_is_far[leaf] => BlockLeaf::SolvedLowRank(solved),
-            other => BlockLeaf::Dense(Held::Full(other)),
-        };
-        if let Some(panel_id) = self.panel_of_node[block] {
-            self.compress_panel(panel_id)?;
-        }
+        *slot = BlockLeaf::Solved(solved);
         Ok(())
     }
 
@@ -919,43 +887,84 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
     }
 }
 
+type MergedSide<T> = (ClusterBasis<T>, ClusterBasis<T>, Vec<(usize, FarBlock<T>)>);
+
 fn merge_side_panels<T: Scalar>(
     tree: &ClusterTree,
-    panels: Vec<PanelH2<T>>,
-    bound: Bound,
+    mut panels: Vec<PanelH2<T>>,
+    opts: &H2Options,
 ) -> Result<MergedSide<T>, RslabError> {
-    let total_far: usize = panels.iter().map(|p| p.far.len()).sum();
-    let work = Work::of(total_far.max(1) as f64, APPLY_RATE.of::<T>());
+    let n_clusters = tree.clusters().len();
+    if panels.is_empty() {
+        let empty = ClusterBasis::from_core(tree.clone(), SubtreeBasis::empty(tree));
+        return Ok((empty.clone(), empty, Vec::new()));
+    }
+    if panels.len() == 1
+        && panels[0].row_basis.is_full_tree(n_clusters)
+        && panels[0].col_basis.is_full_tree(n_clusters)
+    {
+        let panel = panels.remove(0);
+        let row_basis = ClusterBasis::from_core(tree.clone(), panel.row_basis);
+        let col_basis = ClusterBasis::from_core(tree.clone(), panel.col_basis);
+        let far = panel.far_orig_leaves.into_iter().zip(panel.far).collect();
+        return Ok((row_basis, col_basis, far));
+    }
+
+    let weight_flops = |use_col: bool| -> Work {
+        let flops: usize = panels
+            .iter()
+            .map(|p| {
+                let b = if use_col { &p.col_basis } else { &p.row_basis };
+                let c_sc: usize = p.far.iter().map(|fb| fb.coupling.stored()).sum();
+                let max_r = p
+                    .far
+                    .iter()
+                    .map(|fb| coupling_rank(&fb.coupling))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                b.stored().saturating_add(c_sc).saturating_mul(max_r)
+            })
+            .sum();
+        Work::of(flops.max(1) as f64, APPLY_RATE.of::<T>())
+    };
 
     let (row_basis, row_transforms) = {
-        let row_weights: Vec<Vec<Mat<T>>> = map(panels.len(), work, |i| {
+        let row_weights: Vec<Vec<Mat<T>>> = map(panels.len(), weight_flops(false), |i| {
             panels[i]
                 .row_basis
-                .compute_coupling_weights(tree, &panels[i].far, false)
+                .compute_coupling_weights(tree, &panels[i].far, false, opts.weight)
         });
         let row_refs: Vec<&SubtreeBasis<T>> = panels.iter().map(|p| &p.row_basis).collect();
-        merge_subtree_bases(tree.clone(), &row_refs, &row_weights, bound)?
+        merge_subtree_bases(tree.clone(), &row_refs, &row_weights, opts.basis_bound)?
     };
     let (col_basis, col_transforms) = {
-        let col_weights: Vec<Vec<Mat<T>>> = map(panels.len(), work, |i| {
+        let col_weights: Vec<Vec<Mat<T>>> = map(panels.len(), weight_flops(true), |i| {
             panels[i]
                 .col_basis
-                .compute_coupling_weights(tree, &panels[i].far, true)
+                .compute_coupling_weights(tree, &panels[i].far, true, opts.weight)
         });
         let col_refs: Vec<&SubtreeBasis<T>> = panels.iter().map(|p| &p.col_basis).collect();
-        merge_subtree_bases(tree.clone(), &col_refs, &col_weights, bound)?
+        merge_subtree_bases(tree.clone(), &col_refs, &col_weights, opts.basis_bound)?
     };
 
+    let total_far: usize = panels.iter().map(|p| p.far.len()).sum();
     let mut tasks: Vec<(usize, usize, usize, usize, FarBlock<T>)> = Vec::with_capacity(total_far);
+    let mut xform_flops = 0usize;
     for (p_idx, panel) in panels.into_iter().enumerate() {
         for (fb, orig_leaf) in panel.far.into_iter().zip(panel.far_orig_leaves) {
             let rl = panel.row_basis.local_of(fb.row).unwrap_or(0);
             let cl = panel.col_basis.local_of(fb.col).unwrap_or(0);
+            let kr = row_transforms[p_idx][rl].rows();
+            let kc = col_transforms[p_idx][cl].rows();
+            xform_flops =
+                xform_flops.saturating_add(fb.coupling.stored().saturating_mul(kr.max(kc).max(1)));
             tasks.push((orig_leaf, p_idx, rl, cl, fb));
         }
     }
+    let xform_work = Work::of(xform_flops.max(1) as f64, APPLY_RATE.of::<T>());
     let merged_far: Vec<(usize, FarBlock<T>)> =
-        map_owned(tasks, work, |(orig_leaf, p_idx, rl, cl, fb)| {
+        map_owned(tasks, xform_work, |(orig_leaf, p_idx, rl, cl, fb)| {
             let t_r = row_transforms[p_idx][rl].as_ref();
             let t_c = col_transforms[p_idx][cl].as_ref();
             let coupling = transform_coupling(&fb.coupling, t_r, t_c);
@@ -1030,7 +1039,7 @@ impl<T: Scalar> H2Matrix<T> {
     /// input-rank estimate on matrices with significant rank growth.
     pub fn lu_memory_plan(&self, tol: f64, nrhs: usize) -> Result<MemoryPlan, RslabError> {
         validate_square(self)?;
-        let st = build_structural_tree(self)?;
+        let (st, _) = build_structural_tree(self);
         let plan = Plan::new(&st.nodes)?;
         let (panel_specs, _, _) = plan_panels(&st);
 
@@ -1041,10 +1050,10 @@ impl<T: Scalar> H2Matrix<T> {
         let mut pivot_scalars = 0u64;
         let mut near_scalars = 0u64;
         let mut far_coupling_scalars = 0u64;
-        for (leaf_idx, &(r_cl, c_cl)) in st.leaf_clusters.iter().enumerate() {
+        for (&(r_cl, c_cl), &src) in st.leaf_clusters.iter().zip(&st.leaf_sources) {
             let rc = self.row_basis().tree().clusters()[r_cl];
             let cc = self.row_basis().tree().clusters()[c_cl];
-            if st.leaf_is_far[leaf_idx] {
+            if matches!(src, LeafSource::Far { .. }) {
                 let kr = self.row_basis().rank(r_cl) as u64;
                 let kc = self.col_basis().rank(c_cl) as u64;
                 let max_c = (rc.len as u64) * (cc.len as u64);
@@ -1103,15 +1112,16 @@ impl<T: Scalar> H2Matrix<T> {
     /// into an [`H2Lu`] without materializing an intermediate
     /// [`HMatrix`](super::HMatrix) or [`HLu`](super::HLu).
     ///
-    /// Schur sums and upper (`U`) factor panels truncate at `tol` times the
+    /// Schur sums and off-diagonal leaves truncate at `tol` times the
     /// root-mean-square singular value scale of the diagonal leaves, matching
-    /// [`HMatrix::lu`](super::HMatrix::lu). Unit-lower (`L`) factor panels
-    /// truncate at `tol`, which keeps the factorization invariant under scalar
-    /// rescaling of the matrix. A diagonal pivot whose magnitude is at most
-    /// `floor` is raised to `floor` in its own direction.
+    /// [`HMatrix::lu`](super::HMatrix::lu). Nested `L` and `U` cluster bases
+    /// compress with per-block relative tolerance `tol`, matching
+    /// [`HLu::into_h2`](super::HLu::into_h2) and preserving invariance under
+    /// scalar rescaling. A diagonal pivot whose magnitude is at most `floor` is
+    /// raised to `floor` in its own direction.
     pub fn into_lu(self, tol: f64, floor: f64) -> Result<H2Lu<T>, RslabError> {
         validate_square(&self)?;
-        let st = build_structural_tree(&self)?;
+        let (st, maps) = build_structural_tree(&self);
         let (panel_specs, panel_of_node, barriers) = plan_panels(&st);
         let parts = self.into_parts();
         let BuiltLeaves {
@@ -1119,12 +1129,14 @@ impl<T: Scalar> H2Matrix<T> {
             col_basis: input_col_basis_opt,
             leaves,
             diag_sq,
-        } = build_block_leaves(parts, &st)?;
+        } = build_block_leaves(parts, &st, &maps)?;
+        drop(maps);
         let input_col_basis = input_col_basis_opt.as_ref().unwrap_or(&input_row_basis);
         let tree = input_row_basis.tree().clone();
+        let full_height = tree_height(&tree);
         let n = tree.n();
-        let l_bound = Bound::Absolute(tol);
-        let u_bound = Bound::Absolute(tol * (diag_sq / n.max(1) as f64).sqrt());
+        let elim_bound = Bound::Absolute(tol * (diag_sq / n.max(1) as f64).sqrt());
+        let basis_opts = H2Options::new(tol);
 
         let plan = Plan::new(&st.nodes)?;
         let (leaves, pivots, panels, raised) = {
@@ -1133,17 +1145,16 @@ impl<T: Scalar> H2Matrix<T> {
                 tree: &tree,
                 places: &st.places,
                 leaf_clusters: &st.leaf_clusters,
-                leaf_is_far: &st.leaf_is_far,
                 input_row_basis: &input_row_basis,
                 input_col_basis,
                 panel_specs: &panel_specs,
                 panel_of_node: &panel_of_node,
                 panels: (0..panel_specs.len()).map(|_| OnceLock::new()).collect(),
                 leaves: Ordered::new(leaves),
-                l_bound,
-                u_bound,
+                basis_opts,
+                full_height,
             };
-            let (pivots, raised) = run_elimination(&plan, &store, &barriers, u_bound, floor)?;
+            let (pivots, raised) = run_elimination(&plan, &store, &barriers, elim_bound, floor)?;
             let panels: Vec<PanelH2<T>> = store
                 .panels
                 .into_iter()
@@ -1165,30 +1176,81 @@ impl<T: Scalar> H2Matrix<T> {
             }
         }
 
-        let (l_row_basis, l_col_basis, l_far) = merge_side_panels(&tree, l_panels, l_bound)?;
-        let (u_row_basis, u_col_basis, u_far) = merge_side_panels(&tree, u_panels, u_bound)?;
-
         let n_orig = st.places.len();
         let mut orig_to_near: Vec<Option<usize>> = vec![None; n_orig];
         let mut orig_to_far: Vec<Option<usize>> = vec![None; n_orig];
         let mut near_places = Vec::new();
         let mut near_leaves = Vec::new();
         let mut final_pivots: Vec<Option<Lu<T>>> = Vec::with_capacity(n_orig);
+        let mut l_raw = Vec::new();
+        let mut l_raw_orig = Vec::new();
+        let mut u_raw = Vec::new();
+        let mut u_raw_orig = Vec::new();
 
-        for (orig_idx, ((place, leaf), pivot_cell)) in
-            st.places.into_iter().zip(leaves).zip(pivots).enumerate()
+        for (orig_idx, (((place, leaf), pivot_cell), &(row, col))) in st
+            .places
+            .into_iter()
+            .zip(leaves)
+            .zip(pivots)
+            .zip(&st.leaf_clusters)
+            .enumerate()
         {
             if let Some(lu) = pivot_cell.into_inner() {
                 final_pivots.push(Some(lu));
                 continue;
             }
             final_pivots.push(None);
-            if let BlockLeaf::Dense(held) = leaf {
-                orig_to_near[orig_idx] = Some(near_leaves.len());
-                near_places.push(place);
-                near_leaves.push(held);
+            match leaf {
+                BlockLeaf::Solved(Leaf::Dense(entries)) => {
+                    orig_to_near[orig_idx] = Some(near_leaves.len());
+                    near_places.push(place);
+                    near_leaves.push(Held::Full(Leaf::Dense(entries)));
+                }
+                BlockLeaf::Solved(Leaf::LowRank(block)) => {
+                    let item = RawFar {
+                        row,
+                        col,
+                        block,
+                        low_precision: false,
+                    };
+                    if place.row > place.col {
+                        l_raw_orig.push(orig_idx);
+                        l_raw.push(item);
+                    } else {
+                        u_raw_orig.push(orig_idx);
+                        u_raw.push(item);
+                    }
+                }
+                _ => {}
             }
         }
+
+        let par_depth = (threads().next_power_of_two().trailing_zeros() as usize) + 1;
+        if !l_raw.is_empty() {
+            l_panels.push(compress_raw_into_panel(
+                &tree,
+                (0, 0),
+                true,
+                l_raw,
+                l_raw_orig,
+                Vec::new(),
+                (&basis_opts, full_height, par_depth),
+            )?);
+        }
+        if !u_raw.is_empty() {
+            u_panels.push(compress_raw_into_panel(
+                &tree,
+                (0, 0),
+                false,
+                u_raw,
+                u_raw_orig,
+                Vec::new(),
+                (&basis_opts, full_height, par_depth),
+            )?);
+        }
+
+        let (l_row_basis, l_col_basis, l_far) = merge_side_panels(&tree, l_panels, &basis_opts)?;
+        let (u_row_basis, u_col_basis, u_far) = merge_side_panels(&tree, u_panels, &basis_opts)?;
 
         let mut far_couplings = Vec::with_capacity(l_far.len() + u_far.len());
         for (orig_idx, fb) in l_far.into_iter().chain(u_far) {
@@ -1196,16 +1258,18 @@ impl<T: Scalar> H2Matrix<T> {
             far_couplings.push(fb);
         }
 
-        Ok(H2Lu::from_parts(
-            tree.order().to_vec(),
-            [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
-            st.nodes,
-            final_pivots,
-            (near_places, near_leaves),
+        Ok(H2Lu::from_parts(H2LuParts {
+            order: tree.order().to_vec(),
+            bases: [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
+            nodes: st.nodes,
+            pivots: final_pivots,
+            near_places,
+            near_leaves,
             far_couplings,
-            (&orig_to_near, &orig_to_far),
+            orig_to_near: &orig_to_near,
+            orig_to_far: &orig_to_far,
             raised,
-        ))
+        }))
     }
 
     /// Factors this square or symmetric [`H2Matrix`] natively into an [`H2Lu`]

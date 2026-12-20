@@ -306,6 +306,13 @@ impl<T: Scalar> Held<T> {
         }
     }
 
+    pub(super) fn write_to_dense(&self, transposed: bool, out: MatMut<'_, T>) {
+        match self {
+            Held::Full(leaf) => leaf.write_to_dense(transposed, out),
+            Held::Low(_) => self.clone().full().write_to_dense(transposed, out),
+        }
+    }
+
     pub(super) fn is_low(&self) -> bool {
         matches!(self, Held::Low(_))
     }
@@ -397,6 +404,16 @@ impl<T: Scalar> Leaf<T> {
         match self {
             Leaf::Dense(_) => 0,
             Leaf::LowRank(block) => block.rank(),
+        }
+    }
+
+    pub(super) fn transposed(self) -> Self {
+        match self {
+            Leaf::Dense(m) => Leaf::Dense(Mat::from_fn(m.cols(), m.rows(), |i, j| m[(j, i)])),
+            Leaf::LowRank(lr) => {
+                let (u, v) = lr.into_factors();
+                Leaf::LowRank(LowRank::from_mats(v, u))
+            }
         }
     }
 

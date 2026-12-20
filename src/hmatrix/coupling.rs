@@ -5,20 +5,26 @@
 use std::collections::HashMap;
 
 use crate::constants::SINGLE_MARGIN;
-use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
+use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
+use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use rspool::{map, map_owned, Work};
 
-use super::basis::{ClusterBasis, H2Options, RawFar};
+use super::basis::{interaction_sample, BasisWeight, ClusterBasis, H2Options, RawFar};
 use super::low_rank::LowRank;
 use super::matrix::{Held, Leaf, APPLY_RATE, COPY_RATE};
 use super::tree::ClusterTree;
 
 fn push_promoted<T: Scalar>(src: MatRef<'_, T::Low>, wide: &mut Vec<T>) {
-    wide.extend(
-        (0..src.cols()).flat_map(|c| (0..src.rows()).map(move |r| T::promote(src.get(r, c)))),
-    );
+    wide.reserve(src.rows() * src.cols());
+    for c in 0..src.cols() {
+        if let Some(col) = src.col(c) {
+            wide.extend(col.iter().map(|&v| T::promote(v)));
+        } else {
+            wide.extend((0..src.rows()).map(|r| T::promote(src.get(r, c))));
+        }
+    }
 }
 
 pub(super) fn promote_mat<'a, T: Scalar>(
@@ -61,8 +67,9 @@ fn apply_factored_pair<T: Scalar>(
     }
     let cols = x.cols();
     let need = rank * cols;
-    inner_scratch.clear();
-    inner_scratch.resize(need, T::zero());
+    if inner_scratch.len() < need {
+        inner_scratch.resize(need, T::zero());
+    }
     let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
     gemm(inner.rb_mut(), false, right.t(), x, T::one());
     gemm(y, true, left, inner.rb(), alpha);
@@ -406,64 +413,165 @@ pub(super) fn rounding_threshold<T: Scalar>(
     Some(tol * rms / rounding)
 }
 
+pub(super) fn coupling_rank<T: Scalar>(coupling: &Held<T>) -> usize {
+    match coupling {
+        Held::Full(Leaf::Dense(s)) => s.rows().min(s.cols()),
+        Held::Low(Leaf::Dense(s)) => s.rows().min(s.cols()),
+        Held::Full(Leaf::LowRank(lr)) => lr.rank(),
+        Held::Low(Leaf::LowRank(lr)) => lr.rank(),
+    }
+}
+
+pub(super) type MatPair<T> = (Mat<T>, Mat<T>);
+
+pub(super) fn truncate_coupling<T: Scalar>(
+    coupling: Held<T>,
+    transposed: bool,
+    bound: Bound,
+) -> Result<Option<MatPair<T>>, RslabError> {
+    let lr = match coupling.full() {
+        Leaf::Dense(s) => {
+            let s_mat = if transposed {
+                Mat::from_fn(s.cols(), s.rows(), |i, j| s[(j, i)])
+            } else {
+                s
+            };
+            LowRank::from_dense_truncated(s_mat, bound)?
+        }
+        Leaf::LowRank(mut lr) => {
+            lr.truncate_to(bound)?;
+            if transposed {
+                let (u, v) = lr.into_factors();
+                LowRank::from_mats(v, u)
+            } else {
+                lr
+            }
+        }
+    };
+    if lr.rank() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(lr.into_factors()))
+}
+
+fn with_full_leaf<T: Scalar, R>(held: &Held<T>, f: impl FnOnce(&Leaf<T>, bool) -> R) -> R {
+    match held {
+        Held::Full(leaf) => f(leaf, false),
+        Held::Low(_) => f(&held.clone().full(), true),
+    }
+}
+
+pub(super) fn coupling_to_low_rank_with<T: Scalar>(
+    coupling: &Held<T>,
+    transposed: bool,
+    apply_row: impl FnOnce(MatRef<'_, T>) -> Mat<T>,
+    apply_col: impl FnOnce(MatRef<'_, T>) -> Mat<T>,
+    expand_row: impl FnOnce() -> Mat<T>,
+    expand_col: impl FnOnce() -> Mat<T>,
+) -> LowRank<T> {
+    with_full_leaf(coupling, |leaf, _| match leaf {
+        Leaf::Dense(s) => {
+            let s_ref = if transposed {
+                s.as_ref().t()
+            } else {
+                s.as_ref()
+            };
+            if s_ref.rows() == 0 || s_ref.cols() == 0 {
+                return LowRank::from_mats(
+                    apply_row(Mat::zeros(0, 0).as_ref()),
+                    apply_col(Mat::zeros(0, 0).as_ref()),
+                );
+            }
+            if s_ref.cols() <= s_ref.rows() {
+                LowRank::from_mats(apply_row(s_ref), expand_col())
+            } else {
+                LowRank::from_mats(expand_row(), apply_col(s_ref.t()))
+            }
+        }
+        Leaf::LowRank(lr) => {
+            let (a, b) = lr.factors();
+            let (left, right) = if transposed { (b, a) } else { (a, b) };
+            LowRank::from_mats(apply_row(left), apply_col(right))
+        }
+    })
+}
+
 pub(super) fn transform_coupling<T: Scalar>(
     coupling: &Held<T>,
     t_row: MatRef<'_, T>,
     t_col: MatRef<'_, T>,
 ) -> Held<T> {
-    let low_precision = matches!(coupling, Held::Low(_));
-    let (kr, kc) = (t_row.rows(), t_col.rows());
-    if kr == 0 || kc == 0 {
-        return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
-    }
-    match coupling.clone().full() {
-        Leaf::Dense(s) => {
-            if s.rows() == 0 || s.cols() == 0 {
-                return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+    with_full_leaf(coupling, |leaf, low_precision| {
+        let (kr, kc) = (t_row.rows(), t_col.rows());
+        if kr == 0 || kc == 0 {
+            return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+        }
+        match leaf {
+            Leaf::Dense(s) => {
+                if s.rows() == 0 || s.cols() == 0 {
+                    return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+                }
+                if s.cols() <= s.rows() {
+                    let mut u_hat = Mat::zeros(kr, s.cols());
+                    gemm(u_hat.as_mut(), false, t_row, s.as_ref(), T::one());
+                    coupling_from_projected(u_hat, t_col.to_mat(), low_precision)
+                } else {
+                    let mut v_hat = Mat::zeros(kc, s.rows());
+                    gemm(v_hat.as_mut(), false, t_col, s.as_ref().t(), T::one());
+                    coupling_from_projected(t_row.to_mat(), v_hat, low_precision)
+                }
             }
-            if s.cols() <= s.rows() {
-                let mut u_hat = Mat::zeros(kr, s.cols());
-                gemm(u_hat.as_mut(), false, t_row, s.as_ref(), T::one());
-                coupling_from_projected(u_hat, t_col.to_mat(), low_precision)
-            } else {
-                let mut v_hat = Mat::zeros(kc, s.rows());
-                gemm(v_hat.as_mut(), false, t_col, s.as_ref().t(), T::one());
-                coupling_from_projected(t_row.to_mat(), v_hat, low_precision)
+            Leaf::LowRank(lr) => {
+                let (a, b) = lr.factors();
+                let r = lr.rank();
+                if r == 0 {
+                    return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+                }
+                let mut u_hat = Mat::zeros(kr, r);
+                gemm(u_hat.as_mut(), false, t_row, a, T::one());
+                let mut v_hat = Mat::zeros(kc, r);
+                gemm(v_hat.as_mut(), false, t_col, b, T::one());
+                coupling_from_projected(u_hat, v_hat, low_precision)
             }
         }
-        Leaf::LowRank(lr) => {
-            let (a, b) = lr.factors();
-            let r = lr.rank();
-            if r == 0 {
-                return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
-            }
-            let mut u_hat = Mat::zeros(kr, r);
-            gemm(u_hat.as_mut(), false, t_row, a, T::one());
-            let mut v_hat = Mat::zeros(kc, r);
-            gemm(v_hat.as_mut(), false, t_col, b, T::one());
-            coupling_from_projected(u_hat, v_hat, low_precision)
-        }
-    }
+    })
 }
 
-pub(super) fn coupling_gram_weight<T: Scalar>(coupling: &Held<T>, use_col: bool) -> Option<Mat<T>> {
-    match coupling.clone().full() {
+pub(super) fn coupling_gram_weight<T: Scalar>(
+    coupling: &Held<T>,
+    use_col: bool,
+    weight: BasisWeight,
+) -> Option<Mat<T>> {
+    with_full_leaf(coupling, |leaf, _| match leaf {
         Leaf::Dense(s) => {
             if s.rows() == 0 || s.cols() == 0 {
                 return None;
             }
-            if use_col {
-                Some(Mat::from_fn(s.cols(), s.rows(), |i, j| s[(j, i)]))
+            let scale = match weight {
+                BasisWeight::Global => 1.0,
+                BasisWeight::PerBlock => {
+                    let f = norm(s.col_major());
+                    let inv = 1.0 / f;
+                    if f == 0.0 || !inv.is_finite() {
+                        return None;
+                    }
+                    inv
+                }
+            };
+            let scale_t = T::from_real(scale);
+            let out = if use_col {
+                Mat::from_fn(s.cols(), s.rows(), |i, j| s[(j, i)] * scale_t)
             } else {
-                Some(s)
-            }
+                Mat::from_fn(s.rows(), s.cols(), |i, j| s[(i, j)] * scale_t)
+            };
+            Some(out)
         }
         Leaf::LowRank(lr) => {
             let (a, b) = lr.factors();
             let (left, right) = if use_col { (b, a) } else { (a, b) };
-            super::basis::interaction_sample(left, right, super::basis::BasisWeight::Global)
+            interaction_sample(left, right, weight)
         }
-    }
+    })
 }
 
 pub(super) struct CompressedFar<T: Scalar> {
