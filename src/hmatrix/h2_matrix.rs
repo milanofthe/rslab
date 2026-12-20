@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use crate::dense::mat::Mat;
+use crate::dense::mat::{Mat, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
 use crate::ordering::inverse;
@@ -26,7 +26,7 @@ use crate::scalar::Scalar;
 use rspool::{chunks_mut, Work};
 
 use super::access::{
-    band_map, held_entry, scan_touched_bands, sort_positions, validate_dense_block, within, At,
+    band_map, held_entry, scan_touched_bands_into, validate_dense_block, within, At,
 };
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::coupling::{
@@ -36,14 +36,13 @@ use super::coupling::{
     FarBlock,
 };
 use super::matrix::{
-    between, fill_blocks, shape, BlockSource, Clusters, HMatrix, Held, Leaf, APPLY_RATE, COPY_RATE,
+    between, fill_blocks, shape, BlockSource, Clusters, Entries, HMatrix, Held, Leaf, APPLY_RATE,
+    COPY_RATE,
 };
 use super::product::{Place, Schedule};
 use super::tree::ClusterTree;
 
 static NEXT_H2_INDEX_ID: AtomicU64 = AtomicU64::new(1);
-
-type BasisCache<T> = HashMap<usize, Mat<T>>;
 
 struct CachedSlot {
     key: (u64, usize, usize),
@@ -82,6 +81,99 @@ impl CachedSlot {
     }
 }
 
+struct CachedMat {
+    rows: usize,
+    cols: usize,
+    words: Vec<u64>,
+}
+
+impl CachedMat {
+    fn from_mat<T: Scalar>(m: &Mat<T>) -> Self {
+        let len = m.rows() * m.cols();
+        let need = (len * std::mem::size_of::<T>()).div_ceil(std::mem::size_of::<u64>());
+        let mut words = vec![0u64; need];
+        if len > 0 {
+            // SAFETY: `T` is a plain numeric `Scalar` (`Copy`, valid for all bit
+            // patterns, alignment <= 8) and `words` has room for `len` elements.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<T>(), len) };
+            dst.copy_from_slice(m.col_major());
+        }
+        CachedMat {
+            rows: m.rows(),
+            cols: m.cols(),
+            words,
+        }
+    }
+
+    fn as_ref<T: Scalar>(&self) -> MatRef<'_, T> {
+        let len = self.rows * self.cols;
+        // SAFETY: `T` matches `EntryCache::type_id` and `words` holds `len` elements.
+        let slice = unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<T>(), len) };
+        MatRef::from_col_major(slice, self.rows, self.cols)
+    }
+
+    fn col_slice<T: Scalar>(&self, k: usize) -> &[T] {
+        let len = self.rows * self.cols;
+        // SAFETY: `T` matches `EntryCache::type_id` and `words` holds `len` elements.
+        let slice = unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<T>(), len) };
+        &slice[k * self.rows..(k + 1) * self.rows]
+    }
+}
+
+fn get_or_eval_cluster<'a, T: Scalar>(
+    clusters: &'a mut HashMap<usize, CachedMat>,
+    cluster: usize,
+    hits: &[At],
+    basis: &ClusterBasis<T>,
+    (leaf_of, parents): (&[usize], &[usize]),
+    scratch: (&mut CachedSlot, &mut CachedSlot),
+) -> &'a CachedMat {
+    clusters.entry(cluster).or_insert_with(|| {
+        let mat = eval_basis_submatrix(basis, cluster, hits, leaf_of, parents, scratch);
+        CachedMat::from_mat(&mat)
+    })
+}
+
+struct SideCache {
+    basis_id: u64,
+    unknowns: Vec<usize>,
+    sorted: Vec<At>,
+    clusters: HashMap<usize, CachedMat>,
+}
+
+impl SideCache {
+    fn new() -> Self {
+        SideCache {
+            basis_id: 0,
+            unknowns: Vec::new(),
+            sorted: Vec::new(),
+            clusters: HashMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.basis_id = 0;
+        self.unknowns.clear();
+        self.sorted.clear();
+        self.clusters.clear();
+    }
+
+    fn prepare(&mut self, basis_id: u64, position: &[usize], unknowns: &[usize]) {
+        if self.basis_id == basis_id && self.unknowns.as_slice() == unknowns {
+            return;
+        }
+        self.basis_id = basis_id;
+        self.unknowns.clear();
+        self.unknowns.extend_from_slice(unknowns);
+        self.sorted.clear();
+        self.sorted
+            .extend(unknowns.iter().enumerate().map(|(k, &u)| (position[u], k)));
+        self.sorted.sort_unstable();
+        self.clusters.clear();
+    }
+}
+
 struct EntryCache {
     type_id: TypeId,
     last_row: usize,
@@ -91,6 +183,11 @@ struct EntryCache {
     basis_row: CachedSlot,
     basis_col: CachedSlot,
     tmp: CachedSlot,
+    eval_a: CachedSlot,
+    eval_b: CachedSlot,
+    row_side: SideCache,
+    col_side: SideCache,
+    touched: Vec<BlockRef>,
 }
 
 impl EntryCache {
@@ -104,6 +201,11 @@ impl EntryCache {
             basis_row: CachedSlot::empty(),
             basis_col: CachedSlot::empty(),
             tmp: CachedSlot::empty(),
+            eval_a: CachedSlot::empty(),
+            eval_b: CachedSlot::empty(),
+            row_side: SideCache::new(),
+            col_side: SideCache::new(),
+            touched: Vec::new(),
         }
     }
 
@@ -117,6 +219,8 @@ impl EntryCache {
             self.col_coupling.clear();
             self.basis_row.clear();
             self.basis_col.clear();
+            self.row_side.clear();
+            self.col_side.clear();
         }
     }
 }
@@ -151,24 +255,17 @@ fn eval_basis_submatrix<T: Scalar>(
     hits: &[At],
     leaf_of: &[usize],
     parents: &[usize],
-    (buf_a, buf_b): (&mut Vec<T>, &mut Vec<T>),
+    (slot_a, slot_b): (&mut CachedSlot, &mut CachedSlot),
 ) -> Mat<T> {
     if hits.len() == 1 {
         let rank = basis.rank(cluster);
         let mut out = Mat::zeros(1, rank);
         if rank > 0 {
             let stride = basis.max_rank().max(1);
-            buf_a.resize(stride, T::zero());
-            buf_b.resize(stride, T::zero());
+            let buf_a = slot_a.prepare_mut::<T>(stride);
+            let buf_b = slot_b.prepare_mut::<T>(stride);
             let pos = hits[0].0;
-            let len = basis.eval_row(
-                cluster,
-                pos,
-                leaf_of[pos],
-                parents,
-                &mut buf_a[..stride],
-                &mut buf_b[..stride],
-            );
+            let len = basis.eval_row(cluster, pos, leaf_of[pos], parents, buf_a, buf_b);
             for (k, &val) in buf_a[..len].iter().enumerate() {
                 out[(0, k)] = val;
             }
@@ -785,12 +882,147 @@ impl<T: Scalar> H2Matrix<T> {
         }
     }
 
+    fn write_vector_pass(
+        &self,
+        single_pos: usize,
+        single_is_down: bool,
+        transposed: bool,
+        multi_is_col: bool,
+        cache: &mut EntryCache,
+        out: &mut [T],
+    ) {
+        let idx = self.index();
+        let col_basis = self.col_basis();
+        let col_parent = idx.col_parent.as_deref().unwrap_or(&idx.row_parent);
+        let col_leaf = idx.col_leaf_of.as_deref().unwrap_or(&idx.row_leaf_of);
+        let single_at = [(single_pos, 0usize)];
+        let multi_side = if multi_is_col {
+            &mut cache.col_side
+        } else {
+            &mut cache.row_side
+        };
+        let (rows_at, cols_at) = if single_is_down {
+            (&single_at[..], multi_side.sorted.as_slice())
+        } else {
+            (multi_side.sorted.as_slice(), &single_at[..])
+        };
+        scan_touched_bands_into(
+            &idx.band_of,
+            &idx.across,
+            rows_at,
+            cols_at,
+            &mut cache.touched,
+        );
+
+        for &block in &cache.touched {
+            match block {
+                BlockRef::Near(near_idx) => {
+                    let place = self.near_places[near_idx];
+                    if transposed && place.row == place.col {
+                        continue;
+                    }
+                    let held = &self.near_leaves[near_idx];
+                    if single_is_down {
+                        let lr = single_pos - place.row;
+                        for &(c_pos, out_idx) in within(&multi_side.sorted, place.col, held.cols())
+                        {
+                            out[out_idx] = held_entry(held, lr, c_pos - place.col);
+                        }
+                    } else {
+                        let lc = single_pos - place.col;
+                        for &(r_pos, out_idx) in within(&multi_side.sorted, place.row, held.rows())
+                        {
+                            out[out_idx] = held_entry(held, r_pos - place.row, lc);
+                        }
+                    }
+                }
+                BlockRef::Far(far_idx) => {
+                    let far = &self.far[far_idx];
+                    if transposed && far.row == far.col {
+                        continue;
+                    }
+                    let (multi_cluster, single_cluster) = if single_is_down {
+                        (far.col, far.row)
+                    } else {
+                        (far.row, far.col)
+                    };
+                    let (
+                        multi_basis,
+                        single_basis,
+                        multi_leaf,
+                        multi_parent,
+                        single_leaf,
+                        single_parent,
+                    ) = if single_is_down {
+                        (
+                            col_basis,
+                            &self.row_basis,
+                            col_leaf,
+                            col_parent,
+                            idx.row_leaf_of.as_slice(),
+                            idx.row_parent.as_slice(),
+                        )
+                    } else {
+                        (
+                            &self.row_basis,
+                            col_basis,
+                            idx.row_leaf_of.as_slice(),
+                            idx.row_parent.as_slice(),
+                            col_leaf,
+                            col_parent,
+                        )
+                    };
+                    let mc = multi_basis.tree().clusters()[multi_cluster];
+                    let hits = within(&multi_side.sorted, mc.start, mc.len);
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    let (basis_slot, coupling_slot) = if single_is_down {
+                        (&mut cache.basis_row, &mut cache.row_coupling)
+                    } else {
+                        (&mut cache.basis_col, &mut cache.col_coupling)
+                    };
+                    let k_single = eval_cached_basis_row(
+                        basis_slot,
+                        &mut cache.tmp,
+                        single_basis,
+                        (single_cluster, single_pos, single_leaf[single_pos]),
+                        single_parent,
+                    );
+                    let k_multi = multi_basis.rank(multi_cluster);
+                    if k_single == 0 || k_multi == 0 {
+                        continue;
+                    }
+                    let s_row = basis_slot.as_slice::<T>();
+                    let w = coupling_slot.prepare_mut::<T>(k_multi);
+                    coupling_mul_vec(&far.coupling, &s_row[..k_single], w, single_is_down);
+                    coupling_slot.key = (0, 0, 0);
+                    coupling_slot.len = k_multi;
+                    let w = coupling_slot.as_slice::<T>();
+                    let m_sub = get_or_eval_cluster(
+                        &mut multi_side.clusters,
+                        multi_cluster,
+                        hits,
+                        multi_basis,
+                        (multi_leaf, multi_parent),
+                        (&mut cache.eval_a, &mut cache.eval_b),
+                    );
+                    for (k, &wk) in w[..k_multi].iter().enumerate() {
+                        let col = m_sub.col_slice::<T>(k);
+                        for (j, &(_, out_idx)) in hits.iter().enumerate() {
+                            out[out_idx] = out[out_idx] + wk * col[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn write_block_pass(
         &self,
-        (blocks, transposed): (&[BlockRef], bool),
-        (down_sorted, across_sorted): (&[At], &[At]),
-        caches: (&mut BasisCache<T>, &mut BasisCache<T>),
-        scratch: &mut (Vec<T>, Vec<T>, Vec<T>),
+        transposed: bool,
+        cache: &mut EntryCache,
+        wide: &mut Vec<T>,
         (m, out): (usize, &mut [T]),
     ) {
         let idx = self.index();
@@ -799,9 +1031,20 @@ impl<T: Scalar> H2Matrix<T> {
         let col_clusters = col_basis.tree().clusters();
         let col_parent = idx.col_parent.as_deref().unwrap_or(&idx.row_parent);
         let col_leaf = idx.col_leaf_of.as_deref().unwrap_or(&idx.row_leaf_of);
-        let (down_cache, across_cache) = caches;
+        let (down_side, across_side) = if transposed {
+            (&mut cache.col_side, &mut cache.row_side)
+        } else {
+            (&mut cache.row_side, &mut cache.col_side)
+        };
+        scan_touched_bands_into(
+            &idx.band_of,
+            &idx.across,
+            &down_side.sorted,
+            &across_side.sorted,
+            &mut cache.touched,
+        );
 
-        for &block in blocks {
+        for &block in &cache.touched {
             match block {
                 BlockRef::Near(near_idx) => {
                     let place = self.near_places[near_idx];
@@ -809,19 +1052,49 @@ impl<T: Scalar> H2Matrix<T> {
                         continue;
                     }
                     let held = &self.near_leaves[near_idx];
-                    let r_hits = within(down_sorted, place.row, held.rows());
-                    let c_hits = within(across_sorted, place.col, held.cols());
+                    let r_hits = within(&down_side.sorted, place.row, held.rows());
+                    let c_hits = within(&across_side.sorted, place.col, held.cols());
                     if r_hits.is_empty() || c_hits.is_empty() {
                         continue;
                     }
-                    for &(c_pos, c_idx) in c_hits {
-                        let lc = c_pos - place.col;
-                        for &(r_pos, r_idx) in r_hits {
-                            let val = held_entry(held, r_pos - place.row, lc);
-                            if transposed {
-                                out[r_idx * m + c_idx] = val;
-                            } else {
-                                out[c_idx * m + r_idx] = val;
+                    match held {
+                        Held::Full(Leaf::Dense(entries)) => {
+                            for &(c_pos, c_idx) in c_hits {
+                                let col = entries.col(c_pos - place.col);
+                                for &(r_pos, r_idx) in r_hits {
+                                    let val = col[r_pos - place.row];
+                                    if transposed {
+                                        out[r_idx * m + c_idx] = val;
+                                    } else {
+                                        out[c_idx * m + r_idx] = val;
+                                    }
+                                }
+                            }
+                        }
+                        Held::Low(Leaf::Dense(entries)) => {
+                            for &(c_pos, c_idx) in c_hits {
+                                let col = entries.col(c_pos - place.col);
+                                for &(r_pos, r_idx) in r_hits {
+                                    let val = T::promote(col[r_pos - place.row]);
+                                    if transposed {
+                                        out[r_idx * m + c_idx] = val;
+                                    } else {
+                                        out[c_idx * m + r_idx] = val;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            for &(c_pos, c_idx) in c_hits {
+                                let lc = c_pos - place.col;
+                                for &(r_pos, r_idx) in r_hits {
+                                    let val = held_entry(held, r_pos - place.row, lc);
+                                    if transposed {
+                                        out[r_idx * m + c_idx] = val;
+                                    } else {
+                                        out[c_idx * m + r_idx] = val;
+                                    }
+                                }
                             }
                         }
                     }
@@ -833,37 +1106,30 @@ impl<T: Scalar> H2Matrix<T> {
                     }
                     let rc = row_clusters[far.row];
                     let cc = col_clusters[far.col];
-                    let r_hits = within(down_sorted, rc.start, rc.len);
-                    let c_hits = within(across_sorted, cc.start, cc.len);
+                    let r_hits = within(&down_side.sorted, rc.start, rc.len);
+                    let c_hits = within(&across_side.sorted, cc.start, cc.len);
                     if r_hits.is_empty() || c_hits.is_empty() {
                         continue;
                     }
-                    let u_sub = down_cache.entry(far.row).or_insert_with(|| {
-                        eval_basis_submatrix(
-                            &self.row_basis,
-                            far.row,
-                            r_hits,
-                            &idx.row_leaf_of,
-                            &idx.row_parent,
-                            (&mut scratch.0, &mut scratch.1),
-                        )
-                    });
-                    let v_sub = across_cache.entry(far.col).or_insert_with(|| {
-                        eval_basis_submatrix(
-                            col_basis,
-                            far.col,
-                            c_hits,
-                            col_leaf,
-                            col_parent,
-                            (&mut scratch.0, &mut scratch.1),
-                        )
-                    });
-                    let part = coupling_eval_subblock(
-                        &far.coupling,
-                        u_sub.as_ref(),
-                        v_sub.as_ref(),
-                        &mut scratch.2,
-                    );
+                    let u_sub = get_or_eval_cluster(
+                        &mut down_side.clusters,
+                        far.row,
+                        r_hits,
+                        &self.row_basis,
+                        (&idx.row_leaf_of, &idx.row_parent),
+                        (&mut cache.eval_a, &mut cache.eval_b),
+                    )
+                    .as_ref::<T>();
+                    let v_sub = get_or_eval_cluster(
+                        &mut across_side.clusters,
+                        far.col,
+                        c_hits,
+                        col_basis,
+                        (col_leaf, col_parent),
+                        (&mut cache.eval_a, &mut cache.eval_b),
+                    )
+                    .as_ref::<T>();
+                    let part = coupling_eval_subblock(&far.coupling, u_sub, v_sub, wide);
                     for (j, &(_, c_idx)) in c_hits.iter().enumerate() {
                         for (i, &(_, r_idx)) in r_hits.iter().enumerate() {
                             if transposed {
@@ -892,39 +1158,55 @@ impl<T: Scalar> H2Matrix<T> {
         cols: &[usize],
         out: &mut [T],
     ) -> Result<(), RslabError> {
-        let m = rows.len();
         let dims = (self.row_basis.tree().n(), self.col_basis().tree().n());
         validate_dense_block(rows, cols, dims, out.len())?;
+        self.dense_into(rows, cols, out);
+        Ok(())
+    }
+
+    fn dense_into(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
+        let m = rows.len();
+        let n = cols.len();
         out.fill(T::zero());
-        if m == 0 || cols.is_empty() {
-            return Ok(());
+        if m == 0 || n == 0 {
+            return;
+        }
+        if m == 1 && n == 1 {
+            out[0] = self.entry(rows[0], cols[0]);
+            return;
         }
         let idx = self.index();
-        let row_sorted = sort_positions(&self.row_position, rows);
         let col_pos = idx.col_position.as_deref().unwrap_or(&self.row_position);
-        let col_sorted = sort_positions(col_pos, cols);
-        let direct = scan_touched_bands(&idx.band_of, &idx.across, &row_sorted, &col_sorted);
-        let mut row_cache: HashMap<usize, Mat<T>> = HashMap::new();
-        let mut col_cache: HashMap<usize, Mat<T>> = HashMap::new();
-        let mut scratch = (Vec::new(), Vec::new(), Vec::new());
-        self.write_block_pass(
-            (&direct, false),
-            (&row_sorted, &col_sorted),
-            (&mut row_cache, &mut col_cache),
-            &mut scratch,
-            (m, out),
-        );
-        if self.mirrored {
-            let mirrored = scan_touched_bands(&idx.band_of, &idx.across, &col_sorted, &row_sorted);
-            self.write_block_pass(
-                (&mirrored, true),
-                (&col_sorted, &row_sorted),
-                (&mut col_cache, &mut row_cache),
-                &mut scratch,
-                (m, out),
-            );
-        }
-        Ok(())
+        let row_bid = self.row_basis.id();
+        let col_bid = self.col_basis().id();
+        ENTRY_CACHE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let cache = &mut *guard;
+            cache.ensure_type::<T>();
+            if m == 1 {
+                cache.col_side.prepare(col_bid, col_pos, cols);
+                let row_pos = self.row_position[rows[0]];
+                self.write_vector_pass(row_pos, true, false, true, cache, out);
+                if self.mirrored {
+                    self.write_vector_pass(row_pos, false, true, true, cache, out);
+                }
+            } else if n == 1 {
+                cache.row_side.prepare(row_bid, &self.row_position, rows);
+                let c_pos = col_pos[cols[0]];
+                self.write_vector_pass(c_pos, false, false, false, cache, out);
+                if self.mirrored {
+                    self.write_vector_pass(c_pos, true, true, false, cache, out);
+                }
+            } else {
+                cache.row_side.prepare(row_bid, &self.row_position, rows);
+                cache.col_side.prepare(col_bid, col_pos, cols);
+                let mut wide = Vec::new();
+                self.write_block_pass(false, cache, &mut wide, (m, out));
+                if self.mirrored {
+                    self.write_block_pass(true, cache, &mut wide, (m, out));
+                }
+            }
+        });
     }
 
     /// The diagonal of a square H2 matrix in caller unknown numbering.
@@ -1034,5 +1316,23 @@ impl<T: Scalar> H2Matrix<T> {
             }
         });
         Ok(())
+    }
+}
+
+impl<T: Scalar> Entries<T> for H2Matrix<T> {
+    fn entry(&self, i: usize, j: usize) -> T {
+        H2Matrix::entry(self, i, j)
+    }
+
+    fn row(&self, i: usize, cols: &[usize], out: &mut [T]) {
+        self.dense_into(&[i], cols, out);
+    }
+
+    fn col(&self, j: usize, rows: &[usize], out: &mut [T]) {
+        self.dense_into(rows, &[j], out);
+    }
+
+    fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
+        self.dense_into(rows, cols, out);
     }
 }

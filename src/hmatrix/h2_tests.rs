@@ -825,3 +825,73 @@ fn h2_dense_block_matches_entry_across_layouts_and_rounded() {
         }
     }
 }
+
+#[test]
+fn h2_per_block_error_entries_trait_and_memory_plan() {
+    type C = Complex<f64>;
+    let tol = 1e-4;
+    let (tree, src) = KernelSource::<C>::unsymmetric_grid(16, 12, 16, 1.5, tol, 1.8);
+    let h = HMatrix::build(&tree, &src).unwrap();
+    let h2 = H2Matrix::from_hmatrix(&tree, &h, &H2Options::new(tol)).unwrap();
+
+    let clusters = tree.clusters();
+    let order = tree.order();
+    let mut buf_h = Vec::new();
+    let mut buf_h2 = Vec::new();
+    for ci in 0..clusters.len() {
+        if clusters[ci].children.is_some() {
+            continue;
+        }
+        let rows = &order[clusters[ci].start..clusters[ci].start + clusters[ci].len];
+        for cj in 0..clusters.len() {
+            if clusters[cj].children.is_some() || !src.admissible(ci, cj) {
+                continue;
+            }
+            let cols = &order[clusters[cj].start..clusters[cj].start + clusters[cj].len];
+            let len = rows.len() * cols.len();
+            buf_h.resize(len, C::zero());
+            buf_h2.resize(len, C::zero());
+            h.dense(rows, cols, &mut buf_h);
+            h2.dense(rows, cols, &mut buf_h2);
+            let mut err_sq = 0.0_f64;
+            let mut ref_sq = 0.0_f64;
+            for (&a, &b) in buf_h.iter().zip(&buf_h2) {
+                err_sq += (a - b).norm_sqr();
+                ref_sq += a.norm_sqr();
+            }
+            assert!(
+                err_sq.sqrt() <= tol * ref_sq.sqrt().max(1.0),
+                "leaf far block ({ci}, {cj}) error {:.3e} exceeded tol {tol:.3e}",
+                err_sq.sqrt() / ref_sq.sqrt().max(1.0)
+            );
+        }
+    }
+
+    let (r_ids, c_ids, lr_h) = (0..clusters.len())
+        .find_map(|ci| {
+            (0..clusters.len()).find_map(|cj| {
+                if !src.admissible(ci, cj) {
+                    return None;
+                }
+                let r = &order[clusters[ci].start..clusters[ci].start + clusters[ci].len];
+                let c = &order[clusters[cj].start..clusters[cj].start + clusters[cj].len];
+                cross(&h, r, c, Bound::Relative(tol)).map(|lr| (r, c, lr))
+            })
+        })
+        .unwrap();
+    let lr_h2 = cross(&h2, r_ids, c_ids, Bound::Relative(tol)).unwrap();
+    assert!(lr_h.rank() > 0 && lr_h2.rank() > 0);
+
+    let plan = h2.lu_memory_plan(tol, 4).unwrap();
+    let ulv = h2.lu(tol, 0.0).unwrap();
+    assert_eq!(plan.analysis_bytes, h2.bytes() as u64);
+    assert!(plan.factor_bytes >= ulv.bytes() as u64);
+    assert!(plan.peak_bytes() >= plan.resident_bytes() + plan.solve_bytes);
+    assert!(ulv.apply_bytes(4) > 0);
+    assert_eq!(ulv.apply_bytes(0), 0);
+
+    let hlu = h.lu(tol, 0.0).unwrap();
+    let h2lu = hlu.into_h2(&tree, &H2Options::new(tol)).unwrap();
+    assert!(h2lu.apply_bytes(4) > 0);
+    assert_eq!(h2lu.apply_bytes(0), 0);
+}

@@ -733,6 +733,13 @@ impl<T: Scalar> ClusterBasis<T> {
                 max_rank: 0,
             });
         }
+        let levels = tree_levels(&tree);
+        let height = levels.len().max(1);
+        let scale = (2.0 * height as f64).sqrt();
+        let level_bound = match opts.basis_bound {
+            Bound::Relative(tol) => Bound::Relative(tol / scale),
+            Bound::Absolute(eps) => Bound::Absolute(eps / scale),
+        };
         let source = SampleSource {
             raw,
             by_cluster,
@@ -740,7 +747,7 @@ impl<T: Scalar> ClusterBasis<T> {
         };
         let slots: Vec<OnceLock<BasisNode<T>>> = (0..n_clusters).map(|_| OnceLock::new()).collect();
         let depth = (threads().next_power_of_two().trailing_zeros() as usize) + 1;
-        let _ = build_subtree(&tree, &source, opts.basis_bound, 0, &[], &slots, depth)?;
+        let _ = build_subtree(&tree, &source, level_bound, 0, &[], &slots, depth)?;
         let mut nodes = Vec::with_capacity(n_clusters);
         for slot in slots {
             let node = slot.into_inner().ok_or_else(|| {
@@ -748,7 +755,6 @@ impl<T: Scalar> ClusterBasis<T> {
             })?;
             nodes.push(node);
         }
-        let levels = tree_levels(&tree);
         let offsets = compute_offsets(&nodes);
         let leaf_order = compute_leaf_order(&tree);
         let subtree_end = compute_preorder_ends(&tree);

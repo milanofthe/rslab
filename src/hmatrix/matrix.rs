@@ -895,3 +895,21 @@ impl<T: Scalar> HMatrix<T> {
         assert!(self.product(x, y, s).is_ok(), "{s} columns of {n} entries");
     }
 }
+
+impl<T: Scalar> Entries<T> for HMatrix<T> {
+    fn entry(&self, i: usize, j: usize) -> T {
+        HMatrix::entry(self, i, j)
+    }
+
+    fn row(&self, i: usize, cols: &[usize], out: &mut [T]) {
+        self.dense(&[i], cols, out);
+    }
+
+    fn col(&self, j: usize, rows: &[usize], out: &mut [T]) {
+        self.dense(rows, &[j], out);
+    }
+
+    fn dense(&self, rows: &[usize], cols: &[usize], out: &mut [T]) {
+        assert!(self.dense_block(rows, cols, out).is_ok());
+    }
+}

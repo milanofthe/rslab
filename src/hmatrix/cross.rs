@@ -153,11 +153,15 @@ impl<S: ?Sized> Block<'_, S> {
             .max(T::EPSILON * T::EPSILON * norm_sq);
         let (mut worst, mut estimate) = ((0, 0.0), 0.0);
         if mr.saturating_mul(nc) <= CROSS_PROBE_ENTRIES {
-            for &i in &open_rows {
+            let row_ids: Vec<usize> = open_rows.iter().map(|&i| self.rows[i]).collect();
+            let col_ids: Vec<usize> = open_cols.iter().map(|&j| self.cols[j]).collect();
+            let mut sampled = vec![T::zero(); mr * nc];
+            self.source.dense(&row_ids, &col_ids, &mut sampled);
+            for (ri, &i) in open_rows.iter().enumerate() {
                 let mut row_sum = 0.0;
-                for &j in &open_cols {
-                    let (_, residual) = self.misfit(factors, i, j);
-                    row_sum += residual;
+                for (cj, &j) in open_cols.iter().enumerate() {
+                    let entry = sampled[cj * mr + ri];
+                    row_sum += (entry - factors.entry(i, j)).magnitude_sq();
                 }
                 estimate += row_sum;
                 if row_sum > worst.1 {
@@ -173,17 +177,27 @@ impl<S: ?Sized> Block<'_, S> {
                 let extra = CROSS_PROBE_ENTRIES % mr;
                 shuffle_prefix(&mut open_rows, extra, &mut pick);
                 let mut cursor = 0;
+                let mut col_idx = Vec::with_capacity(base + 1);
+                let mut col_ids = Vec::with_capacity(base + 1);
+                let mut row_buf = vec![T::zero(); base + 1];
                 for (idx, &i) in open_rows.iter().enumerate() {
                     let count = base + usize::from(idx < extra);
-                    let mut row_sum = 0.0;
+                    col_idx.clear();
+                    col_ids.clear();
                     for _ in 0..count {
                         let j = open_cols[cursor];
                         cursor += 1;
                         if cursor == nc {
                             cursor = 0;
                         }
-                        let (_, residual) = self.misfit(factors, i, j);
-                        row_sum += residual;
+                        col_idx.push(j);
+                        col_ids.push(self.cols[j]);
+                    }
+                    self.source
+                        .row(self.rows[i], &col_ids, &mut row_buf[..count]);
+                    let mut row_sum = 0.0;
+                    for (&j, &entry) in col_idx.iter().zip(&row_buf[..count]) {
+                        row_sum += (entry - factors.entry(i, j)).magnitude_sq();
                     }
                     let row_est = (nc as f64 / count as f64) * row_sum;
                     estimate += row_est;
