@@ -93,10 +93,12 @@ struct SymmetricCounts {
 fn symmetric_counts(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> SymmetricCounts {
     let mut above = vec![0usize; n];
     for j in 0..n {
+        let mut prev = None;
         for &i in &row_idx[col_ptr[j]..col_ptr[j + 1]] {
-            if i < j {
+            if i < j || prev.is_some_and(|p| i <= p) {
                 return unsorted_counts(n, col_ptr, row_idx, above);
             }
+            prev = Some(i);
             if i != j {
                 above[i] += 1;
             }
@@ -151,7 +153,7 @@ fn symmetric_fill<I: PatternIndex>(
     row_idx: &[usize],
     counts: SymmetricCounts,
 ) -> CscPattern<I> {
-    let (out_ptr, mut next, mut out_idx) = match counts.columns {
+    let (mut out_ptr, mut next, mut out_idx) = match counts.columns {
         ColumnCounts::Lower { above } => {
             let (out_ptr, mut next, mut out_idx) = alloc_pattern::<I>(n, counts.total, |c| {
                 above[c] + (col_ptr[c + 1] - col_ptr[c])
@@ -187,14 +189,57 @@ fn symmetric_fill<I: PatternIndex>(
             }
         }
     }
+    let mut write = 0usize;
     for j in 0..n {
         let start = out_ptr[j].get();
         let end = out_ptr[j + 1].get();
+        out_ptr[j] = I::of(write);
         out_idx[start..end].sort_unstable();
+        let mut prev = None;
+        for k in start..end {
+            let r = out_idx[k];
+            if prev != Some(r) {
+                out_idx[write] = r;
+                write += 1;
+                prev = Some(r);
+            }
+        }
     }
+    out_ptr[n] = I::of(write);
+    out_idx.truncate(write);
     CscPattern {
         n,
         col_ptr: out_ptr,
         row_idx: out_idx,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symmetric_pattern_sorts_and_deduplicates_full_and_mixed_inputs() {
+        let col_ptr = [0, 2, 5, 7];
+        let row_idx = [0, 1, 0, 1, 2, 1, 2];
+        let pat_usize: CscPattern<usize> = symmetric_pattern(3, &col_ptr, &row_idx).unwrap();
+        assert_eq!(pat_usize.col_ptr, vec![0, 2, 5, 7]);
+        assert_eq!(pat_usize.row_idx, vec![0, 1, 0, 1, 2, 1, 2]);
+
+        let pat_i32: CscPattern<i32> = symmetric_pattern(3, &col_ptr, &row_idx).unwrap();
+        assert_eq!(pat_i32.col_ptr, vec![0, 2, 5, 7]);
+        assert_eq!(pat_i32.row_idx, vec![0, 1, 0, 1, 2, 1, 2]);
+
+        let mixed_ptr = [0, 2, 4, 7];
+        let mixed_idx = [0, 2, 0, 1, 0, 1, 2];
+        let mixed: CscPattern<usize> = symmetric_pattern(3, &mixed_ptr, &mixed_idx).unwrap();
+        assert_eq!(mixed.col_ptr, vec![0, 3, 6, 9]);
+        assert_eq!(mixed.row_idx, vec![0, 1, 2, 0, 1, 2, 0, 1, 2]);
+
+        let dup_ptr = [0, 4, 5, 6];
+        let dup_idx = [2, 1, 1, 0, 1, 2];
+        let dedup: CscPattern<usize> = symmetric_pattern(3, &dup_ptr, &dup_idx).unwrap();
+        assert_eq!(dedup.col_ptr, vec![0, 3, 5, 7]);
+        assert_eq!(dedup.row_idx, vec![0, 1, 2, 0, 1, 0, 2]);
     }
 }

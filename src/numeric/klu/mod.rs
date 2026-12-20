@@ -282,6 +282,7 @@ pub struct KluSolver<T> {
     diagnostics: crate::diagnostics::Diagnostics,
     solves: crate::diagnostics::SolveCounter,
     works: crate::numeric::direct::WorkPool<T>,
+    factored: bool,
 }
 
 fn pattern_mismatch() -> RslabError {

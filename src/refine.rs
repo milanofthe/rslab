@@ -224,11 +224,33 @@ impl<T: Scalar, A: RefineOperator<T> + ?Sized> RefineOperator<T> for Floored<'_,
     }
 }
 
+fn inf_norm<T: Scalar>(v: &[T]) -> f64 {
+    let mut worst = 0.0f64;
+    for z in v {
+        if !z.is_finite() {
+            return f64::INFINITY;
+        }
+        let m = z.magnitude();
+        if !m.is_finite() {
+            return f64::INFINITY;
+        }
+        if m > worst {
+            worst = m;
+        }
+    }
+    worst
+}
+
 fn normwise<T: Scalar>(r: &[T], x: &[T], b: &[T], a_inf: f64) -> f64 {
-    let inf = |v: &[T]| v.iter().map(|z| z.magnitude()).fold(0.0f64, f64::max);
-    let den = a_inf * inf(x) + inf(b);
+    let r_inf = inf_norm(r);
+    let x_inf = inf_norm(x);
+    let b_inf = inf_norm(b);
+    if !r_inf.is_finite() || !x_inf.is_finite() || !b_inf.is_finite() || !a_inf.is_finite() {
+        return f64::INFINITY;
+    }
+    let den = a_inf * x_inf + b_inf;
     if den > 0.0 {
-        inf(r) / den
+        r_inf / den
     } else {
         0.0
     }
@@ -237,9 +259,23 @@ fn normwise<T: Scalar>(r: &[T], x: &[T], b: &[T], a_inf: f64) -> f64 {
 fn componentwise<T: Scalar>(r: &[T], b: &[T], abs_ax: &[f64]) -> f64 {
     let mut worst = 0.0f64;
     for i in 0..r.len() {
-        let den = abs_ax[i] + b[i].magnitude();
+        if !r[i].is_finite() || !b[i].is_finite() || !abs_ax[i].is_finite() {
+            return f64::INFINITY;
+        }
+        let ri = r[i].magnitude();
+        let bi = b[i].magnitude();
+        if !ri.is_finite() || !bi.is_finite() {
+            return f64::INFINITY;
+        }
+        let den = abs_ax[i] + bi;
         if den > 0.0 {
-            worst = worst.max(r[i].magnitude() / den);
+            let ratio = ri / den;
+            if !ratio.is_finite() {
+                return f64::INFINITY;
+            }
+            if ratio > worst {
+                worst = ratio;
+            }
         }
     }
     worst
@@ -285,7 +321,13 @@ where
             let ones = vec![T::one(); n];
             let mut rows = vec![0.0f64; n];
             a.apply_abs(&ones, &mut rows);
-            rows.iter().fold(0.0f64, |m, &v| m.max(v))
+            rows.iter().fold(0.0f64, |m, &v| {
+                if !m.is_finite() || !v.is_finite() {
+                    f64::INFINITY
+                } else {
+                    m.max(v)
+                }
+            })
         }
         BackwardError::Componentwise => 0.0,
     };
@@ -297,22 +339,30 @@ where
     let mut steps = 0usize;
 
     for it in 0..=policy.max_steps {
+        let finite_x = x.iter().all(|v| v.is_finite());
+        if !finite_x {
+            break;
+        }
         a.apply(x, &mut ax);
         let r: Vec<T> = b.iter().zip(&ax).map(|(&bi, &axi)| bi - axi).collect();
-        let omega = match policy.measure {
-            BackwardError::Normwise => normwise(&r, x, b, a_inf),
-            BackwardError::Componentwise => {
-                a.apply_abs(x, &mut abs_ax);
-                componentwise(&r, b, &abs_ax)
+        let finite_r = r.iter().all(|v| v.is_finite());
+        let omega = if finite_r {
+            match policy.measure {
+                BackwardError::Normwise => normwise(&r, x, b, a_inf),
+                BackwardError::Componentwise => {
+                    a.apply_abs(x, &mut abs_ax);
+                    componentwise(&r, b, &abs_ax)
+                }
             }
+        } else {
+            f64::INFINITY
         };
-        if omega < best_omega {
+        if omega.is_finite() && omega < best_omega {
             best_omega = omega;
             best.copy_from_slice(x);
         }
         // https://github.com/milanofthe/rslab/issues/292
-        let finite = x.iter().all(|v| v.magnitude().is_finite());
-        if (finite && omega <= policy.target) || it == policy.max_steps {
+        if !omega.is_finite() || omega <= policy.target || it == policy.max_steps {
             break;
         }
         let dx = solve(&r)?;
@@ -323,7 +373,8 @@ where
     }
 
     x.copy_from_slice(&best);
-    let certified = best_omega <= policy.target && best.iter().all(|v| v.magnitude().is_finite());
+    let certified =
+        best_omega.is_finite() && best_omega <= policy.target && best.iter().all(|v| v.is_finite());
     Ok(RefineOutcome {
         steps,
         omega: best_omega,
@@ -346,5 +397,41 @@ mod tests {
         assert_eq!(out.steps, 3);
         assert_eq!(x, start);
         assert!(!out.certified);
+    }
+
+    #[test]
+    fn refinement_rejects_non_finite_updates_and_initial_iterates() {
+        let a = GeneralCsc::<f64>::from_triplets(2, &[0, 1], &[0, 1], &[2.0, 2.0]).unwrap();
+        let b = [2.0, 2.0];
+        let start = [0.5, 0.5];
+        for measure in [BackwardError::Componentwise, BackwardError::Normwise] {
+            let policy = RefinePolicy::steps(3).with_measure(measure);
+            let mut x0 = start;
+            let base = refine_in_place(
+                &a,
+                &[],
+                &b,
+                &mut x0,
+                &RefinePolicy::steps(0).with_measure(measure),
+                |_| Ok(vec![0.0, 0.0]),
+            )
+            .unwrap();
+            assert!(base.omega > 0.0 && base.omega.is_finite());
+
+            for bad in [f64::NAN, f64::INFINITY, f64::MAX] {
+                let mut x = start;
+                let out =
+                    refine_in_place(&a, &[], &b, &mut x, &policy, |_| Ok(vec![bad, 0.0])).unwrap();
+                assert_eq!(x, start);
+                assert_eq!(out.omega, base.omega);
+                assert!(!out.certified);
+            }
+
+            let mut x_nan = [f64::NAN, 1.0];
+            let out =
+                refine_in_place(&a, &[], &b, &mut x_nan, &policy, |_| Ok(vec![0.0, 0.0])).unwrap();
+            assert!(!out.omega.is_finite());
+            assert!(!out.certified);
+        }
     }
 }

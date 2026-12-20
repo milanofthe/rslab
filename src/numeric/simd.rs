@@ -793,12 +793,49 @@ pub(super) fn dotu<T: Scalar>(x: &[T], y: &[T]) -> T {
     on_field!(T, U => cast_val(Arch::new().dispatch(DotOp::<U, false>(cast_ref(x), cast_ref(y)))))
 }
 
+#[cold]
+#[inline(never)]
+fn norm2_scaled<T: Scalar>(x: &[T]) -> f64 {
+    let mut scale = 0.0_f64;
+    for &v in x {
+        let re = v.real().abs();
+        let im = v.imag().abs();
+        if re.is_nan() || im.is_nan() {
+            return f64::NAN;
+        }
+        if re > scale {
+            scale = re;
+        }
+        if im > scale {
+            scale = im;
+        }
+    }
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let mut sum = 0.0_f64;
+    for &v in x {
+        let re = v.real() / scale;
+        sum += re * re;
+        if T::COMPLEX {
+            let im = v.imag() / scale;
+            sum += im * im;
+        }
+    }
+    scale * sum.sqrt()
+}
+
 #[inline]
 pub(crate) fn norm2<T: Scalar>(x: &[T]) -> f64 {
-    if !is_simd_scalar::<T>() {
-        return x.iter().map(|v| v.magnitude_sq()).sum::<f64>().sqrt();
+    let sq = if !is_simd_scalar::<T>() {
+        x.iter().map(|v| v.magnitude_sq()).sum::<f64>()
+    } else {
+        on_field!(T, U => Arch::new().dispatch(NormSqOp::<U>(cast_ref(x))))
+    };
+    if !sq.is_finite() || sq < f64::MIN_POSITIVE / f64::EPSILON {
+        return norm2_scaled(x);
     }
-    on_field!(T, U => Arch::new().dispatch(NormSqOp::<U>(cast_ref(x)))).sqrt()
+    sq.sqrt()
 }
 
 #[inline]
@@ -942,4 +979,73 @@ pub(super) fn panel_sub2_chunk<T: Scalar>(
         tile: len,
         vis: PanelSub2Vis::<U>(cast_ref(coef), cast_mut(w0), cast_mut(w1)),
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_constants::{LAPACK_THRESHOLD, U32, U64};
+
+    #[test]
+    fn norm2_handles_extreme_scales_without_overflow_or_underflow() {
+        for scale in [1e200_f64, 1e-200_f64, f64::MIN_POSITIVE * f64::EPSILON] {
+            let v: Vec<f64> = (0..9).flat_map(|_| [3.0 * scale, 4.0 * scale]).collect();
+            let want = 15.0 * scale;
+            let got = norm2(&v);
+            assert!(
+                got.is_finite(),
+                "f64 norm2 must be finite at scale {scale:e}"
+            );
+            assert!(
+                (got - want).abs() <= LAPACK_THRESHOLD * U64 * want,
+                "f64 norm2 got {got:e} want {want:e} at scale {scale:e}"
+            );
+
+            let c: Vec<Complex<f64>> = (0..9)
+                .map(|_| Complex::new(3.0 * scale, -4.0 * scale))
+                .collect();
+            let got_c = norm2(&c);
+            assert!(
+                got_c.is_finite(),
+                "c64 norm2 must be finite at scale {scale:e}"
+            );
+            assert!(
+                (got_c - want).abs() <= LAPACK_THRESHOLD * U64 * want,
+                "c64 norm2 got {got_c:e} want {want:e} at scale {scale:e}"
+            );
+        }
+
+        for scale in [1e25_f32, 1e-25_f32] {
+            let v: Vec<f32> = (0..9).flat_map(|_| [3.0 * scale, 4.0 * scale]).collect();
+            let want = 15.0 * (scale as f64);
+            let got = norm2(&v);
+            assert!(
+                got.is_finite(),
+                "f32 norm2 must be finite at scale {scale:e}"
+            );
+            assert!(
+                (got - want).abs() <= LAPACK_THRESHOLD * U32 * want,
+                "f32 norm2 got {got:e} want {want:e} at scale {scale:e}"
+            );
+
+            let c: Vec<Complex<f32>> = (0..9)
+                .map(|_| Complex::new(3.0 * scale, -4.0 * scale))
+                .collect();
+            let got_c = norm2(&c);
+            assert!(
+                got_c.is_finite(),
+                "c32 norm2 must be finite at scale {scale:e}"
+            );
+            assert!(
+                (got_c - want).abs() <= LAPACK_THRESHOLD * U32 * want,
+                "c32 norm2 got {got_c:e} want {want:e} at scale {scale:e}"
+            );
+        }
+
+        assert_eq!(norm2::<f64>(&[]), 0.0);
+        assert_eq!(norm2(&[0.0_f64; 16]), 0.0);
+        assert_eq!(norm2(&[Complex::new(0.0_f64, 0.0); 8]), 0.0);
+        assert_eq!(norm2(&[f64::INFINITY, 1.0]), f64::INFINITY);
+        assert!(norm2(&[f64::INFINITY, f64::NAN]).is_nan());
+    }
 }

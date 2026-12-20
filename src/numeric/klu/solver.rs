@@ -35,6 +35,7 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for KluSolver<T> {
     }
 
     fn log_det_raw(&self) -> Result<crate::numeric::direct::LogDet<T>, RslabError> {
+        crate::numeric::supernodal::analysis::require_factored(self.factored)?;
         let f = &self.factors;
         let mut d = crate::numeric::direct::LogDet::one();
         for &u in &f.udiag {
@@ -56,13 +57,16 @@ impl<T: Scalar> crate::numeric::direct::SolveCore<T> for KluSolver<T> {
         x: &mut [T],
         work: &mut crate::SolveWork<T>,
     ) -> Result<(), RslabError> {
-        if transpose {
-            self.solve_transpose_block(b, nrhs, x, &mut work.y);
-        } else if nrhs == 1 {
-            self.solve_one(b, x, work);
-        } else {
-            self.solve_block(b, nrhs, x, work);
-        }
+        crate::numeric::supernodal::analysis::require_factored(self.factored)?;
+        crate::numeric::supernodal::analysis::run_serial(self.factors.serial, || {
+            if transpose {
+                self.solve_transpose_block(b, nrhs, x, &mut work.y);
+            } else if nrhs == 1 {
+                self.solve_one(b, x, work);
+            } else {
+                self.solve_block(b, nrhs, x, work);
+            }
+        });
         Ok(())
     }
 }
@@ -126,12 +130,16 @@ impl<T: Scalar> KluSolver<T> {
     /// [`KluSymbolic::estimate_memory`] computed it, and the solve-phase
     /// accumulators. A snapshot.
     pub fn diagnostics(&self) -> crate::diagnostics::Diagnostics {
-        let mut d = self.diagnostics.clone();
-        d.solves = self.solves.snapshot();
-        let u = &self.factors.udiag;
-        d.numeric.min_pivot =
-            (!u.is_empty()).then(|| u.iter().map(|v| v.magnitude()).fold(f64::MAX, f64::min));
-        d
+        self.diagnostics.snapshot_with(
+            &self.solves,
+            (self.factored && !self.factors.udiag.is_empty()).then(|| {
+                self.factors
+                    .udiag
+                    .iter()
+                    .map(|v| v.magnitude())
+                    .fold(f64::MAX, f64::min)
+            }),
+        )
     }
 
     /// Matrix dimension.

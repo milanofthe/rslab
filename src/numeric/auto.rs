@@ -32,6 +32,7 @@ use crate::numeric::klu::{KluOrdering, KluSolver, KluSymbolic};
 use crate::numeric::ldlt::{LdltSolver, LdltSymbolic};
 use crate::numeric::lu::{LuSolver, LuSymbolic};
 use crate::numeric::settings::Settings;
+use crate::numeric::supernodal::analysis::run_serial;
 use crate::pencil::Pencil;
 use crate::scalar::Scalar;
 use crate::sparse::csc::CscMatrix;
@@ -63,8 +64,10 @@ impl LdltCandidate {
         values: &[T],
         opts: &Settings,
         amd: &[usize],
-    ) -> Option<Self> {
-        let tpair = layout.transpose_slots()?;
+    ) -> Result<Option<Self>, RslabError> {
+        let Some(tpair) = layout.transpose_slots() else {
+            return Ok(None);
+        };
         let (n, cp, ri) = (layout.n(), layout.col_ptr(), layout.row_idx());
         let mut col_ptr = Vec::with_capacity(n + 1);
         col_ptr.push(0);
@@ -84,14 +87,18 @@ impl LdltCandidate {
             row_idx: row_idx.clone(),
             values: lower_from.iter().map(|&k| values[k]).collect(),
         };
-        let sym = LdltSymbolic::analyze_from(&lower, opts, Some(amd)).ok()?;
-        Some(Self {
+        let sym = match LdltSymbolic::analyze_from(&lower, opts, Some(amd)) {
+            Ok(sym) => sym,
+            Err(RslabError::Interrupted) => return Err(RslabError::Interrupted),
+            Err(_) => return Ok(None),
+        };
+        Ok(Some(Self {
             tpair,
             lower_from,
             col_ptr,
             row_idx,
             sym,
-        })
+        }))
     }
 
     fn equals_transpose<T: Scalar>(&self, vals: &[T], tol: f64) -> bool {
@@ -254,7 +261,7 @@ impl AutoSymbolic {
         settings: &Settings,
         nrhs: usize,
     ) -> Option<crate::MemoryPlan> {
-        match self.route.get()? {
+        run_serial(settings.serial, || match self.route.get()? {
             Route::Dense(_) => {
                 let n = self.layout.n() as u64;
                 let factor_bytes = n * n * std::mem::size_of::<T>() as u64
@@ -289,7 +296,7 @@ impl AutoSymbolic {
                     (a, b) => a.or(b),
                 }
             }
-        }
+        })
     }
 
     /// A solver over this pattern, for one solve loop or one sweep worker.
@@ -303,53 +310,55 @@ impl AutoSymbolic {
         settings: &Settings,
         eager: bool,
     ) -> Result<Route, RslabError> {
-        let n = a.n;
-        let exact_pivots = settings.pivoting.on_zero_pivot == crate::ZeroPivotAction::Fail;
-        let n2 = (n as f64) * (n as f64);
-        if exact_pivots
-            && (n <= crate::constants::AUTO_DENSE_ALWAYS_MAX_N
-                || (n <= crate::constants::AUTO_DENSE_MAX_N
-                    && a.nnz() as f64 >= crate::constants::AUTO_DENSE_MIN_DENSITY * n2))
-        {
-            rsprobe::trace!("auto: n={n} nnz={} -> dense", a.nnz());
-            return Ok(Route::Dense(DenseRoute::build(&self.layout)));
-        }
-        let ordering = KluOrdering::amd(a, settings)?;
-        let predicted = ordering.estimate();
-        if exact_pivots
-            && n <= crate::constants::AUTO_DENSE_MAX_N
-            && predicted.factor_nnz as f64 >= crate::constants::AUTO_DENSE_FILL_FRACTION * n2
-        {
+        run_serial(settings.serial, || {
+            let n = a.n;
+            let exact_pivots = settings.pivoting.on_zero_pivot == crate::ZeroPivotAction::Fail;
+            let n2 = (n as f64) * (n as f64);
+            if exact_pivots
+                && (n <= crate::constants::AUTO_DENSE_ALWAYS_MAX_N
+                    || (n <= crate::constants::AUTO_DENSE_MAX_N
+                        && a.nnz() as f64 >= crate::constants::AUTO_DENSE_MIN_DENSITY * n2))
+            {
+                rsprobe::trace!("auto: n={n} nnz={} -> dense", a.nnz());
+                return Ok(Route::Dense(DenseRoute::build(&self.layout)));
+            }
+            let ordering = KluOrdering::amd(a, settings)?;
+            let predicted = ordering.estimate();
+            if exact_pivots
+                && n <= crate::constants::AUTO_DENSE_MAX_N
+                && predicted.factor_nnz as f64 >= crate::constants::AUTO_DENSE_FILL_FRACTION * n2
+            {
+                rsprobe::trace!(
+                    "auto: n={n} nnz={} pred_nnz={} -> dense",
+                    a.nnz(),
+                    predicted.factor_nnz
+                );
+                return Ok(Route::Dense(DenseRoute::build(&self.layout)));
+            }
+            let per_entry = predicted.flops as f64 / predicted.factor_nnz.max(1) as f64;
+            let supernodal = per_entry >= crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY
+                || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
             rsprobe::trace!(
-                "auto: n={n} nnz={} pred_nnz={} -> dense",
+                "auto: n={} nnz={} flops/entry={per_entry:.1} -> {}",
+                a.n,
                 a.nnz(),
-                predicted.factor_nnz
+                if supernodal { "supernodal" } else { "klu" }
             );
-            return Ok(Route::Dense(DenseRoute::build(&self.layout)));
-        }
-        let per_entry = predicted.flops as f64 / predicted.factor_nnz.max(1) as f64;
-        let supernodal = per_entry >= crate::constants::AUTO_SUPERNODAL_FLOPS_PER_ENTRY
-            || settings.pivoting.on_zero_pivot != crate::ZeroPivotAction::Fail;
-        rsprobe::trace!(
-            "auto: n={} nnz={} flops/entry={per_entry:.1} -> {}",
-            a.n,
-            a.nnz(),
-            if supernodal { "supernodal" } else { "klu" }
-        );
-        if !supernodal {
-            let klu = KluSymbolic::from_ordering(a, ordering.contest(a, settings)?);
-            return Ok(Route::Klu(Box::new(klu)));
-        }
-        let amd = ordering.into_col_perm();
-        let opts = settings;
-        let lu = OnceLock::new();
-        if eager {
-            let _ = lu.set(Box::new(LuSymbolic::analyze_from(a, opts, Some(&amd))?));
-        }
-        Ok(Route::Supernodal {
-            ldlt: LdltCandidate::build(&self.layout, &a.values, opts, &amd).map(Box::new),
-            lu,
-            amd,
+            if !supernodal {
+                let klu = KluSymbolic::from_ordering(a, ordering.contest(a, settings)?);
+                return Ok(Route::Klu(Box::new(klu)));
+            }
+            let amd = ordering.into_col_perm();
+            let opts = settings;
+            let lu = OnceLock::new();
+            if eager {
+                let _ = lu.set(Box::new(LuSymbolic::analyze_from(a, opts, Some(&amd))?));
+            }
+            Ok(Route::Supernodal {
+                ldlt: LdltCandidate::build(&self.layout, &a.values, opts, &amd)?.map(Box::new),
+                lu,
+                amd,
+            })
         })
     }
 }
@@ -648,78 +657,88 @@ impl<'s, T: Scalar> AutoSolver<'s, T> {
     }
 
     fn factor_values(&mut self, settings: &Settings) -> Result<AutoBackend, RslabError> {
-        let sym = self.sym.get();
-        let route = match sym.route.get() {
-            Some(r) => r,
-            None => {
-                let r = sym.route(&self.csc, settings, false)?;
-                sym.route.get_or_init(|| r)
-            }
-        };
-        let csc = &self.csc;
-        match route {
-            Route::Dense(d) => {
-                settings.interrupted()?;
-                let df = self.dense.get_or_insert_with(|| DenseFactor::new(csc.n));
-                if d.full {
-                    df.packed.copy_from_slice(&csc.values);
-                } else {
-                    df.packed.fill(T::zero());
-                    for (&v, &slot) in csc.values.iter().zip(&d.slots) {
-                        df.packed[slot] = v;
-                    }
+        run_serial(settings.serial, || {
+            let sym = self.sym.get();
+            let route = match sym.route.get() {
+                Some(r) => r,
+                None => {
+                    let r = sym.route(&self.csc, settings, false)?;
+                    sym.route.get_or_init(|| r)
                 }
-                crate::dense::lu::factor_cm_raw(df.n, &mut df.packed, &mut df.pivots)?;
-                Ok(AutoBackend::Dense)
-            }
-            Route::Klu(ks) => {
-                if let Some(s) = &mut self.klu {
-                    if s.refactor_values(&csc.values).is_ok() {
+            };
+            let csc = &self.csc;
+            match route {
+                Route::Dense(d) => {
+                    settings.interrupted()?;
+                    let df = self.dense.get_or_insert_with(|| DenseFactor::new(csc.n));
+                    if d.full {
+                        df.packed.copy_from_slice(&csc.values);
+                    } else {
+                        df.packed.fill(T::zero());
+                        for (&v, &slot) in csc.values.iter().zip(&d.slots) {
+                            df.packed[slot] = v;
+                        }
+                    }
+                    crate::dense::lu::factor_cm_raw(df.n, &mut df.packed, &mut df.pivots)?;
+                    Ok(AutoBackend::Dense)
+                }
+                Route::Klu(ks) => {
+                    settings.interrupted()?;
+                    if let Some(s) = &mut self.klu {
+                        match s.refactor_values(&csc.values) {
+                            Ok(()) => {
+                                self.own = None;
+                                return Ok(AutoBackend::Klu);
+                            }
+                            Err(RslabError::Interrupted) => return Err(RslabError::Interrupted),
+                            Err(_) => {}
+                        }
+                    }
+                    if self.pinned {
                         self.own = None;
+                        self.own = Some(ks.factor(csc, settings)?);
                         return Ok(AutoBackend::Klu);
                     }
+                    self.klu = None;
+                    self.klu = Some(ks.factor(csc, settings)?);
+                    Ok(AutoBackend::Klu)
                 }
-                if self.pinned {
-                    self.own = None;
-                    self.own = Some(ks.factor(csc, settings)?);
-                    return Ok(AutoBackend::Klu);
-                }
-                self.klu = None;
-                self.klu = Some(ks.factor(csc, settings)?);
-                Ok(AutoBackend::Klu)
-            }
-            Route::Supernodal { ldlt, lu, amd } => {
-                let opts = settings;
-                if let Some(cand) = ldlt {
-                    if cand.equals_transpose(&csc.values, settings.symmetry_tol) {
-                        cand.lower(&csc.values, &mut self.lower);
-                        if let Some(lower) = &self.lower {
-                            let done = in_place(
-                                &mut self.ldlt,
-                                |s| cand.sym.refactor(lower, opts, s),
-                                || cand.sym.factor(lower, opts),
-                            );
-                            if done.is_ok() {
-                                return Ok(AutoBackend::Ldlt);
+                Route::Supernodal { ldlt, lu, amd } => {
+                    let opts = settings;
+                    if let Some(cand) = ldlt {
+                        if cand.equals_transpose(&csc.values, settings.symmetry_tol) {
+                            cand.lower(&csc.values, &mut self.lower);
+                            if let Some(lower) = &self.lower {
+                                match in_place(
+                                    &mut self.ldlt,
+                                    |s| cand.sym.refactor(lower, opts, s),
+                                    || cand.sym.factor(lower, opts),
+                                ) {
+                                    Ok(()) => return Ok(AutoBackend::Ldlt),
+                                    Err(RslabError::Interrupted) => {
+                                        return Err(RslabError::Interrupted);
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                         }
                     }
+                    let ls = match lu.get() {
+                        Some(s) => s,
+                        None => {
+                            let s = LuSymbolic::analyze_from(csc, opts, Some(amd))?;
+                            lu.get_or_init(|| Box::new(s))
+                        }
+                    };
+                    in_place(
+                        &mut self.lu,
+                        |s| ls.refactor(csc, opts, s),
+                        || ls.factor(csc, opts),
+                    )?;
+                    Ok(AutoBackend::Lu)
                 }
-                let ls = match lu.get() {
-                    Some(s) => s,
-                    None => {
-                        let s = LuSymbolic::analyze_from(csc, opts, Some(amd))?;
-                        lu.get_or_init(|| Box::new(s))
-                    }
-                };
-                in_place(
-                    &mut self.lu,
-                    |s| ls.refactor(csc, opts, s),
-                    || ls.factor(csc, opts),
-                )?;
-                Ok(AutoBackend::Lu)
             }
-        }
+        })
     }
 
     /// The matrix dimension.
@@ -1080,5 +1099,208 @@ mod tests {
                 &bc
             ) <= solve_backward_error(n, UC64)
         );
+    }
+
+    #[test]
+    fn interrupted_is_not_swallowed_by_klu_or_ldlt_fallback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let n_ldlt = 10;
+        let (mut lrows, mut lcols) = (Vec::new(), Vec::new());
+        for i in 0..n_ldlt {
+            lrows.push(i);
+            lcols.push(i);
+            if i + 1 < n_ldlt {
+                lrows.extend([i, i + 1]);
+                lcols.extend([i + 1, i]);
+            }
+        }
+        let lsym = layout(n_ldlt, &lrows, &lcols);
+        let mut lvals = laplacian(&lrows, &lcols);
+        let flag = Arc::new(AtomicBool::new(false));
+        let s_super = Settings::preconditioner(1e-12).with_interrupt(flag.clone());
+        let mut fs = lsym.factorizer::<f64>();
+        fs.assemble(&lvals);
+        assert_eq!(fs.refactor(&s_super).unwrap(), AutoBackend::Ldlt);
+        assert!(fs.lu.is_none());
+
+        lvals[0] = 5.0;
+        fs.assemble(&lvals);
+        flag.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            fs.refactor(&s_super),
+            Err(RslabError::Interrupted)
+        ));
+        assert!(fs.lu.is_none());
+        assert!(fs.backend().is_none());
+
+        let n_klu = 24;
+        let (mut krows, mut kcols) = (Vec::new(), Vec::new());
+        for i in 0..n_klu {
+            krows.push(i);
+            kcols.push(i);
+            if i + 1 < n_klu {
+                krows.extend([i, i + 1]);
+                kcols.extend([i + 1, i]);
+            }
+        }
+        let ksym = layout(n_klu, &krows, &kcols);
+        let mut kvals = laplacian(&krows, &kcols);
+        flag.store(false, Ordering::Relaxed);
+        let s_klu = Settings::default().with_interrupt(flag.clone());
+        let mut fk = ksym.factorizer::<f64>();
+        fk.assemble(&kvals);
+        assert_eq!(fk.refactor(&s_klu).unwrap(), AutoBackend::Klu);
+        assert!(fk.klu.is_some());
+
+        kvals[0] = 5.0;
+        fk.assemble(&kvals);
+        flag.store(true, Ordering::Relaxed);
+        assert!(matches!(fk.refactor(&s_klu), Err(RslabError::Interrupted)));
+        assert!(fk.klu.is_some());
+        assert!(fk.backend().is_none());
+
+        flag.store(false, Ordering::Relaxed);
+        assert_eq!(fk.refactor(&s_klu).unwrap(), AutoBackend::Klu);
+        let kb = row_sums(n_klu, &krows, &kvals);
+        let kcsc = GeneralCsc::from_triplets(n_klu, &krows, &kcols, &kvals).unwrap();
+        assert!(
+            backward_error(&kcsc, &fk.solve(&kb).unwrap(), &kb) <= solve_backward_error(n_klu, U64)
+        );
+    }
+
+    #[test]
+    fn settings_serial_never_enters_rspool_and_plans_single_thread() {
+        struct ForbidPool;
+
+        impl rspool::Pool for ForbidPool {
+            fn threads(&self) -> usize {
+                4
+            }
+            fn dispatch(&self) -> rspool::Dispatch {
+                rspool::Dispatch::free(4)
+            }
+            fn run(&self, _: usize, _: &rspool::Piece<'_>) {
+                panic!("Settings::serial entered rspool::Pool::run");
+            }
+            fn run_width(&self, _: usize, _: usize, _: &rspool::Piece<'_>) {
+                panic!("Settings::serial entered rspool::Pool::run_width");
+            }
+            fn enter(&self, _: &mut (dyn FnMut() + Send)) {
+                panic!("Settings::serial entered rspool::Pool::enter");
+            }
+            fn join(&self, _: &mut (dyn FnMut() + Send), _: &mut (dyn FnMut() + Send)) {
+                panic!("Settings::serial entered rspool::Pool::join");
+            }
+            fn scope<'s>(&self, _: usize, _: &mut (dyn FnMut(&dyn rspool::Spawn<'s>) + Send)) {
+                panic!("Settings::serial entered rspool::Pool::scope");
+            }
+            fn background(&self, _: rspool::Job, _: bool) {
+                panic!("Settings::serial entered rspool::Pool::background");
+            }
+        }
+
+        let serial = Settings::default().with_serial(true).tuned(|t| {
+            t.kernels.fork_min_flops = 0;
+            t.kernels.par_gemm = 0;
+            t.kernels.par_cdiv = 0;
+            t.solve.gemm_task = 1;
+        });
+
+        let lower = crate::test_grid::grid2d_lower(12, 5.0_f64, -1.0);
+        let gen = crate::test_grid::grid2d_general(12, 5.0_f64, -1.0, -1.0, -1.0, -1.0);
+        let n = lower.n;
+        let b1: Vec<f64> = (0..n).map(|i| (i % 7) as f64 - 3.0).collect();
+        let b4: Vec<f64> = (0..4 * n).map(|i| (i % 11) as f64 - 5.0).collect();
+        let rhs_sparse =
+            crate::SparseRhs::from_columns(n, &[vec![(0, 1.0_f64)], vec![(n - 1, 1.0_f64)]])
+                .unwrap();
+
+        let bn = 24;
+        let kn = 2 * bn;
+        let (mut krows, mut kcols) = (Vec::new(), Vec::new());
+        for blk in 0..2 {
+            let off = blk * bn;
+            for i in 0..bn {
+                krows.push(off + i);
+                kcols.push(off + i);
+                if i + 1 < bn {
+                    krows.extend([off + i, off + i + 1]);
+                    kcols.extend([off + i + 1, off + i]);
+                }
+            }
+        }
+        let kvals = laplacian(&krows, &kcols);
+        let kcsc = GeneralCsc::from_triplets(kn, &krows, &kcols, &kvals).unwrap();
+        let kb1: Vec<f64> = (0..kn).map(|i| (i % 5) as f64 - 2.0).collect();
+        let kb4: Vec<f64> = (0..4 * kn).map(|i| (i % 9) as f64 - 4.0).collect();
+
+        rspool::install(Arc::new(ForbidPool), || {
+            let lsym = LdltSymbolic::analyze(&lower, &serial).unwrap();
+            assert_eq!(lsym.memory_plan::<f64>(&serial, 4).threads, 1);
+            let mut lf = lsym.factor(&lower, &serial).unwrap();
+            assert_eq!(lf.diagnostics().threads, 1);
+            let lx = lf.solve(&b1).unwrap();
+            assert!(backward_error(&lower, &lx, &b1) <= solve_backward_error(n, U64));
+            let _ = lf.solve_many(&b4, 4).unwrap();
+            let _ = lf.port_matrix(&rhs_sparse).unwrap();
+            lsym.refactor(&lower, &serial, &mut lf).unwrap();
+            assert_eq!(lf.diagnostics().threads, 1);
+
+            let usym = LuSymbolic::analyze(&gen, &serial).unwrap();
+            assert_eq!(usym.memory_plan::<f64>(&serial, 4).threads, 1);
+            let mut uf = usym.factor(&gen, &serial).unwrap();
+            assert_eq!(uf.diagnostics().threads, 1);
+            let ux = uf.solve(&b1).unwrap();
+            assert!(backward_error(&gen, &ux, &b1) <= solve_backward_error(n, U64));
+            let _ = uf.solve_many(&b4, 4).unwrap();
+            let _ = uf.solve_transpose(&b1).unwrap();
+            usym.refactor(&gen, &serial, &mut uf).unwrap();
+            assert_eq!(uf.diagnostics().threads, 1);
+
+            let serial_delay = serial.clone().with_delayed_pivots(true);
+            let df = LuSolver::factor(&gen, &serial_delay).unwrap();
+            assert_eq!(df.diagnostics().threads, 1);
+
+            let ksym = KluSymbolic::analyze(&kcsc, &serial).unwrap();
+            assert_eq!(ksym.memory_plan::<f64>(&serial, 4).threads, 1);
+            let mut kf = ksym.factor(&kcsc, &serial).unwrap();
+            let kx = kf.solve(&kb1).unwrap();
+            assert!(backward_error(&kcsc, &kx, &kb1) <= solve_backward_error(kn, U64));
+            let _ = kf.solve_many(&kb4, 4).unwrap();
+            let _ = kf.solve_transpose(&kb1).unwrap();
+            kf.refactor(&kcsc).unwrap();
+
+            let klay = CscLayout::new(kn, &krows, &kcols).unwrap();
+            let mut kref = vec![0.0; klay.nnz()];
+            klay.scatter(&kvals, &mut kref);
+            let asym_klu = AutoSymbolic::analyze(klay, &kref, &serial).unwrap();
+            assert_eq!(asym_klu.memory_plan::<f64>(&serial, 4).unwrap().threads, 1);
+            let mut af_klu = asym_klu.factorizer::<f64>();
+            af_klu.assemble(&kvals);
+            assert_eq!(af_klu.refactor(&serial).unwrap(), AutoBackend::Klu);
+            let _ = af_klu.solve_many(&kb4, 4).unwrap();
+
+            let (grows, gcols) = grid(12);
+            let gvals = laplacian(&grows, &gcols);
+            let glay = CscLayout::new(n, &grows, &gcols).unwrap();
+            let mut gref = vec![0.0; glay.nnz()];
+            glay.scatter(&gvals, &mut gref);
+            let serial_super = serial
+                .clone()
+                .with_zero_pivot(crate::ZeroPivotAction::ForceAccept);
+            let asym_super = AutoSymbolic::analyze(glay, &gref, &serial_super).unwrap();
+            assert_eq!(
+                asym_super
+                    .memory_plan::<f64>(&serial_super, 4)
+                    .unwrap()
+                    .threads,
+                1
+            );
+            let mut af_super = asym_super.factorizer::<f64>();
+            af_super.assemble(&gvals);
+            assert_eq!(af_super.refactor(&serial_super).unwrap(), AutoBackend::Ldlt);
+            let _ = af_super.solve_many(&b4, 4).unwrap();
+        });
     }
 }

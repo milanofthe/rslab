@@ -182,8 +182,20 @@ fn nd_subproblem(
     let (members, na, separator) = sides(&labels);
     let nb = members.len() - na;
 
-    let big = na.max(nb);
-    if na == 0 || nb == 0 || big as f64 >= crate::constants::UNBALANCED_SPLIT_FRACTION * n as f64 {
+    let wa: i64 = members[..na]
+        .iter()
+        .map(|&v| subgraph.vwgt[v as usize] as i64)
+        .sum();
+    let wb: i64 = members[na..]
+        .iter()
+        .map(|&v| subgraph.vwgt[v as usize] as i64)
+        .sum();
+    let total_w: i64 = subgraph.vwgt.iter().map(|&w| w as i64).sum();
+    let big_w = wa.max(wb);
+    if na == 0
+        || nb == 0
+        || big_w as f64 >= crate::constants::UNBALANCED_SPLIT_FRACTION * total_w as f64
+    {
         amd_leaf(&subgraph, &vtx_map, offset, writer, &mut local)?;
         acc.add(&local);
         return Ok(());
@@ -245,7 +257,7 @@ fn multilevel_node_bisection(
     let mut trial_labels: Vec<u8> = Vec::with_capacity(coarsest.nvtxs as usize);
     let mut init_sc = InitScratch::new(coarsest);
     let mut fm_ws = FmWorkspace::new(coarsest.nvtxs as usize);
-    let mut best_cut: i32 = i32::MAX;
+    let mut best_cut: i64 = i64::MAX;
     let mut best_diff: i64 = i64::MAX;
     for trial in 0..opts.niparts {
         if trial % 2 == 0 {
@@ -675,5 +687,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nd_order_weighted_balance_uses_vertex_weights() {
+        let left_n = 5usize;
+        let bridge = left_n;
+        let right_start = bridge + 1;
+        let right_n = 6 * 20;
+        let n = right_start + right_n;
+
+        let mut triples: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+        for i in 0..left_n {
+            for j in (i + 1)..left_n {
+                triples.push((i, j));
+            }
+        }
+        triples.push((left_n - 1, bridge));
+        triples.push((bridge, right_start));
+        triples.extend(
+            grid_triples(6, 20)
+                .into_iter()
+                .map(|(i, j)| (i + right_start, j + right_start)),
+        );
+
+        let (cp, ri) = csc_from_triples(n, &triples);
+        let pat = CscPattern::new(n, &cp, &ri).unwrap();
+        let mut vwgt = vec![10i32; n];
+        for w in vwgt.iter_mut().take(left_n) {
+            *w = 240;
+        }
+        vwgt[bridge] = 1;
+
+        let opts = MetisOptions {
+            nd_to_amd_switch: right_n as u32,
+            coarsen_floor: 20,
+            ..MetisOptions::default()
+        };
+        let mut stats = MetisStats::default();
+        let perm = nd_order(&pat, Some(&vwgt), &opts, &mut stats).unwrap();
+        assert_permutation(&perm);
+        assert!(
+            stats.n_separator_vertices > 0,
+            "weight-balanced split must not be rejected as unbalanced"
+        );
+        assert!(
+            stats.n_amd_leaf_calls >= 2,
+            "accepted split must recurse into both sides"
+        );
+        assert_eq!(
+            perm,
+            nd_order(&pat, Some(&vwgt), &opts, &mut MetisStats::default()).unwrap()
+        );
     }
 }

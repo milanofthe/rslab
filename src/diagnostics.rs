@@ -228,6 +228,13 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    pub(crate) fn snapshot_with(&self, solves: &SolveCounter, min_pivot: Option<f64>) -> Self {
+        let mut d = self.clone();
+        d.solves = solves.snapshot();
+        d.numeric.min_pivot = min_pivot;
+        d
+    }
+
     /// `nnz(L) / nnz(A)` (`0` without an input count).
     pub fn fill_ratio(&self) -> f64 {
         if self.nnz_a == 0 {

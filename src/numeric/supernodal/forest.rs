@@ -89,7 +89,10 @@ pub(crate) fn ll_forest(
         debug_assert!(up.windows(2).all(|w| w[0] < w[1]));
         let self_free = refcount[s].load(Ordering::Relaxed) == 0;
         let total = up.len() + usize::from(self_free);
-        if up.len() >= crate::constants::FREE_PAR_MIN_UPDATERS || (self_free && !up.is_empty()) {
+        if rspool::threads() > 1
+            && (up.len() >= crate::constants::FREE_PAR_MIN_UPDATERS
+                || (self_free && !up.is_empty()))
+        {
             let n_up = up.len();
             rspool::ranges(total, rspool::Work::ns(f64::INFINITY), |r| {
                 r.for_each(|i| {

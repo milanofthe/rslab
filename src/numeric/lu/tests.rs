@@ -571,3 +571,27 @@ fn forked_update_and_parallel_row_passes() {
         .zip(&parallel)
         .all(|(p, q)| p.to_bits() == q.to_bits()));
 }
+
+#[test]
+fn force_accept_floor_uses_scaled_magnitudes() {
+    let scale = 1.0e20_f64;
+    let a = grid2d_general(8, 5.0 * scale, -scale, -scale, -scale, -scale);
+    let b: Vec<f64> = (0..a.n).map(|i| ((i % 7) as f64 - 3.0) * scale).collect();
+    let opts = Settings::default().with_zero_pivot(crate::ZeroPivotAction::ForceAccept);
+    let f = LuSolver::factor(&a, &opts).unwrap();
+    assert_eq!(f.n_perturbed(), 0);
+    let x = f.solve(&b).unwrap();
+    assert!(backward_error(&a, &x, &b) <= solve_backward_error(a.n, U64));
+
+    let sing = GeneralCsc::from_triplets(
+        3,
+        &[0, 2, 0, 1, 2],
+        &[0, 0, 2, 1, 2],
+        &[4.0 * scale, -scale, -scale, 0.0, 4.0 * scale],
+    )
+    .unwrap();
+    let fs = LuSolver::factor(&sing, &opts).unwrap();
+    assert_eq!(fs.n_perturbed(), 1);
+    let xs = fs.solve(&[scale, scale, scale]).unwrap();
+    assert!(xs.iter().all(|v| v.is_finite()));
+}

@@ -291,9 +291,13 @@ fn factor_lu_left_looking<T: Scalar>(
             // SAFETY: each supernode placed once, after the forest.
             unsafe { emit.place(s, eoff) };
         }
-        rspool::ranges(ns, rspool::Work::ns(f64::INFINITY), |r| {
-            r.for_each(|k| emit_and_free(k, &emit, sym, st, &pools.finish))
-        });
+        if kt.workers <= 1 || rspool::threads() <= 1 {
+            (0..ns).for_each(|k| emit_and_free(k, &emit, sym, st, &pools.finish));
+        } else {
+            rspool::ranges(ns, rspool::Work::ns(f64::INFINITY), |r| {
+                r.for_each(|k| emit_and_free(k, &emit, sym, st, &pools.finish))
+            });
+        }
     }
     let delayed = (0..ns)
         .map(|s| unsafe { emit.pivots.get(s) }.passed())
@@ -365,102 +369,103 @@ pub(crate) fn factor_general_lu_numeric<T: Scalar>(
     storage: Option<(PanelStorage<T>, PanelStorage<T>)>,
     pools: &LuPools<T>,
 ) -> Result<LuNumeric<T>, RslabError> {
-    a.validate()?;
-    let n = lusym.n;
-    if a.n != n || a.row_idx.len() != lusym.nnz {
-        return Err(RslabError::InvalidInput(
-            "factor_general_lu_numeric: matrix does not match the analyzed pattern".to_string(),
-        ));
-    }
-    if n == 0 {
-        return Ok(LuNumeric {
-            l: PanelFactor::empty(),
-            ut: PanelFactor::empty(),
-            perm: Vec::new(),
-            perm_row: Vec::new(),
-            d_row: Vec::new(),
-            d_col: Vec::new(),
-            supernode_parent: Vec::new(),
-            floors: Vec::new(),
-            n_zeros: 0,
-            delayed: 0,
-            forced: 0,
-            delays_dropped: false,
-        });
-    }
-
-    let perturb_floor = static_pivot_floor(a.values.iter().copied(), opts);
-
-    let (sym, _by_level) = lusym
-        .symb
-        .sym_and_levels()
-        .ok_or_else(|| RslabError::InvalidInput("internal: empty symbolic".to_string()))?;
-
-    let (d_row, d_col): (Vec<f64>, Vec<f64>) = match &lusym.matching {
-        Some(m) => (
-            (0..n).map(|i| m.row_scale[m.row_of[i]]).collect(),
-            m.col_scale.clone(),
-        ),
-        None => {
-            let _s = rsprobe::scope!("scale");
-            // https://github.com/milanofthe/rslab/issues/288
-            let (r, c, steps) = crate::scaling::equilibrate_general(
-                a,
-                &opts.equilibration(crate::numeric::settings::FactorPath::Lu),
-                opts.threshold(crate::numeric::settings::FactorPath::Lu),
-            );
-            rsprobe::add!("steps", steps);
-            (r, c)
+    crate::numeric::supernodal::analysis::run_serial(opts.serial, || {
+        a.validate()?;
+        let n = lusym.n;
+        if a.n != n || a.row_idx.len() != lusym.nnz {
+            return Err(RslabError::InvalidInput(
+                "factor_general_lu_numeric: matrix does not match the analyzed pattern".to_string(),
+            ));
         }
-    };
+        if n == 0 {
+            return Ok(LuNumeric {
+                l: PanelFactor::empty(),
+                ut: PanelFactor::empty(),
+                perm: Vec::new(),
+                perm_row: Vec::new(),
+                d_row: Vec::new(),
+                d_col: Vec::new(),
+                supernode_parent: Vec::new(),
+                floors: Vec::new(),
+                n_zeros: 0,
+                delayed: 0,
+                forced: 0,
+                delays_dropped: false,
+            });
+        }
 
-    let prog = lusym.input.get_or_init(|| {
-        let _s = rsprobe::scope!(DEBUG, "input program");
-        let b_row = lusym.matching.as_ref().map(|m| m.row_map());
-        InputProgram::general(&a.col_ptr, &a.row_idx, b_row.as_deref(), sym)
-    });
-    let (d_row_elim, d_col_elim): (Vec<f64>, Vec<f64>) =
-        sym.perm.iter().map(|&i| (d_row[i], d_col[i])).unzip();
-
-    let mut fac = {
-        let inp = Input::new(prog, &a.values, Some((&d_row_elim, &d_col_elim)));
-        let sched = lusym
+        let (sym, _by_level) = lusym
             .symb
-            .ll_schedule()
+            .sym_and_levels()
             .ok_or_else(|| RslabError::InvalidInput("internal: empty symbolic".to_string()))?;
-        let growth = delay_growth;
-        let run = |growth: f64, storage| {
-            let st = &lusym.structure;
-            let kt = opts.kernel();
-            factor_lu_left_looking(
-                sym,
-                sched,
-                st,
-                inp,
-                &d_row,
-                &d_col,
-                perturb_floor,
-                growth,
-                kt,
-                storage,
-                pools,
-            )
-        };
-        match run(growth, storage)? {
-            Some(fac) => Ok(fac),
+
+        let (d_row, d_col): (Vec<f64>, Vec<f64>) = match &lusym.matching {
+            Some(m) => (
+                (0..n).map(|i| m.row_scale[m.row_of[i]]).collect(),
+                m.col_scale.clone(),
+            ),
             None => {
-                rsprobe::warn!(
-                    "delayed pivots exceed their allowance ({growth}); factored without \
-                         delays"
+                let _s = rsprobe::scope!("scale");
+                // https://github.com/milanofthe/rslab/issues/288
+                let (r, c, steps) = crate::scaling::equilibrate_general(
+                    a,
+                    &opts.equilibration(crate::numeric::settings::FactorPath::Lu),
+                    opts.threshold(crate::numeric::settings::FactorPath::Lu),
                 );
-                let mut fac = run(0.0, None)?.ok_or_else(|| {
-                    RslabError::InvalidInput("internal: no delays, no allowance".to_string())
-                })?;
-                fac.delays_dropped = true;
-                Ok(fac)
+                rsprobe::add!("steps", steps);
+                (r, c)
             }
-        }
-    }?;
-    finish_matching(&mut fac, lusym);
-    Ok(fac)
+        };
+
+        let prog = lusym.input.get_or_init(|| {
+            let _s = rsprobe::scope!(DEBUG, "input program");
+            let b_row = lusym.matching.as_ref().map(|m| m.row_map());
+            InputProgram::general(&a.col_ptr, &a.row_idx, b_row.as_deref(), sym)
+        });
+        let (d_row_elim, d_col_elim): (Vec<f64>, Vec<f64>) =
+            sym.perm.iter().map(|&i| (d_row[i], d_col[i])).unzip();
+
+        let mut fac = {
+            let inp = Input::new(prog, &a.values, Some((&d_row_elim, &d_col_elim)));
+            let perturb_floor = static_pivot_floor(inp.values(), opts);
+            let sched = lusym
+                .symb
+                .ll_schedule()
+                .ok_or_else(|| RslabError::InvalidInput("internal: empty symbolic".to_string()))?;
+            let growth = delay_growth;
+            let run = |growth: f64, storage| {
+                let st = &lusym.structure;
+                let kt = opts.kernel();
+                factor_lu_left_looking(
+                    sym,
+                    sched,
+                    st,
+                    inp,
+                    &d_row,
+                    &d_col,
+                    perturb_floor,
+                    growth,
+                    kt,
+                    storage,
+                    pools,
+                )
+            };
+            match run(growth, storage)? {
+                Some(fac) => Ok(fac),
+                None => {
+                    rsprobe::warn!(
+                        "delayed pivots exceed their allowance ({growth}); factored without \
+                             delays"
+                    );
+                    let mut fac = run(0.0, None)?.ok_or_else(|| {
+                        RslabError::InvalidInput("internal: no delays, no allowance".to_string())
+                    })?;
+                    fac.delays_dropped = true;
+                    Ok(fac)
+                }
+            }
+        }?;
+        finish_matching(&mut fac, lusym);
+        Ok(fac)
+    })
 }

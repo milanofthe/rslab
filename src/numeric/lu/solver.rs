@@ -11,7 +11,7 @@ static DIAGONAL_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS
 use crate::error::RslabError;
 use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::analysis::{
-    analyze_with, memory_estimate, require_factored, MemoryPlanParts,
+    analyze_with, memory_estimate, require_factored, run_serial, MemoryPlanParts,
 };
 use crate::numeric::supernodal::panel::{PanelFactor, PanelStorage};
 use crate::scalar::Scalar;
@@ -82,84 +82,86 @@ impl LuSymbolic {
         opts: &Settings,
         amd: Option<&[usize]>,
     ) -> Result<LuSymbolic, RslabError> {
-        a.validate()?;
-        let n = a.n;
-        let nnz = a.row_idx.len();
-        if n == 0 {
-            return Ok(LuSymbolic {
-                symb: analyze_with(
-                    crate::symbolic::full_pattern(0, &[0], &[])?,
-                    0,
-                    opts,
-                    None,
-                    None,
-                )?,
-                n: 0,
-                nnz: 0,
-                matching: None,
+        run_serial(opts.serial, || {
+            a.validate()?;
+            let n = a.n;
+            let nnz = a.row_idx.len();
+            if n == 0 {
+                return Ok(LuSymbolic {
+                    symb: analyze_with(
+                        crate::symbolic::full_pattern(0, &[0], &[])?,
+                        0,
+                        opts,
+                        None,
+                        None,
+                    )?,
+                    n: 0,
+                    nnz: 0,
+                    matching: None,
+                    requested_ordering: opts.ordering.method,
+                    est_cache: Default::default(),
+                    input: std::sync::OnceLock::new(),
+                    structure: LuStructure::empty(),
+                });
+            }
+            let _s = rsprobe::scope!("analyze");
+            let matching = if opts.pivoting.delayed
+                || (opts.matching && diagonal_needs_matching(a, opts.tuning.negligible_diagonal))
+            {
+                let cache = {
+                    let _s = rsprobe::scope!(DEBUG, "matching");
+                    crate::scaling::mc64::compute_matching_general(a)?
+                };
+                match crate::scaling::Transversal::complete(cache) {
+                    Ok(transversal) => Some(transversal),
+                    Err(matched) => {
+                        rsprobe::warn!(
+                            "structurally rank-deficient ({matched} of {n} columns matched); row matching skipped"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let (pattern, lower_nnz) = {
+                let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
+                let row_map = row_map.as_deref();
+                crate::symbolic::symmetrized(n, |j| {
+                    a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]]
+                        .iter()
+                        .map(move |&r| row_map.map_or(r, |m| m[r]))
+                })?
+            };
+            let symb = analyze_with(pattern, lower_nnz, opts, amd, None)?;
+            let structure = match (symb.sym_and_levels(), symb.ll_schedule()) {
+                (Some((sym, levels)), Some(sched)) => {
+                    let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
+                    let _s = rsprobe::scope!(DEBUG, "structure");
+                    {
+                        LuStructure::build(
+                            &a.col_ptr,
+                            &a.row_idx,
+                            row_map.as_deref(),
+                            sym,
+                            levels,
+                            sched,
+                        )
+                    }
+                }
+                _ => LuStructure::empty(),
+            };
+            symb.probe(nnz, opts.ordering.method);
+            Ok(LuSymbolic {
+                symb,
+                n,
+                nnz,
+                matching,
                 requested_ordering: opts.ordering.method,
                 est_cache: Default::default(),
                 input: std::sync::OnceLock::new(),
-                structure: LuStructure::empty(),
-            });
-        }
-        let _s = rsprobe::scope!("analyze");
-        let matching = if opts.pivoting.delayed
-            || (opts.matching && diagonal_needs_matching(a, opts.tuning.negligible_diagonal))
-        {
-            let cache = {
-                let _s = rsprobe::scope!(DEBUG, "matching");
-                crate::scaling::mc64::compute_matching_general(a)?
-            };
-            match crate::scaling::Transversal::complete(cache) {
-                Ok(transversal) => Some(transversal),
-                Err(matched) => {
-                    rsprobe::warn!(
-                        "structurally rank-deficient ({matched} of {n} columns matched); row matching skipped"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let (pattern, lower_nnz) = {
-            let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
-            let row_map = row_map.as_deref();
-            crate::symbolic::symmetrized(n, |j| {
-                a.row_idx[a.col_ptr[j]..a.col_ptr[j + 1]]
-                    .iter()
-                    .map(move |&r| row_map.map_or(r, |m| m[r]))
-            })?
-        };
-        let symb = analyze_with(pattern, lower_nnz, opts, amd, None)?;
-        let structure = match (symb.sym_and_levels(), symb.ll_schedule()) {
-            (Some((sym, levels)), Some(sched)) => {
-                let row_map = matching.as_ref().map(crate::scaling::Transversal::row_map);
-                let _s = rsprobe::scope!(DEBUG, "structure");
-                {
-                    LuStructure::build(
-                        &a.col_ptr,
-                        &a.row_idx,
-                        row_map.as_deref(),
-                        sym,
-                        levels,
-                        sched,
-                    )
-                }
-            }
-            _ => LuStructure::empty(),
-        };
-        symb.probe(nnz, opts.ordering.method);
-        Ok(LuSymbolic {
-            symb,
-            n,
-            nnz,
-            matching,
-            requested_ordering: opts.ordering.method,
-            est_cache: Default::default(),
-            input: std::sync::OnceLock::new(),
-            structure,
+                structure,
+            })
         })
     }
 
@@ -178,27 +180,41 @@ impl LuSymbolic {
         a: &GeneralCsc<T>,
         opts: &Settings,
     ) -> Result<LuSolver<T>, RslabError> {
-        let _s = rsprobe::scope!("factor");
-        let pools = super::node::LuPools::new();
-        let (l, ut, factors, nnz, diagnostics, opts) = self.numeric(a, opts, None, &pools)?;
-        let (plan_l, plan_u) = {
-            let _s = rsprobe::scope!("solve layout");
-            let plan = crate::numeric::supernodal::solve::SolvePlan::from_panels;
-            (
-                plan(l, &factors.supernode_parent, true, opts.tuning.solve),
-                plan(ut, &factors.supernode_parent, false, opts.tuning.solve),
-            )
-        };
-        Ok(LuSolver {
-            factors,
-            plan_l,
-            plan_u,
-            nnz,
-            diagnostics,
-            solves: Default::default(),
-            works: Default::default(),
-            factored: true,
-            pools,
+        run_serial(opts.serial, || {
+            let _s = rsprobe::scope!("factor");
+            let pools = super::node::LuPools::new();
+            let (l, ut, factors, nnz, diagnostics, opts) = self.numeric(a, opts, None, &pools)?;
+            let (plan_l, plan_u) = {
+                let _s = rsprobe::scope!("solve layout");
+                let plan = crate::numeric::supernodal::solve::SolvePlan::from_panels;
+                (
+                    plan(
+                        l,
+                        &factors.supernode_parent,
+                        true,
+                        opts.tuning.solve,
+                        opts.serial,
+                    ),
+                    plan(
+                        ut,
+                        &factors.supernode_parent,
+                        false,
+                        opts.tuning.solve,
+                        opts.serial,
+                    ),
+                )
+            };
+            Ok(LuSolver {
+                factors,
+                plan_l,
+                plan_u,
+                nnz,
+                diagnostics,
+                solves: Default::default(),
+                works: Default::default(),
+                factored: true,
+                pools,
+            })
         })
     }
 
@@ -214,23 +230,35 @@ impl LuSymbolic {
         opts: &Settings,
         lu: &mut LuSolver<T>,
     ) -> Result<(), RslabError> {
-        let _s = rsprobe::scope!("refactor");
-        lu.factored = false;
-        let storage = (lu.plan_l.take_storage(), lu.plan_u.take_storage());
-        let (l, ut, factors, nnz, diagnostics, opts) =
-            self.numeric(a, opts, Some(storage), &lu.pools)?;
-        {
-            let _s = rsprobe::scope!("solve layout");
-            lu.plan_l
-                .refill(l, &factors.supernode_parent, true, opts.tuning.solve);
-            lu.plan_u
-                .refill(ut, &factors.supernode_parent, false, opts.tuning.solve);
-        }
-        lu.factors = factors;
-        lu.nnz = nnz;
-        lu.diagnostics = diagnostics;
-        lu.factored = true;
-        Ok(())
+        run_serial(opts.serial, || {
+            let _s = rsprobe::scope!("refactor");
+            lu.factored = false;
+            let storage = (lu.plan_l.take_storage(), lu.plan_u.take_storage());
+            let (l, ut, factors, nnz, diagnostics, opts) =
+                self.numeric(a, opts, Some(storage), &lu.pools)?;
+            {
+                let _s = rsprobe::scope!("solve layout");
+                lu.plan_l.refill(
+                    l,
+                    &factors.supernode_parent,
+                    true,
+                    opts.tuning.solve,
+                    opts.serial,
+                );
+                lu.plan_u.refill(
+                    ut,
+                    &factors.supernode_parent,
+                    false,
+                    opts.tuning.solve,
+                    opts.serial,
+                );
+            }
+            lu.factors = factors;
+            lu.nnz = nnz;
+            lu.diagnostics = diagnostics;
+            lu.factored = true;
+            Ok(())
+        })
     }
 
     // https://github.com/milanofthe/rslab/issues/288
@@ -481,12 +509,17 @@ impl<T: Scalar> LuSolver<T> {
     /// [`Diagnostics`](crate::Diagnostics)), the solve-phase accumulators
     /// included. A snapshot.
     pub fn diagnostics(&self) -> crate::diagnostics::Diagnostics {
-        let mut d = self.diagnostics.clone();
-        d.solves = self.solves.snapshot();
-        let u_diag_inv = self.plan_u.diag_inv();
-        d.numeric.min_pivot = (self.factored && !u_diag_inv.is_empty())
-            .then(|| 1.0 / u_diag_inv.iter().map(|v| v.magnitude()).fold(0.0, f64::max));
-        d
+        self.diagnostics.snapshot_with(
+            &self.solves,
+            (self.factored && !self.plan_u.diag_inv().is_empty()).then(|| {
+                1.0 / self
+                    .plan_u
+                    .diag_inv()
+                    .iter()
+                    .map(|v| v.magnitude())
+                    .fold(0.0, f64::max)
+            }),
+        )
     }
 
     /// Stored fill `nnz(L) + nnz(U)`.

@@ -87,6 +87,47 @@ fn overlapping_solves_leave_one_warm_workspace() {
     });
 }
 
+#[test]
+fn log_det_div_avoids_overflow_and_underflow() {
+    use crate::test_constants::{gamma, LIBM_ULP, U32, U64, UC32, UC64};
+    use num_complex::Complex;
+
+    for scale in [1e200_f64, 1e-200_f64] {
+        let mut d = LogDet::<f64>::one();
+        d.div(-5.0 * scale);
+        let (phase, log_abs) = d.parts();
+        let want_log = -(5.0_f64.ln() + scale.ln());
+        assert!((phase - (-1.0)).abs() <= gamma(4, U64));
+        assert!(
+            (log_abs - want_log).abs() <= 4.0 * LIBM_ULP * (want_log.abs() + 1.0),
+            "f64 scale {scale:e}: got {log_abs}, want {want_log}"
+        );
+
+        let mut dc = LogDet::<Complex<f64>>::one();
+        dc.div(Complex::new(3.0 * scale, 4.0 * scale));
+        let (pc, lc) = dc.parts();
+        assert!((pc - Complex::new(0.6, -0.8)).norm() <= gamma(8, UC64));
+        assert!((lc - want_log).abs() <= 4.0 * LIBM_ULP * (want_log.abs() + 1.0));
+    }
+
+    for scale in [1e30_f32, 1e-30_f32] {
+        let want_log = -(5.0_f64.ln() + (scale as f64).ln());
+        let log_bound_32 = U32 + 4.0 * LIBM_ULP * (want_log.abs() + 1.0);
+        let mut d32 = LogDet::<f32>::one();
+        d32.div(-5.0 * scale);
+        let (p32, l32) = d32.parts();
+        assert!(((p32 as f64) - (-1.0)).abs() <= gamma(4, U32));
+        assert!((l32 - want_log).abs() <= log_bound_32);
+
+        let mut dc32 = LogDet::<Complex<f32>>::one();
+        dc32.div(Complex::new(3.0 * scale, 4.0 * scale));
+        let (pc32, lc32) = dc32.parts();
+        let err = (Complex::new(pc32.re as f64, pc32.im as f64) - Complex::new(0.6, -0.8)).norm();
+        assert!(err <= gamma(8, UC32));
+        assert!((lc32 - want_log).abs() <= log_bound_32);
+    }
+}
+
 pub(crate) trait SolveCore<T: Scalar> {
     /// The path's name in log records.
     const NAME: &'static str;
@@ -126,6 +167,17 @@ pub(crate) struct LogDet<T> {
     log_abs: f64,
 }
 
+fn unit_and_log<T: Scalar>(v: T) -> Option<(T, f64)> {
+    let (re, im) = (v.real(), v.imag());
+    let s = re.abs().max(im.abs());
+    if s == 0.0 {
+        return None;
+    }
+    let (rr, ri) = (re / s, im / s);
+    let h = (rr * rr + ri * ri).sqrt();
+    Some((T::from_parts(rr / h, ri / h), s.ln() + h.ln()))
+}
+
 impl<T: Scalar> LogDet<T> {
     pub(crate) fn one() -> Self {
         Self {
@@ -134,21 +186,30 @@ impl<T: Scalar> LogDet<T> {
         }
     }
 
-    pub(crate) fn mul(&mut self, v: T) {
-        let m = v.magnitude();
-        if m == 0.0 {
-            self.phase = T::zero();
-            self.log_abs = f64::NEG_INFINITY;
-            return;
-        }
-        let p = self.phase * v * T::from_real(1.0 / m);
+    fn apply_unit(&mut self, unit: T, log_m: f64) {
+        let p = self.phase * unit;
         self.phase = p * T::from_real(1.0 / p.magnitude().max(f64::MIN_POSITIVE));
-        self.log_abs += m.ln();
+        self.log_abs += log_m;
+    }
+
+    pub(crate) fn mul(&mut self, v: T) {
+        match unit_and_log(v) {
+            None => {
+                self.phase = T::zero();
+                self.log_abs = f64::NEG_INFINITY;
+            }
+            Some((u, log_m)) => self.apply_unit(u, log_m),
+        }
     }
 
     pub(crate) fn div(&mut self, v: T) {
-        let m = v.magnitude();
-        self.mul(v.conj() * T::from_real(1.0 / (m * m)));
+        match unit_and_log(v) {
+            None => {
+                self.phase = T::from_real(f64::NAN);
+                self.log_abs = f64::INFINITY;
+            }
+            Some((u, log_m)) => self.apply_unit(u.conj(), -log_m),
+        }
     }
 
     pub(crate) fn div_scale(&mut self, s: f64) {

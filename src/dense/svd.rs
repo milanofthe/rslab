@@ -81,6 +81,42 @@ fn givens(a: f64, b: f64) -> (f64, f64, f64) {
     }
 }
 
+fn complete_orthonormal<T: Scalar>(u: &mut Mat<T>, filled: usize) {
+    let (m, n) = (u.rows(), u.cols());
+    if filled >= n {
+        return;
+    }
+    let mut proj_sq = vec![0.0_f64; m];
+    for c in 0..filled {
+        for (p, &entry) in proj_sq.iter_mut().zip(u.col(c)) {
+            *p += entry.magnitude_sq();
+        }
+    }
+    let mut w = vec![T::zero(); m];
+    for c in filled..n {
+        let pivot = (0..m)
+            .min_by(|&a, &b| proj_sq[a].total_cmp(&proj_sq[b]))
+            .unwrap_or(0);
+        w.fill(T::zero());
+        w[pivot] = T::one();
+        for _ in 0..2 {
+            for prev in 0..c {
+                let col = u.col(prev);
+                let h = dotc(col, &w);
+                axpy(col, -h, &mut w);
+            }
+        }
+        let wn = norm(&w);
+        let inv = T::from_real(1.0 / wn);
+        let dst = u.col_mut(c);
+        for ((slot, &val), p) in dst.iter_mut().zip(&w).zip(&mut proj_sq) {
+            let unit = val * inv;
+            *slot = unit;
+            *p += unit.magnitude_sq();
+        }
+    }
+}
+
 fn jacobi_core<T: Scalar>(
     mut g: Mat<T>,
     exponent: i32,
@@ -138,13 +174,15 @@ fn jacobi_core<T: Scalar>(
         .iter()
         .map(|&j| norms[j] * 2f64.powi(-exponent))
         .collect();
-    let u = Mat::from_fn(m, n, |i, c| {
-        if s[c] > 0.0 {
+    let filled = order.iter().take_while(|&&j| norms[j] > 0.0).count();
+    let mut u = Mat::from_fn(m, n, |i, c| {
+        if c < filled {
             g[(i, order[c])] * T::from_real(1.0 / norms[order[c]])
         } else {
             T::zero()
         }
     });
+    complete_orthonormal(&mut u, filled);
     let v = v.map(|v| Mat::from_fn(n, n, |i, c| v[(i, order[c])]));
     Ok((u, s, v))
 }
@@ -524,7 +562,7 @@ fn bidiag_qr(
 
         if iter >= max_iter {
             return Err(RslabError::NotConverged {
-                iterations: JACOBI_SWEEPS,
+                iterations: max_iter,
             });
         }
         iter += 1;
@@ -644,7 +682,7 @@ fn svd_tall<T: Scalar>(a: MatRef<'_, T>, need_v: bool) -> Result<SvdParts<T>, Rs
     let size = norm(g.col_major());
     if size == 0.0 {
         let (m, n) = (g.rows(), g.cols());
-        let u = Mat::zeros(m, n);
+        let u = Mat::from_fn(m, n, |i, j| if i == j { T::one() } else { T::zero() });
         let s = vec![0.0; n];
         let v = need_v.then(|| Mat::identity(n));
         return Ok((u, s, v));

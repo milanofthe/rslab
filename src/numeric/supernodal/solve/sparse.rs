@@ -253,11 +253,16 @@ impl<T: Scalar> SolvePlan<T> {
     }
 
     fn map_blocks<R: Send>(
+        &self,
         n: usize,
         f: impl Fn(&mut ReachScratch<T>, usize) -> R + Sync + Send,
     ) -> Vec<R> {
         if n == 0 {
             return Vec::new();
+        }
+        if self.serial {
+            let mut sc = ReachScratch::default();
+            return (0..n).map(|i| f(&mut sc, i)).collect();
         }
         let started = rsprobe::Instant::now();
         let first = f(&mut ReachScratch::default(), 0);
@@ -293,26 +298,27 @@ impl<T: Scalar> SolvePlan<T> {
         let maps = self.column_maps(&f.perm);
         let order = self.sparse_order(&maps, b);
         let groups: Vec<&[usize]> = order.chunks(SOLVE_PORT_BLOCK).collect();
-        let blocks = Self::map_blocks(groups.len(), |sc, i| {
+        let blocks = self.map_blocks(groups.len(), |sc, i| {
             self.sparse_forward(&maps, scale, b, groups[i], sc)
         });
-        let scaled: Vec<Vec<T>> = Self::map_blocks(blocks.len(), |_, i| {
-            let bi = &blocks[i];
-            let li = bi.cols.len();
-            let mut v = bi.y.clone();
-            for (&s, &off) in bi.nodes.iter().zip(&bi.offsets) {
-                let c0 = self.sn_col[s as usize] as usize;
-                let w = self.sn_col[s as usize + 1] as usize - c0;
-                solve_diagonal(f, &mut v[off * li..(off + w) * li], li, c0..c0 + w)?;
-            }
-            Ok::<_, RslabError>(v)
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
+        let scaled: Vec<Vec<T>> = self
+            .map_blocks(blocks.len(), |_, i| {
+                let bi = &blocks[i];
+                let li = bi.cols.len();
+                let mut v = bi.y.clone();
+                for (&s, &off) in bi.nodes.iter().zip(&bi.offsets) {
+                    let c0 = self.sn_col[s as usize] as usize;
+                    let w = self.sn_col[s as usize + 1] as usize - c0;
+                    solve_diagonal(f, &mut v[off * li..(off + w) * li], li, c0..c0 + w)?;
+                }
+                Ok::<_, RslabError>(v)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         let pairs: Vec<(usize, usize)> = (0..blocks.len())
             .flat_map(|i| (i..blocks.len()).map(move |j| (i, j)))
             .collect();
-        let products = Self::map_blocks(pairs.len(), |_, k| {
+        let products = self.map_blocks(pairs.len(), |_, k| {
             let (i, j) = pairs[k];
             self.block_product(&blocks[i], &blocks[j], &scaled[j])
         });

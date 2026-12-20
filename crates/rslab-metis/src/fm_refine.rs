@@ -25,9 +25,9 @@ use crate::initial_partition::{cut_size, part_weight, PART_A, PART_B};
 pub const PART_SEP: u8 = 2;
 
 pub(crate) struct FmWorkspace {
-    gain: Vec<i32>,
+    gain: Vec<i64>,
     locked: Vec<bool>,
-    heap: BinaryHeap<(i32, Reverse<i32>)>,
+    heap: BinaryHeap<(i64, Reverse<i32>)>,
     moves: Vec<i32>,
 }
 
@@ -51,7 +51,7 @@ pub fn refine_bisection(
     labels: &mut [u8],
     max_imbalance: f64,
     max_passes: u32,
-) -> i32 {
+) -> i64 {
     let mut ws = FmWorkspace::new(graph.nvtxs as usize);
     refine_bisection_with(graph, labels, max_imbalance, max_passes, &mut ws)
 }
@@ -62,7 +62,7 @@ pub(crate) fn refine_bisection_with(
     max_imbalance: f64,
     max_passes: u32,
     ws: &mut FmWorkspace,
-) -> i32 {
+) -> i64 {
     let n = graph.nvtxs as usize;
     if n < 2 {
         return cut_size(graph, labels);
@@ -133,7 +133,7 @@ pub(crate) fn refine_bisection_with(
                 if locked[u] {
                     continue;
                 }
-                let w = graph.wgt(k);
+                let w = graph.wgt(k) as i64;
                 if labels[u] == from {
                     gain[u] += 2 * w;
                 } else {
@@ -190,19 +190,19 @@ pub(crate) fn refine_bisection_with(
     pass_cut
 }
 
-fn compute_gains(graph: &Graph, labels: &[u8], gain: &mut [i32]) {
+fn compute_gains(graph: &Graph, labels: &[u8], gain: &mut [i64]) {
     for (v, &lv) in labels.iter().enumerate() {
         let lo = graph.xadj[v] as usize;
         let hi = graph.xadj[v + 1] as usize;
-        let mut ed: i32 = 0;
-        let mut id: i32 = 0;
+        let mut ed: i64 = 0;
+        let mut id: i64 = 0;
         for k in lo..hi {
             let u = graph.adjncy[k] as usize;
-            let w = graph.wgt(k);
+            let w = graph.wgt(k) as i64;
             if labels[u] == lv {
-                id = id.saturating_add(w);
+                id += w;
             } else {
-                ed = ed.saturating_add(w);
+                ed += w;
             }
         }
         gain[v] = ed - id;
@@ -527,5 +527,30 @@ mod tests {
         let returned2 = refine_bisection(&g, &mut labels2, 0.20, 32);
         assert_eq!(returned, returned2, "I6: determinism");
         assert_eq!(labels, labels2, "I6: determinism (labels)");
+    }
+
+    #[test]
+    fn refine_bisection_large_edge_weights_no_overflow() {
+        let w_heavy = i32::MAX / 2 + 100;
+        let w_bridge = i32::MAX / 2;
+        let g = Graph {
+            nvtxs: 6,
+            xadj: vec![0, 2, 4, 7, 10, 12, 14],
+            adjncy: vec![1, 2, 0, 2, 0, 1, 3, 2, 4, 5, 3, 5, 3, 4],
+            adjwgt: vec![
+                w_heavy, w_heavy, w_heavy, w_heavy, w_heavy, w_heavy, w_bridge, w_bridge, w_heavy,
+                w_heavy, w_heavy, w_heavy, w_heavy, w_heavy,
+            ],
+            vwgt: vec![1; 6],
+        };
+        let mut labels = vec![PART_A, PART_A, PART_B, PART_A, PART_B, PART_B];
+        let before = cut_size(&g, &labels);
+        assert_eq!(before, 4 * (w_heavy as i64) + (w_bridge as i64));
+        assert!(before > i32::MAX as i64);
+
+        let after = refine_bisection(&g, &mut labels, 0.20, 10);
+        assert_eq!(after, cut_size(&g, &labels), "bookkeeping matches cut_size");
+        assert_eq!(after, w_bridge as i64);
+        assert_eq!(labels, vec![PART_A, PART_A, PART_A, PART_B, PART_B, PART_B]);
     }
 }

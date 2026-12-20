@@ -91,22 +91,22 @@ pub fn compute_infnorm(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
 /// idempotent).
 pub fn compute_onepass<T: crate::scalar::Scalar>(matrix: &CscMatrix<T>) -> (Vec<f64>, ScalingInfo) {
     let n = matrix.n;
-    let mut row_max_sq = vec![0.0f64; n];
+    let mut row_max = vec![0.0f64; n];
     for j in 0..n {
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
             let i = matrix.row_idx[k];
-            let m = matrix.values[k].magnitude_sq();
-            if m > row_max_sq[i] {
-                row_max_sq[i] = m;
+            let m = matrix.values[k].magnitude();
+            if m > row_max[i] {
+                row_max[i] = m;
             }
-            if i != j && m > row_max_sq[j] {
-                row_max_sq[j] = m;
+            if i != j && m > row_max[j] {
+                row_max[j] = m;
             }
         }
     }
-    let s = row_max_sq
+    let s = row_max
         .iter()
-        .map(|&r| crate::scaling::inv_sqrt_scale_guarded(r.sqrt()))
+        .map(|&r| crate::scaling::inv_sqrt_scale_guarded(r))
         .collect();
     (s, ScalingInfo::Applied)
 }
@@ -153,6 +153,50 @@ mod tests {
         assert_eq!(crate::scaling::inv_sqrt_scale_guarded(f64::NAN), 1.0);
         let g = crate::scaling::inv_sqrt_scale_guarded(1e-320);
         assert!(g.is_finite() && g > 0.0);
+    }
+
+    #[test]
+    fn onepass_extreme_scales_do_not_overflow_or_underflow() {
+        let tol = 8.0 * f64::EPSILON;
+        for scale in [1e200_f64, 1e-200_f64] {
+            let m = CscMatrix::from_triplets(
+                2,
+                &[0, 1, 1],
+                &[0, 0, 1],
+                &[4.0 * scale, 2.0 * scale, 9.0 * scale],
+            )
+            .unwrap();
+            let (s, info) = compute_onepass(&m);
+            assert!(matches!(info, ScalingInfo::Applied));
+            for (i, &si) in s.iter().enumerate() {
+                assert!(
+                    si.is_finite() && si > 0.0,
+                    "scale={scale:e}: s[{i}]={si} must be finite and positive"
+                );
+            }
+            let d0 = s[0] * (4.0 * scale) * s[0];
+            let d1 = s[1] * (9.0 * scale) * s[1];
+            assert!((d0 - 1.0).abs() <= tol, "scale={scale:e}: d0={d0}");
+            assert!((d1 - 1.0).abs() <= tol, "scale={scale:e}: d1={d1}");
+
+            let mc = CscMatrix::from_triplets(
+                2,
+                &[0, 1, 1],
+                &[0, 0, 1],
+                &[
+                    num_complex::Complex::new(3.0 * scale, 4.0 * scale),
+                    num_complex::Complex::new(0.0, scale),
+                    num_complex::Complex::new(0.0, 9.0 * scale),
+                ],
+            )
+            .unwrap();
+            let (sc, infoc) = compute_onepass(&mc);
+            assert!(matches!(infoc, ScalingInfo::Applied));
+            let c0 = sc[0] * (5.0 * scale) * sc[0];
+            let c1 = sc[1] * (9.0 * scale) * sc[1];
+            assert!((c0 - 1.0).abs() <= tol, "complex scale={scale:e}: c0={c0}");
+            assert!((c1 - 1.0).abs() <= tol, "complex scale={scale:e}: c1={c1}");
+        }
     }
 
     #[test]

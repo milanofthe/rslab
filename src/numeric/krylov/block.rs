@@ -65,7 +65,7 @@ impl<T: Scalar> Column<T> {
             .map_or(f64::INFINITY, |j| self.qr.estimate(j, bnorm))
     }
 
-    fn open(&mut self, r: &[T], beta: f64, basis: BlockBasis) {
+    fn open(&mut self, r: &mut [T], beta: f64, basis: BlockBasis) {
         let n = r.len();
         if !self.holds() {
             let m = self.qr.restart();
@@ -75,6 +75,17 @@ impl<T: Scalar> Column<T> {
             }
         }
         self.qr.reset(beta);
+        let inv = T::from_real(1.0 / beta);
+        if inv.is_finite() && inv != T::zero() {
+            for ri in r.iter_mut() {
+                *ri = *ri * inv;
+            }
+        } else {
+            let scale = T::from_real(beta);
+            for ri in r.iter_mut() {
+                *ri = *ri / scale;
+            }
+        }
         self.v.write(0, r);
         self.steps = Some(0);
     }
@@ -93,28 +104,34 @@ impl<T: Scalar> Column<T> {
         let unorm = o[2 * k].real().max(0.0).sqrt();
         let inv_u = if unorm > 0.0 { 1.0 / unorm } else { 0.0 };
         let iu = T::from_real(inv_u);
-        let ss: f64 = o[..k].iter().map(|e| e.magnitude_sq()).sum::<f64>() * inv_u * inv_u;
+        let su = &mut self.su[packed_offset(k)..packed_offset(k + 1)];
+        let mut ss = 0.0;
+        for (dst, &oi) in su[..k].iter_mut().zip(&o[..k]) {
+            let s = oi * iu;
+            *dst = s;
+            ss += s.magnitude_sq();
+        }
         let nrm = (1.0 - ss).max(0.0).sqrt();
         let inv_nrm = if nrm > 0.0 { 1.0 / nrm } else { 0.0 };
-        let sq = (0..k).fold(T::zero(), |acc, i| acc + o[i].conj() * o[k + i]);
-        let h = (o[2 * k + 1] - sq) * T::from_real(inv_u * inv_u * inv_nrm);
-        let su = &mut self.su[packed_offset(k)..packed_offset(k + 1)];
-        for (dst, &oi) in su[..k].iter_mut().zip(&o[..k]) {
-            *dst = oi * iu;
-        }
         su[k] = T::from_real(nrm);
-        if k == 0 {
-            self.qr.set_rhs(0, T::from_real(unorm));
-        } else {
+        if k > 0 {
             for (rc, &oi) in self.raw_column[..k].iter_mut().zip(&o[..k]) {
                 *rc = *rc + oi;
             }
             self.raw_column[k] = T::from_real(unorm * nrm);
             self.qr.rotate(k - 1, &self.raw_column, self.gp);
         }
-        for (rc, &oki) in self.raw_column[..k].iter_mut().zip(&o[k..2 * k]) {
-            *rc = oki * iu;
+        let mut sq = T::zero();
+        for ((rc, &oki), &si) in self.raw_column[..k]
+            .iter_mut()
+            .zip(&o[k..2 * k])
+            .zip(&su[..k])
+        {
+            let qi = oki * iu;
+            *rc = qi;
+            sq = sq + si.conj() * qi;
         }
+        let h = ((o[2 * k + 1] * iu) * iu - sq) * T::from_real(inv_nrm);
         self.raw_column[k] = h;
         (inv_u, inv_nrm, h)
     }
@@ -401,10 +418,25 @@ where
     ) -> Result<BlockKrylovResult<T>, RslabError> {
         let start = self.iters;
         let mut stalled = false;
-        for (c, col) in self.cols.iter_mut().enumerate() {
-            col.stepped = 0;
-            if col.steps.is_none() && !col.waits && self.res[c].is_some_and(|r| r > tol) {
-                self.res[c] = None;
+        for c in 0..self.s {
+            self.cols[c].stepped = 0;
+            if self.bnorm[c] == 0.0 || self.max_iter == 0 {
+                continue;
+            }
+            if self.res[c].is_some_and(|r| r > tol || !r.is_finite()) {
+                match self.cols[c].steps {
+                    None if !self.cols[c].waits => self.res[c] = None,
+                    Some(j)
+                        if j >= self.m || {
+                            let est = self.cols[c].estimate(self.bnorm[c]);
+                            est <= tol || !est.is_finite()
+                        } =>
+                    {
+                        self.close(c);
+                        self.res[c] = None;
+                    }
+                    _ => {}
+                }
             }
         }
         loop {
@@ -817,7 +849,7 @@ where
             self.x[cb..cb + n].copy_from_slice(&self.out[cb..cb + n]);
             let beta = r * self.bnorm[c];
             if beta > 0.0 {
-                self.cols[c].open(&self.w[a * n..(a + 1) * n], beta, self.basis);
+                self.cols[c].open(&mut self.w[a * n..(a + 1) * n], beta, self.basis);
                 self.deepest = self.deepest.max(1);
             }
         }

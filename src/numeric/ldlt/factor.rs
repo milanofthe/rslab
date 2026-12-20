@@ -38,48 +38,48 @@ pub(crate) fn factor_numeric<T: Scalar>(
     storage: Option<PanelStorage<T>>,
     pools: &BkPools<T>,
 ) -> Result<LdltNumeric<T>, RslabError> {
-    let n = symb.n;
-    if a.n != n || a.row_idx.len() != symb.nnz {
-        return Err(RslabError::InvalidInput(
-            "factor_numeric: matrix does not match the analyzed pattern".to_string(),
-        ));
-    }
-    let inner = match &symb.inner {
-        None => {
-            return Ok(LdltNumeric {
-                factor: PanelFactor::empty(),
-                pivots: LdltPivots {
-                    n: 0,
-                    d_diag: Vec::new(),
-                    d_subdiag: Vec::new(),
-                    d_inv_diag: Vec::new(),
-                    d_inv_subdiag: Vec::new(),
-                    singular: false,
-                    two_by_two: Vec::new(),
-                    perm: Vec::new(),
-                    supernode_parent: Vec::new(),
-                    floors: Vec::new(),
-                    inertia: Inertia::new(0, 0, 0),
-                },
-                n_zeros: 0,
-                growth: 0.0,
-            });
+    crate::numeric::supernodal::analysis::run_serial(opts.serial, || {
+        let n = symb.n;
+        if a.n != n || a.row_idx.len() != symb.nnz {
+            return Err(RslabError::InvalidInput(
+                "factor_numeric: matrix does not match the analyzed pattern".to_string(),
+            ));
         }
-        Some(i) => i,
-    };
-    let sym = &inner.sym;
+        let inner = match &symb.inner {
+            None => {
+                return Ok(LdltNumeric {
+                    factor: PanelFactor::empty(),
+                    pivots: LdltPivots {
+                        n: 0,
+                        d_diag: Vec::new(),
+                        d_subdiag: Vec::new(),
+                        d_inv_diag: Vec::new(),
+                        d_inv_subdiag: Vec::new(),
+                        singular: false,
+                        two_by_two: Vec::new(),
+                        perm: Vec::new(),
+                        supernode_parent: Vec::new(),
+                        floors: Vec::new(),
+                        inertia: Inertia::new(0, 0, 0),
+                    },
+                    n_zeros: 0,
+                    growth: 0.0,
+                });
+            }
+            Some(i) => i,
+        };
+        let sym = &inner.sym;
 
-    let prog = inner.input.get_or_init(|| {
-        let _s = rsprobe::scope!(DEBUG, "input program");
-        InputProgram::symmetric(&a.col_ptr, &a.row_idx, &sym.perm_inv)
-    });
-    let scale_elim: Option<Vec<f64>> = scale.map(|s| sym.perm.iter().map(|&i| s[i]).collect());
+        let prog = inner.input.get_or_init(|| {
+            let _s = rsprobe::scope!(DEBUG, "input program");
+            InputProgram::symmetric(&a.col_ptr, &a.row_idx, &sym.perm_inv)
+        });
+        let scale_elim: Option<Vec<f64>> = scale.map(|s| sym.perm.iter().map(|&i| s[i]).collect());
 
-    let sched = inner.schedule();
-    {
+        let sched = inner.schedule();
         let inp = Input::new(prog, &a.values, scale_elim.as_deref().map(|s| (s, s)));
         factor_left_looking(sym, sched, inp, scale, opts, storage, pools)
-    }
+    })
 }
 
 pub(super) struct LlEmitLdlt<T> {

@@ -20,6 +20,15 @@ pub(crate) fn require_factored(factored: bool) -> Result<(), RslabError> {
     }
 }
 
+#[inline]
+pub(crate) fn run_serial<R>(serial: bool, f: impl FnOnce() -> R) -> R {
+    if serial {
+        rspool::with_threads(1, f)
+    } else {
+        f()
+    }
+}
+
 pub(crate) struct MemoryPlanParts {
     pub panels: usize,
     pub rows: usize,
@@ -195,42 +204,44 @@ impl SupernodalAnalysis {
         parts: impl FnOnce(&SymbolicFactorization, &LlSchedule, usize) -> MemoryPlanParts,
         node_scratch: impl Fn(&SymbolicFactorization, &LlSchedule, &crate::Kernels, usize, usize) -> u64,
     ) -> crate::MemoryPlan {
-        let threads = rspool::threads();
-        let (Some((sym, _)), Some(sched)) = (self.sym_and_levels(), self.ll_schedule()) else {
-            return crate::MemoryPlan {
-                threads,
-                nrhs,
-                ..Default::default()
+        run_serial(opts.serial, || {
+            let threads = rspool::threads();
+            let (Some((sym, _)), Some(sched)) = (self.sym_and_levels(), self.ll_schedule()) else {
+                return crate::MemoryPlan {
+                    threads,
+                    nrhs,
+                    ..Default::default()
+                };
             };
-        };
-        let vb = std::mem::size_of::<T>();
-        let k = opts.kernel().k;
-        let (n, ns) = (sym.n, sym.supernodes.len());
-        let p = parts(sym, sched, threads);
-        let sides = if general { 2 } else { 1 };
-        let scale_bytes = 2 * sides * std::mem::size_of::<f64>() * n;
-        let idx = std::mem::size_of::<crate::numeric::supernodal::Li>();
-        let after = p.factor as u64
-            + (idx * p.rows + sides * std::mem::size_of::<Vec<u32>>() * ns) as u64
-            + p.layout_build;
-        crate::memory::supernodal_plan(
-            sym,
-            threads,
-            crate::memory::SupernodalPlanInputs {
-                nrhs,
-                analysis_bytes,
-                nnz,
-                input_built,
-                general,
-                factor: p.factor,
-                during_fixed: scale_bytes + vb * p.panels + p.cells + p.slots,
-                after,
-                pools,
-                value_bytes: vb,
-                solve_per_rhs: p.solve_per_rhs,
-            },
-            |s| node_scratch(sym, sched, &k, threads, s),
-        )
+            let vb = std::mem::size_of::<T>();
+            let k = opts.kernel().k;
+            let (n, ns) = (sym.n, sym.supernodes.len());
+            let p = parts(sym, sched, threads);
+            let sides = if general { 2 } else { 1 };
+            let scale_bytes = 2 * sides * std::mem::size_of::<f64>() * n;
+            let idx = std::mem::size_of::<crate::numeric::supernodal::Li>();
+            let after = p.factor as u64
+                + (idx * p.rows + sides * std::mem::size_of::<Vec<u32>>() * ns) as u64
+                + p.layout_build;
+            crate::memory::supernodal_plan(
+                sym,
+                threads,
+                crate::memory::SupernodalPlanInputs {
+                    nrhs,
+                    analysis_bytes,
+                    nnz,
+                    input_built,
+                    general,
+                    factor: p.factor,
+                    during_fixed: scale_bytes + vb * p.panels + p.cells + p.slots,
+                    after,
+                    pools,
+                    value_bytes: vb,
+                    solve_per_rhs: p.solve_per_rhs,
+                },
+                |s| node_scratch(sym, sched, &k, threads, s),
+            )
+        })
     }
 
     pub(crate) fn finish_diagnostics(
