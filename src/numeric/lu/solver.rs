@@ -421,7 +421,7 @@ impl LuSymbolic {
             self.input.get().is_some(),
             true,
             LU_SCRATCH_POOLS,
-            |sym, _sched, threads| {
+            |sym, sched, threads| {
                 let vb = std::mem::size_of::<T>();
                 let (n, ns) = (sym.n, sym.supernodes.len());
                 let w = |s: usize| sym.supernodes[s].ncol;
@@ -451,18 +451,47 @@ impl LuSymbolic {
                     std::mem::size_of::<crate::numeric::supernodal::Li>(),
                     std::mem::size_of::<usize>(),
                 );
+                let pivot_entries: usize = (0..ns)
+                    .map(|s| {
+                        let ws = w(s);
+                        if ws == 0 {
+                            0
+                        } else {
+                            ws.max(crate::constants::VEC_MIN_CAP)
+                        }
+                    })
+                    .sum();
+                let pivots_held = ns * std::mem::size_of::<super::delay::NodePivots<T>>()
+                    + 2 * idx * pivot_entries
+                    + idx * passing;
                 let factor = vb * (panels + n)
                     + (layout_l.held + layout_u.held) as usize
                     + (std::mem::size_of::<[usize; 2]>() + std::mem::size_of::<[f64; 2]>()) * n
-                    + word * ns;
+                    + word * ns
+                    + pivots_held;
                 let cells = super::factor::LlEmit::<T>::planned_bytes(n, ns, passing);
                 let slots = word * (0..ns).map(|s| st.rows_l(s).len()).sum::<usize>() + idx * rows;
+                let k = opts.kernel().k;
+                let early_peak = crate::numeric::supernodal::analysis::plan_early_peak::<
+                    super::node::EarlyLuFront<T>,
+                >(sym, delay_growth == 0.0, threads, true, |s| {
+                    let sn = &sym.supernodes[s];
+                    let plan = super::node::lu_cmod_plan::<T>(sym, s, sched, st, &k);
+                    plan.forks
+                        .then_some(crate::numeric::supernodal::analysis::EarlyNodePlan {
+                            supernode: s,
+                            nrow_l: st.rows_l(s).len(),
+                            cn_u: st.cols_u(s).len() - sn.ncol,
+                            n_spans: plan.spans.len(),
+                        })
+                });
                 MemoryPlanParts {
                     panels,
                     rows,
                     factor,
                     cells,
                     slots,
+                    early_peak,
                     layout_build: layout_l.build.max(layout_u.build),
                     solve_per_rhs: layout_l.solve_per_rhs.max(layout_u.solve_per_rhs),
                 }
@@ -495,7 +524,24 @@ impl<T: Scalar> LuSolver<T> {
     /// Heap bytes this factor holds: its values in solve layout, the pivots,
     /// the permutations and the solve schedule. `L` and `U^T` each have their own.
     pub fn heap_bytes(&self) -> u64 {
-        self.plan_l.heap_bytes() + self.plan_u.heap_bytes() + self.factors.heap_bytes()
+        use crate::memory::vec_bytes;
+        let pivots = self.pools.pivots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pivot_bytes =
+            (pivots.len() * std::mem::size_of::<super::delay::NodePivots<T>>()) as u64;
+        for s in 0..pivots.len() {
+            // SAFETY: `pivots` is locked exclusively by this call; no factorization writes it.
+            let pv = unsafe { pivots.get(s) };
+            pivot_bytes += vec_bytes(&pv.rows)
+                + vec_bytes(&pv.cols)
+                + vec_bytes(&pv.off_l)
+                + vec_bytes(&pv.off_u)
+                + vec_bytes(&pv.passed_cols)
+                + vec_bytes(&pv.passed_rows);
+        }
+        self.plan_l.heap_bytes()
+            + self.plan_u.heap_bytes()
+            + self.factors.heap_bytes()
+            + pivot_bytes
     }
 
     /// One-shot analyze + equilibrate + factor of a general matrix `A`.

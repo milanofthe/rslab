@@ -106,9 +106,23 @@ impl<T: Scalar> KluSolver<T> {
                     vec_bytes(&p.level_ptr) + vec_bytes(&p.level_cols) + vec_bytes(&p.level_work)
                 })
                 .sum::<u64>()
+            + vec_bytes(&f.rs_next)
+            + vec_bytes(&f.scratch.serial)
+            + vec_bytes(&f.scratch.serial_panel)
+            + vec_bytes(&f.scratch.workers)
+            + f.scratch
+                .workers
+                .iter()
+                .map(|m| {
+                    let w = m.lock().unwrap_or_else(|e| e.into_inner());
+                    vec_bytes(&w.x) + vec_bytes(&w.panel)
+                })
+                .sum::<u64>()
             + vec_bytes(&f.scratch.done)
             + vec_bytes(&f.modes)
+            + vec_bytes(&f.tuned.ways)
             + f.btf_solve.heap_bytes()
+            + vec_bytes(&f.solve_trees)
             + f.solve_trees
                 .iter()
                 .map(solve_plan::SolveTree::heap_bytes)

@@ -213,16 +213,30 @@ fn equilibration<T: Scalar>(
     use crate::scaling::ScalingStrategy;
     let scale = match strategy {
         ScalingStrategy::OnePassInfNorm => crate::scaling::compute_onepass(a).0,
+        ScalingStrategy::InfNorm => crate::scaling::compute_infnorm(a).0,
         ScalingStrategy::Identity => return Ok(None),
+        ScalingStrategy::External(s) => {
+            if s.len() != a.n {
+                return Err(RslabError::InvalidInput(format!(
+                    "external scaling has length {} but matrix has n={}",
+                    s.len(),
+                    a.n,
+                )));
+            }
+            s.clone()
+        }
         other => {
-            let mag = CscMatrix::<f64> {
-                n: a.n,
-                col_ptr: a.col_ptr.clone(),
-                row_idx: a.row_idx.clone(),
-                values: a.values.iter().map(|v| v.magnitude()).collect(),
-            };
-            let (s, _info) = crate::scaling::compute_scaling(&mag, other)?;
-            s
+            if let Some(real) = (a as &dyn std::any::Any).downcast_ref::<CscMatrix<f64>>() {
+                crate::scaling::compute_scaling(real, other)?.0
+            } else {
+                let mag = CscMatrix::<f64> {
+                    n: a.n,
+                    col_ptr: a.col_ptr.clone(),
+                    row_idx: a.row_idx.clone(),
+                    values: a.values.iter().map(|v| v.magnitude()).collect(),
+                };
+                crate::scaling::compute_scaling(&mag, other)?.0
+            }
         }
     };
     Ok(Some(scale))
@@ -443,12 +457,27 @@ impl LdltSymbolic {
                     })
                     .sum::<usize>()
                     + idx * rows;
+                let k = opts.kernel().k;
+                let early_peak = crate::numeric::supernodal::analysis::plan_early_peak::<
+                    super::node::EarlyLdltFront<T>,
+                >(sym, true, threads, false, |s| {
+                    let plan =
+                        crate::numeric::supernodal::CmodPlan::symmetric::<T>(sym, s, sched, &k);
+                    plan.forks
+                        .then_some(crate::numeric::supernodal::analysis::EarlyNodePlan {
+                            supernode: s,
+                            nrow_l: r(s),
+                            cn_u: 0,
+                            n_spans: plan.spans.len(),
+                        })
+                });
                 MemoryPlanParts {
                     panels,
                     rows,
                     factor,
                     cells,
                     slots,
+                    early_peak,
                     layout_build: layout.build,
                     solve_per_rhs: layout.solve_per_rhs,
                 }

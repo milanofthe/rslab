@@ -29,12 +29,163 @@ pub(crate) fn run_serial<R>(serial: bool, f: impl FnOnce() -> R) -> R {
     }
 }
 
+pub(crate) struct EarlySlots<T>(
+    Vec<std::cell::UnsafeCell<(std::sync::atomic::AtomicBool, std::sync::OnceLock<T>)>>,
+);
+
+// SAFETY: concurrent early tasks synchronize through the slot's atomic flag and `OnceLock`
+// while the node's forest gate is open; `release_node` mutates a slot once after its gate
+// closes and `factor_node` finishes, with no concurrent or subsequent access.
+unsafe impl<T: Send + Sync> Sync for EarlySlots<T> {}
+
+impl<T> EarlySlots<T> {
+    pub(crate) fn from_slots(
+        slots: Vec<(std::sync::atomic::AtomicBool, std::sync::OnceLock<T>)>,
+    ) -> Self {
+        Self(slots.into_iter().map(std::cell::UnsafeCell::new).collect())
+    }
+
+    pub(crate) unsafe fn release_node(&self, early_map: &[u32], s: usize) {
+        if let Some(&ei) = early_map.get(s) {
+            if ei != u32::MAX {
+                let slot = &mut *self.0[ei as usize].get();
+                let _ = slot.1.take();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn populated_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|cell| {
+                // SAFETY: called in tests after the forest has joined with no concurrent writers.
+                unsafe { (*cell.get()).1.get().is_some() }
+            })
+            .count()
+    }
+}
+
+impl<T> std::ops::Index<usize> for EarlySlots<T> {
+    type Output = (std::sync::atomic::AtomicBool, std::sync::OnceLock<T>);
+
+    #[inline]
+    fn index(&self, ei: usize) -> &Self::Output {
+        // SAFETY: reads happen only while the node's forest gate is open or inside its own
+        // `factor_node`, strictly before `release_node` mutates the slot.
+        unsafe { &*self.0[ei].get() }
+    }
+}
+
+pub(crate) struct EarlyNodePlan {
+    pub supernode: usize,
+    pub nrow_l: usize,
+    pub cn_u: usize,
+    pub n_spans: usize,
+}
+
+pub(crate) fn early_peak_bytes(
+    sym: &SymbolicFactorization,
+    nodes: &[EarlyNodePlan],
+    slot_bytes: usize,
+    threads: usize,
+    general: bool,
+) -> usize {
+    if threads <= 1 || nodes.is_empty() {
+        return 0;
+    }
+    use crate::constants::{PANEL_BLOCK, UPDATE_UNITS_PER_WORKER};
+    use crate::numeric::supernodal::{Li, Span};
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let nb = PANEL_BLOCK;
+    let target = threads.max(1) * UPDATE_UNITS_PER_WORKER;
+    let unit_meta = size_of::<AtomicUsize>() + size_of::<AtomicBool>();
+    let l_op_size = size_of::<(u32, u32, u32, u32, u32)>();
+    let l_op_vec = size_of::<Vec<(u32, u32, u32, u32, u32)>>();
+    let u_op_size = size_of::<(u32, u32, u32)>();
+    let u_op_vec = size_of::<Vec<(u32, u32, u32)>>();
+    let bounds_size = size_of::<(usize, usize, usize, usize)>();
+
+    let mut total = (sym.supernodes.len() + 1) * size_of::<usize>();
+    let mut triggers = 0usize;
+    for node in nodes {
+        let sn = &sym.supernodes[node.supernode];
+        let (first, ncol) = (sn.first_col, sn.ncol);
+        let ncb = ncol.div_ceil(nb);
+        let nrb = ncb + (node.nrow_l - ncol).div_ceil(nb);
+        let l_units = (ncb + 2 * target).min(ncb * nrb);
+        let gloc_copies = if general { 2 } else { 1 };
+        let gloc = gloc_copies * (sym.n - first) * size_of::<Li>();
+        let spans = node.n_spans * size_of::<Span>();
+        let l_ops = l_units * (l_op_vec + node.n_spans * l_op_size);
+        let extra = if general {
+            let u_units = node.cn_u.div_ceil(nb);
+            let lb_ub = 2 * ncol * size_of::<usize>();
+            let u_ops = u_units * (u_op_vec + node.n_spans * u_op_size);
+            lb_ub + u_ops + u_units * unit_meta
+        } else {
+            l_units * bounds_size
+        };
+        total += slot_bytes
+            + size_of::<AtomicUsize>()
+            + gloc
+            + spans
+            + l_ops
+            + l_units * unit_meta
+            + extra;
+
+        let ch = &sn.children;
+        if ch.len() >= 2 {
+            triggers += ch.len() - 1;
+            let c_last = ch.iter().copied().max().unwrap_or(0);
+            let gch = &sym.supernodes[c_last].children;
+            triggers += gch.len();
+            if gch.len() >= 2 {
+                let gc_last = gch.iter().copied().max().unwrap_or(c_last);
+                triggers += sym.supernodes[gc_last].children.len();
+            }
+        }
+    }
+    total + triggers * size_of::<usize>()
+}
+
+pub(crate) fn plan_early_peak<E>(
+    sym: &SymbolicFactorization,
+    enabled: bool,
+    threads: usize,
+    general: bool,
+    mut plan_node: impl FnMut(usize) -> Option<EarlyNodePlan>,
+) -> usize {
+    let nodes: Vec<EarlyNodePlan> = if enabled && threads > 1 {
+        (0..sym.supernodes.len())
+            .filter_map(|s| {
+                let sn = &sym.supernodes[s];
+                (sn.children.len() >= 2 && sn.ncol >= crate::constants::PANEL_BLOCK)
+                    .then(|| plan_node(s))
+                    .flatten()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    early_peak_bytes(
+        sym,
+        &nodes,
+        std::mem::size_of::<(std::sync::atomic::AtomicBool, std::sync::OnceLock<E>)>(),
+        threads,
+        general,
+    )
+}
+
 pub(crate) struct MemoryPlanParts {
     pub panels: usize,
     pub rows: usize,
     pub factor: usize,
     pub cells: usize,
     pub slots: usize,
+    pub early_peak: usize,
     pub layout_build: u64,
     pub solve_per_rhs: u64,
 }
@@ -233,7 +384,7 @@ impl SupernodalAnalysis {
                     input_built,
                     general,
                     factor: p.factor,
-                    during_fixed: scale_bytes + vb * p.panels + p.cells + p.slots,
+                    during_fixed: scale_bytes + vb * p.panels + p.cells + p.slots + p.early_peak,
                     after,
                     pools,
                     value_bytes: vb,

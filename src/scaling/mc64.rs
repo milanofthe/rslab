@@ -227,78 +227,84 @@ fn log_magnitude(m: f64) -> Option<f64> {
 fn build_cost_graph(matrix: &CscMatrix) -> Result<(CostGraph<'static>, Vec<f64>), RslabError> {
     let n = matrix.n;
 
-    let mut col_counts = vec![0usize; n];
+    let mut col_ptr = vec![0usize; n + 1];
+    let mut sorted_lower = true;
     for j in 0..n {
+        let mut prev = None;
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
-            let i = matrix.row_idx[k];
-            if log_magnitude(matrix.values[k].abs()).is_none() {
+            let m = matrix.values[k].abs();
+            if m == 0.0 || !m.is_finite() {
                 continue;
             }
-            col_counts[j] += 1;
+            let i = matrix.row_idx[k];
+            if i < j || prev.is_some_and(|p| i <= p) {
+                sorted_lower = false;
+            }
+            prev = Some(i);
+            col_ptr[j + 1] += 1;
             if i != j {
-                col_counts[i] += 1;
+                col_ptr[i + 1] += 1;
             }
         }
     }
 
-    let mut col_ptr = vec![0usize; n + 1];
     for j in 0..n {
-        col_ptr[j + 1] = col_ptr[j] + col_counts[j];
+        col_ptr[j + 1] += col_ptr[j];
     }
     let nnz_full = col_ptr[n];
 
     let mut row_idx = vec![0usize; nnz_full];
     let mut cost = vec![0.0_f64; nnz_full];
     let mut offsets: Vec<usize> = col_ptr[..n].to_vec();
+    let mut cmax = vec![f64::NEG_INFINITY; n];
 
     for j in 0..n {
         for k in matrix.col_ptr[j]..matrix.col_ptr[j + 1] {
-            let i = matrix.row_idx[k];
             let Some(logabs) = log_magnitude(matrix.values[k].abs()) else {
                 continue;
             };
+            let i = matrix.row_idx[k];
             let p = offsets[j];
             row_idx[p] = i;
             cost[p] = logabs;
-            offsets[j] += 1;
+            offsets[j] = p + 1;
+            if logabs > cmax[j] {
+                cmax[j] = logabs;
+            }
             if i != j {
                 let q = offsets[i];
                 row_idx[q] = j;
                 cost[q] = logabs;
-                offsets[i] += 1;
+                offsets[i] = q + 1;
+                if logabs > cmax[i] {
+                    cmax[i] = logabs;
+                }
             }
         }
     }
 
-    let mut pairs: Vec<(usize, f64)> = Vec::new();
-    for j in 0..n {
-        let start = col_ptr[j];
-        let end = col_ptr[j + 1];
-        pairs.clear();
-        pairs.extend((start..end).map(|k| (row_idx[k], cost[k])));
-        // https://github.com/milanofthe/rslab/issues/291
-        pairs.sort_by_key(|&(r, _)| r);
-        for (k, &(r, c)) in (start..end).zip(&pairs) {
-            row_idx[k] = r;
-            cost[k] = c;
+    if !sorted_lower {
+        let mut pairs: Vec<(usize, f64)> = Vec::new();
+        for j in 0..n {
+            let start = col_ptr[j];
+            let end = col_ptr[j + 1];
+            pairs.clear();
+            pairs.extend((start..end).map(|k| (row_idx[k], cost[k])));
+            // https://github.com/milanofthe/rslab/issues/291
+            pairs.sort_by_key(|&(r, _)| r);
+            for (k, &(r, c)) in (start..end).zip(&pairs) {
+                row_idx[k] = r;
+                cost[k] = c;
+            }
         }
     }
 
-    let mut cmax = vec![f64::NEG_INFINITY; n];
     for j in 0..n {
-        let start = col_ptr[j];
-        let end = col_ptr[j + 1];
-        if start == end {
+        let m = cmax[j];
+        if !m.is_finite() {
             continue;
         }
-        let mut m = cost[start];
-        for &c in &cost[(start + 1)..end] {
-            if c > m {
-                m = c;
-            }
-        }
-        cmax[j] = m;
-        for c in &mut cost[start..end] {
+        for c in &mut cost[col_ptr[j]..col_ptr[j + 1]] {
             *c = m - *c;
         }
     }
@@ -375,5 +381,50 @@ mod tests {
         let (s, info) = compute_symmetric(&csc).unwrap();
         assert!(s.is_empty());
         assert_eq!(info, ScalingInfo::Applied);
+    }
+
+    #[test]
+    fn build_cost_graph_matches_sorted_and_unsorted_lower_inputs() {
+        let sorted = CscMatrix {
+            n: 4,
+            col_ptr: vec![0, 4, 6, 8, 9],
+            row_idx: vec![0, 1, 2, 3, 1, 3, 2, 3, 3],
+            values: vec![2.0, 0.0, -4.0, 1.0, 8.0, -2.0, 1.0, 16.0, 4.0],
+        };
+        let unsorted = CscMatrix {
+            n: 4,
+            col_ptr: vec![0, 4, 6, 8, 9],
+            row_idx: vec![3, 0, 2, 1, 3, 1, 3, 2, 3],
+            values: vec![1.0, 2.0, -4.0, 0.0, -2.0, 8.0, 16.0, 1.0, 4.0],
+        };
+        let (g_sorted, cmax_sorted) = build_cost_graph(&sorted).unwrap();
+        let (g_unsorted, cmax_unsorted) = build_cost_graph(&unsorted).unwrap();
+
+        assert_eq!(g_sorted.col_ptr.as_ref(), &[0, 3, 5, 8, 12]);
+        assert_eq!(
+            g_sorted.row_idx.as_ref(),
+            &[0, 2, 3, 1, 3, 0, 2, 3, 0, 1, 2, 3]
+        );
+        let expected_cmax = [4.0_f64.ln(), 8.0_f64.ln(), 16.0_f64.ln(), 16.0_f64.ln()];
+        assert_eq!(cmax_sorted, expected_cmax);
+        let expected_cost = vec![
+            4.0_f64.ln() - 2.0_f64.ln(),
+            0.0,
+            4.0_f64.ln() - 1.0_f64.ln(),
+            0.0,
+            8.0_f64.ln() - 2.0_f64.ln(),
+            16.0_f64.ln() - 4.0_f64.ln(),
+            16.0_f64.ln() - 1.0_f64.ln(),
+            0.0,
+            16.0_f64.ln() - 1.0_f64.ln(),
+            16.0_f64.ln() - 2.0_f64.ln(),
+            0.0,
+            16.0_f64.ln() - 4.0_f64.ln(),
+        ];
+        assert_eq!(g_sorted.cost, expected_cost);
+        assert_eq!(g_unsorted.col_ptr.as_ref(), g_sorted.col_ptr.as_ref());
+        assert_eq!(g_unsorted.row_idx.as_ref(), g_sorted.row_idx.as_ref());
+        assert_eq!(g_unsorted.cost, g_sorted.cost);
+        assert_eq!(cmax_unsorted, cmax_sorted);
     }
 }

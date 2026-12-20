@@ -139,7 +139,6 @@ pub struct Ordering {
 }
 
 /// Pivot selection.
-/// Pivot selection.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pivoting {
     /// Threshold partial pivoting of KLU and of the LU path, `u in [0, 1]`:
@@ -241,22 +240,20 @@ pub struct Kernels {
     /// Below this an update runs as a scalar loop instead of a SIMD GEMM.
     /// Default `4096`.
     pub scalar_gate: usize,
-    /// From this an update GEMM takes the parallel path (its kernel and
-    /// blocking, which fix the rounding of complex products), on as many
-    /// threads as its work is worth there, one included
-    /// ([`rspool`]). Default `1e6`.
+    /// Parallel update GEMM gate. `usize::MAX` forces the serial update path,
+    /// `0` (with `fork_min_flops == 0`) forces the tiled parallel update path,
+    /// and any other value defers to [`rspool`]'s work cost model. Default
+    /// [`PAR_GEMM_MIN_FLOPS`](crate::constants::PAR_GEMM_MIN_FLOPS).
     pub par_gemm: usize,
-    /// From this a panel's trailing update takes the parallel path, on as
-    /// many threads as it is worth. Default `8e6`.
+    /// Parallel panel trailing-update gate. `usize::MAX` disables parallel
+    /// trailing updates inside `cdiv`; any other value defers to [`rspool`]'s
+    /// work cost model. Default
+    /// [`PAR_CDIV_MIN_FLOPS`](crate::constants::PAR_CDIV_MIN_FLOPS).
     pub par_cdiv: usize,
-    /// From this the work of one supernode takes the forking path: its
-    /// updates (cmod flops) in column slabs and its panel factorization
-    /// (cdiv work `nrow * ncol^2`) in parallel sections, each on as many
-    /// threads as it is worth. A small node that forks pays the join-steal
-    /// latency: its waiting thread steals other work, often a whole sibling
-    /// subtree, and the node's chain stalls (74 ms of cmod at 0.03 Gflop
-    /// measured on a 1046x170 node). The path fixes the rounding, so this
-    /// is a structural gate, never one of time. Default `1e8`.
+    /// Supernode forking gate. `usize::MAX` forces the serial update and
+    /// panel paths, `0` (with `par_gemm == 0`) forces the tiled update path,
+    /// and any other value defers to [`rspool`]'s work cost model. Default
+    /// [`FORK_MIN_FLOPS`](crate::constants::FORK_MIN_FLOPS).
     pub fork_min_flops: usize,
 }
 

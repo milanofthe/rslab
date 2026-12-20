@@ -214,3 +214,75 @@ fn two_by_two_inertia_and_min_sv_handle_zero_and_extreme_scales() {
     let mp = f.diagnostics().numeric.min_pivot.unwrap();
     assert!(mp.is_finite() && (mp - big).abs() <= gamma(4, U64) * big);
 }
+
+#[test]
+fn ldlt_scaling_without_clone_and_early_front_release() {
+    use crate::scaling::ScalingStrategy;
+
+    let ar = grid2d_lower(10, 4.5_f64, -1.0);
+    let br: Vec<f64> = (0..ar.n).map(|i| ((i * 5) % 11) as f64 - 5.0).collect();
+    let sym_r = LdltSymbolic::analyze(&ar, &Settings::default()).unwrap();
+    let ext = vec![0.5_f64; ar.n];
+    for strat in [
+        ScalingStrategy::InfNorm,
+        ScalingStrategy::Mc64Symmetric,
+        ScalingStrategy::External(ext.clone()),
+    ] {
+        let f = sym_r
+            .factor(&ar, &Settings::default().with_scaling(strat))
+            .unwrap();
+        assert!(
+            backward_error(&ar, &f.solve(&br).unwrap(), &br) <= solve_backward_error(ar.n, U64)
+        );
+    }
+    assert!(matches!(
+        sym_r.factor(
+            &ar,
+            &Settings::default().with_scaling(ScalingStrategy::External(vec![1.0; ar.n - 1])),
+        ),
+        Err(crate::RslabError::InvalidInput(_))
+    ));
+
+    let ac = grid2d_lower(10, c64(4.5, 0.4), c64(-1.0, 0.1));
+    let bc: Vec<_> = (0..ac.n)
+        .map(|i| c64(((i * 7) % 9) as f64 - 4.0, 0.5))
+        .collect();
+    let sym_c = LdltSymbolic::analyze(&ac, &Settings::default()).unwrap();
+    for strat in [
+        ScalingStrategy::InfNorm,
+        ScalingStrategy::Mc64Symmetric,
+        ScalingStrategy::External(ext),
+    ] {
+        let f = sym_c
+            .factor(&ac, &Settings::default().with_scaling(strat))
+            .unwrap();
+        assert!(
+            backward_error(&ac, &f.solve(&bc).unwrap(), &bc) <= solve_backward_error(ac.n, UC64)
+        );
+    }
+
+    let wide = grid2d_lower(70, 4.5_f64, -1.0);
+    let bw: Vec<f64> = (0..wide.n).map(|i| ((i * 3) % 13) as f64 - 6.0).collect();
+    let early_opts = Settings::default()
+        .with_ordering(OrderingMethod::MetisND)
+        .tuned(|t| {
+            t.kernels.fork_min_flops = 0;
+            t.kernels.par_gemm = 0;
+        });
+    let sym_w = LdltSymbolic::analyze(&wide, &early_opts).unwrap();
+    assert!(sym_w
+        .front_dims()
+        .iter()
+        .any(|&(ncol, _)| ncol >= crate::constants::PANEL_BLOCK));
+    let plan1 = crate::test_pool::on(1, || sym_w.memory_plan::<f64>(&early_opts, 1));
+    let (plan4, fw) = crate::test_pool::on(4, || {
+        let plan = sym_w.memory_plan::<f64>(&early_opts, 1);
+        let solver = sym_w.factor(&wide, &early_opts).unwrap();
+        (plan, solver)
+    });
+    assert!(plan4.factor_peak_bytes > plan1.factor_peak_bytes);
+    assert!(plan4.factor_bytes >= fw.heap_bytes());
+    assert!(
+        backward_error(&wide, &fw.solve(&bw).unwrap(), &bw) <= solve_backward_error(wide.n, U64)
+    );
+}

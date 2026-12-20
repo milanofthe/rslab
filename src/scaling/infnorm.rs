@@ -27,7 +27,7 @@ use crate::sparse::csc::CscMatrix;
 /// Compute the Knight-Ruiz inf-norm symmetric scaling vector for a
 /// lower-triangular symmetric CSC matrix. Returns the diagonal `d`
 /// such that `D*A*D` has unit-inf rows, paired with `ScalingInfo::Applied`.
-pub fn compute_infnorm(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
+pub fn compute_infnorm<T: crate::scalar::Scalar>(matrix: &CscMatrix<T>) -> (Vec<f64>, ScalingInfo) {
     let n = matrix.n;
     if n == 0 {
         return (Vec::new(), ScalingInfo::Applied);
@@ -51,7 +51,7 @@ pub fn compute_infnorm(matrix: &CscMatrix) -> (Vec<f64>, ScalingInfo) {
 
             for k in col_start..col_end {
                 let i = matrix.row_idx[k];
-                let v = (d[i] * matrix.values[k] * dj).abs();
+                let v = (d[i] * matrix.values[k].magnitude() * dj).abs();
                 if i != j && v > row_max[i] {
                     row_max[i] = v;
                 }

@@ -42,6 +42,26 @@ pub(super) struct EarlyLuFront<T> {
     busy: Vec<AtomicBool>,
 }
 
+pub(super) fn lu_cmod_plan<T: Scalar>(
+    sym: &SymbolicFactorization,
+    s: usize,
+    sched: &LlSchedule,
+    st: &LuStructure,
+    k: &crate::Kernels,
+) -> crate::numeric::supernodal::CmodPlan {
+    crate::numeric::supernodal::CmodPlan::new::<T>(
+        sym,
+        s,
+        sched.updaters(s),
+        |kk| {
+            let nck = sym.supernodes[kk].ncol;
+            (nck, &st.rows_l(kk)[nck..], &st.cols_u(kk)[nck..])
+        },
+        true,
+        k,
+    )
+}
+
 pub(super) fn early_targets_lu<T: Scalar>(
     sym: &SymbolicFactorization,
     sched: &LlSchedule,
@@ -54,21 +74,11 @@ pub(super) fn early_targets_lu<T: Scalar>(
     }
     let mut out = Vec::new();
     for (s, sn) in sym.supernodes.iter().enumerate() {
-        if sn.children.len() >= 2 && sn.ncol >= PANEL_BLOCK {
-            let plan = crate::numeric::supernodal::CmodPlan::new::<T>(
-                sym,
-                s,
-                sched.updaters(s),
-                |kk| {
-                    let nck = sym.supernodes[kk].ncol;
-                    (nck, &st.rows_l(kk)[nck..], &st.cols_u(kk)[nck..])
-                },
-                true,
-                k,
-            );
-            if plan.forks {
-                out.push(s);
-            }
+        if sn.children.len() >= 2
+            && sn.ncol >= PANEL_BLOCK
+            && lu_cmod_plan::<T>(sym, s, sched, st, k).forks
+        {
+            out.push(s);
         }
     }
     out

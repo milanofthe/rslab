@@ -1458,3 +1458,241 @@ fn block_gmres_handles_extreme_rhs_scales() {
         assert!(res <= bound, "f32 scale {scale:e}: {res:e} > {bound:e}");
     }
 }
+
+#[test]
+fn mixed_precision_apply_block_reuses_scratch_and_matches_inner() {
+    let u = unsym_grid(10);
+    let lu_pc = LowPrecisionLu::factor(&u, &Settings::default()).unwrap();
+    let sym = grid(10, c(4.0, 1.0), c(-1.0, 0.2));
+    let ldlt_pc = LowPrecisionPreconditioner::factor(&sym, &Settings::default()).unwrap();
+    let check_send_sync = |_: &(dyn Send + Sync)| {};
+    check_send_sync(&lu_pc);
+    check_send_sync(&ldlt_pc);
+
+    let reference = |m: &LowPrecisionLu, b: &[C], s: usize| -> Vec<C> {
+        let low_b: Vec<Complex<f32>> = b.iter().map(|&v| v.demote()).collect();
+        let mut low_z = vec![Complex::<f32>::zero(); b.len()];
+        m.inner().apply_block(&low_b, &mut low_z, s, u.n).unwrap();
+        low_z.into_iter().map(C::promote).collect()
+    };
+
+    let b4 = ladder_rhs(u.n, 4);
+    let mut z4 = vec![c(7.0, -3.0); u.n * 4];
+    lu_pc.apply_block(&b4, &mut z4, 4, u.n).unwrap();
+    let expected4 = reference(&lu_pc, &b4, 4);
+    assert_eq!(z4, expected4);
+    let ptrs_after_4 = lu_pc.scratch_ptrs::<Complex<f32>>().unwrap();
+
+    let b4_alt: Vec<C> = b4.iter().map(|&v| v * c(0.5, 1.25)).collect();
+    lu_pc.apply_block(&b4_alt, &mut z4, 4, u.n).unwrap();
+    assert_eq!(z4, reference(&lu_pc, &b4_alt, 4));
+    assert_eq!(lu_pc.scratch_ptrs::<Complex<f32>>(), Some(ptrs_after_4));
+
+    let b2 = ladder_rhs(u.n, 2);
+    let mut z2 = vec![c(-5.0, 2.0); u.n * 2];
+    lu_pc.apply_block(&b2, &mut z2, 2, u.n).unwrap();
+    assert_eq!(z2, reference(&lu_pc, &b2, 2));
+    assert_eq!(lu_pc.scratch_ptrs::<Complex<f32>>(), Some(ptrs_after_4));
+
+    let b1 = sample_rhs(u.n);
+    let mut z1 = vec![c(1.0, 1.0); u.n];
+    lu_pc.apply(&b1, &mut z1).unwrap();
+    assert_eq!(z1, reference(&lu_pc, &b1, 1));
+    assert_eq!(lu_pc.scratch_ptrs::<Complex<f32>>(), Some(ptrs_after_4));
+
+    let b6 = ladder_rhs(u.n, 6);
+    let mut z6 = vec![C::zero(); u.n * 6];
+    lu_pc.apply_block(&b6, &mut z6, 6, u.n).unwrap();
+    assert_eq!(z6, reference(&lu_pc, &b6, 6));
+    let ptrs_after_6 = lu_pc.scratch_ptrs::<Complex<f32>>().unwrap();
+    lu_pc.apply_block(&b6, &mut z6, 6, u.n).unwrap();
+    assert_eq!(lu_pc.scratch_ptrs::<Complex<f32>>(), Some(ptrs_after_6));
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let b_ref = &b4;
+            let exp_ref = &expected4;
+            let pc_ref = &lu_pc;
+            handles.push(scope.spawn(move || {
+                let mut z = vec![c(tid as f64, -1.0); u.n * 4];
+                pc_ref.apply_block(b_ref, &mut z, 4, u.n).unwrap();
+                assert_eq!(&z, exp_ref);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    let bs = ladder_rhs(sym.n, 3);
+    let mut zs = vec![c(3.0, -2.0); sym.n * 3];
+    ldlt_pc.apply_block(&bs, &mut zs, 3, sym.n).unwrap();
+    let low_bs: Vec<Complex<f32>> = bs.iter().map(|&v| v.demote()).collect();
+    let mut low_zs = vec![Complex::<f32>::zero(); bs.len()];
+    ldlt_pc
+        .inner()
+        .apply_block(&low_bs, &mut low_zs, 3, sym.n)
+        .unwrap();
+    let expected_s: Vec<C> = low_zs.into_iter().map(C::promote).collect();
+    assert_eq!(zs, expected_s);
+}
+
+#[test]
+fn csc_apply_block_matches_single_apply_and_is_thread_deterministic() {
+    let sym = grid(14, c(4.0, 0.5), c(-1.0, 0.1));
+    let gen = unsym_grid(14);
+    let sym_r = grid2d_lower(12, 4.0_f64, -1.0);
+    let gen_r = grid2d_general(12, 6.0_f64, -1.0, -1.5, -0.8, -1.2);
+
+    for s in [1, 2, 3, 4, 5, 7, 8, 11] {
+        let xs = ladder_rhs(sym.n, s);
+        let mut ys = vec![c(9.0, -4.0); sym.n * s];
+        sym.apply_block(&xs, &mut ys, s);
+        for col in 0..s {
+            let range = col * sym.n..(col + 1) * sym.n;
+            let mut single = vec![C::zero(); sym.n];
+            sym.apply(&xs[range.clone()], &mut single);
+            assert_eq!(&ys[range], &single[..], "CscMatrix<C> s={s} col={col}");
+        }
+
+        let mut yg = vec![c(-3.0, 6.0); gen.n * s];
+        gen.apply_block(&xs, &mut yg, s);
+        for col in 0..s {
+            let range = col * gen.n..(col + 1) * gen.n;
+            let mut single = vec![C::zero(); gen.n];
+            gen.apply(&xs[range.clone()], &mut single);
+            assert_eq!(&yg[range], &single[..], "GeneralCsc<C> s={s} col={col}");
+        }
+
+        let xr: Vec<f64> = (0..sym_r.n * s)
+            .map(|k| ((k % 13) as f64 - 6.0) * 0.25)
+            .collect();
+        let mut yr_sym = vec![5.0_f64; sym_r.n * s];
+        sym_r.apply_block(&xr, &mut yr_sym, s);
+        for col in 0..s {
+            let range = col * sym_r.n..(col + 1) * sym_r.n;
+            let mut single = vec![0.0_f64; sym_r.n];
+            sym_r.apply(&xr[range.clone()], &mut single);
+            assert_eq!(
+                &yr_sym[range],
+                &single[..],
+                "CscMatrix<f64> s={s} col={col}"
+            );
+        }
+
+        let mut yr_gen = vec![-2.0_f64; gen_r.n * s];
+        gen_r.apply_block(&xr, &mut yr_gen, s);
+        for col in 0..s {
+            let range = col * gen_r.n..(col + 1) * gen_r.n;
+            let mut single = vec![0.0_f64; gen_r.n];
+            gen_r.apply(&xr[range.clone()], &mut single);
+            assert_eq!(
+                &yr_gen[range],
+                &single[..],
+                "GeneralCsc<f64> s={s} col={col}"
+            );
+        }
+    }
+
+    let empty = CscMatrix::<C>::from_triplets(6, &[], &[], &[]).unwrap();
+    let x_empty = ladder_rhs(6, 3);
+    let mut y_empty = vec![c(1.0, 1.0); 18];
+    empty.apply_block(&x_empty, &mut y_empty, 3);
+    assert!(y_empty.iter().all(|&v| v == C::zero()));
+
+    let big_sym = grid(40, c(4.0, 0.5), c(-1.0, 0.1));
+    let big_gen = unsym_grid(40);
+    let s = 11;
+    let x_big = ladder_rhs(big_sym.n, s);
+    let run_sym = || {
+        let mut y = vec![C::zero(); big_sym.n * s];
+        big_sym.apply_block(&x_big, &mut y, s);
+        y
+    };
+    let run_gen = || {
+        let mut y = vec![C::zero(); big_gen.n * s];
+        big_gen.apply_block(&x_big, &mut y, s);
+        y
+    };
+    let sym1 = crate::test_pool::on(1, run_sym);
+    let sym4 = crate::test_pool::on(4, run_sym);
+    let sym8 = crate::test_pool::on(8, run_sym);
+    assert_eq!(sym1, sym4);
+    assert_eq!(sym1, sym8);
+
+    let gen1 = crate::test_pool::on(1, run_gen);
+    let gen4 = crate::test_pool::on(4, run_gen);
+    let gen8 = crate::test_pool::on(8, run_gen);
+    assert_eq!(gen1, gen4);
+    assert_eq!(gen1, gen8);
+}
+
+#[test]
+fn gmres_honors_flexibility_precision_and_memory_settings() {
+    let a = unsym_grid(12);
+    let b = sample_rhs(a.n);
+    let lu = LuSolver::factor(&diagonal_part(&a), &Settings::default()).unwrap();
+    let restart = 5;
+    let tol = 1e-10;
+
+    let fixed_set = krylov_settings(tol, 2000, restart).with_flexible(false);
+    let counting = CountingPc {
+        inner: &lu,
+        applies: AtomicUsize::new(0),
+    };
+    let fixed_res = gmres(&a, &b, &counting, &fixed_set, None).unwrap();
+    let fixed_blk = gmres_block(&a, &b, 1, &lu, &fixed_set, None, None).unwrap();
+    assert!(fixed_res.converged && fixed_res.iters > restart);
+    assert!(counting.applies.load(Ordering::Relaxed) > fixed_res.iters);
+    assert_eq!(
+        (fixed_res.iters, fixed_res.final_res, &fixed_res.x),
+        (fixed_blk.iters, fixed_blk.final_res[0], &fixed_blk.x)
+    );
+    assert_residual(&a, &fixed_res.x, &b, tol, "gmres flexible=false");
+
+    let u = unsym_grid(20);
+    let bu = ladder_rhs(u.n, 1);
+    let tight_tol = 1e-13;
+    let full_set = krylov_settings(tight_tol, 4000, 300);
+    let single_set = full_set.clone().with_basis_single(true);
+    let full_res = gmres(&u, &bu, &NoPreconditioner, &full_set, None).unwrap();
+    let single_res = gmres(&u, &bu, &NoPreconditioner, &single_set, None).unwrap();
+    let single_blk = gmres_block(&u, &bu, 1, &NoPreconditioner, &single_set, None, None).unwrap();
+    assert!(full_res.converged && single_res.converged);
+    assert!(single_res.iters > full_res.iters);
+    assert_eq!(
+        (single_res.iters, single_res.final_res, &single_res.x),
+        (single_blk.iters, single_blk.final_res[0], &single_blk.x)
+    );
+    assert_residual(&u, &single_res.x, &bu, tight_tol, "gmres basis_single");
+
+    let base_set = krylov_settings(tol, 4000, 40);
+    let room = base_set.block_bytes::<C>(a.n, 1, 5);
+    let unbounded = gmres(&a, &b, &lu, &base_set, None).unwrap();
+    let room_set = base_set.clone().with_room(room);
+    let room_res = gmres(&a, &b, &lu, &room_set, None).unwrap();
+    let room_blk = gmres_block(&a, &b, 1, &lu, &room_set, None, None).unwrap();
+    assert!(unbounded.converged && room_res.converged && room_blk.closed > 0);
+    assert!(room_res.iters > unbounded.iters);
+    assert_eq!(
+        (room_res.iters, room_res.final_res, &room_res.x),
+        (room_blk.iters, room_blk.final_res[0], &room_blk.x)
+    );
+    assert_residual(&a, &room_res.x, &b, tol, "gmres room_bytes");
+
+    let downgrade_set = room_set.with_downgrade(true);
+    let counting_dg = CountingPc {
+        inner: &lu,
+        applies: AtomicUsize::new(0),
+    };
+    let dg_res = gmres(&a, &b, &counting_dg, &downgrade_set, None).unwrap();
+    let dg_blk = gmres_block(&a, &b, 1, &lu, &downgrade_set, None, None).unwrap();
+    assert!(dg_res.converged && !dg_blk.lowered.is_empty());
+    assert!(counting_dg.applies.load(Ordering::Relaxed) > dg_res.iters);
+    assert_eq!(
+        (dg_res.iters, dg_res.final_res, &dg_res.x),
+        (dg_blk.iters, dg_blk.final_res[0], &dg_blk.x)
+    );
+    assert_residual(&a, &dg_res.x, &b, tol, "gmres downgrade");
+}
