@@ -30,7 +30,7 @@ pub const ELBOW_DIV: usize = 5;
 
 /// Scores above `n` share degree buckets in steps of `n / BUCKET_STEP_DIV`
 /// (1).
-/// Used by: `quotient_graph::algo::amf_bucket_of`.
+/// Used by: `quotient_graph::metric::amf_bucket_of`.
 /// Why: tuned default; fill scores above `n` need only coarse buckets.
 /// Contract: results (ties between equal-bucket candidates).
 pub const BUCKET_STEP_DIV: usize = 8;

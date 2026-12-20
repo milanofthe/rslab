@@ -22,13 +22,11 @@
 //! <https://github.com/milanofthe/rslab/issues/418>
 
 use std::any::TypeId;
-use std::marker::PhantomData;
 
 use pulp::{Arch, Simd, WithSimd};
 
 use crate::constants::{DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS};
-use crate::dense::gemm_backend::gemm as gemm_raw;
-use crate::dense::mat::{Mat, MatMut, MatRef};
+use crate::dense::mat::{gemm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 
@@ -169,426 +167,33 @@ impl Small {
     }
 }
 
-struct Strided<P> {
-    ptr: P,
-    rows: usize,
-    cols: usize,
-    rs: isize,
-    cs: isize,
+fn lower_tri<T: Scalar>(l: MatRef<'_, T>, unit: bool, mut x: MatMut<'_, T>) {
+    lower_tri_range(l, unit, &mut x, 0, l.rows());
 }
 
-impl<P: Copy> Clone for Strided<P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<P: Copy> Copy for Strided<P> {}
-
-impl<P> Strided<P> {
-    #[inline]
-    fn rebind<Q>(self, ptr: Q) -> Strided<Q> {
-        Strided {
-            ptr,
-            rows: self.rows,
-            cols: self.cols,
-            rs: self.rs,
-            cs: self.cs,
-        }
-    }
-}
-
-struct StridedRef<'a, T> {
-    raw: Strided<*const T>,
-    _life: PhantomData<&'a [T]>,
-}
-
-impl<T> Clone for StridedRef<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for StridedRef<'_, T> {}
-
-impl<'a, T: Copy> StridedRef<'a, T> {
-    fn from_col_major(data: &'a [T], rows: usize, cols: usize) -> Self {
-        debug_assert!(data.len() >= rows * cols);
-        Self {
-            raw: Strided {
-                ptr: data.as_ptr(),
-                rows,
-                cols,
-                rs: 1,
-                cs: rows as isize,
-            },
-            _life: PhantomData,
-        }
-    }
-
-    #[inline]
-    fn get(self, i: usize, j: usize) -> T {
-        debug_assert!(i < self.raw.rows && j < self.raw.cols);
-        // SAFETY: `(i, j)` lies inside the borrowed view.
-        unsafe {
-            *self
-                .raw
-                .ptr
-                .offset(i as isize * self.raw.rs + j as isize * self.raw.cs)
-        }
-    }
-
-    fn t(self) -> Self {
-        Self {
-            raw: Strided {
-                rows: self.raw.cols,
-                cols: self.raw.rows,
-                rs: self.raw.cs,
-                cs: self.raw.rs,
-                ..self.raw
-            },
-            _life: PhantomData,
-        }
-    }
-
-    fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
-        debug_assert!(r0 + nr <= self.raw.rows && c0 + nc <= self.raw.cols);
-        Self {
-            raw: Strided {
-                ptr: self
-                    .raw
-                    .ptr
-                    .wrapping_offset(r0 as isize * self.raw.rs + c0 as isize * self.raw.cs),
-                rows: nr,
-                cols: nc,
-                ..self.raw
-            },
-            _life: PhantomData,
-        }
-    }
-
-    fn rows_reversed(self) -> Self {
-        Self {
-            raw: Strided {
-                ptr: self
-                    .raw
-                    .ptr
-                    .wrapping_offset(self.raw.rows as isize * self.raw.rs - self.raw.rs),
-                rs: -self.raw.rs,
-                ..self.raw
-            },
-            _life: PhantomData,
-        }
-    }
-
-    fn reversed(self) -> Self {
-        self.rows_reversed().t().rows_reversed().t()
-    }
-}
-
-struct StridedMut<'a, T> {
-    raw: Strided<*mut T>,
-    _life: PhantomData<&'a mut [T]>,
-}
-
-impl<'a, T: Copy> StridedMut<'a, T> {
-    fn from_col_major(data: &'a mut [T], rows: usize, cols: usize) -> Self {
-        debug_assert!(data.len() >= rows * cols);
-        Self {
-            raw: Strided {
-                ptr: data.as_mut_ptr(),
-                rows,
-                cols,
-                rs: 1,
-                cs: rows as isize,
-            },
-            _life: PhantomData,
-        }
-    }
-
-    fn rb(&self) -> StridedRef<'_, T> {
-        StridedRef {
-            raw: self.raw.rebind(self.raw.ptr.cast_const()),
-            _life: PhantomData,
-        }
-    }
-
-    fn rb_mut(&mut self) -> StridedMut<'_, T> {
-        StridedMut {
-            raw: self.raw,
-            _life: PhantomData,
-        }
-    }
-
-    fn shared(self) -> StridedRef<'a, T> {
-        StridedRef {
-            raw: self.raw.rebind(self.raw.ptr.cast_const()),
-            _life: PhantomData,
-        }
-    }
-
-    fn unique(v: StridedRef<'a, T>) -> Self {
-        Self {
-            raw: v.raw.rebind(v.raw.ptr.cast_mut()),
-            _life: PhantomData,
-        }
-    }
-
-    #[inline]
-    fn get(&self, i: usize, j: usize) -> T {
-        self.rb().get(i, j)
-    }
-
-    #[inline]
-    fn set(&mut self, i: usize, j: usize, v: T) {
-        debug_assert!(i < self.raw.rows && j < self.raw.cols);
-        // SAFETY: `(i, j)` lies inside the uniquely borrowed view.
-        unsafe {
-            *self
-                .raw
-                .ptr
-                .offset(i as isize * self.raw.rs + j as isize * self.raw.cs) = v
-        }
-    }
-
-    fn split_rows(self, at: usize) -> (Self, Self) {
-        let s = self.shared();
-        (
-            Self::unique(s.sub(0, at, 0, s.raw.cols)),
-            Self::unique(s.sub(at, s.raw.rows - at, 0, s.raw.cols)),
-        )
-    }
-
-    fn split_cols(self, at: usize) -> (Self, Self) {
-        let s = self.shared();
-        (
-            Self::unique(s.sub(0, s.raw.rows, 0, at)),
-            Self::unique(s.sub(0, s.raw.rows, at, s.raw.cols - at)),
-        )
-    }
-
-    fn rows_reversed(self) -> Self {
-        Self::unique(self.shared().rows_reversed())
-    }
-}
-
-fn gemm_serial<T: Scalar>(
-    dst: StridedMut<'_, T>,
-    a: StridedRef<'_, T>,
-    b: StridedRef<'_, T>,
-    beta: T,
-) {
-    if dst.raw.rows == 0 || dst.raw.cols == 0 || a.raw.cols == 0 {
-        return;
-    }
-    // SAFETY: views describe valid disjoint matrices; `Parallelism::None`
-    // runs strictly on the calling thread.
-    unsafe {
-        gemm_raw(
-            dst.raw.rows,
-            dst.raw.cols,
-            a.raw.cols,
-            dst.raw.ptr,
-            dst.raw.cs,
-            dst.raw.rs,
-            true,
-            a.raw.ptr,
-            a.raw.cs,
-            a.raw.rs,
-            b.raw.ptr,
-            b.raw.cs,
-            b.raw.rs,
-            T::one(),
-            beta,
-            false,
-            false,
-            false,
-            gemm::Parallelism::None,
-        );
-    }
-}
-
-trait TriRef<T: Scalar>: Copy {
-    fn tri_rows(self) -> usize;
-    fn tri_get(self, i: usize, j: usize) -> T;
-    fn tri_sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self;
-    fn tri_reversed(self) -> Self;
-}
-
-trait TriMut<T: Scalar> {
-    type Ref<'a>: TriRef<T>
-    where
-        Self: 'a;
-    fn tri_cols(&self) -> usize;
-    fn tri_get(&self, i: usize, j: usize) -> T;
-    fn tri_set(&mut self, i: usize, j: usize, v: T);
-    fn tri_rows_reversed(self) -> Self;
-    fn tri_gemm_sub_rows(
-        &mut self,
-        dst_r0: usize,
-        dst_nr: usize,
-        a: Self::Ref<'_>,
-        src_r0: usize,
-        src_nr: usize,
-    );
-}
-
-fn split_and_gemm<R, M>(
-    view: M,
-    dst_r0: usize,
-    dst_nr: usize,
-    a: R,
-    split: impl Fn(M, usize) -> (M, M),
-    gemm: impl FnOnce(M, R, &M),
-) {
-    let (top, bot) = split(view, dst_r0);
-    let (dst, _) = split(bot, dst_nr);
-    gemm(dst, a, &top);
-}
-
-impl<T: Scalar> TriRef<T> for StridedRef<'_, T> {
-    fn tri_rows(self) -> usize {
-        self.raw.rows
-    }
-    #[inline]
-    fn tri_get(self, i: usize, j: usize) -> T {
-        self.get(i, j)
-    }
-    fn tri_sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
-        self.sub(r0, nr, c0, nc)
-    }
-    fn tri_reversed(self) -> Self {
-        self.reversed()
-    }
-}
-
-impl<'s, T: Scalar> TriMut<T> for StridedMut<'s, T> {
-    type Ref<'a>
-        = StridedRef<'a, T>
-    where
-        Self: 'a;
-    fn tri_cols(&self) -> usize {
-        self.raw.cols
-    }
-    #[inline]
-    fn tri_get(&self, i: usize, j: usize) -> T {
-        self.get(i, j)
-    }
-    #[inline]
-    fn tri_set(&mut self, i: usize, j: usize, v: T) {
-        self.set(i, j, v)
-    }
-    fn tri_rows_reversed(self) -> Self {
-        self.rows_reversed()
-    }
-    fn tri_gemm_sub_rows(
-        &mut self,
-        dst_r0: usize,
-        dst_nr: usize,
-        a: StridedRef<'_, T>,
-        src_r0: usize,
-        src_nr: usize,
-    ) {
-        let cols = self.raw.cols;
-        split_and_gemm(
-            self.rb_mut(),
-            dst_r0,
-            dst_nr,
-            a,
-            StridedMut::split_rows,
-            |dst, lhs, top| gemm_serial(dst, lhs, top.rb().sub(src_r0, src_nr, 0, cols), -T::one()),
-        );
-    }
-}
-
-impl<T: Scalar> TriRef<T> for MatRef<'_, T> {
-    fn tri_rows(self) -> usize {
-        self.rows()
-    }
-    #[inline]
-    fn tri_get(self, i: usize, j: usize) -> T {
-        self.get(i, j)
-    }
-    fn tri_sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
-        self.sub(r0, nr, c0, nc)
-    }
-    fn tri_reversed(self) -> Self {
-        self.reversed()
-    }
-}
-
-impl<'s, T: Scalar> TriMut<T> for MatMut<'s, T> {
-    type Ref<'a>
-        = MatRef<'a, T>
-    where
-        Self: 'a;
-    fn tri_cols(&self) -> usize {
-        self.cols()
-    }
-    #[inline]
-    fn tri_get(&self, i: usize, j: usize) -> T {
-        self.get(i, j)
-    }
-    #[inline]
-    fn tri_set(&mut self, i: usize, j: usize, v: T) {
-        self.set(i, j, v)
-    }
-    fn tri_rows_reversed(self) -> Self {
-        self.rows_reversed()
-    }
-    fn tri_gemm_sub_rows(
-        &mut self,
-        dst_r0: usize,
-        dst_nr: usize,
-        a: MatRef<'_, T>,
-        src_r0: usize,
-        src_nr: usize,
-    ) {
-        let cols = self.cols();
-        split_and_gemm(
-            self.rb_mut(),
-            dst_r0,
-            dst_nr,
-            a,
-            MatMut::split_rows,
-            |dst, lhs, top| {
-                crate::dense::mat::gemm(
-                    dst,
-                    true,
-                    lhs,
-                    top.rb().sub(src_r0, src_nr, 0, cols),
-                    -T::one(),
-                );
-            },
-        );
-    }
-}
-
-fn lower_tri<T: Scalar, X: TriMut<T>>(l: X::Ref<'_>, unit: bool, mut x: X) {
-    lower_tri_range(l, unit, &mut x, 0, l.tri_rows());
-}
-
-fn lower_tri_range<T: Scalar, X: TriMut<T>>(
-    l: X::Ref<'_>,
+fn lower_tri_range<T: Scalar>(
+    l: MatRef<'_, T>,
     unit: bool,
-    x: &mut X,
+    x: &mut MatMut<'_, T>,
     r0: usize,
     nr: usize,
 ) {
     if nr <= DENSE_LU_BLOCK {
         let mut column = [T::zero(); DENSE_LU_BLOCK];
         let column = &mut column[..nr];
-        for c in 0..x.tri_cols() {
+        for c in 0..x.cols() {
             for (i, entry) in column.iter_mut().enumerate() {
-                *entry = x.tri_get(r0 + i, c);
+                *entry = x.get(r0 + i, c);
             }
             for k in 0..nr {
                 let value = if unit {
                     column[k]
                 } else {
-                    column[k] / l.tri_get(r0 + k, r0 + k)
+                    column[k] / l.get(r0 + k, r0 + k)
                 };
-                x.tri_set(r0 + k, c, value);
+                x.set(r0 + k, c, value);
                 for (i, entry) in column.iter_mut().enumerate().skip(k + 1) {
-                    *entry = *entry - l.tri_get(r0 + i, r0 + k) * value;
+                    *entry = *entry - l.get(r0 + i, r0 + k) * value;
                 }
             }
         }
@@ -596,45 +201,42 @@ fn lower_tri_range<T: Scalar, X: TriMut<T>>(
     }
     let first = nr / 2;
     lower_tri_range(l, unit, x, r0, first);
-    x.tri_gemm_sub_rows(
-        r0 + first,
-        nr - first,
-        l.tri_sub(r0 + first, nr - first, r0, first),
-        r0,
-        first,
+    let cols = x.cols();
+    let (top, bot) = x.rb_mut().split_rows(r0 + first);
+    let (dst, _) = bot.split_rows(nr - first);
+    gemm(
+        dst,
+        true,
+        l.sub(r0 + first, nr - first, r0, first),
+        top.rb().sub(r0, first, 0, cols),
+        -T::one(),
     );
     lower_tri_range(l, unit, x, r0 + first, nr - first);
 }
 
-fn upper_tri<T: Scalar, X: TriMut<T>>(u: X::Ref<'_>, unit: bool, x: X) {
-    lower_tri(u.tri_reversed(), unit, x.tri_rows_reversed());
+fn upper_tri<T: Scalar>(u: MatRef<'_, T>, unit: bool, x: MatMut<'_, T>) {
+    lower_tri(u.reversed(), unit, x.rows_reversed());
 }
 
-fn exchange_tri<T: Scalar, X: TriMut<T>>(x: &mut X, i: usize, j: usize) {
+fn exchange_rows<T: Scalar>(x: &mut MatMut<'_, T>, i: usize, j: usize) {
     if i != j {
-        for c in 0..x.tri_cols() {
-            let (a, b) = (x.tri_get(i, c), x.tri_get(j, c));
-            x.tri_set(i, c, b);
-            x.tri_set(j, c, a);
+        for c in 0..x.cols() {
+            let (a, b) = (x.get(i, c), x.get(j, c));
+            x.set(i, c, b);
+            x.set(j, c, a);
         }
     }
 }
 
-fn swap_rows_tri<T: Scalar, X: TriMut<T>>(mut x: X, pivots: &PivotView<'_>, backwards: bool) {
+fn swap_rows<T: Scalar>(mut x: MatMut<'_, T>, pivots: &PivotView<'_>, backwards: bool) {
     if backwards {
         for k in (0..pivots.len()).rev() {
-            exchange_tri(&mut x, k, pivots.get(k));
+            exchange_rows(&mut x, k, pivots.get(k));
         }
     } else {
         for k in 0..pivots.len() {
-            exchange_tri(&mut x, k, pivots.get(k));
+            exchange_rows(&mut x, k, pivots.get(k));
         }
-    }
-}
-
-fn swap_rows_slots<T: Scalar>(mut x: StridedMut<'_, T>, pivots: &PivotSlots<'_>) {
-    for k in 0..pivots.len() {
-        exchange_tri(&mut x, k, pivots.get(k));
     }
 }
 
@@ -887,7 +489,11 @@ fn factor_f64_dispatch(
         }
     }
     let mut small = Small::exact();
-    if reduce_cm(StridedMut::from_col_major(packed, n, n), pivots, &mut small) {
+    if reduce_cm(
+        MatMut::from_col_major(&mut packed[..n * n], n, n),
+        pivots,
+        &mut small,
+    ) {
         Ok(())
     } else {
         Err(RslabError::NumericallyRankDeficient)
@@ -941,19 +547,19 @@ fn solve_f64_dispatch(
         }
     }
     solve_blocked_cm(
-        StridedRef::from_col_major(packed, n, n),
+        MatRef::from_col_major(&packed[..n * n], n, n),
         pivots,
-        StridedMut::from_col_major(x, n, nrhs),
+        MatMut::from_col_major(&mut x[..n * nrhs], n, nrhs),
         transpose,
     );
 }
 
 fn reduce_columns_cm<T: Scalar>(
-    mut a: StridedMut<'_, T>,
+    mut a: MatMut<'_, T>,
     pivots: &mut PivotSlots<'_>,
     small: &mut Small,
 ) -> bool {
-    let (m, n) = (a.raw.rows, a.raw.cols);
+    let (m, n) = (a.rows(), a.cols());
     for k in 0..n {
         let mut pivot = k;
         for i in k + 1..m {
@@ -962,7 +568,7 @@ fn reduce_columns_cm<T: Scalar>(
             }
         }
         pivots.set(k, pivot);
-        exchange_tri(&mut a, k, pivot);
+        exchange_rows(&mut a, k, pivot);
         let Some(diagonal) = small.pivot(a.get(k, k)) else {
             return false;
         };
@@ -987,12 +593,8 @@ fn reduce_columns_cm<T: Scalar>(
     true
 }
 
-fn reduce_cm<T: Scalar>(
-    a: StridedMut<'_, T>,
-    pivots: &mut PivotSlots<'_>,
-    small: &mut Small,
-) -> bool {
-    let n = a.raw.cols;
+fn reduce_cm<T: Scalar>(a: MatMut<'_, T>, pivots: &mut PivotSlots<'_>, small: &mut Small) -> bool {
+    let n = a.cols();
     if n <= DENSE_LU_BLOCK {
         return reduce_columns_cm(a, pivots, small);
     }
@@ -1002,35 +604,35 @@ fn reduce_cm<T: Scalar>(
     if !reduce_cm(left.rb_mut(), &mut piv_left, small) {
         return false;
     }
-    swap_rows_slots(right.rb_mut(), &piv_left);
+    swap_rows(right.rb_mut(), &piv_left.view(), false);
     let l11 = left.rb().sub(0, first, 0, first);
-    let l21 = left.rb().sub(first, left.raw.rows - first, 0, first);
+    let l21 = left.rb().sub(first, left.rows() - first, 0, first);
     let (mut a12, mut a22) = right.split_rows(first);
     lower_tri(l11, true, a12.rb_mut());
-    gemm_serial(a22.rb_mut(), l21, a12.rb(), -T::one());
+    gemm(a22.rb_mut(), true, l21, a12.rb(), -T::one());
     if !reduce_cm(a22, &mut piv_right, small) {
         return false;
     }
     let (_, l21_mut) = left.split_rows(first);
-    swap_rows_slots(l21_mut, &piv_right);
+    swap_rows(l21_mut, &piv_right.view(), false);
     piv_right.add_offset(first);
     true
 }
 
 fn solve_blocked_cm<T: Scalar>(
-    packed: StridedRef<'_, T>,
+    packed: MatRef<'_, T>,
     pivots: &PivotView<'_>,
-    mut x: StridedMut<'_, T>,
+    mut x: MatMut<'_, T>,
     transpose: bool,
 ) {
     if !transpose {
-        swap_rows_tri(x.rb_mut(), pivots, false);
+        swap_rows(x.rb_mut(), pivots, false);
         lower_tri(packed, true, x.rb_mut());
         upper_tri(packed, false, x);
     } else {
         lower_tri(packed.t(), false, x.rb_mut());
         upper_tri(packed.t(), true, x.rb_mut());
-        swap_rows_tri(x, pivots, true);
+        swap_rows(x, pivots, true);
     }
 }
 
@@ -1055,7 +657,11 @@ fn factor_cm_slots<T: Scalar>(
             unsafe { std::slice::from_raw_parts_mut(packed.as_mut_ptr().cast::<f64>(), n * n) };
         return factor_f64_dispatch(n, data, pivots);
     }
-    if reduce_cm(StridedMut::from_col_major(packed, n, n), pivots, small) {
+    if reduce_cm(
+        MatMut::from_col_major(&mut packed[..n * n], n, n),
+        pivots,
+        small,
+    ) {
         Ok(())
     } else {
         Err(RslabError::NumericallyRankDeficient)
@@ -1093,9 +699,9 @@ fn solve_cm_view<T: Scalar>(
         return;
     }
     solve_blocked_cm(
-        StridedRef::from_col_major(packed, n, n),
+        MatRef::from_col_major(&packed[..n * n], n, n),
         pivots,
-        StridedMut::from_col_major(x, n, nrhs),
+        MatMut::from_col_major(&mut x[..n * nrhs], n, nrhs),
         transpose,
     );
 }
@@ -1441,7 +1047,7 @@ impl<T: Scalar> Lu<T> {
             }
             return;
         }
-        swap_rows_tri(x.rb_mut(), &PivotView::Usize(&self.swaps), false);
+        swap_rows(x.rb_mut(), &PivotView::Usize(&self.swaps), false);
         lower_tri(self.packed.as_ref(), true, x);
     }
 
@@ -1477,6 +1083,6 @@ impl<T: Scalar> Lu<T> {
     pub(crate) fn solve_transposed(&self, mut x: MatMut<'_, T>) {
         self.backward_transposed(x.rb_mut());
         upper_tri(self.packed.as_ref().t(), true, x.rb_mut());
-        swap_rows_tri(x, &PivotView::Usize(&self.swaps), true);
+        swap_rows(x, &PivotView::Usize(&self.swaps), true);
     }
 }

@@ -15,13 +15,14 @@
 //! [`larfg`] is LAPACK's `xLARFG`: the reflection whose conjugate transpose
 //! takes `(alpha, x)` to `(beta, 0)` with `beta` real. A column whose length
 //! falls below the safe minimum over the unit roundoff is rescaled first, as
-//! there, and [`reciprocal`] divides without forming `|z|^2` (Smith 1962,
+//! there, and [`Scalar::recip`] divides without forming `|z|^2` (Smith 1962,
 //! LAPACK's `xLADIV`), so neither under- nor overflows before `z` does.
 
 use crate::constants::{
     HESSENBERG_PANEL, HESSENBERG_PRODUCT_ROWS, LARFG_RESCALES, SCAN_NS_PER_ENTRY,
 };
 use crate::dense::mat::{norm, product, Mat, MatMut, MatRef};
+use crate::dense::qr::apply_wy;
 use crate::parallel::ScalarRates;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, Work};
@@ -53,25 +54,11 @@ pub(crate) fn larfg<T: Scalar>(alpha: &mut T, x: &mut [T]) -> T {
         }
     }
     let tau = T::from_parts((beta - alpha.real()) / beta, -alpha.imag() / beta);
-    let scale = reciprocal(*alpha - T::from_real(beta));
+    let scale = (*alpha - T::from_real(beta)).recip();
     x.iter_mut().for_each(|e| *e = *e * scale);
     (0..rescaled).for_each(|_| beta *= floor);
     *alpha = T::from_real(beta);
     tau
-}
-
-#[inline(always)]
-pub(crate) fn reciprocal<T: Scalar>(z: T) -> T {
-    let (re, im) = (z.real(), z.imag());
-    if re.abs() >= im.abs() {
-        let r = im / re;
-        let d = re + im * r;
-        T::from_parts(1.0 / d, -r / d)
-    } else {
-        let r = re / im;
-        let d = re * r + im;
-        T::from_parts(r / d, -1.0 / d)
-    }
 }
 
 struct Panel<T> {
@@ -89,7 +76,7 @@ impl<T: Scalar> Reflections<T> {
         for p in &self.panels {
             let (rows, cols) = (b.rows() - p.first - 1, b.cols());
             let below = b.rb_mut().sub(p.first + 1, rows, 0, cols);
-            left_adjoint(p.v.as_ref(), p.t.as_ref(), below);
+            apply_wy(p.v.as_ref(), p.t.as_ref(), true, below);
         }
     }
 
@@ -100,26 +87,6 @@ impl<T: Scalar> Reflections<T> {
             right_product(p.v.as_ref(), p.t.as_ref(), right);
         }
     }
-}
-
-pub(crate) fn left_adjoint<T: Scalar>(v: MatRef<'_, T>, t: MatRef<'_, T>, mut b: MatMut<'_, T>) {
-    let mut w = Mat::zeros(v.cols(), b.cols());
-    product(w.as_mut(), false, (v.t(), true), (b.rb(), false), T::one());
-    let mut tw = Mat::zeros(v.cols(), b.cols());
-    product(
-        tw.as_mut(),
-        false,
-        (t.t(), true),
-        (w.as_ref(), false),
-        T::one(),
-    );
-    product(
-        b.rb_mut(),
-        true,
-        (v, false),
-        (tw.as_ref(), false),
-        -T::one(),
-    );
 }
 
 pub(crate) fn right_product<T: Scalar>(v: MatRef<'_, T>, t: MatRef<'_, T>, mut b: MatMut<'_, T>) {
@@ -291,9 +258,10 @@ fn reduce_panel<T: Scalar>(mut a: MatMut<'_, T>, k: usize, nb: usize) -> Panel<T
         );
     }
     if rest > 0 {
-        left_adjoint(
+        apply_wy(
             v.as_ref(),
             t.as_ref(),
+            true,
             a.rb_mut().sub(k + 1, m, k + nb, rest),
         );
     }

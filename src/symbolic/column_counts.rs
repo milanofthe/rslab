@@ -104,7 +104,7 @@ pub(crate) fn gnp<I: Iterator<Item = usize>>(
         return Vec::new();
     }
 
-    let post = etree.postorder();
+    let (post, _) = crate::ordering::postorder::postorder(etree);
     let first = etree.first_descendants(&post);
     let mut has_child = vec![false; n];
     for p in etree.parent.iter().flatten() {

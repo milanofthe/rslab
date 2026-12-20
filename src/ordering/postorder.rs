@@ -188,6 +188,18 @@ mod tests {
         assert!(inv.is_empty());
     }
 
+    #[test]
+    fn test_postorder_two_roots() {
+        let etree = EliminationTree {
+            parent: vec![Some(1), None, Some(3), None],
+            n: 4,
+        };
+        let (post, inv) = postorder(&etree);
+        assert_eq!(post.len(), 4);
+        assert!(inv[0] < inv[1]);
+        assert!(inv[2] < inv[3]);
+    }
+
     fn star_etree(n: usize) -> EliminationTree {
         let mut rows = Vec::new();
         let mut cols = Vec::new();

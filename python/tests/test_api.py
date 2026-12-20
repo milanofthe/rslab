@@ -1,10 +1,7 @@
-"""The configuration objects, symbolic reuse, Krylov entry points, logging
-and the API reference (kept in sync with the docstrings)."""
+"""The configuration objects, symbolic reuse, Krylov entry points and logging."""
 
+import inspect
 import logging
-import pathlib
-import subprocess
-import sys
 
 import numpy as np
 import pytest
@@ -384,17 +381,38 @@ def test_python_logging_bridge():
     assert records
 
 
-def test_api_reference_is_current():
-    """docs/api.md is generated from the docstrings; regenerate with
-    `python tools/gen_api_reference.py` when they change."""
-    root = pathlib.Path(__file__).resolve().parents[1]
-    out = subprocess.run(
-        [sys.executable, str(root / "tools" / "gen_api_reference.py"), "--check"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
-    assert out.returncode == 0, out.stdout + out.stderr
+def test_solve_and_solve_many_share_default_measure():
+    for cls in (rslab.Ldlt, rslab.Lu, rslab.Klu, rslab.Auto):
+        s_def = inspect.signature(cls.solve).parameters["measure"].default
+        m_def = inspect.signature(cls.solve_many).parameters["measure"].default
+        assert s_def == m_def == "componentwise"
+
+
+def test_unpreconditioned_gmres_honors_recycle():
+    A = _grid(12)
+    b = np.arange(1, A.shape[0] + 1, dtype=np.float64)
+    tol = 1e-10
+    rec = rslab.Recycle(4)
+    assert rec.k == 4 and rec.active == 0 and rec.dtype == "float64"
+    r = rslab.gmres(A, b, tol=tol, maxit=2000, restart=10, recycle=rec)
+    assert r.converged and residual_norm(A, r.x, b) <= krylov_bound(A, r.x, b, tol)
+    assert rec.active > 0
+    with pytest.raises(ValueError):
+        rslab.gmres(A, b, tol=tol, recycle=rslab.Recycle(4, "complex128"))
+
+
+def test_klu_and_auto_reject_mismatched_factor_dtype():
+    A = _circuit(60)
+    assert rslab.klu(A, factor_dtype="float64").factor_dtype == "float64"
+    assert rslab.auto(A, factor_dtype="float64").factor_dtype == "float64"
+    with pytest.raises(ValueError):
+        rslab.klu(A, factor_dtype="float32")
+    with pytest.raises(ValueError):
+        rslab.analyze(A, path="klu").factor(A, factor_dtype="float32")
+    with pytest.raises(ValueError):
+        rslab.auto(A, factor_dtype="float32")
+    with pytest.raises(ValueError):
+        rslab.analyze(A, path="auto", factor_dtype="float32").factor(A)
 
 
 def test_symbolic_factor_and_refactor_accept_the_matrix():

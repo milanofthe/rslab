@@ -1,72 +1,163 @@
 use crate::error::RslabError;
 use crate::scalar::Scalar;
-use crate::sparse::general::GeneralCsc;
 use crate::sparse::layout::CscLayout;
 use crate::sparse::pattern::symmetric_pattern_usize;
-use crate::sparse::{demote_parts, validate_csc};
 
 pub use crate::sparse::pattern::{symmetric_pattern, CscPattern, PatternIndex};
 
-/// Compressed Sparse Column (CSC) matrix storage for symmetric matrices.
+/// Compressed Sparse Column (CSC) matrix storage.
 ///
-/// Only the lower triangle is stored. `col_ptr[j]..col_ptr[j+1]` gives the
-/// range of entries in column j. Row indices within each column are sorted
-/// in ascending order.
+/// Column `j` occupies `col_ptr[j]..col_ptr[j + 1]` of `row_idx` and `values`.
+/// Row indices within each column are strictly increasing (sorted and
+/// duplicate-free).
+///
+/// When `LOWER` is `true` ([`CscMatrix`]), only the lower triangle (`row >= col`)
+/// of a symmetric matrix is stored. When `LOWER` is `false` ([`GeneralCsc`]),
+/// every entry of a general unsymmetric matrix is stored as given.
 ///
 /// Generic over the scalar field `T` (defaulting to `f64`): `T = f64` is the
-/// real symmetric path, `T = Complex<f64>` the complex-symmetric (PARDISO
-/// `mtype 6`) path. The sparsity structure (`col_ptr`/`row_idx`) is
-/// scalar-agnostic; only `values` carries the field.
+/// real path and `T = Complex<f64>` is the complex path. The sparsity
+/// structure (`col_ptr`/`row_idx`) is scalar-agnostic; only `values` carries
+/// the field.
 #[derive(Debug, Clone)]
-pub struct CscMatrix<T = f64> {
+pub struct Csc<T = f64, const LOWER: bool = true> {
     pub n: usize,
     pub col_ptr: Vec<usize>,
     pub row_idx: Vec<usize>,
     pub values: Vec<T>,
 }
 
-impl<T: Scalar> CscMatrix<T> {
-    fn from_raw<U>(g: GeneralCsc<U>) -> CscMatrix<U> {
-        CscMatrix {
-            n: g.n,
-            col_ptr: g.col_ptr,
-            row_idx: g.row_idx,
-            values: g.values,
-        }
-    }
+/// Compressed Sparse Column (CSC) matrix storage for symmetric matrices
+/// (lower triangle only, `row >= col`).
+pub type CscMatrix<T = f64> = Csc<T, true>;
 
-    /// This matrix in the lower-precision field (same pattern), the input of
-    /// a [`MixedPrecision`](crate::MixedPrecision) factor.
-    pub fn demoted(&self) -> CscMatrix<T::Low> {
-        Self::from_raw(demote_parts(
-            self.n,
-            &self.col_ptr,
-            &self.row_idx,
-            &self.values,
-        ))
-    }
+/// Compressed Sparse Column (CSC) matrix storage for general unsymmetric
+/// matrices (both triangles, no symmetry assumption).
+pub type GeneralCsc<T = f64> = Csc<T, false>;
 
-    /// Number of stored nonzeros (lower triangle only).
+impl<T, const LOWER: bool> Csc<T, LOWER> {
+    const TYPE_NAME: &'static str = if LOWER { "CscMatrix" } else { "GeneralCsc" };
+
+    /// Number of stored nonzeros.
     pub fn nnz(&self) -> usize {
         self.values.len()
     }
 
-    /// The lower triangle of the dense symmetric `n x n` matrix `a` in
-    /// row-major order (`a[i * n + j]` is entry `(i, j)`, the upper triangle
-    /// is not read), its exact zeros left out of the pattern.
+    /// Validate structural invariants: array lengths, `col_ptr[0] == 0`,
+    /// monotone `col_ptr`, in-bounds rows, strictly increasing row indices per
+    /// column, and (when `LOWER` is `true`) lower-triangle entries (`row >= col`).
+    pub fn validate(&self) -> Result<(), RslabError> {
+        let ty = Self::TYPE_NAME;
+        let n = self.n;
+        if self.col_ptr.len() != n + 1 {
+            return Err(RslabError::InvalidInput(format!(
+                "{ty}: col_ptr length {} != n+1={}",
+                self.col_ptr.len(),
+                n + 1
+            )));
+        }
+        if self.row_idx.len() != self.values.len() {
+            return Err(RslabError::InvalidInput(format!(
+                "{ty}: row_idx and values length mismatch"
+            )));
+        }
+        if self.col_ptr[0] != 0 {
+            return Err(RslabError::InvalidInput(format!(
+                "{ty}: col_ptr[0] must be 0, got {}",
+                self.col_ptr[0]
+            )));
+        }
+        if self.col_ptr[n] != self.row_idx.len() {
+            return Err(RslabError::InvalidInput(format!("{ty}: col_ptr[n] != nnz")));
+        }
+        for j in 0..n {
+            if self.col_ptr[j + 1] < self.col_ptr[j] {
+                return Err(RslabError::InvalidInput(format!(
+                    "{ty}: col_ptr not monotonically non-decreasing at column {j} ({} > {})",
+                    self.col_ptr[j],
+                    self.col_ptr[j + 1]
+                )));
+            }
+        }
+        for j in 0..n {
+            let (start, end) = (self.col_ptr[j], self.col_ptr[j + 1]);
+            for k in start..end {
+                let r = self.row_idx[k];
+                if r >= n {
+                    return Err(RslabError::InvalidInput(format!(
+                        "{ty}: row index {r} out of bounds in column {j}"
+                    )));
+                }
+                if LOWER && r < j {
+                    return Err(RslabError::InvalidInput(format!(
+                        "{ty}: row index {r} in column {j} is upper-triangle; \
+                         CscMatrix stores only the lower triangle (row >= col)"
+                    )));
+                }
+                if k > start && r <= self.row_idx[k - 1] {
+                    return Err(RslabError::InvalidInput(format!(
+                        "{ty}: row indices not strictly increasing in column {j} \
+                         ({} then {r}); sort and sum duplicates (see from_triplets)",
+                        self.row_idx[k - 1]
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Scalar, const LOWER: bool> Csc<T, LOWER> {
+    /// This matrix in the lower-precision field (same pattern), the input of
+    /// a [`MixedPrecision`](crate::MixedPrecision) factor.
+    pub fn demoted(&self) -> Csc<T::Low, LOWER> {
+        Csc {
+            n: self.n,
+            col_ptr: self.col_ptr.clone(),
+            row_idx: self.row_idx.clone(),
+            values: self.values.iter().map(|&v| v.demote()).collect(),
+        }
+    }
+
+    /// Build from the dense `n x n` matrix `a` in row-major order
+    /// (`a[i * n + j]` is entry `(i, j)`), omitting exact zeros. When `LOWER`
+    /// is `true`, only the lower triangle (`i >= j`) is read.
     pub fn from_dense_row_major(n: usize, a: &[T]) -> Result<Self, RslabError> {
-        Ok(Self::from_raw(GeneralCsc::from_dense_row_major_with(
+        if a.len() != n * n {
+            return Err(RslabError::InvalidInput(format!(
+                "{}::from_dense_row_major: {} entries for n = {n}",
+                Self::TYPE_NAME,
+                a.len()
+            )));
+        }
+        let mut m = Self {
             n,
-            a,
-            |j| j,
-            "CscMatrix",
-        )?))
+            col_ptr: Vec::with_capacity(n + 1),
+            row_idx: Vec::new(),
+            values: Vec::new(),
+        };
+        m.col_ptr.push(0);
+        for j in 0..n {
+            let first_row = if LOWER { j } else { 0 };
+            for i in first_row..n {
+                let v = a[i * n + j];
+                if v != T::zero() {
+                    m.row_idx.push(i);
+                    m.values.push(v);
+                }
+            }
+            m.col_ptr.push(m.values.len());
+        }
+        Ok(m)
     }
 
     /// Build a CSC matrix from coordinate (triplet) format.
     ///
-    /// Entries must be lower-triangle (row >= col). Duplicate entries are summed.
-    /// Row indices within each column are sorted.
+    /// Indices are 0-based; duplicates are summed in entry order; rows within
+    /// a column are sorted. When `LOWER` is `true`, entries must satisfy
+    /// `row >= col`. For many value sets on one pattern, build the
+    /// [`CscLayout`](crate::CscLayout) once and
+    /// [`scatter`](crate::CscLayout::scatter) into it.
     pub fn from_triplets(
         n: usize,
         rows: &[usize],
@@ -74,41 +165,37 @@ impl<T: Scalar> CscMatrix<T> {
         vals: &[T],
     ) -> Result<Self, RslabError> {
         if rows.len() != cols.len() || cols.len() != vals.len() {
-            return Err(RslabError::InvalidInput(
-                "triplet arrays must have equal length".to_string(),
-            ));
+            return Err(RslabError::InvalidInput(format!(
+                "{}::from_triplets: triplet arrays must have equal length",
+                Self::TYPE_NAME
+            )));
         }
-
-        for (k, (&r, &c)) in rows.iter().zip(cols).enumerate() {
-            if r >= n || c >= n {
-                return Err(RslabError::InvalidInput(format!(
-                    "triplet {k} ({r}, {c}) out of bounds for n={n}"
-                )));
-            }
-            if r < c {
-                return Err(RslabError::InvalidInput(format!(
-                    "triplet {k} ({r}, {c}) is upper-triangle; \
-                     CscMatrix stores only the lower triangle (row >= col)"
-                )));
+        if LOWER {
+            for (k, (&r, &c)) in rows.iter().zip(cols).enumerate() {
+                if r >= n || c >= n {
+                    return Err(RslabError::InvalidInput(format!(
+                        "triplet {k} ({r}, {c}) out of bounds for n={n}"
+                    )));
+                }
+                if r < c {
+                    return Err(RslabError::InvalidInput(format!(
+                        "triplet {k} ({r}, {c}) is upper-triangle; \
+                         CscMatrix stores only the lower triangle (row >= col)"
+                    )));
+                }
             }
         }
-        Ok(Self::from_raw(
-            CscLayout::new(n, rows, cols)?.assemble(vals),
-        ))
+        let g = CscLayout::new(n, rows, cols)?.assemble(vals);
+        Ok(Self {
+            n: g.n,
+            col_ptr: g.col_ptr,
+            row_idx: g.row_idx,
+            values: g.values,
+        })
     }
+}
 
-    /// Validate the CSC structure.
-    pub fn validate(&self) -> Result<(), RslabError> {
-        validate_csc(
-            self.n,
-            &self.col_ptr,
-            &self.row_idx,
-            self.values.len(),
-            true,
-            "CscMatrix",
-        )
-    }
-
+impl<T: Scalar> CscMatrix<T> {
     /// Expand the lower-triangle CSC to a full symmetric sparsity pattern
     /// (see the free function `symmetric_pattern`).
     pub fn symmetric_pattern(&self) -> CscPattern {

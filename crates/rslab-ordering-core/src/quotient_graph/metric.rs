@@ -84,7 +84,7 @@ impl Metric for MinDegree {
 /// magnitude less `nnz_L` than AMD.
 ///
 /// Score is a quantized `RMF = DEG*(DEG-1+2*DEGME) - WF(i)` value,
-/// saturated at `i32::MAX - 1`, in buckets of [`amf_bucket_of`].
+/// saturated at `i32::MAX - 1`, quantized into buckets by `amf_bucket_of`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MinFill;
 
@@ -133,10 +133,8 @@ impl Metric for MinFill {
     }
 }
 
-/// The bucket of AMF score `score`: one per integer score up to `n`,
-/// above it quantized with stride `max(n / 8, 1)` up to `2 * n`.
 #[inline(always)]
-pub fn amf_bucket_of(score: i64, n: usize) -> usize {
+fn amf_bucket_of(score: i64, n: usize) -> usize {
     if score <= 0 {
         return 0;
     }

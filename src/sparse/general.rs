@@ -1,95 +1,15 @@
-//! General (unsymmetric) sparse matrix in CSC form.
+//! General (unsymmetric) sparse matrix operations on [`GeneralCsc`].
 //!
 //! [`CscMatrix`](crate::sparse::csc::CscMatrix) stores only the lower triangle
-//! of a *symmetric* matrix. The unsymmetric LU path
-//! ([`crate::numeric::lu`]) needs the **full** matrix with both
-//! triangles and genuinely distinct `A_ij != A_ji`; this type provides that.
+//! of a symmetric matrix, while [`GeneralCsc`] stores the full matrix with
+//! both triangles and distinct `A_ij != A_ji`. Both are aliases of
+//! [`Csc`](crate::sparse::csc::Csc).
 
-use crate::error::RslabError;
 use crate::scalar::Scalar;
-use crate::sparse::layout::CscLayout;
-use crate::sparse::{demote_parts, validate_csc};
 
-/// A general sparse matrix in compressed-sparse-column form. Every stored entry
-/// is kept as given (no symmetry assumption). Column `j` occupies
-/// `col_ptr[j]..col_ptr[j+1]` of `row_idx`/`values`, sorted by row with
-/// duplicates summed.
-#[derive(Debug, Clone)]
-pub struct GeneralCsc<T> {
-    pub n: usize,
-    pub col_ptr: Vec<usize>,
-    pub row_idx: Vec<usize>,
-    pub values: Vec<T>,
-}
+pub use crate::sparse::csc::GeneralCsc;
 
 impl<T: Scalar> GeneralCsc<T> {
-    /// This matrix in the lower-precision field (same pattern), the input of
-    /// a [`MixedPrecision`](crate::MixedPrecision) factor.
-    pub fn demoted(&self) -> GeneralCsc<T::Low> {
-        demote_parts(self.n, &self.col_ptr, &self.row_idx, &self.values)
-    }
-
-    /// Build from `(row, col, value)` triplets. Indices are 0-based; duplicates
-    /// are summed in entry order; rows within a column are sorted. For many
-    /// value sets on one pattern, build the [`CscLayout`] once and
-    /// [`scatter`](CscLayout::scatter) into it.
-    pub fn from_triplets(
-        n: usize,
-        rows: &[usize],
-        cols: &[usize],
-        vals: &[T],
-    ) -> Result<Self, RslabError> {
-        if rows.len() != cols.len() || cols.len() != vals.len() {
-            return Err(RslabError::InvalidInput(
-                "GeneralCsc::from_triplets: rows/cols/vals length mismatch".to_string(),
-            ));
-        }
-        Ok(CscLayout::new(n, rows, cols)?.assemble(vals))
-    }
-
-    /// The dense `n x n` matrix `a` in row-major order (`a[i * n + j]` is
-    /// entry `(i, j)`), its exact zeros left out of the pattern.
-    pub fn from_dense_row_major(n: usize, a: &[T]) -> Result<Self, RslabError> {
-        Self::from_dense_row_major_with(n, a, |_| 0, "GeneralCsc")
-    }
-
-    pub(crate) fn from_dense_row_major_with(
-        n: usize,
-        a: &[T],
-        first_row: impl Fn(usize) -> usize,
-        ty: &str,
-    ) -> Result<Self, RslabError> {
-        if a.len() != n * n {
-            return Err(RslabError::InvalidInput(format!(
-                "{ty}::from_dense_row_major: {} entries for n = {n}",
-                a.len()
-            )));
-        }
-        let mut m = GeneralCsc {
-            n,
-            col_ptr: Vec::with_capacity(n + 1),
-            row_idx: Vec::new(),
-            values: Vec::new(),
-        };
-        m.col_ptr.push(0);
-        for j in 0..n {
-            for i in first_row(j)..n {
-                let v = a[i * n + j];
-                if v != T::zero() {
-                    m.row_idx.push(i);
-                    m.values.push(v);
-                }
-            }
-            m.col_ptr.push(m.values.len());
-        }
-        Ok(m)
-    }
-
-    /// Number of stored nonzeros.
-    pub fn nnz(&self) -> usize {
-        self.values.len()
-    }
-
     /// General matrix-vector product `y = A x` (no symmetry).
     pub fn matvec(&self, x: &[T], y: &mut [T]) {
         for v in y.iter_mut() {
@@ -135,31 +55,6 @@ impl<T: Scalar> GeneralCsc<T> {
             row_idx,
             values,
         }
-    }
-
-    /// Validate structural invariants - the full canonical-form contract the
-    /// numeric paths rely on, mirroring the X6-hardened
-    /// [`CscMatrix::validate`](crate::sparse::csc::CscMatrix::validate):
-    /// lengths, `col_ptr[0] == 0`, monotone `col_ptr`, in-bounds rows, and
-    /// **strictly increasing** row indices per column (which implies both
-    /// sortedness and duplicate-freeness).
-    ///
-    /// The strict-increase check is load-bearing for correctness, not just
-    /// hygiene: the KLU factorization scatters column values by *assignment*
-    /// (`x[pre] = v`), so a duplicate row entry would silently overwrite its
-    /// partner instead of summing, a wrong factor with no error, while
-    /// [`matvec`](Self::matvec) sums duplicates. `from_triplets` always
-    /// produces the canonical form; this guards hand-constructed matrices
-    /// (the fields are `pub`).
-    pub fn validate(&self) -> Result<(), RslabError> {
-        validate_csc(
-            self.n,
-            &self.col_ptr,
-            &self.row_idx,
-            self.values.len(),
-            false,
-            "GeneralCsc",
-        )
     }
 }
 

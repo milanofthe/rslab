@@ -7,6 +7,7 @@ use crate::constants::{
     BALANCE_GAIN, PENCIL_BANDS_MAX, PENCIL_BAND_RANGE, PENCIL_COUNT_SPAN, PENCIL_SHIFTS,
 };
 use crate::dense::eig::{normalize, ComplexLu};
+use crate::dense::lu::DenseLu;
 use crate::error::RslabError;
 
 type C = Complex<f64>;
@@ -36,31 +37,16 @@ fn check_square(len: usize, d: usize) -> Result<(), RslabError> {
 /// has another length.
 pub fn log_abs_det(a: &[C], d: usize) -> Result<f64, RslabError> {
     check_square(a.len(), d)?;
-    let mut a = a.to_vec();
-    let mut sum = 0.0;
-    for k in 0..d {
-        let p = (k..d)
-            .max_by(|&i, &j| a[i * d + k].norm().total_cmp(&a[j * d + k].norm()))
-            .unwrap_or(k);
-        if p != k {
-            for j in 0..d {
-                a.swap(k * d + j, p * d + j);
-            }
-        }
-        let pivot = a[k * d + k];
-        if pivot.norm() == 0.0 {
-            return Ok(f64::NEG_INFINITY);
-        }
-        sum += pivot.norm().ln();
-        for i in k + 1..d {
-            let f = a[i * d + k] / pivot;
-            for j in k..d {
-                let u = a[k * d + j];
-                a[i * d + j] -= f * u;
-            }
-        }
+    if d == 0 {
+        return Ok(0.0);
     }
-    Ok(sum)
+    let mut packed = vec![C::new(0.0, 0.0); DenseLu::<C>::storage_len(d)];
+    let mut pivots = vec![0usize; DenseLu::<C>::pivots_len(d)];
+    match DenseLu::factor_row_major(d, a, &mut packed, &mut pivots) {
+        Ok(lu) => Ok(lu.log_det().1),
+        Err(RslabError::NumericallyRankDeficient) => Ok(f64::NEG_INFINITY),
+        Err(err) => Err(err),
+    }
 }
 
 fn row_scaled(a: &[C], b: &[C], d: usize) -> (Vec<C>, Vec<C>, Vec<f64>) {

@@ -85,8 +85,9 @@ sym = rslab.analyze(A)           # analysis alone, then sym.factor(A_k) per swee
 ```
 
 The [API documentation](https://docs.rs/rslab) covers the settings, threads,
-diagnostics, estimates and logging; the Python reference is
-[`python/docs/api.md`](python/docs/api.md).
+diagnostics, estimates and logging, and the Python package ships inline
+docstrings (`help(rslab)`) and type stubs alongside
+[`python/README.md`](python/README.md).
 
 ## Performance
 

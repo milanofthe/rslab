@@ -177,7 +177,7 @@ pub fn run<T: Field, M: Preconditioner<T> + Sync + ?Sized>(
                 .as_any_mut()
                 .downcast_mut::<rslab::Recycle<T>>()
                 .ok_or_else(|| {
-                    PyValueError::new_err("recycle dtype does not match the factor dtype")
+                    PyValueError::new_err("recycle dtype does not match the solver dtype")
                 })?;
             let r = crate::logging::run(py, || {
                 gmres_recycled_core(op, &rhs, pc, s, x0v.as_deref(), handle)
@@ -238,8 +238,8 @@ fn plain(
 /// Unpreconditioned flexible GMRES on the CSC matrix ``(n, indptr, indices, data)``.
 #[pyfunction]
 #[pyo3(
-    signature = (n, indptr, indices, data, b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, restart = None, x0 = None),
-    text_signature = "(n, indptr, indices, data, b, tol=1e-8, maxit=400, restart=None, x0=None)"
+    signature = (n, indptr, indices, data, b, tol = KRYLOV_TOL, maxit = KRYLOV_MAX_ITER, restart = None, x0 = None, recycle = None),
+    text_signature = "(n, indptr, indices, data, b, tol=1e-8, maxit=400, restart=None, x0=None, recycle=None)"
 )]
 #[allow(clippy::too_many_arguments)]
 pub fn gmres_plain(
@@ -253,6 +253,7 @@ pub fn gmres_plain(
     maxit: usize,
     restart: Option<usize>,
     x0: Option<Bound<'_, PyAny>>,
+    recycle: Option<Bound<'_, PyRecycle>>,
 ) -> PyResult<PyObject> {
     plain(
         py,
@@ -265,7 +266,7 @@ pub fn gmres_plain(
         maxit,
         restart,
         x0,
-        KrylovMethod::Gmres(None),
+        KrylovMethod::Gmres(recycle),
     )
 }
 

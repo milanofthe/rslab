@@ -6,8 +6,9 @@
 //! shifts, and the window is taken back to Hessenberg form.
 
 use crate::constants::SCHUR_BLOCKED_MIN;
-use crate::dense::hessenberg::{larfg, left_adjoint, reduce, right_product};
+use crate::dense::hessenberg::{larfg, reduce, right_product};
 use crate::dense::mat::Mat;
+use crate::dense::qr::apply_wy;
 use crate::dense::schur::lahqr::{abs1, block_eigenvalues, lahqr, C};
 use crate::dense::schur::reorder::{move_up, sort_blocks};
 use crate::dense::schur::{multishift, transform, Side};
@@ -96,7 +97,7 @@ pub(super) fn deflate<T: Scalar>(
                     t[(i, j)] = T::zero();
                 }
             }
-            left_adjoint(w.as_ref(), tau.as_ref(), t.as_mut().sub(0, ns, 0, jw));
+            apply_wy(w.as_ref(), tau.as_ref(), true, t.as_mut().sub(0, ns, 0, jw));
             right_product(w.as_ref(), tau.as_ref(), t.as_mut().sub(0, ns, 0, ns));
             right_product(w.as_ref(), tau.as_ref(), v.as_mut().sub(0, jw, 0, ns));
             let reflections = reduce(t.as_mut().sub(0, ns, 0, ns));
