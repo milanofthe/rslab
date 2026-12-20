@@ -79,10 +79,6 @@ impl<T: Scalar> HessenbergQr<T> {
         self.g[j]
     }
 
-    pub(super) fn set_rhs(&mut self, j: usize, v: T) {
-        self.g[j] = v;
-    }
-
     pub(super) fn rotate(&mut self, j: usize, col: &[T], gp: T) {
         let h = &mut self.r[packed_offset(j)..packed_offset(j + 1)];
         h.copy_from_slice(&col[..=j]);
@@ -137,9 +133,19 @@ pub(super) fn givens<T: Scalar>(f: T, g: T) -> (T, T) {
     if f == T::zero() {
         return (T::zero(), T::one());
     }
-    let r = (f.magnitude_sq() + g.magnitude_sq()).sqrt();
-    let inv = T::from_real(1.0 / r);
-    (f * inv, g * inv)
+    if !f.is_finite() || !g.is_finite() {
+        return (T::from_real(f64::NAN), T::from_real(f64::NAN));
+    }
+    let scale = f
+        .real()
+        .abs()
+        .max(f.imag().abs())
+        .max(g.real().abs())
+        .max(g.imag().abs());
+    let (fr, fi) = (f.real() / scale, f.imag() / scale);
+    let (gr, gi) = (g.real() / scale, g.imag() / scale);
+    let r = (fr * fr + fi * fi + gr * gr + gi * gi).sqrt();
+    (T::from_parts(fr / r, fi / r), T::from_parts(gr / r, gi / r))
 }
 
 // https://github.com/milanofthe/rslab/issues/287
@@ -152,7 +158,7 @@ pub(super) fn well_conditioned_dim<T: Scalar>(jdim: usize, diagonal: impl Fn(usi
     for i in 0..jdim {
         hmax = hmax.max(diagonal(i).magnitude());
     }
-    let thresh = f64::EPSILON * hmax;
+    let thresh = T::EPSILON * hmax;
     for i in 0..jdim {
         if diagonal(i).magnitude() <= thresh {
             return i;
@@ -494,5 +500,64 @@ pub(super) fn panel_subtract<T: Scalar>(
                 update(ci);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_constants::{gamma, U32, U64, UC32, UC64};
+    use num_complex::Complex;
+
+    fn check_givens<T: Scalar>(f: T, g: T, scale: f64, u: f64) {
+        let (c, s) = givens(f, g);
+        assert!(c.is_finite() && s.is_finite());
+        let unit_err = ((c.magnitude_sq() + s.magnitude_sq()) - 1.0).abs();
+        assert!(unit_err <= gamma(8, u), "unit error {unit_err:e}");
+        let inv = T::from_real(1.0 / scale);
+        let (fs, gs) = (f * inv, g * inv);
+        let elim = (-s * fs + c * gs).magnitude();
+        assert!(elim <= gamma(8, u), "elimination error {elim:e}");
+    }
+
+    #[test]
+    fn givens_avoids_overflow_and_underflow() {
+        for scale in [1e200_f64, 1e-200_f64] {
+            check_givens(3.0 * scale, 4.0 * scale, scale, U64);
+            check_givens(
+                Complex::new(3.0 * scale, -scale),
+                Complex::new(-2.0 * scale, 4.0 * scale),
+                scale,
+                UC64,
+            );
+        }
+        for scale in [1e30_f32, 1e-30_f32] {
+            check_givens(3.0 * scale, 4.0 * scale, scale as f64, U32);
+            check_givens(
+                Complex::new(3.0 * scale, -scale),
+                Complex::new(-2.0 * scale, 4.0 * scale),
+                scale as f64,
+                UC32,
+            );
+        }
+    }
+
+    #[test]
+    fn well_conditioned_dim_uses_scalar_epsilon() {
+        let d32 = [1.0_f32, 0.5 * f32::EPSILON];
+        assert_eq!(well_conditioned_dim(d32.len(), |i| d32[i]), 1);
+        let d32_ok = [1.0_f32, 4.0 * f32::EPSILON];
+        assert_eq!(well_conditioned_dim(d32_ok.len(), |i| d32_ok[i]), 2);
+
+        let c32 = [
+            Complex::new(1.0_f32, 0.0),
+            Complex::new(0.5 * f32::EPSILON, 0.0),
+        ];
+        assert_eq!(well_conditioned_dim(c32.len(), |i| c32[i]), 1);
+
+        let d64 = [1.0_f64, 0.5 * f64::EPSILON];
+        assert_eq!(well_conditioned_dim(d64.len(), |i| d64[i]), 1);
+        let d64_ok = [1.0_f64, 4.0 * f64::EPSILON];
+        assert_eq!(well_conditioned_dim(d64_ok.len(), |i| d64_ok[i]), 2);
     }
 }

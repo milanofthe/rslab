@@ -30,8 +30,8 @@ use crate::constants::{DISCRIMINANT_FACTOR, LDLT_SCRATCH_POOLS};
 use crate::error::RslabError;
 use crate::numeric::settings::Settings;
 use crate::numeric::supernodal::analysis::{
-    analyze_with as analyze_pattern_with, memory_estimate, require_factored, MemoryPlanParts,
-    SupernodalAnalysis,
+    analyze_with as analyze_pattern_with, memory_estimate, require_factored, run_serial,
+    MemoryPlanParts, SupernodalAnalysis,
 };
 use crate::numeric::supernodal::panel::PanelFactor;
 use crate::scalar::Scalar;
@@ -80,18 +80,12 @@ impl<T: Scalar> LdltSolver<T> {
 
     fn min_pivot(&self) -> f64 {
         let f = &self.factors;
-        let mut m = f64::MAX;
+        let mut m = f64::INFINITY;
         let mut k = 0;
         while k < f.n {
             if f.two_by_two[k] {
                 let (a, b, c) = (f.d_diag[k], f.d_subdiag[k], f.d_diag[k + 1]);
-                let det = (a * c - b * b).magnitude();
-                let fro = a.magnitude_sq() + 2.0 * b.magnitude_sq() + c.magnitude_sq();
-                let disc = (fro * fro - DISCRIMINANT_FACTOR * det * det)
-                    .max(0.0)
-                    .sqrt();
-                let smax = ((fro + disc) / 2.0).sqrt();
-                m = m.min(if smax > 0.0 { det / smax } else { 0.0 });
+                m = m.min(two_by_two_min_sv(a, b, c));
                 k += 2;
             } else {
                 m = m.min(f.d_diag[k].magnitude());
@@ -122,6 +116,26 @@ impl<T: Scalar> LdltSolver<T> {
     /// the *analyze once, factor many* workflow use [`LdltSymbolic`].
     pub fn factor(a: &CscMatrix<T>, opts: &Settings) -> Result<Self, RslabError> {
         LdltSymbolic::analyze(a, opts)?.factor(a, opts)
+    }
+}
+
+pub(super) fn two_by_two_min_sv<T: Scalar>(a: T, b: T, c: T) -> f64 {
+    let (s, [(ar, ai), (br, bi), (cr, ci)]) = super::bunch_kaufman::scale_2x2(a, b, c);
+    if s == 0.0 || !s.is_finite() {
+        return s;
+    }
+    let det_re = (ar * cr - ai * ci) - (br * br - bi * bi);
+    let det_im = (ar * ci + ai * cr) - 2.0 * br * bi;
+    let det = det_re.hypot(det_im);
+    let fro = (ar * ar + ai * ai) + 2.0 * (br * br + bi * bi) + (cr * cr + ci * ci);
+    let disc = (fro * fro - DISCRIMINANT_FACTOR * det * det)
+        .max(0.0)
+        .sqrt();
+    let smax = ((fro + disc) / 2.0).sqrt();
+    if smax > 0.0 {
+        s * (det / smax)
+    } else {
+        0.0
     }
 }
 
@@ -270,19 +284,22 @@ impl LdltSymbolic {
         opts: &Settings,
         amd: Option<&[usize]>,
     ) -> Result<Self, RslabError> {
-        a.validate()?;
-        let _s = rsprobe::scope!("analyze");
-        let pattern = crate::symbolic::full_pattern(a.n, &a.col_ptr, &a.row_idx)?;
-        let mate = crate::symbolic::pairs::mates(a);
-        let symbolic = analyze_pattern_with(pattern, a.row_idx.len(), opts, amd, mate.as_deref())?;
-        let sym = Self {
-            symbolic,
-            nnz: a.row_idx.len(),
-            requested_ordering: opts.ordering.method,
-            est_cache: Default::default(),
-        };
-        sym.symbolic.probe(a.row_idx.len(), opts.ordering.method);
-        Ok(sym)
+        run_serial(opts.serial, || {
+            a.validate()?;
+            let _s = rsprobe::scope!("analyze");
+            let pattern = crate::symbolic::full_pattern(a.n, &a.col_ptr, &a.row_idx)?;
+            let mate = crate::symbolic::pairs::mates(a);
+            let symbolic =
+                analyze_pattern_with(pattern, a.row_idx.len(), opts, amd, mate.as_deref())?;
+            let sym = Self {
+                symbolic,
+                nnz: a.row_idx.len(),
+                requested_ordering: opts.ordering.method,
+                est_cache: Default::default(),
+            };
+            sym.symbolic.probe(a.row_idx.len(), opts.ordering.method);
+            Ok(sym)
+        })
     }
 
     /// The analyzed matrix dimension.
@@ -450,27 +467,31 @@ impl LdltSymbolic {
         a: &CscMatrix<T>,
         opts: &Settings,
     ) -> Result<LdltSolver<T>, RslabError> {
-        let _s = rsprobe::scope!("factor");
-        let pools = super::bunch_kaufman::BkPools::new();
-        let (factor, factors, scale, diagnostics, opts) = self.numeric(a, opts, None, &pools)?;
-        let plan = {
-            let _s = rsprobe::scope!("solve layout");
-            crate::numeric::supernodal::solve::SolvePlan::from_panels(
-                factor,
-                &factors.supernode_parent,
-                true,
-                opts.tuning.solve,
-            )
-        };
-        Ok(LdltSolver {
-            factors,
-            scale,
-            diagnostics,
-            solves: Default::default(),
-            works: Default::default(),
-            plan,
-            factored: true,
-            pools,
+        run_serial(opts.serial, || {
+            let _s = rsprobe::scope!("factor");
+            let pools = super::bunch_kaufman::BkPools::new();
+            let (factor, factors, scale, diagnostics, opts) =
+                self.numeric(a, opts, None, &pools)?;
+            let plan = {
+                let _s = rsprobe::scope!("solve layout");
+                crate::numeric::supernodal::solve::SolvePlan::from_panels(
+                    factor,
+                    &factors.supernode_parent,
+                    true,
+                    opts.tuning.solve,
+                    opts.serial,
+                )
+            };
+            Ok(LdltSolver {
+                factors,
+                scale,
+                diagnostics,
+                solves: Default::default(),
+                works: Default::default(),
+                plan,
+                factored: true,
+                pools,
+            })
         })
     }
 
@@ -486,21 +507,28 @@ impl LdltSymbolic {
         opts: &Settings,
         ldlt: &mut LdltSolver<T>,
     ) -> Result<(), RslabError> {
-        let _s = rsprobe::scope!("refactor");
-        ldlt.factored = false;
-        let storage = ldlt.plan.take_storage();
-        let (factor, factors, scale, diagnostics, opts) =
-            self.numeric(a, opts, Some(storage), &ldlt.pools)?;
-        {
-            let _s = rsprobe::scope!("solve layout");
-            ldlt.plan
-                .refill(factor, &factors.supernode_parent, true, opts.tuning.solve);
-        }
-        ldlt.factors = factors;
-        ldlt.scale = scale;
-        ldlt.diagnostics = diagnostics;
-        ldlt.factored = true;
-        Ok(())
+        run_serial(opts.serial, || {
+            let _s = rsprobe::scope!("refactor");
+            ldlt.factored = false;
+            let storage = ldlt.plan.take_storage();
+            let (factor, factors, scale, diagnostics, opts) =
+                self.numeric(a, opts, Some(storage), &ldlt.pools)?;
+            {
+                let _s = rsprobe::scope!("solve layout");
+                ldlt.plan.refill(
+                    factor,
+                    &factors.supernode_parent,
+                    true,
+                    opts.tuning.solve,
+                    opts.serial,
+                );
+            }
+            ldlt.factors = factors;
+            ldlt.scale = scale;
+            ldlt.diagnostics = diagnostics;
+            ldlt.factored = true;
+            Ok(())
+        })
     }
 
     #[allow(clippy::type_complexity)]

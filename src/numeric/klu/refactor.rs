@@ -748,6 +748,7 @@ impl<T: Scalar> KluSolver<T> {
     /// sequential time. A refactor on one worker enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("refactor");
+        self.factored = false;
         let f = &self.factors;
         {
             let _s = rsprobe::scope!(DEBUG, "pattern check");
@@ -781,6 +782,7 @@ impl<T: Scalar> KluSolver<T> {
     /// or not finite and [`RslabError::SingularBasis`] is returned.
     pub fn refactor_values(&mut self, values: &[T]) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("refactor");
+        self.factored = false;
         let expected = self.factors.input_rows.len();
         if values.len() != expected {
             return Err(RslabError::DimensionMismatch {
@@ -791,8 +793,15 @@ impl<T: Scalar> KluSolver<T> {
         self.replay_values(values)
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn replay_values(&mut self, values: &[T]) -> Result<(), RslabError> {
+        self.factored = false;
+        crate::numeric::supernodal::analysis::run_serial(self.factors.serial, || {
+            self.replay_values_inner(values)
+        })
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn replay_values_inner(&mut self, values: &[T]) -> Result<(), RslabError> {
         let int_flag = self.factors.interrupt.clone();
         let int_flag = int_flag.as_deref();
         let f = &mut self.factors;
@@ -888,6 +897,9 @@ impl<T: Scalar> KluSolver<T> {
                 f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
             } else {
                 f.rs_next = rs_inv;
+            }
+            if res.is_ok() {
+                self.factored = true;
             }
             return res;
         }
@@ -1300,6 +1312,9 @@ impl<T: Scalar> KluSolver<T> {
         }
         f.scratch = scratch;
         f.modes = modes;
+        if res.is_ok() {
+            self.factored = true;
+        }
         res
     }
 }

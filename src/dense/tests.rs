@@ -8,7 +8,7 @@ use crate::dense::lu::Lu;
 use crate::dense::mat::{gemm, norm, Mat, MatRef};
 use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::dense_svd;
-use crate::dense::{least_squares, qr_triangle, svd, Svd};
+use crate::dense::{least_squares, log_abs_det, pencil_roots, qr_triangle, svd, Svd};
 use crate::error::RslabError;
 use crate::rng::Rng;
 use crate::scalar::Scalar;
@@ -407,4 +407,139 @@ fn qr_handles_subnormal_entries() {
         assert!(residual <= LAPACK_THRESHOLD * T::UNIT_ROUNDOFF * norm(a.col_major()));
     }
     on_every_scalar!(check);
+}
+
+#[test]
+fn rank_deficient_least_squares_filters_noise_singular_values() {
+    fn check<T: Sample>() {
+        let mut rng = Rng::new(41);
+        let given = [1.0, 0.5, 0.25, 2.0 * T::EPSILON, 0.0, 0.0];
+        let s_min = given[2];
+
+        let tall: Mat<T> = of_singular_values(10, &given, &mut rng);
+        let b_tall: Mat<T> = random(10, 2, &mut rng);
+        let x_tall = unflat(
+            &least_squares(&flat(&tall), 10, 6, &flat(&b_tall), 2).unwrap(),
+            6,
+            2,
+        );
+        assert!(normal_equations_ratio(&tall, &x_tall, &b_tall) <= LAPACK_THRESHOLD);
+        let tall_bound =
+            (1.0 + LAPACK_THRESHOLD * 10.0 * T::UNIT_ROUNDOFF) * frobenius(&b_tall) / s_min;
+        assert!(frobenius(&x_tall) <= tall_bound);
+
+        let wide = adjoint(&tall);
+        let b_wide: Mat<T> = random(6, 2, &mut rng);
+        let x_wide = unflat(
+            &least_squares(&flat(&wide), 6, 10, &flat(&b_wide), 2).unwrap(),
+            10,
+            2,
+        );
+        assert!(normal_equations_ratio(&wide, &x_wide, &b_wide) <= LAPACK_THRESHOLD);
+        let wide_bound =
+            (1.0 + LAPACK_THRESHOLD * 10.0 * T::UNIT_ROUNDOFF) * frobenius(&b_wide) / s_min;
+        assert!(frobenius(&x_wide) <= wide_bound);
+
+        let zeros = vec![T::zero(); 12];
+        let rhs: Mat<T> = random(4, 2, &mut rng);
+        let x_zero = least_squares(&zeros, 4, 3, &flat(&rhs), 2).unwrap();
+        assert!(x_zero.iter().all(|&v| v == T::zero()));
+    }
+    on_every_scalar!(check);
+}
+
+#[test]
+fn svd_zero_singular_values_keep_orthonormal_factors() {
+    fn check_matrix<T: Sample>(a: &Mat<T>) {
+        let (m, n) = (a.rows(), a.cols());
+        let rank = m.min(n);
+        let s = dense_svd(a.as_ref()).unwrap();
+        assert_eq!(
+            (s.u.rows(), s.u.cols(), s.v.rows(), s.v.cols(), s.s.len()),
+            (m, rank, n, rank, rank)
+        );
+        assert!(s.s.windows(2).all(|w| w[0] >= w[1]));
+        let dim = m.max(n) as f64;
+        for q in [&s.u, &s.v] {
+            assert!(off_orthonormal(q) / (dim * T::UNIT_ROUNDOFF) <= LAPACK_THRESHOLD);
+        }
+        let scaled = Mat::from_fn(m, rank, |i, j| s.u[(i, j)] * T::from_real(s.s[j]));
+        let recon = triple_sum(&scaled, &adjoint(&s.v));
+        let scale = frobenius(a);
+        if scale == 0.0 {
+            assert_eq!(distance(&recon, a), 0.0);
+        } else {
+            assert!(distance(&recon, a) / (dim * T::UNIT_ROUNDOFF * scale) <= LAPACK_THRESHOLD);
+        }
+    }
+
+    fn check<T: Sample>() {
+        let mut rng = Rng::new(53);
+
+        let mut small_tall: Mat<T> = random(10, 6, &mut rng);
+        for c in 3..6 {
+            small_tall.col_mut(c).fill(T::zero());
+        }
+        check_matrix(&small_tall);
+        check_matrix(&adjoint(&small_tall));
+
+        let mut large_tall: Mat<T> = random(24, 20, &mut rng);
+        for c in 5..20 {
+            large_tall.col_mut(c).fill(T::zero());
+        }
+        check_matrix(&large_tall);
+        check_matrix(&adjoint(&large_tall));
+
+        let small_sv = [2.0, 0.5, 0.0, 0.0, 0.0, 0.0];
+        check_matrix(&of_singular_values::<T>(10, &small_sv, &mut rng));
+        let mut large_sv = vec![0.0; 20];
+        large_sv[0] = 3.0;
+        large_sv[1] = 1.5;
+        large_sv[2] = 0.5;
+        check_matrix(&of_singular_values::<T>(24, &large_sv, &mut rng));
+
+        check_matrix(&Mat::<T>::zeros(6, 4));
+        check_matrix(&Mat::<T>::zeros(24, 20));
+        check_matrix(&Mat::<T>::zeros(4, 6));
+    }
+    on_every_scalar!(check);
+}
+
+#[test]
+fn roots_validate_slice_lengths() {
+    let one = Complex::new(1.0, 0.0);
+    let root_max = 1e6;
+    assert!(matches!(
+        log_abs_det(&[one; 3], 2),
+        Err(RslabError::DimensionMismatch {
+            expected: 4,
+            got: 3
+        })
+    ));
+    assert!(matches!(
+        log_abs_det(&[one; 5], 2),
+        Err(RslabError::DimensionMismatch {
+            expected: 4,
+            got: 5
+        })
+    ));
+    assert_eq!(log_abs_det(&[], 0).unwrap(), 0.0);
+
+    assert!(matches!(
+        pencil_roots(&[one; 3], &[one; 4], 2, root_max, false),
+        Err(RslabError::DimensionMismatch {
+            expected: 4,
+            got: 3
+        })
+    ));
+    assert!(matches!(
+        pencil_roots(&[one; 4], &[one; 2], 2, root_max, false),
+        Err(RslabError::DimensionMismatch {
+            expected: 4,
+            got: 2
+        })
+    ));
+    assert!(pencil_roots(&[], &[], 0, root_max, false)
+        .unwrap()
+        .is_empty());
 }

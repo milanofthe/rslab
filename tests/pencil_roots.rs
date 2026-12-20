@@ -75,7 +75,7 @@ fn a_singular_n_leaves_one_root_at_infinity() {
 #[test]
 fn the_log_determinant_is_the_sum_of_the_pivot_logarithms() {
     let a = [2.0, 1.0, 1.0, 3.0].map(|v| C::new(v, 0.0));
-    let got = log_abs_det(&a, 2);
+    let got = log_abs_det(&a, 2).unwrap();
     let want = 5f64.ln();
     let terms = 2f64.ln() + 2.5f64.ln();
     let bound = LIBM_ULP * (terms + want) + U64 * got.abs();
@@ -85,7 +85,7 @@ fn the_log_determinant_is_the_sum_of_the_pivot_logarithms() {
          {got} against ln 5 = {want} within {bound:e}"
     );
     let singular = [1.0, 2.0, 2.0, 4.0].map(|v| C::new(v, 0.0));
-    assert_eq!(log_abs_det(&singular, 2), f64::NEG_INFINITY);
+    assert_eq!(log_abs_det(&singular, 2).unwrap(), f64::NEG_INFINITY);
 }
 
 fn quotient_error(m: &[C], n: &[C], d: usize, s: C, v: &[C], y: &[C]) -> f64 {

@@ -1141,21 +1141,34 @@ fn copy_2d_transposed(src: &[f64], dst: &mut [f64], rows: usize, cols: usize) {
 }
 
 #[inline]
-fn validate_bound_slice<S>(
-    res: Result<S, numpy::NotContiguousError>,
-    len: impl FnOnce(&S) -> usize,
+fn is_writable(arr: &Bound<'_, PyArrayDyn<f64>>) -> bool {
+    // SAFETY: `arr` is a live `PyArrayObject` and the GIL is held.
+    unsafe { ((*arr.as_array_ptr()).flags & numpy::npyffi::NPY_ARRAY_WRITEABLE) != 0 }
+}
+
+#[inline]
+fn check_bound_array(
+    arr: &Bound<'_, PyArrayDyn<f64>>,
     expected: usize,
     name: &str,
-) -> PyResult<S> {
-    let s = res.map_err(|_| {
-        PyValueError::new_err(format!("bound {name} buffer is no longer C-contiguous"))
-    })?;
-    if len(&s) != expected {
+    writable: bool,
+) -> PyResult<()> {
+    if writable && !is_writable(arr) {
+        return Err(PyValueError::new_err(format!(
+            "bound {name} buffer is not writable"
+        )));
+    }
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "bound {name} buffer is no longer C-contiguous"
+        )));
+    }
+    if arr.len() != expected {
         return Err(PyValueError::new_err(format!(
             "bound {name} buffer length changed after bind"
         )));
     }
-    Ok(s)
+    Ok(())
 }
 
 #[inline]
@@ -1164,8 +1177,12 @@ fn array_slice<'a>(
     expected: usize,
     name: &str,
 ) -> PyResult<&'a [f64]> {
-    // SAFETY: the GIL is held and no Rust mutable reference to `arr` is active.
-    validate_bound_slice(unsafe { arr.as_slice() }, |s| s.len(), expected, name)
+    check_bound_array(arr, expected, name, false)?;
+    // SAFETY: the GIL is held, `arr` is C-contiguous with `expected` elements,
+    // and no Rust mutable reference to `arr` is active.
+    unsafe { arr.as_slice() }.map_err(|_| {
+        PyValueError::new_err(format!("bound {name} buffer is no longer C-contiguous"))
+    })
 }
 
 #[inline]
@@ -1174,8 +1191,12 @@ fn array_slice_mut<'a>(
     expected: usize,
     name: &str,
 ) -> PyResult<&'a mut [f64]> {
-    // SAFETY: the GIL is held and `arr` was verified writable; caller guarantees exclusivity.
-    validate_bound_slice(unsafe { arr.as_slice_mut() }, |s| s.len(), expected, name)
+    check_bound_array(arr, expected, name, true)?;
+    // SAFETY: the GIL is held, `arr` was just verified writable and C-contiguous
+    // with `expected` elements, and the caller guarantees exclusivity.
+    unsafe { arr.as_slice_mut() }.map_err(|_| {
+        PyValueError::new_err(format!("bound {name} buffer is no longer C-contiguous"))
+    })
 }
 
 trait BoundDirect {
@@ -1360,8 +1381,13 @@ pub struct BoundSolve {
 impl BoundSolve {
     fn execute(&mut self, py: Python<'_>, do_refactor: bool, transpose: bool) -> PyResult<bool> {
         let (n, nnz, nrhs) = (self.n, self.nnz, self.nrhs);
+        let expected = n
+            .checked_mul(nrhs)
+            .ok_or_else(|| PyValueError::new_err("bound buffer size overflow"))?;
         let rhs_arr = self.rhs.bind(py);
         let out_arr = self.out.bind(py);
+        check_bound_array(rhs_arr, expected, "rhs", false)?;
+        check_bound_array(out_arr, expected, "out", true)?;
         let mut base = self.handle.borrow_mut(py);
         let mut target = base
             .as_bound_f64_mut()
@@ -1372,15 +1398,20 @@ impl BoundSolve {
         let detach = target.factor_nnz() >= BOUND_DETACH_NNZ;
         let rhs_ptr = rhs_arr.data() as usize;
         let out_ptr = out_arr.data() as usize;
-        let span = n * std::mem::size_of::<f64>();
-        let disjoint = rhs_ptr + span <= out_ptr || out_ptr + span <= rhs_ptr;
+        let disjoint = match n.checked_mul(std::mem::size_of::<f64>()) {
+            Some(span) if span > 0 && nrhs == 1 => {
+                rhs_ptr.checked_add(span).is_some_and(|end| end <= out_ptr)
+                    || out_ptr.checked_add(span).is_some_and(|end| end <= rhs_ptr)
+            }
+            _ => false,
+        };
         let work = &mut self.work;
         let result = if !detach && nrhs == 1 && disjoint {
             let rhs_slice = array_slice(rhs_arr, n, "rhs")?;
             let out_slice = array_slice_mut(out_arr, n, "out")?;
             target.run(do_refactor, transpose, 1, rhs_slice, out_slice, work)
         } else {
-            let rhs_slice = array_slice(rhs_arr, n * nrhs, "rhs")?;
+            let rhs_slice = array_slice(rhs_arr, expected, "rhs")?;
             copy_2d_transposed(rhs_slice, &mut self.rhs_buf, n, nrhs);
             let (rhs_buf, out_buf) = (&self.rhs_buf[..], &mut self.out_buf[..]);
             let r = if detach {
@@ -1391,7 +1422,7 @@ impl BoundSolve {
                 target.run(do_refactor, transpose, nrhs, rhs_buf, out_buf, work)
             };
             if r.is_ok() {
-                let dst = array_slice_mut(out_arr, n * nrhs, "out")?;
+                let dst = array_slice_mut(out_arr, expected, "out")?;
                 copy_2d_transposed(&self.out_buf, dst, nrhs, n);
             }
             r

@@ -68,7 +68,13 @@ pub fn least_squares<T: Scalar>(
         return Ok(to_row_major(&qr.least_squares(b.as_ref())));
     }
     let svd = dense_svd(triangle.as_ref())?;
-    let rank = svd.s[..qr.rank()].iter().filter(|&&s| s > 0.0).count();
+    let rank = match svd.s.first().copied() {
+        Some(s0) if s0 > 0.0 => {
+            let tol = T::EPSILON * s0 * (rows.max(cols) as f64);
+            svd.s[..qr.rank()].iter().filter(|&&s| s > tol).count()
+        }
+        _ => 0,
+    };
     let mut w = Mat::zeros(rank, nrhs);
     gemm_conj(
         w.as_mut(),
@@ -97,8 +103,7 @@ pub fn least_squares<T: Scalar>(
 /// `r = min(rows, cols)`.
 #[derive(Debug, Clone)]
 pub struct Svd<T> {
-    /// `U`, `rows x r` row-major: orthonormal columns, a zero column for a zero
-    /// singular value.
+    /// `U`, `rows x r` row-major: orthonormal columns.
     pub u: Vec<T>,
     /// The singular values, descending.
     pub s: Vec<f64>,

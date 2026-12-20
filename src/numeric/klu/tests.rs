@@ -882,3 +882,32 @@ fn klu_wide_panel_parallel_solve_and_btf_levels() {
         }
     }
 }
+
+#[test]
+fn klu_refuses_to_solve_after_failed_refactor_until_refactored() {
+    let (a, b) = grid_cd(6);
+    let mut solver = KluSolver::factor(&a, &Settings::default()).unwrap();
+    let x_ok = solver.solve(&b).unwrap();
+    assert!(resid(&a, &x_ok, &b) <= solve_backward_error(a.n, U64));
+
+    let mut singular = a.clone();
+    for k in singular.col_ptr[0]..singular.col_ptr[1] {
+        singular.values[k] = 0.0;
+    }
+    assert!(matches!(
+        solver.refactor(&singular),
+        Err(RslabError::SingularBasis { .. })
+    ));
+    assert!(matches!(solver.solve(&b), Err(RslabError::InvalidInput(_))));
+    assert!(matches!(
+        solver.solve_transpose(&b),
+        Err(RslabError::InvalidInput(_))
+    ));
+    assert!(matches!(solver.log_det(), Err(RslabError::InvalidInput(_))));
+    assert!(solver.diagnostics().numeric.min_pivot.is_none());
+
+    solver.refactor(&a).unwrap();
+    let x_recovered = solver.solve(&b).unwrap();
+    assert!(resid(&a, &x_recovered, &b) <= solve_backward_error(a.n, U64));
+    assert!(solver.diagnostics().numeric.min_pivot.is_some());
+}

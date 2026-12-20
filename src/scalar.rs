@@ -232,6 +232,19 @@ impl Scalar for f64 {
 
 macro_rules! complex_methods {
     ($real:ident) => {
+        #[inline]
+        fn recip(self) -> Self {
+            if self.re.abs() >= self.im.abs() {
+                let r = self.im / self.re;
+                let d = self.re + self.im * r;
+                Complex::new(1.0 / d, -r / d)
+            } else {
+                let r = self.re / self.im;
+                let d = self.im + self.re * r;
+                Complex::new(r / d, -1.0 / d)
+            }
+        }
+
         // https://github.com/milanofthe/rslab/issues/292
         #[inline(always)]
         fn mul_add(self, a: Self, b: Self) -> Self {
@@ -337,11 +350,6 @@ impl Scalar for Complex<f64> {
     #[inline]
     fn conj(self) -> Self {
         Complex::conj(&self)
-    }
-
-    #[inline]
-    fn recip(self) -> Self {
-        Complex::inv(&self)
     }
 
     complex_methods!(f64);
@@ -487,11 +495,6 @@ impl Scalar for Complex<f32> {
         Complex::conj(&self)
     }
 
-    #[inline]
-    fn recip(self) -> Self {
-        Complex::inv(&self)
-    }
-
     complex_methods!(f32);
 }
 
@@ -579,5 +582,54 @@ mod tests {
         assert!(Complex::new(1.0, 2.0).is_finite());
         assert!(!Complex::new(f64::NAN, 0.0).is_finite());
         assert!(!Complex::new(0.0, f64::INFINITY).is_finite());
+    }
+
+    #[test]
+    fn complex_recip_extreme_scales() {
+        use crate::test_constants::{LAPACK_THRESHOLD, UC32, UC64};
+
+        let c64_cases = [
+            Complex::new(3e154_f64, 4e154),
+            Complex::new(4e154_f64, -3e154),
+            Complex::new(3e200_f64, 4e200),
+            Complex::new(-4e200_f64, 3e200),
+            Complex::new(3e-154_f64, 4e-154),
+            Complex::new(4e-154_f64, -3e-154),
+            Complex::new(3e-200_f64, 4e-200),
+            Complex::new(-4e-200_f64, -3e-200),
+            Complex::new(1.0_f64, 1e-200),
+            Complex::new(1e-200_f64, 1.0),
+        ];
+        for z in c64_cases {
+            let r = z.recip();
+            assert!(r.is_finite(), "c64 recip of {z:?} must be finite");
+            let err = (z * r - Complex::new(1.0, 0.0)).magnitude();
+            assert!(
+                err <= LAPACK_THRESHOLD * UC64,
+                "c64 z * recip(z) error {err:e} for {z:?}"
+            );
+        }
+
+        let c32_cases = [
+            Complex::new(3e19_f32, 4e19),
+            Complex::new(4e19_f32, -3e19),
+            Complex::new(3e25_f32, 4e25),
+            Complex::new(-4e25_f32, 3e25),
+            Complex::new(3e-19_f32, 4e-19),
+            Complex::new(4e-19_f32, -3e-19),
+            Complex::new(3e-25_f32, 4e-25),
+            Complex::new(-4e-25_f32, -3e-25),
+            Complex::new(1.0_f32, 1e-25),
+            Complex::new(1e-25_f32, 1.0),
+        ];
+        for z in c32_cases {
+            let r = z.recip();
+            assert!(r.is_finite(), "c32 recip of {z:?} must be finite");
+            let err = (z * r - Complex::new(1.0_f32, 0.0_f32)).magnitude();
+            assert!(
+                err <= LAPACK_THRESHOLD * UC32,
+                "c32 z * recip(z) error {err:e} for {z:?}"
+            );
+        }
     }
 }

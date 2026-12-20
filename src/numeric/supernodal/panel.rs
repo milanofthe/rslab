@@ -366,7 +366,7 @@ impl<T: Scalar> PanelArena<T> {
     unsafe fn zero_slot(&self, start: usize, len: usize) {
         let at = PanelPtr(self.base.get().add(start));
         let chunk = crate::constants::ZERO_FILL_CHUNK;
-        if len <= chunk {
+        if len <= chunk || rspool::threads() <= 1 {
             std::ptr::write_bytes(at.get(), 0, len);
         } else {
             rspool::ranges(len.div_ceil(chunk), rspool::Work::ns(f64::INFINITY), |r| {

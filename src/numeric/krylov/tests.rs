@@ -1375,3 +1375,86 @@ fn block_gmres_restarts_on_a_changed_preconditioner() {
         }
     }
 }
+
+#[test]
+fn block_gmres_continues_after_full_cycle_and_stale_estimate() {
+    let a = unsym_grid(12);
+    let b = ladder_rhs(a.n, 2);
+    let m = 4;
+    let set = KrylovSettings::default().with_restart(m).with_max_iter(m);
+    let mut g = BlockGmres::new(&a, &b, 2, &NoPreconditioner, &set, None).unwrap();
+    let r1 = g.solve(1e-10, None).unwrap();
+    assert_eq!(r1.iters, m);
+    assert!(!r1.converged);
+    let r2 = g.solve(1e-10, None).unwrap();
+    assert!(r2.iters > 0 && r2.final_res[0] < r1.final_res[0]);
+
+    let u = unsym_grid(20);
+    let bu = ladder_rhs(u.n, 1);
+    let single_set = KrylovSettings::default()
+        .with_max_iter(2000)
+        .with_restart(300)
+        .with_basis_single(true);
+    let mut gs = BlockGmres::new(&u, &bu, 1, &NoPreconditioner, &single_set, None).unwrap();
+    let mut last_est = f64::INFINITY;
+    let mut stop_at_est = |p: &StepProgress<'_>| {
+        last_est = p.worst;
+        p.worst > 1e-12
+    };
+    let rs1 = gs
+        .solve_watched(1e-13, None, Some(&mut stop_at_est))
+        .unwrap();
+    assert!(last_est < rs1.final_res[0]);
+    let tol2 = (last_est * rs1.final_res[0]).sqrt();
+    assert!(last_est <= tol2 && tol2 < rs1.final_res[0]);
+    let rs2 = gs.solve(tol2, None).unwrap();
+    assert!(rs2.converged && rs2.iters > 0);
+    assert_residual(&u, &rs2.x, &bu, tol2, "stale estimate continuation");
+}
+
+#[test]
+fn block_gmres_handles_extreme_rhs_scales() {
+    let a = unsym_grid(8);
+    let base = ladder_rhs(a.n, 2);
+    let set = KrylovSettings::default()
+        .with_max_iter(400)
+        .with_restart(30)
+        .with_basis_single(true);
+    let tol = 1e-8;
+    for scale in [1e60_f64, 1e-60_f64] {
+        let b: Vec<C> = base.iter().map(|&v| v * scale).collect();
+        let r = BlockGmres::new(&a, &b, 2, &NoPreconditioner, &set, None)
+            .unwrap()
+            .solve(tol, None)
+            .unwrap();
+        assert!(r.converged && r.x.iter().all(|v| v.is_finite()));
+        for col in 0..2 {
+            let range = col * a.n..(col + 1) * a.n;
+            assert_residual(&a, &r.x[range.clone()], &b[range], tol, "scaled single");
+        }
+    }
+
+    let a32 = tridiag_general(10, 4.0_f32, -1.0_f32, -0.5_f32);
+    let set32 = KrylovSettings::default()
+        .with_max_iter(100)
+        .with_restart(20);
+    let tol32 = 1e-5;
+    for scale in [1e25_f32, 1e-25_f32] {
+        let b32: Vec<f32> = (0..a32.n).map(|i| ((i % 5) as f32 + 1.0) * scale).collect();
+        let r = BlockGmres::new(&a32, &b32, 1, &NoPreconditioner, &set32, None)
+            .unwrap()
+            .solve(tol32, None)
+            .unwrap();
+        assert!(r.converged && r.x.iter().all(|v| v.is_finite()));
+        let (res, abs_norm, b_norm) = residual_norms(&a32, &r.x, &b32);
+        let bound = recomputed_residual(
+            tol32,
+            b_norm,
+            abs_norm,
+            a32.n,
+            a32.n,
+            crate::test_constants::U32,
+        );
+        assert!(res <= bound, "f32 scale {scale:e}: {res:e} > {bound:e}");
+    }
+}

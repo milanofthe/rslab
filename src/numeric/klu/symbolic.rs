@@ -35,8 +35,10 @@ impl KluSymbolic {
     /// matching exists (some set of `k` columns has entries in fewer than `k`
     /// rows), such a matrix is singular for *every* value assignment.
     pub fn analyze<T: Scalar>(a: &GeneralCsc<T>, settings: &Settings) -> Result<Self, RslabError> {
-        let ordering = KluOrdering::amd(a, settings)?.contest(a, settings)?;
-        Ok(Self::from_ordering(a, ordering))
+        crate::numeric::supernodal::analysis::run_serial(settings.serial, || {
+            let ordering = KluOrdering::amd(a, settings)?.contest(a, settings)?;
+            Ok(Self::from_ordering(a, ordering))
+        })
     }
 
     pub(crate) fn from_ordering<T: Scalar>(a: &GeneralCsc<T>, ordering: KluOrdering) -> Self {
@@ -229,72 +231,77 @@ impl KluSymbolic {
     /// their orders. On a contested block the factor is planned with the
     /// order of the larger fill, and the factorization with both orders'
     /// buffers at once, as the factorization holds them while it decides.
-    pub fn memory_plan<T: Scalar>(&self, _settings: &Settings, nrhs: usize) -> crate::MemoryPlan {
-        let fill = self.symbolic_fill();
-        let vb = std::mem::size_of::<T>() as u64;
-        let (n, nnz) = (self.n as u64, self.nnz as u64);
-        let nblocks = (self.block_ptr.len() - 1) as u64;
-        let price = |(v, o): (u64, u64)| v * vb + o;
-        let (idx, word) = (
-            std::mem::size_of::<Ki>() as u64,
-            std::mem::size_of::<usize>() as u64,
-        );
-        let parallel = self.parallel_blocks::<T>();
-        let threads = if parallel { rspool::threads() } else { 1 };
-        let entries = fill.l_nnz + fill.u_nnz + fill.f_nnz;
-        let colptrs = KLU_FACTOR_ARRAYS as u64 * word;
-        let exact = (entries + n) * vb + idx * entries + colptrs * (n + 1);
-        let arrays = if parallel {
-            exact
-        } else {
-            price(fill.seq_arrays)
-        };
-        let supernode_layout = (2 * idx + std::mem::size_of::<bool>() as u64) * n;
-        let row_scaling = std::mem::size_of::<f64>() as u64 * n;
-        let row_perm_and_input_columns = word * (2 * n + 1);
-        let col_perm = word * n;
-        let block_ptr = word * (nblocks + 1);
-        let scatter_program = 2 * idx * nnz;
-        let around = supernode_layout
-            + row_scaling
-            + row_perm_and_input_columns
-            + col_perm
-            + block_ptr
-            + scatter_program
-            + 2 * word * nblocks;
-        let (mut planned, mut levels) = (0usize, 0u64);
-        for (b, &(_, nlev)) in fill.replay.iter().enumerate() {
-            let bn = self.block_ptr[b + 1] - self.block_ptr[b];
-            if super::factor::planned(bn, nlev) {
-                planned += 1;
-                levels += (std::mem::size_of::<Ki>() * bn
-                    + std::mem::size_of::<u32>() * (nlev + 1)
-                    + std::mem::size_of::<u64>() * nlev) as u64;
+    pub fn memory_plan<T: Scalar>(&self, settings: &Settings, nrhs: usize) -> crate::MemoryPlan {
+        crate::numeric::supernodal::analysis::run_serial(settings.serial, || {
+            let fill = self.symbolic_fill();
+            let vb = std::mem::size_of::<T>() as u64;
+            let (n, nnz) = (self.n as u64, self.nnz as u64);
+            let nblocks = (self.block_ptr.len() - 1) as u64;
+            let price = |(v, o): (u64, u64)| v * vb + o;
+            let (idx, word) = (
+                std::mem::size_of::<Ki>() as u64,
+                std::mem::size_of::<usize>() as u64,
+            );
+            let parallel = !settings.serial && self.parallel_blocks::<T>();
+            let threads = if parallel { rspool::threads() } else { 1 };
+            let entries = fill.l_nnz + fill.u_nnz + fill.f_nnz;
+            let colptrs = KLU_FACTOR_ARRAYS as u64 * word;
+            let exact = (entries + n) * vb + idx * entries + colptrs * (n + 1);
+            let arrays = if parallel {
+                exact
+            } else {
+                price(fill.seq_arrays)
+            };
+            let supernode_layout = (2 * idx + std::mem::size_of::<bool>() as u64) * n;
+            let row_scaling = std::mem::size_of::<f64>() as u64 * n;
+            let row_perm_and_input_columns = word * (2 * n + 1);
+            let col_perm = word * n;
+            let block_ptr = word * (nblocks + 1);
+            let scatter_program = 2 * idx * nnz;
+            let around = supernode_layout
+                + row_scaling
+                + row_perm_and_input_columns
+                + col_perm
+                + block_ptr
+                + scatter_program
+                + 2 * word * nblocks;
+            let (mut planned, mut levels) = (0usize, 0u64);
+            for (b, &(_, nlev)) in fill.replay.iter().enumerate() {
+                let bn = self.block_ptr[b + 1] - self.block_ptr[b];
+                if super::factor::planned(bn, nlev) {
+                    planned += 1;
+                    levels += (std::mem::size_of::<Ki>() * bn
+                        + std::mem::size_of::<u32>() * (nlev + 1)
+                        + std::mem::size_of::<u64>() * nlev) as u64;
+                }
             }
-        }
-        let entry = std::mem::size_of::<BlockPlan>();
-        let around = around + (crate::memory::pushed(planned) * entry) as u64 + levels;
-        let factor = arrays + around;
-        let max_bn = self.max_block_size() as u64;
-        let scratch = max_bn * super::factor::KluScratch::<T>::bytes_per_col();
-        let second_pinv = self.second.as_ref().map_or(0, |_| idx * n);
-        let base = word * n + word * nnz + word * n + second_pinv + supernode_layout;
-        let par_block = std::mem::size_of::<super::factor::BlockFactor<T>>() as u64;
-        let during = if parallel {
-            base + price(fill.par_blocks) + exact + threads as u64 * scratch + par_block * nblocks
-        } else {
-            base + arrays + price(fill.seq_block) + scratch
-        };
-        crate::MemoryPlan {
-            threads,
-            nrhs,
-            analysis_bytes: self.heap_bytes(),
-            analysis_growth_bytes: 0,
-            factor_bytes: factor,
-            factor_peak_bytes: during.max(factor + word * n) + crate::constants::BOOKKEEPING,
-            solve_bytes: 2 * n * nrhs as u64 * vb + max_bn * vb,
-            kept_bytes: 0,
-        }
+            let entry = std::mem::size_of::<BlockPlan>();
+            let around = around + (crate::memory::pushed(planned) * entry) as u64 + levels;
+            let factor = arrays + around;
+            let max_bn = self.max_block_size() as u64;
+            let scratch = max_bn * super::factor::KluScratch::<T>::bytes_per_col();
+            let second_pinv = self.second.as_ref().map_or(0, |_| idx * n);
+            let base = word * n + word * nnz + word * n + second_pinv + supernode_layout;
+            let par_block = std::mem::size_of::<super::factor::BlockFactor<T>>() as u64;
+            let during = if parallel {
+                base + price(fill.par_blocks)
+                    + exact
+                    + threads as u64 * scratch
+                    + par_block * nblocks
+            } else {
+                base + arrays + price(fill.seq_block) + scratch
+            };
+            crate::MemoryPlan {
+                threads,
+                nrhs,
+                analysis_bytes: self.heap_bytes(),
+                analysis_growth_bytes: 0,
+                factor_bytes: factor,
+                factor_peak_bytes: during.max(factor + word * n) + crate::constants::BOOKKEEPING,
+                solve_bytes: 2 * n * nrhs as u64 * vb + max_bn * vb,
+                kept_bytes: 0,
+            }
+        })
     }
 
     /// Matrix dimension.
@@ -350,42 +357,46 @@ impl KluSymbolic {
         a: &GeneralCsc<T>,
         settings: &Settings,
     ) -> Result<KluSolver<T>, RslabError> {
-        let _s = rsprobe::scope!("factor");
-        rsprobe::add!("blocks", self.n_blocks());
-        let estimate = self.fill.get().map(|_| self.estimate_memory::<T>());
-        let (factors, second_kept) = factor_impl(self, a, settings)?;
-        let nnz =
-            (factors.l_val.len() + factors.u_val.len() + factors.udiag.len() + factors.f_val.len())
-                as u64;
-        let entry = (std::mem::size_of::<T>() + std::mem::size_of::<Ki>()) as u64;
-        let diagnostics = crate::diagnostics::Diagnostics {
-            threads: 1,
-            n: a.n,
-            nnz_a: a.row_idx.len() as u64,
-            factor_nnz: nnz,
-            factor_bytes: nnz * entry,
-            estimate,
-            decisions: crate::diagnostics::Decisions {
-                ordering_requested: format!("{:?}", settings.ordering.method),
-                ordering_used: self.ordering_used(second_kept).to_string(),
-                scaling: if settings.row_scaled() {
-                    "RowMaxAbs".to_string()
-                } else {
-                    "Identity".to_string()
+        crate::numeric::supernodal::analysis::run_serial(settings.serial, || {
+            let _s = rsprobe::scope!("factor");
+            rsprobe::add!("blocks", self.n_blocks());
+            let estimate = self.fill.get().map(|_| self.estimate_memory::<T>());
+            let (factors, second_kept) = factor_impl(self, a, settings)?;
+            let nnz = (factors.l_val.len()
+                + factors.u_val.len()
+                + factors.udiag.len()
+                + factors.f_val.len()) as u64;
+            let entry = (std::mem::size_of::<T>() + std::mem::size_of::<Ki>()) as u64;
+            let diagnostics = crate::diagnostics::Diagnostics {
+                threads: 1,
+                n: a.n,
+                nnz_a: a.row_idx.len() as u64,
+                factor_nnz: nnz,
+                factor_bytes: nnz * entry,
+                estimate,
+                decisions: crate::diagnostics::Decisions {
+                    ordering_requested: format!("{:?}", settings.ordering.method),
+                    ordering_used: self.ordering_used(second_kept).to_string(),
+                    scaling: if settings.row_scaled() {
+                        "RowMaxAbs".to_string()
+                    } else {
+                        "Identity".to_string()
+                    },
+                    method: "Klu".to_string(),
+                    btf_blocks: self.n_blocks(),
+                    ..Default::default()
                 },
-                method: "Klu".to_string(),
-                btf_blocks: self.n_blocks(),
+                warnings: settings.ignored_on(FactorPath::Klu),
                 ..Default::default()
-            },
-            warnings: settings.ignored_on(FactorPath::Klu),
-            ..Default::default()
-        };
-        diagnostics.probe();
-        Ok(KluSolver {
-            factors,
-            diagnostics,
-            solves: Default::default(),
-            works: Default::default(),
+            };
+            diagnostics.probe();
+            Ok(KluSolver {
+                factors,
+                diagnostics,
+                solves: Default::default(),
+                works: Default::default(),
+                factored: true,
+            })
         })
     }
 }

@@ -2,7 +2,7 @@
 
 use num_complex::Complex;
 
-use super::small::Schur;
+use super::small::{check, Schur};
 use crate::constants::{
     BALANCE_GAIN, PENCIL_BANDS_MAX, PENCIL_BAND_RANGE, PENCIL_COUNT_SPAN, PENCIL_SHIFTS,
 };
@@ -21,9 +21,21 @@ pub struct PencilRoot {
     pub vectors: Option<(Vec<C>, Vec<C>)>,
 }
 
+fn check_square(len: usize, d: usize) -> Result<(), RslabError> {
+    match d.checked_mul(d) {
+        Some(expected) => check(len, expected),
+        None => Err(RslabError::DimensionMismatch {
+            expected: usize::MAX,
+            got: len,
+        }),
+    }
+}
+
 /// `ln |det A|` of a `d x d` row-major matrix by elimination with partial
-/// pivoting, `-inf` where a pivot is zero.
-pub fn log_abs_det(a: &[C], d: usize) -> f64 {
+/// pivoting, `-inf` where a pivot is zero, `DimensionMismatch` where `a`
+/// has another length.
+pub fn log_abs_det(a: &[C], d: usize) -> Result<f64, RslabError> {
+    check_square(a.len(), d)?;
     let mut a = a.to_vec();
     let mut sum = 0.0;
     for k in 0..d {
@@ -37,7 +49,7 @@ pub fn log_abs_det(a: &[C], d: usize) -> f64 {
         }
         let pivot = a[k * d + k];
         if pivot.norm() == 0.0 {
-            return f64::NEG_INFINITY;
+            return Ok(f64::NEG_INFINITY);
         }
         sum += pivot.norm().ln();
         for i in k + 1..d {
@@ -48,7 +60,7 @@ pub fn log_abs_det(a: &[C], d: usize) -> f64 {
             }
         }
     }
-    sum
+    Ok(sum)
 }
 
 fn row_scaled(a: &[C], b: &[C], d: usize) -> (Vec<C>, Vec<C>, Vec<f64>) {
@@ -97,6 +109,11 @@ pub fn pencil_roots(
     root_max: f64,
     vectors: bool,
 ) -> Result<Vec<PencilRoot>, RslabError> {
+    check_square(m.len(), d)?;
+    check_square(n.len(), d)?;
+    if d == 0 {
+        return Ok(Vec::new());
+    }
     let finite = finite_roots(m, n, d, root_max)?;
     if finite == 0 {
         return Ok(Vec::new());
@@ -209,12 +226,12 @@ impl Band<'_> {
 }
 
 fn finite_roots(m: &[C], n: &[C], d: usize, root_max: f64) -> Result<usize, RslabError> {
-    let log_det = |r: f64| {
+    let log_det = |r: f64| -> Result<f64, RslabError> {
         let a: Vec<C> = m.iter().zip(n).map(|(a, b)| a + b * r).collect();
         log_abs_det(&a, d)
     };
     let (near, far) = (root_max, root_max * PENCIL_COUNT_SPAN);
-    let slope = (log_det(far) - log_det(near)) / PENCIL_COUNT_SPAN.ln();
+    let slope = (log_det(far)? - log_det(near)?) / PENCIL_COUNT_SPAN.ln();
     if !slope.is_finite() {
         return Err(RslabError::NumericallyRankDeficient);
     }

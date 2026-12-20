@@ -260,6 +260,7 @@ impl<T: Scalar> SolvePlan<T> {
         supernode_parent: &[usize],
         unit: bool,
         cfg: crate::Sweeps,
+        serial: bool,
     ) -> Self {
         let n = factor.n;
         let ns = factor.n_supernodes();
@@ -332,6 +333,7 @@ impl<T: Scalar> SolvePlan<T> {
             subtree_work: 0,
             spare_rows: Vec::new(),
             cfg,
+            serial,
             timed: SweepTimes::default(),
         };
         if plan.place_rows(&sn_of) {
@@ -361,6 +363,7 @@ impl<T: Scalar> SolvePlan<T> {
         supernode_parent: &[usize],
         unit: bool,
         cfg: crate::Sweeps,
+        serial: bool,
     ) {
         let shape = cfg == self.cfg
             && factor.n == self.n
@@ -373,12 +376,13 @@ impl<T: Scalar> SolvePlan<T> {
             rsprobe::add!("layouts rebuilt", 1);
             let timed = std::mem::take(&mut self.timed);
             let same_cfg = cfg == self.cfg;
-            *self = Self::from_panels(factor, supernode_parent, unit, cfg);
+            *self = Self::from_panels(factor, supernode_parent, unit, cfg, serial);
             if same_cfg {
                 self.timed = timed;
             }
             return;
         }
+        self.serial = serial;
         take_values(&factor, unit, &mut self.diag_inv, &mut self.val_rng);
         let PanelFactor { vals, rows, .. } = factor;
         self.vals = vals;

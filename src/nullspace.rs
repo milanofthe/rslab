@@ -202,15 +202,55 @@ pub fn null_space(nrows: usize, ncols: usize, entries: &[(usize, usize, Bounded)
             }
             let mut v: Vec<(usize, Bounded)> = std::iter::once(j)
                 .chain(reached.iter().map(|&k| pivots[k].0))
-                .map(|c| (c, y[c]))
-                .filter(|(_, k)| k.val != 0.0)
+                .filter_map(|c| {
+                    let b = std::mem::replace(&mut y[c], Bounded::exact(0.0));
+                    (b.val != 0.0).then_some((c, b))
+                })
                 .collect();
             v.sort_unstable_by_key(|e| e.0);
-            for (c, _) in &v {
-                y[*c] = Bounded::exact(0.0);
-            }
             v
         })
         .collect();
     NullSpace { free, vectors }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_constants::{gamma, U64};
+
+    #[test]
+    fn cancelled_entry_clears_error_bound_before_next_free_column() {
+        let entries = [
+            (0, 0, Bounded::exact(1.0)),
+            (0, 1, Bounded::exact(1.0)),
+            (0, 4, Bounded::exact(1.0)),
+            (1, 1, Bounded::exact(1.0)),
+            (1, 2, Bounded::exact(1.0)),
+            (
+                1,
+                3,
+                Bounded {
+                    val: 1.0,
+                    err: 1e-3,
+                },
+            ),
+            (2, 2, Bounded::exact(1.0)),
+            (2, 3, Bounded::exact(1.0)),
+        ];
+        let ns = null_space(3, 5, &entries);
+        assert_eq!(ns.free, [3, 4]);
+        let v_for_col4 = &ns.vectors[1];
+        let b0 = v_for_col4
+            .iter()
+            .find(|&&(c, _)| c == 0)
+            .expect("pivot column 0 is nonzero for free column 4")
+            .1;
+        assert_eq!(b0.val, -1.0);
+        assert!(
+            b0.err <= gamma(8, U64),
+            "stale error bound leaked from previous free column: {:.3e}",
+            b0.err
+        );
+    }
 }

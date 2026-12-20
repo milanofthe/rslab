@@ -81,6 +81,7 @@ pub(crate) struct SolvePlan<T> {
     chain: bool,
     subtree_work: usize,
     cfg: crate::Sweeps,
+    serial: bool,
     timed: SweepTimes,
 }
 
@@ -285,6 +286,10 @@ impl<T: Scalar> SolvePlan<T> {
         sweep: impl FnOnce(&mut PlanWork<T>) -> R + Send,
     ) -> R {
         work.fit(self.subtrees.len());
+        if self.serial {
+            work.parallel = false;
+            return rspool::with_threads(1, || sweep(work));
+        }
         let threads = rspool::threads();
         let tile = nr.clamp(1, SOLVE_RHS_TILE);
         let at = self.timed.next(tile, threads);
@@ -622,8 +627,13 @@ mod tests {
             val_off: vec![0, 3, 5],
             vals: vec![1.0, 0.5, 0.25, 1.0, -2.0, 1.0],
         };
-        let plan =
-            SolvePlan::from_panels(factor, &[2, 2, usize::MAX], true, crate::Sweeps::default());
+        let plan = SolvePlan::from_panels(
+            factor,
+            &[2, 2, usize::MAX],
+            true,
+            crate::Sweeps::default(),
+            false,
+        );
         assert!(plan.subtrees.is_empty());
         let mut work = PlanWork::default();
         let mut y = vec![1.0, 2.5, -0.75];

@@ -1045,7 +1045,8 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
 
     let _pivot = rsprobe::scope!(TRACE, "pivot");
     let nb_cdiv = panel_width(LU_PANEL_NB, nfs);
-    let allow_par = kt.k.par_cdiv != usize::MAX && kt.k.fork_min_flops != usize::MAX;
+    let allow_par =
+        kt.workers > 1 && kt.k.par_cdiv != usize::MAX && kt.k.fork_min_flops != usize::MAX;
     let deep_par = allow_par
         && row_pass::<T>(cn_l * nb_cdiv)
             .width(cn_l.div_ceil(crate::constants::LU_DEEP_ROWS).max(1))

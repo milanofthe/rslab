@@ -20,7 +20,7 @@ pub const PART_A: u8 = 0;
 pub const PART_B: u8 = 1;
 
 /// Compute the edge-cut of a bisection.
-pub fn cut_size(graph: &Graph, labels: &[u8]) -> i32 {
+pub fn cut_size(graph: &Graph, labels: &[u8]) -> i64 {
     debug_assert_eq!(labels.len(), graph.nvtxs as usize);
     let mut cut: i64 = 0;
     for v in 0..graph.nvtxs as usize {
@@ -34,7 +34,7 @@ pub fn cut_size(graph: &Graph, labels: &[u8]) -> i32 {
             }
         }
     }
-    cut.min(i32::MAX as i64) as i32
+    cut
 }
 
 /// Total vertex weight of part `p`.
@@ -49,8 +49,8 @@ pub fn part_weight(graph: &Graph, labels: &[u8], p: u8) -> i64 {
 }
 
 pub(crate) struct InitScratch {
-    incident_weight: Vec<i32>,
-    weight_to_a: Vec<i32>,
+    incident_weight: Vec<i64>,
+    weight_to_a: Vec<i64>,
     in_boundary: Vec<bool>,
     boundary: Vec<i32>,
     visited: Vec<bool>,
@@ -60,12 +60,12 @@ pub(crate) struct InitScratch {
 impl InitScratch {
     pub(crate) fn new(graph: &Graph) -> Self {
         let n = graph.nvtxs as usize;
-        let mut incident_weight: Vec<i32> = vec![0; n];
+        let mut incident_weight: Vec<i64> = vec![0; n];
         for (v, wt) in incident_weight.iter_mut().enumerate() {
             let lo = graph.xadj[v] as usize;
             let hi = graph.xadj[v + 1] as usize;
             for k in lo..hi {
-                *wt = wt.saturating_add(graph.wgt(k));
+                *wt += graph.wgt(k) as i64;
             }
         }
         Self {
@@ -115,7 +115,7 @@ pub(crate) fn initial_bisect_ggp_into(
 
     let push_neighbors = |v: usize,
                           labels: &[u8],
-                          weight_to_a: &mut [i32],
+                          weight_to_a: &mut [i64],
                           in_boundary: &mut [bool],
                           boundary: &mut Vec<i32>| {
         let lo = graph.xadj[v] as usize;
@@ -125,7 +125,7 @@ pub(crate) fn initial_bisect_ggp_into(
             if labels[u] != PART_B {
                 continue;
             }
-            weight_to_a[u] = weight_to_a[u].saturating_add(graph.wgt(k));
+            weight_to_a[u] += graph.wgt(k) as i64;
             if !in_boundary[u] {
                 in_boundary[u] = true;
                 boundary.push(u as i32);
@@ -147,7 +147,7 @@ pub(crate) fn initial_bisect_ggp_into(
         for (i, &v) in sc.boundary.iter().enumerate() {
             let vu = v as usize;
             debug_assert_eq!(labels[vu], PART_B);
-            let g = 2 * sc.weight_to_a[vu] as i64 - sc.incident_weight[vu] as i64;
+            let g = sc.weight_to_a[vu] + (sc.weight_to_a[vu] - sc.incident_weight[vu]);
             if g > best_g {
                 best_g = g;
                 best_i = i;
@@ -314,5 +314,38 @@ mod tests {
             5,
             "correct GGP cut is 5, not the buggy 7"
         );
+    }
+
+    #[test]
+    fn ggp_and_cut_size_handle_large_edge_weights() {
+        let w_leaf = i32::MAX / 2;
+        let w_01 = i32::MAX / 2;
+        let w_02 = i32::MAX - 10;
+        let g = Graph {
+            nvtxs: 7,
+            xadj: vec![0, 2, 3, 8, 9, 10, 11, 12],
+            adjncy: vec![1, 2, 0, 0, 3, 4, 5, 6, 2, 2, 2, 2],
+            adjwgt: vec![
+                w_01, w_02, w_01, w_02, w_leaf, w_leaf, w_leaf, w_leaf, w_leaf, w_leaf, w_leaf,
+                w_leaf,
+            ],
+            vwgt: vec![1; 7],
+        };
+        let large_cut = cut_size(
+            &g,
+            &[PART_A, PART_A, PART_A, PART_B, PART_B, PART_B, PART_B],
+        );
+        assert_eq!(large_cut, 4 * (w_leaf as i64));
+        assert!(large_cut > i32::MAX as i64);
+
+        let mut rng = SplitMix::new(1);
+        let labels = initial_bisect_ggp(&g, &mut rng, 2);
+        assert_eq!(labels[0], PART_A, "seed must be in A");
+        assert_eq!(
+            labels[1], PART_A,
+            "i64 incident weight must select vertex 1 over high-weight hub 2"
+        );
+        assert_eq!(labels[2], PART_B);
+        assert_eq!(cut_size(&g, &labels), w_02 as i64);
     }
 }

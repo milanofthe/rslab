@@ -165,3 +165,52 @@ fn static_pivot_perturbation_rescues_singular_only() {
     let reg = tridiag_lower(16, c64(4.0, 0.5), c64(-1.0, 0.1));
     assert_eq!(LdltSolver::factor(&reg, &opts).unwrap().n_perturbed(), 0);
 }
+
+#[test]
+fn two_by_two_inertia_and_min_sv_handle_zero_and_extreme_scales() {
+    use super::bunch_kaufman::classify_2x2_inertia;
+    use super::solver::two_by_two_min_sv;
+    use crate::scaling::ScalingStrategy;
+    use crate::test_constants::gamma;
+
+    let huge = 1.0e200_f64;
+    let tiny = 1.0e-200_f64;
+    assert_eq!(classify_2x2_inertia(0.0_f64, 0.0, 0.0), (0, 0, 2));
+    assert_eq!(classify_2x2_inertia(2.0_f64, 2.0, 2.0), (1, 0, 1));
+    assert_eq!(classify_2x2_inertia(-2.0_f64, 2.0, -2.0), (0, 1, 1));
+    assert_eq!(classify_2x2_inertia(0.0_f64, huge, 0.0), (1, 1, 0));
+    assert_eq!(classify_2x2_inertia(0.0_f64, tiny, 0.0), (1, 1, 0));
+    assert_eq!(
+        classify_2x2_inertia(2.0 * huge, huge, 2.0 * huge),
+        (2, 0, 0)
+    );
+    assert_eq!(
+        classify_2x2_inertia(-2.0 * tiny, tiny, -2.0 * tiny),
+        (0, 2, 0)
+    );
+
+    assert_eq!(two_by_two_min_sv(0.0_f64, 0.0, 0.0), 0.0);
+    assert_eq!(two_by_two_min_sv(2.0_f64, 2.0, 2.0), 0.0);
+    for s in [huge, tiny] {
+        let sv_diag = two_by_two_min_sv(3.0 * s, s, 3.0 * s);
+        assert!((sv_diag - 2.0 * s).abs() <= gamma(4, U64) * (2.0 * s));
+
+        let sv_off = two_by_two_min_sv(0.0, s, 0.0);
+        assert!((sv_off - s).abs() <= gamma(4, U64) * s);
+
+        let sv_c = two_by_two_min_sv(c64(0.0, s), c64(s, 0.0), c64(0.0, s));
+        let want_c = std::f64::consts::SQRT_2 * s;
+        assert!((sv_c - want_c).abs() <= gamma(4, UC64) * want_c);
+    }
+
+    let big = 1.0e100_f64;
+    let a = CscMatrix::<f64>::from_triplets(2, &[0, 1], &[0, 0], &[0.0, big]).unwrap();
+    let opts = Settings::default().with_scaling(ScalingStrategy::Identity);
+    let f = LdltSolver::factor(&a, &opts).unwrap();
+    assert_eq!(
+        (f.inertia().positive, f.inertia().negative, f.inertia().zero),
+        (1, 1, 0)
+    );
+    let mp = f.diagnostics().numeric.min_pivot.unwrap();
+    assert!(mp.is_finite() && (mp - big).abs() <= gamma(4, U64) * big);
+}

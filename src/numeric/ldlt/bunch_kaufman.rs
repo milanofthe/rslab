@@ -578,7 +578,8 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
     let nrow = sched.rows(s).len();
     let nb = panel_width(kt.k.panel_nb, ncol);
     let nb = nb.min(ncol.max(1));
-    let allow_par = kt.k.par_cdiv != usize::MAX && kt.k.fork_min_flops != usize::MAX;
+    let allow_par =
+        kt.workers > 1 && kt.k.par_cdiv != usize::MAX && kt.k.fork_min_flops != usize::MAX;
     let alpha = bk_alpha();
     let lay = Layout::new(ncol, nrow - ncol);
     debug_assert!(panel.len() >= lay.len());
@@ -735,25 +736,10 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
                 emit.d_subdiag.set(e, d_subdiag[pp]);
                 emit.two_by_two.set(e, true);
             }
-            let det_r = (d[pp] * d[pp + 1] - d_subdiag[pp] * d_subdiag[pp]).real();
-            let tr_r = (d[pp] + d[pp + 1]).real();
-            if det_r < 0.0 {
-                ipos += 1;
-                ineg += 1;
-            } else if det_r > 0.0 {
-                if tr_r >= 0.0 {
-                    ipos += 2;
-                } else {
-                    ineg += 2;
-                }
-            } else {
-                izero += 1;
-                if tr_r >= 0.0 {
-                    ipos += 1;
-                } else {
-                    ineg += 1;
-                }
-            }
+            let (p, n, z) = classify_2x2_inertia(d[pp], d_subdiag[pp], d[pp + 1]);
+            ipos += p;
+            ineg += n;
+            izero += z;
             pp += 2;
         } else {
             let r = d[pp].real();
@@ -778,6 +764,50 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
         "the off-diagonal rows keep their order"
     );
     Ok(())
+}
+
+pub(super) fn scale_2x2<T: Scalar>(a: T, b: T, c: T) -> (f64, [(f64, f64); 3]) {
+    let raw = [
+        (a.real(), a.imag()),
+        (b.real(), b.imag()),
+        (c.real(), c.imag()),
+    ];
+    let s = raw
+        .iter()
+        .fold(0.0_f64, |acc, &(re, im)| acc.max(re.abs()).max(im.abs()));
+    if s == 0.0 || !s.is_finite() {
+        return (s, raw);
+    }
+    (s, raw.map(|(re, im)| (re / s, im / s)))
+}
+
+pub(super) fn classify_2x2_inertia<T: Scalar>(d11: T, d21: T, d22: T) -> (usize, usize, usize) {
+    let (s, [(ar, ai), (br, bi), (cr, ci)]) = scale_2x2(d11, d21, d22);
+    if s == 0.0 {
+        return (0, 0, 2);
+    }
+    let (det_r, tr_r) = if s.is_finite() {
+        let det_r = (ar * cr - ai * ci) - (br * br - bi * bi);
+        let tr_r = ar + cr;
+        (det_r, tr_r)
+    } else {
+        ((d11 * d22 - d21 * d21).real(), ar + cr)
+    };
+    if det_r < 0.0 {
+        (1, 1, 0)
+    } else if det_r > 0.0 {
+        if tr_r >= 0.0 {
+            (2, 0, 0)
+        } else {
+            (0, 2, 0)
+        }
+    } else if tr_r > 0.0 {
+        (1, 0, 1)
+    } else if tr_r < 0.0 {
+        (0, 1, 1)
+    } else {
+        (0, 0, 2)
+    }
 }
 
 // https://doi.org/10.1090/S0025-5718-1977-0428694-0

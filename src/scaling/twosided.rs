@@ -38,13 +38,16 @@ use crate::sparse::general::GeneralCsc;
 
 use super::ScalingStrategy;
 
-fn steps_bound(spread: f64, tol: f64) -> usize {
-    let ln_s = spread.ln();
+fn steps_bound(ln_s: f64, tol: f64) -> usize {
     let ln_t = tol.ln_1p();
-    if ln_s.partial_cmp(&ln_t) != Some(std::cmp::Ordering::Greater) || ln_t <= 0.0 {
+    if !ln_s.is_finite() || !ln_t.is_finite() || ln_t <= 0.0 || ln_s <= ln_t {
         return 1;
     }
-    (ln_s / ln_t).log2().ceil() as usize + 1
+    let steps = (ln_s / ln_t).log2().ceil();
+    if !steps.is_finite() || steps <= 0.0 {
+        return 1;
+    }
+    (steps as usize).saturating_add(1)
 }
 
 static MAXIMA_RATE: rspool::Rate = rspool::Rate::new(crate::constants::SCAN_NS_PER_ENTRY);
@@ -119,7 +122,7 @@ pub(crate) fn equilibrate_general<T: Scalar>(
             break;
         }
         if steps == 0 && iterate {
-            bound = steps_bound(log_deviation.exp(), tol);
+            bound = steps_bound(log_deviation, tol);
         }
         for (d, &m) in r.iter_mut().zip(&rm).chain(c.iter_mut().zip(&cm)) {
             if m > 0.0 {
@@ -185,18 +188,21 @@ mod tests {
             ],
         );
         let (r0, c0) = maxima_of(&a, &[1.0; 3], &[1.0; 3]);
-        let spread = r0
+        let log_spread = r0
             .iter()
             .chain(&c0)
-            .map(|m| m.max(1.0 / m))
-            .fold(1.0, f64::max);
+            .map(|m| m.ln().abs())
+            .fold(0.0, f64::max);
         for tol in [0.1, 1e-3, crate::constants::INFNORM_TOL] {
             let (r, c, steps) = equilibrate_general(&a, &ScalingStrategy::InfNorm, tol);
             let (rm, cm) = maxima_of(&a, &r, &c);
             for m in rm.iter().chain(&cm) {
                 assert!(m.ln().abs() <= tol.ln_1p(), "max {m} at {tol}");
             }
-            assert!(steps <= steps_bound(spread, tol), "{steps} steps at {tol}");
+            assert!(
+                steps <= steps_bound(log_spread, tol),
+                "{steps} steps at {tol}"
+            );
         }
     }
 
@@ -216,5 +222,49 @@ mod tests {
         let a = csc(2, &[&[(0, 3.0)], &[(1, 1e-9)]]);
         let (r, c, steps) = equilibrate_general(&a, &ScalingStrategy::Identity, 0.1);
         assert_eq!((r, c, steps), (vec![1.0, 1.0], vec![1.0, 1.0], 0));
+    }
+
+    #[test]
+    fn extreme_small_and_large_entries_do_not_overflow() {
+        let tol = crate::constants::INFNORM_TOL;
+        assert_eq!(steps_bound(f64::INFINITY, tol), 1);
+        assert_eq!(steps_bound(f64::NAN, tol), 1);
+
+        let a = csc(
+            3,
+            &[
+                &[(0, 1e-320)],
+                &[(1, f64::from_bits(1)), (2, 1.0)],
+                &[(2, 1e308)],
+            ],
+        );
+        let (r0, c0) = maxima_of(&a, &[1.0; 3], &[1.0; 3]);
+        let log_spread = r0
+            .iter()
+            .chain(&c0)
+            .map(|m| m.ln().abs())
+            .fold(0.0, f64::max);
+
+        let (r, c, steps) = equilibrate_general(&a, &ScalingStrategy::InfNorm, tol);
+        assert!(steps >= 1 && steps <= steps_bound(log_spread, tol));
+        for &d in r.iter().chain(&c) {
+            assert!(
+                d.is_finite() && d > 0.0,
+                "non-finite or non-positive scale {d}"
+            );
+        }
+        let (rm, cm) = maxima_of(&a, &r, &c);
+        for &m in rm.iter().chain(&cm) {
+            assert!(
+                m.is_finite() && m.ln().abs() <= tol.ln_1p(),
+                "scaled max {m}"
+            );
+        }
+
+        let (r1, c1, steps1) = equilibrate_general(&a, &ScalingStrategy::OnePassInfNorm, tol);
+        assert_eq!(steps1, 1);
+        for &d in r1.iter().chain(&c1) {
+            assert!(d.is_finite() && d > 0.0, "one-pass scale {d}");
+        }
     }
 }
