@@ -47,7 +47,7 @@ pub use crate::dense::qr::Bound;
 pub use basis::{BasisWeight, ClusterBasis, H2Options};
 pub use cross::cross;
 pub use geometry::{Bounds, Halving};
-pub use h2_compose::{H2Term, SparseMap};
+pub use h2_compose::{H2ComposePlan, H2Term, SparseMap};
 pub use h2_lu::H2Lu;
 pub use h2_matrix::H2Matrix;
 pub use low_rank::LowRank;

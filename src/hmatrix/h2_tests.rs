@@ -5,8 +5,8 @@
 use num_complex::Complex;
 
 use super::{
-    cross, BasisWeight, BlockSource, Bound, Bounds, ClusterBasis, ClusterTree, Entries, H2Matrix,
-    H2Options, H2Term, HMatrix, Halving, LowRank, SparseMap,
+    cross, BasisWeight, BlockSource, Bound, Bounds, ClusterBasis, ClusterTree, Entries,
+    H2ComposePlan, H2Matrix, H2Options, H2Term, HMatrix, Halving, LowRank, SparseMap,
 };
 use crate::dense::mat::{gemm_conj, Mat};
 use crate::dense::tests::{distance, frobenius, on_every_scalar, random, Sample};
@@ -1225,18 +1225,12 @@ fn h2_compose_matches_explicit_product_with_restricted_cut_matched_and_far_spars
     ];
     let compose_opts = H2Options::with_bound(Bound::Absolute(tol)).with_weight(BasisWeight::Global);
 
-    let mem_plan = H2Matrix::compose_memory_plan(
-        &target_tree,
-        admissible,
-        &terms,
-        Some(&sparse),
-        &compose_opts,
-    )
-    .unwrap();
+    let plan = H2ComposePlan::prepare(&target_tree, admissible, &terms, Some(&sparse)).unwrap();
+    let mem_plan = plan.memory_plan(&compose_opts);
     assert!(mem_plan.analysis_bytes > 0);
     assert!(mem_plan.factor_peak_bytes >= mem_plan.factor_bytes);
 
-    let composed = H2Matrix::compose(
+    let wrapper_mem = H2Matrix::compose_memory_plan(
         &target_tree,
         admissible,
         &terms,
@@ -1244,8 +1238,17 @@ fn h2_compose_matches_explicit_product_with_restricted_cut_matched_and_far_spars
         &compose_opts,
     )
     .unwrap();
+    assert_eq!(wrapper_mem, mem_plan);
+
+    let composed = plan.compose(&compose_opts).unwrap();
     assert!(!composed.is_symmetric());
     assert!(composed.far_count() > 0);
+    assert!(
+        mem_plan.factor_bytes >= composed.bytes() as u64,
+        "factor_bytes {} must bound composed.bytes() {}",
+        mem_plan.factor_bytes,
+        composed.bytes()
+    );
 
     let mut exact = dense_sparse_mul_h2_mul_sparse_t(scale_l, bl_map, &h2_l, cl_map);
     let exact_p = dense_sparse_mul_h2_mul_sparse_t(scale_p, bp_map, &h2_p, cp_map);
@@ -1269,6 +1272,15 @@ fn h2_compose_matches_explicit_product_with_restricted_cut_matched_and_far_spars
     );
     assert!((composed.entry(far_u0, far_u1) - exact[(far_u0, far_u1)]).magnitude() <= err_bound);
 
+    let rel_opts = H2Options::with_bound(Bound::Relative(tol)).with_weight(BasisWeight::PerBlock);
+    let composed_rel =
+        H2Matrix::compose(&target_tree, admissible, &terms, Some(&sparse), &rel_opts).unwrap();
+    let rel_err = distance(&dense_from_h2(&composed_rel), &exact) / frobenius(&exact);
+    assert!(
+        rel_err <= err_bound,
+        "composed relative error {rel_err:.3e} exceeds bound {err_bound:.3e}"
+    );
+
     let mut rng = Rng::new(71);
     let rhs: Mat<C> = random(n, 2, &mut rng);
     let lu = composed.clone().into_lu(tol, 0.0).unwrap();
@@ -1282,6 +1294,99 @@ fn h2_compose_matches_explicit_product_with_restricted_cut_matched_and_far_spars
         rel_res <= solve_bound,
         "composed into_lu rel_res={rel_res:.3e}"
     );
+}
+
+#[test]
+fn h2_compose_plan_diagonal_unscaling_and_memory_plan() {
+    type C = Complex<f64>;
+    let tol = 1e-6_f64;
+    let (tree, src) = KernelSource::<C>::unsymmetric_grid(12, 12, 16, 1.5, tol, 1.6);
+    let n = tree.n();
+    let h2 = H2Matrix::build(&tree, &src, &H2Options::new(tol))
+        .unwrap()
+        .rounded(tol);
+    let admissible = |rc: usize, cc: usize| src.admissible(rc, cc);
+
+    let mut d_left_trips = Vec::with_capacity(n);
+    let mut d_right_trips = Vec::with_capacity(n);
+    for i in 0..n {
+        let exp = ((i % 7) as i32) - 3;
+        let dl = C::new(10.0_f64.powi(exp), 0.1 * (i as f64 / n as f64));
+        let dr = C::new(10.0_f64.powi(-exp), -0.05);
+        d_left_trips.push((i, i, dl));
+        d_right_trips.push((i, i, dr));
+    }
+    let (lp, lr, lv) = csc_from_triplets_rect(n, &d_left_trips);
+    let (rp, rr, rv) = csc_from_triplets_rect(n, &d_right_trips);
+    let left_map = SparseMap {
+        rows: n,
+        cols: n,
+        col_ptr: &lp,
+        row_idx: &lr,
+        values: &lv,
+    };
+    let right_map = SparseMap {
+        rows: n,
+        cols: n,
+        col_ptr: &rp,
+        row_idx: &rr,
+        values: &rv,
+    };
+    let scale = C::new(1.25, -0.75);
+    let term = H2Term {
+        scale,
+        matrix: &h2,
+        left: left_map,
+        right: right_map,
+    };
+    let exact = dense_sparse_mul_h2_mul_sparse_t(scale, left_map, &h2, right_map);
+    let exact_norm = frobenius(&exact);
+
+    for (opts, is_abs) in [
+        (
+            H2Options::with_bound(Bound::Absolute(tol)).with_weight(BasisWeight::Global),
+            true,
+        ),
+        (
+            H2Options::with_bound(Bound::Relative(tol)).with_weight(BasisWeight::PerBlock),
+            false,
+        ),
+    ] {
+        let plan = H2ComposePlan::prepare(&tree, admissible, &[term], None).unwrap();
+        let mem = plan.memory_plan(&opts);
+        assert!(mem.analysis_bytes > 0);
+        assert!(mem.factor_peak_bytes >= mem.factor_bytes);
+        let composed = plan.compose(&opts).unwrap();
+        assert!(
+            mem.factor_bytes >= composed.bytes() as u64,
+            "factor_bytes {} must bound composed.bytes() {}",
+            mem.factor_bytes,
+            composed.bytes()
+        );
+        let err = distance(&dense_from_h2(&composed), &exact);
+        let bound = if is_abs {
+            (n as f64) * tol
+        } else {
+            (n as f64) * tol * exact_norm
+        };
+        assert!(
+            err <= bound,
+            "diagonal unscaling compose error {err:.3e} exceeds bound {bound:.3e} (is_abs={is_abs})"
+        );
+
+        let base_dense = dense_from_h2(&composed);
+        for &t in &THREADS {
+            let par_dense = on(t, || {
+                let p = H2ComposePlan::prepare(&tree, admissible, &[term], None).unwrap();
+                dense_from_h2(&p.compose(&opts).unwrap())
+            });
+            let diff = distance(&par_dense, &base_dense);
+            assert!(
+                diff <= LAPACK_THRESHOLD * (n as f64) * f64::EPSILON * exact_norm,
+                "thread count {t} diverged by {diff:.3e}"
+            );
+        }
+    }
 }
 
 #[test]

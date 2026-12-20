@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::constants::SINGLE_MARGIN;
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
-use crate::dense::qr::Bound;
+use crate::dense::qr::{Bound, Qr};
 use crate::error::RslabError;
 use crate::scalar::Scalar;
 use rspool::{map, map_owned, Work};
@@ -53,26 +53,46 @@ pub(super) fn promote_pair<'a, T: Scalar>(
     )
 }
 
-fn apply_factored_pair<T: Scalar>(
+fn apply_factored_pair_slice<T: Scalar>(
     left: MatRef<'_, T>,
     right: MatRef<'_, T>,
     alpha: T,
     x: MatRef<'_, T>,
     y: MatMut<'_, T>,
-    inner_scratch: &mut Vec<T>,
+    inner_buf: &mut [T],
 ) {
     let rank = left.cols();
-    if rank == 0 {
+    let cols = x.cols();
+    if rank == 0 || cols == 0 {
         return;
     }
-    let cols = x.cols();
     let need = rank * cols;
-    if inner_scratch.len() < need {
-        inner_scratch.resize(need, T::zero());
-    }
-    let mut inner = MatMut::from_col_major(&mut inner_scratch[..need], rank, cols);
+    let mut inner = MatMut::from_col_major(&mut inner_buf[..need], rank, cols);
     gemm(inner.rb_mut(), false, right.t(), x, T::one());
     gemm(y, true, left, inner.rb(), alpha);
+}
+
+pub(super) fn gemm_chain_3<T: Scalar>(
+    a: MatRef<'_, T>,
+    b: MatRef<'_, T>,
+    c: MatRef<'_, T>,
+    alpha: T,
+    accumulate: bool,
+    out: MatMut<'_, T>,
+) {
+    let (m, p, q, n) = (a.rows(), a.cols(), b.cols(), c.cols());
+    if m == 0 || p == 0 || q == 0 || n == 0 {
+        return;
+    }
+    if m.saturating_mul(q).saturating_mul(p + n) <= p.saturating_mul(n).saturating_mul(q + m) {
+        let mut tmp = Mat::zeros(m, q);
+        gemm(tmp.as_mut(), false, a, b, T::one());
+        gemm(out, accumulate, tmp.as_ref(), c, alpha);
+    } else {
+        let mut tmp = Mat::zeros(p, n);
+        gemm(tmp.as_mut(), false, b, c, T::one());
+        gemm(out, accumulate, a, tmp.as_ref(), alpha);
+    }
 }
 
 fn eval_dense_coupling_subblock<T: Scalar>(
@@ -81,19 +101,7 @@ fn eval_dense_coupling_subblock<T: Scalar>(
     v_sub: MatRef<'_, T>,
     out: MatMut<'_, T>,
 ) {
-    let (nr, kt) = (u_sub.rows(), u_sub.cols());
-    let (nc, ks) = (v_sub.rows(), v_sub.cols());
-    if nr.saturating_mul(ks).saturating_mul(kt + nc)
-        <= nc.saturating_mul(kt).saturating_mul(ks + nr)
-    {
-        let mut tmp = Mat::zeros(nr, ks);
-        gemm(tmp.as_mut(), false, u_sub, s, T::one());
-        gemm(out, false, tmp.as_ref(), v_sub.t(), T::one());
-    } else {
-        let mut tmp = Mat::zeros(nc, kt);
-        gemm(tmp.as_mut(), false, v_sub, s.t(), T::one());
-        gemm(out, false, u_sub, tmp.as_ref().t(), T::one());
-    }
+    gemm_chain_3(u_sub, s, v_sub.t(), T::one(), false, out);
 }
 
 fn eval_factored_coupling_subblock<T: Scalar>(
@@ -121,7 +129,7 @@ pub(super) fn coupling_from_projected<T: Scalar>(
 ) -> Held<T> {
     let (kt, ks, r) = (u_hat.rows(), v_hat.rows(), u_hat.cols());
     let leaf = if kt == 0 || ks == 0 || r == 0 {
-        Leaf::Dense(Mat::zeros(kt, ks))
+        Leaf::LowRank(LowRank::zero(kt, ks))
     } else if r.saturating_mul(kt + ks) < kt.saturating_mul(ks) {
         Leaf::LowRank(LowRank::from_mats(u_hat, v_hat))
     } else {
@@ -234,13 +242,14 @@ pub(super) fn coupling_eval_subblock<T: Scalar>(
     out
 }
 
-pub(super) fn coupling_apply_add<T: Scalar>(
+fn coupling_apply_add_with<T: Scalar>(
     coupling: &Held<T>,
     transposed: bool,
     alpha: T,
     x: MatRef<'_, T>,
     y: MatMut<'_, T>,
-    (wide, inner_scratch): &mut (Vec<T>, Vec<T>),
+    wide: &mut Vec<T>,
+    inner_buf: &mut [T],
 ) {
     if x.rows() == 0 || x.cols() == 0 || y.rows() == 0 {
         return;
@@ -251,7 +260,7 @@ pub(super) fn coupling_apply_add<T: Scalar>(
         Held::Full(Leaf::LowRank(lr)) => {
             let (u, v) = lr.factors();
             let (left, right) = if transposed { (v, u) } else { (u, v) };
-            apply_factored_pair(left, right, alpha, x, y, inner_scratch);
+            apply_factored_pair_slice(left, right, alpha, x, y, inner_buf);
         }
         Held::Low(Leaf::Dense(s)) => {
             let mat = promote_mat(s.as_ref(), wide);
@@ -265,9 +274,36 @@ pub(super) fn coupling_apply_add<T: Scalar>(
             let (u, v) = lr.factors();
             let (left, right) = if transposed { (v, u) } else { (u, v) };
             let (left_w, right_w) = promote_pair(left, right, wide);
-            apply_factored_pair(left_w, right_w, alpha, x, y, inner_scratch);
+            apply_factored_pair_slice(left_w, right_w, alpha, x, y, inner_buf);
         }
     }
+}
+
+pub(super) fn coupling_apply_add_buf<T: Scalar>(
+    coupling: &Held<T>,
+    transposed: bool,
+    alpha: T,
+    x: MatRef<'_, T>,
+    y: MatMut<'_, T>,
+    inner_buf: &mut [T],
+) {
+    let mut wide = Vec::new();
+    coupling_apply_add_with(coupling, transposed, alpha, x, y, &mut wide, inner_buf);
+}
+
+pub(super) fn coupling_apply_add<T: Scalar>(
+    coupling: &Held<T>,
+    transposed: bool,
+    alpha: T,
+    x: MatRef<'_, T>,
+    y: MatMut<'_, T>,
+    (wide, inner_scratch): &mut (Vec<T>, Vec<T>),
+) {
+    let need = coupling.rank() * x.cols();
+    if inner_scratch.len() < need {
+        inner_scratch.resize(need, T::zero());
+    }
+    coupling_apply_add_with(coupling, transposed, alpha, x, y, wide, inner_scratch);
 }
 
 #[derive(Clone, Debug)]
@@ -496,6 +532,165 @@ pub(super) fn coupling_to_low_rank_with<T: Scalar>(
     })
 }
 
+fn mul_chain_3<T: Scalar>(a: MatRef<'_, T>, b: MatRef<'_, T>, c: MatRef<'_, T>) -> Mat<T> {
+    let mut out = Mat::zeros(a.rows(), c.cols());
+    gemm_chain_3(a, b, c, T::one(), false, out.as_mut());
+    out
+}
+
+pub(super) fn coupling_product_truncated<T: Scalar>(
+    left: &Held<T>,
+    inner: MatRef<'_, T>,
+    right: &Held<T>,
+    bound: Bound,
+) -> Result<Option<MatPair<T>>, RslabError> {
+    with_full_leaf(left, |l_leaf, _| {
+        with_full_leaf(right, |r_leaf, _| {
+            let lr = match (l_leaf, r_leaf) {
+                (Leaf::Dense(sl), Leaf::Dense(sr)) => {
+                    if sl.rows() == 0 || sl.cols() == 0 || sr.rows() == 0 || sr.cols() == 0 {
+                        return Ok(None);
+                    }
+                    let c = mul_chain_3(sl.as_ref(), inner, sr.as_ref());
+                    LowRank::from_dense_truncated(c, bound)?
+                }
+                (Leaf::LowRank(l_lr), Leaf::LowRank(r_lr)) => {
+                    if l_lr.rank() == 0 || r_lr.rank() == 0 {
+                        return Ok(None);
+                    }
+                    let (al, bl) = l_lr.factors();
+                    let (ar, br) = r_lr.factors();
+                    let mid = mul_chain_3(bl.t(), inner, ar);
+                    let (k_rl, k_cr) = (al.rows(), br.rows());
+                    let r_min = l_lr.rank().min(r_lr.rank());
+                    if r_min.saturating_mul(k_rl + k_cr) < k_rl.saturating_mul(k_cr) {
+                        let mut lr = if r_lr.rank() <= l_lr.rank() {
+                            let mut u = Mat::zeros(k_rl, r_lr.rank());
+                            gemm(u.as_mut(), false, al, mid.as_ref(), T::one());
+                            LowRank::from_mats(u, br.to_mat())
+                        } else {
+                            let mut v = Mat::zeros(k_cr, l_lr.rank());
+                            gemm(v.as_mut(), false, br, mid.as_ref().t(), T::one());
+                            LowRank::from_mats(al.to_mat(), v)
+                        };
+                        lr.truncate_to(bound)?;
+                        lr
+                    } else {
+                        let c = mul_chain_3(al, mid.as_ref(), br.t());
+                        LowRank::from_dense_truncated(c, bound)?
+                    }
+                }
+                (Leaf::LowRank(l_lr), Leaf::Dense(sr)) => {
+                    if l_lr.rank() == 0 || sr.rows() == 0 || sr.cols() == 0 {
+                        return Ok(None);
+                    }
+                    let (al, bl) = l_lr.factors();
+                    let w_t = mul_chain_3(bl.t(), inner, sr.as_ref());
+                    if l_lr.rank().saturating_mul(al.rows() + sr.cols())
+                        < al.rows().saturating_mul(sr.cols())
+                    {
+                        let w = Mat::from_fn(sr.cols(), l_lr.rank(), |i, j| w_t[(j, i)]);
+                        let mut lr = LowRank::from_mats(al.to_mat(), w);
+                        lr.truncate_to(bound)?;
+                        lr
+                    } else {
+                        let mut c = Mat::zeros(al.rows(), sr.cols());
+                        gemm(c.as_mut(), false, al, w_t.as_ref(), T::one());
+                        LowRank::from_dense_truncated(c, bound)?
+                    }
+                }
+                (Leaf::Dense(sl), Leaf::LowRank(r_lr)) => {
+                    if r_lr.rank() == 0 || sl.rows() == 0 || sl.cols() == 0 {
+                        return Ok(None);
+                    }
+                    let (ar, br) = r_lr.factors();
+                    let w = mul_chain_3(sl.as_ref(), inner, ar);
+                    if r_lr.rank().saturating_mul(sl.rows() + br.rows())
+                        < sl.rows().saturating_mul(br.rows())
+                    {
+                        let mut lr = LowRank::from_mats(w, br.to_mat());
+                        lr.truncate_to(bound)?;
+                        lr
+                    } else {
+                        let mut c = Mat::zeros(sl.rows(), br.rows());
+                        gemm(c.as_mut(), false, w.as_ref(), br.t(), T::one());
+                        LowRank::from_dense_truncated(c, bound)?
+                    }
+                }
+            };
+            if lr.rank() == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(lr.into_factors()))
+            }
+        })
+    })
+}
+
+pub(super) fn coupling_multiply_side<T: Scalar>(
+    coupling: &Held<T>,
+    transposed: bool,
+    bound: Bound,
+    apply_inner: impl FnOnce(MatRef<'_, T>) -> Mat<T>,
+    expand_inner: impl FnOnce() -> Mat<T>,
+    other_apply: impl FnOnce(MatRef<'_, T>) -> Mat<T>,
+    apply_outer: impl FnOnce(MatRef<'_, T>) -> Mat<T>,
+) -> Result<Option<MatPair<T>>, RslabError> {
+    with_full_leaf(coupling, |leaf, _| {
+        let (x_in, outer_opt) = match leaf {
+            Leaf::Dense(s) => {
+                let s_eff = if transposed {
+                    s.as_ref().t()
+                } else {
+                    s.as_ref()
+                };
+                if s_eff.rows() == 0 || s_eff.cols() == 0 {
+                    return Ok(None);
+                }
+                if s_eff.cols() <= s_eff.rows() {
+                    (expand_inner(), Some(s_eff))
+                } else {
+                    (apply_inner(s_eff.t()), None)
+                }
+            }
+            Leaf::LowRank(lr) => {
+                if lr.rank() == 0 {
+                    return Ok(None);
+                }
+                let (a, b) = lr.factors();
+                let (outer, inner) = if transposed { (b, a) } else { (a, b) };
+                (apply_inner(inner), Some(outer))
+            }
+        };
+        let w = other_apply(x_in.as_ref());
+        drop(x_in);
+        if w.col_major().iter().all(|&v| v == T::zero()) {
+            return Ok(None);
+        }
+        let qr_w = Qr::of(w);
+        let r_w = qr_w.r();
+        if r_w.rows() == 0 {
+            return Ok(None);
+        }
+        let m_mat = match outer_opt {
+            Some(outer) => {
+                let mut m = Mat::zeros(outer.rows(), r_w.rows());
+                gemm(m.as_mut(), false, outer, r_w.as_ref().t(), T::one());
+                m
+            }
+            None => Mat::from_fn(r_w.cols(), r_w.rows(), |i, j| r_w[(j, i)]),
+        };
+        let lr = LowRank::from_dense_truncated(m_mat, bound)?;
+        if lr.rank() == 0 {
+            return Ok(None);
+        }
+        let (a_t, b_t) = lr.into_factors();
+        let outer_vec = apply_outer(a_t.as_ref());
+        let other_vec = qr_w.q_times(b_t.as_ref());
+        Ok(Some((outer_vec, other_vec)))
+    })
+}
+
 pub(super) fn transform_coupling<T: Scalar>(
     coupling: &Held<T>,
     t_row: MatRef<'_, T>,
@@ -504,12 +699,12 @@ pub(super) fn transform_coupling<T: Scalar>(
     with_full_leaf(coupling, |leaf, low_precision| {
         let (kr, kc) = (t_row.rows(), t_col.rows());
         if kr == 0 || kc == 0 {
-            return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+            return Held::Full(Leaf::LowRank(LowRank::zero(kr, kc)));
         }
         match leaf {
             Leaf::Dense(s) => {
                 if s.rows() == 0 || s.cols() == 0 {
-                    return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+                    return Held::Full(Leaf::LowRank(LowRank::zero(kr, kc)));
                 }
                 if s.cols() <= s.rows() {
                     let mut u_hat = Mat::zeros(kr, s.cols());
@@ -525,7 +720,7 @@ pub(super) fn transform_coupling<T: Scalar>(
                 let (a, b) = lr.factors();
                 let r = lr.rank();
                 if r == 0 {
-                    return Held::Full(Leaf::Dense(Mat::zeros(kr, kc)));
+                    return Held::Full(Leaf::LowRank(LowRank::zero(kr, kc)));
                 }
                 let mut u_hat = Mat::zeros(kr, r);
                 gemm(u_hat.as_mut(), false, t_row, a, T::one());

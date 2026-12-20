@@ -227,6 +227,12 @@ impl<T> LowRankRef<'_, T> {
     }
 }
 
+pub(super) enum ProductResult<T> {
+    Unhandled,
+    Zero,
+    Factors(Mat<T>, Mat<T>),
+}
+
 pub(super) trait FactorStore<T: Scalar>: Sync {
     fn leaf_count(&self) -> usize;
     fn apply_add(&self, at: usize, transposed: bool, alpha: T, x: MatRef<'_, T>, y: MatMut<'_, T>);
@@ -234,6 +240,14 @@ pub(super) trait FactorStore<T: Scalar>: Sync {
     fn block_kind(&self, at: usize) -> BlockKind;
     fn dense_leaf(&self, at: usize) -> Option<&Mat<T>>;
     fn low_rank_leaf(&self, at: usize) -> Option<LowRankRef<'_, T>>;
+    fn multiply_pair(
+        &self,
+        _left: usize,
+        _right: usize,
+        _bound: Bound,
+    ) -> Result<ProductResult<T>, RslabError> {
+        Ok(ProductResult::Unhandled)
+    }
     fn take_for_factor(&self, leaf: usize) -> Result<Leaf<T>, RslabError>;
     fn take_for_solve(&self, leaf: usize, bound: Bound) -> Result<Leaf<T>, RslabError>;
     fn finish_solve(&self, block: usize, leaf: usize, solved: Leaf<T>) -> Result<(), RslabError>;
@@ -387,6 +401,11 @@ impl<T: Scalar, S: FactorStore<T>> Elimination<'_, T, S> {
             self.store.to_dense(at, transposed, out.as_mut());
             out
         };
+        match self.store.multiply_pair(left, right, self.bound)? {
+            ProductResult::Zero => return Ok(()),
+            ProductResult::Factors(u, v) => return add(u.as_ref(), v.as_ref()),
+            ProductResult::Unhandled => {}
+        }
         match (self.store.block_kind(left), self.store.block_kind(right)) {
             (BlockKind::LowRank(0), _) | (_, BlockKind::LowRank(0)) => Ok(()),
             (BlockKind::LowRank(ra), BlockKind::LowRank(rb)) if rb < ra => {

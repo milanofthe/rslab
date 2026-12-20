@@ -192,33 +192,4 @@ impl<T: Scalar> Sum<T> {
         }
         Ok(())
     }
-
-    pub(super) fn into_h2_leaf(self, bound: Bound) -> Result<Leaf<T>, RslabError> {
-        match self {
-            Sum::Factored { mut terms, .. } => {
-                if terms.rank() > 0 {
-                    terms.truncate_to(bound)?;
-                }
-                let full = terms.rows().min(terms.cols());
-                if full > 0 && terms.rank() >= full {
-                    Ok(Leaf::Dense(entries_of(&terms)))
-                } else {
-                    Ok(Leaf::LowRank(terms))
-                }
-            }
-            Sum::Dense(entries) => {
-                let (rows, cols) = (entries.rows(), entries.cols());
-                let full = rows.min(cols);
-                if full == 0 {
-                    return Ok(Leaf::LowRank(LowRank::zero(rows, cols)));
-                }
-                let compressed = LowRank::compressed(entries.clone(), bound)?;
-                if compressed.rank() >= full {
-                    Ok(Leaf::Dense(entries))
-                } else {
-                    Ok(Leaf::LowRank(compressed))
-                }
-            }
-        }
-    }
 }

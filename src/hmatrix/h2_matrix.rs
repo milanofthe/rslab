@@ -385,6 +385,19 @@ impl H2Index {
         let (first, end, block) = across[pos - 1];
         (col < end).then_some((first, block))
     }
+
+    fn bytes(&self) -> usize {
+        let usize_entries = self.band_of.len()
+            + self.row_parent.len()
+            + self.row_leaf_of.len()
+            + self.col_position.as_ref().map_or(0, Vec::len)
+            + self.col_parent.as_ref().map_or(0, Vec::len)
+            + self.col_leaf_of.as_ref().map_or(0, Vec::len);
+        let across_entries: usize = self.across.iter().map(Vec::len).sum();
+        usize_entries * std::mem::size_of::<usize>()
+            + self.across.len() * std::mem::size_of::<Vec<(usize, usize, BlockRef)>>()
+            + across_entries * std::mem::size_of::<(usize, usize, BlockRef)>()
+    }
 }
 
 pub(super) struct H2Parts<T: Scalar> {
@@ -781,15 +794,20 @@ impl<T: Scalar> H2Matrix<T> {
     }
 
     /// Total bytes occupied by every stored scalar (bases, transfers,
-    /// couplings, and near-field dense leaves).
+    /// couplings, and near-field dense leaves) plus the lazy entry-lookup
+    /// index if it has been initialized.
     pub fn bytes(&self) -> usize {
-        self.basis_bytes() + self.near_bytes() + self.far_bytes()
+        self.basis_bytes()
+            + self.near_bytes()
+            + self.far_bytes()
+            + self.index.get().map_or(0, H2Index::bytes)
     }
 
     /// Bytes that [`product`](Self::product) allocates transiently for `s`
     /// right-hand sides beside the matrix. This total covers the reordered
     /// input and output panels, the flat row and column cluster-basis
-    /// coefficient buffers, and any near-field schedule projections.
+    /// coefficient buffers, the forward-transform level scratch buffer, and
+    /// any near-field schedule projections.
     pub fn product_bytes(&self, s: usize) -> usize {
         let m = self.row_basis.tree().n();
         let n = self.col_basis().tree().n();
@@ -797,6 +815,7 @@ impl<T: Scalar> H2Matrix<T> {
             + n
             + self.row_basis.total_rank()
             + self.col_basis().total_rank()
+            + self.col_basis().forward_scratch_ranks()
             + self.near_schedule.ahead();
         scalars * s * std::mem::size_of::<T>()
     }
@@ -1238,9 +1257,41 @@ impl<T: Scalar> H2Matrix<T> {
 
     /// The diagonal of a square H2 matrix in caller unknown numbering.
     pub fn diagonal(&self) -> Vec<T> {
-        (0..self.row_basis.tree().n())
-            .map(|i| self.entry(i, i))
-            .collect()
+        let row_order = self.row_basis.tree().order();
+        let n = row_order.len();
+        let same_order = self
+            .col_basis
+            .as_ref()
+            .is_none_or(|c| c.tree().order() == row_order);
+        if !same_order {
+            return (0..n).map(|i| self.entry(i, i)).collect();
+        }
+        let mut diag = vec![T::zero(); n];
+        let mut covered = vec![false; n];
+        let mut remaining = n;
+        for (place, held) in self.near_places.iter().zip(&self.near_leaves) {
+            let start = place.row.max(place.col);
+            let end = (place.row + held.rows()).min(place.col + held.cols());
+            if start >= end {
+                continue;
+            }
+            for (offset, &u) in row_order[start..end].iter().enumerate() {
+                let pos = start + offset;
+                diag[u] = held_entry(held, pos - place.row, pos - place.col);
+                if !covered[u] {
+                    covered[u] = true;
+                    remaining -= 1;
+                }
+            }
+        }
+        if remaining > 0 {
+            for (u, &is_covered) in covered.iter().enumerate() {
+                if !is_covered {
+                    diag[u] = self.entry(u, u);
+                }
+            }
+        }
+        diag
     }
 
     /// Demotes the H2 matrix to the lower-precision scalar type `T::Low`.
