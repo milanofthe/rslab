@@ -385,18 +385,6 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
         self.leaves.iter().map(Leaf::rank).max().unwrap_or(0)
     }
 
-    pub(super) fn apply_one<Pass: SweepRule>(
-        &self,
-        r: &[T],
-        z: &mut [T],
-        passes: &[Pass],
-    ) -> Result<(), RslabError>
-    where
-        P: LeafSweep<T, Pass>,
-    {
-        self.apply_passes(r, z, 1, self.order.len(), passes)
-    }
-
     pub(super) fn apply_passes<Pass: SweepRule>(
         &self,
         r: &[T],
@@ -1245,7 +1233,7 @@ const LU_PASSES: [Sweep; 2] = [Sweep::Forward, Sweep::Backward];
 
 impl<T: Scalar> Preconditioner<T> for HLu<T> {
     fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
-        self.inner.apply_one(r, z, &LU_PASSES)
+        self.apply_block(r, z, 1, self.inner.order.len())
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {

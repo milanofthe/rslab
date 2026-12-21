@@ -1044,7 +1044,7 @@ const SYM_PASSES: [SymSweep; 3] = [SymSweep::Forward, SymSweep::Diagonal, SymSwe
 
 impl<T: Scalar> Preconditioner<T> for HLdlt<T> {
     fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
-        self.inner.apply_one(r, z, &SYM_PASSES)
+        self.apply_block(r, z, 1, self.inner.order.len())
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
