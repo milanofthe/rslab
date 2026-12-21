@@ -416,6 +416,7 @@ where
         mut mon: Option<&mut dyn FnMut(&BlockProgress<'_>) -> bool>,
         mut step: Option<&mut dyn FnMut(&StepProgress<'_>) -> bool>,
     ) -> Result<BlockKrylovResult<T>, RslabError> {
+        let _s = rsprobe::scope!("block_gmres");
         let start = self.iters;
         let mut stalled = false;
         for c in 0..self.s {
@@ -482,6 +483,7 @@ where
             let before = self.probe.and_then(|p| p());
             let held = self.basis_bytes();
             self.step()?;
+            rsprobe::progress!(DEBUG, self.iters - start, self.max_iter; "active {}", self.act.len());
             if let (Some(b), Some(a)) = (before, self.probe.and_then(|p| p())) {
                 let grown = self.basis_bytes() - held;
                 self.side = self.side.max(b.saturating_sub(a).saturating_sub(grown));
@@ -516,9 +518,11 @@ where
             .map(|r| r.unwrap_or(f64::INFINITY))
             .collect();
         let converged = final_res.iter().all(|&r| r <= tol);
+        let iters = self.iters - start;
+        rsprobe::add!("iterations", iters);
         Ok(BlockKrylovResult {
             x: self.out.clone(),
-            iters: self.iters - start,
+            iters,
             converged,
             final_res,
             stop: if converged {
@@ -801,6 +805,7 @@ where
         }
         self.op
             .apply_block(&self.panel[..k * n], &mut self.w[..k * n], k);
+        rsprobe::add!("matvecs", k);
         Ok(())
     }
 
@@ -876,6 +881,7 @@ where
             .apply_block(&self.panel[..sa * n], &mut self.z[..sa * n], sa, n)?;
         self.op
             .apply_block(&self.z[..sa * n], &mut self.w[..sa * n], sa);
+        rsprobe::add!("matvecs", sa);
         let Self {
             cols,
             act,

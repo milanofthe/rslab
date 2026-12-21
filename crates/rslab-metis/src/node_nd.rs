@@ -249,7 +249,10 @@ fn multilevel_node_bisection(
     stats: &mut MetisStats,
 ) -> Result<Vec<u8>, OrderingError> {
     let mut counters = CoarsenCounters::default();
-    let mut levels = coarsen(graph, opts, rng, &mut counters)?;
+    let mut levels = {
+        let _s = rsprobe::scope!(DEBUG, "coarsen");
+        coarsen(graph, opts, rng, &mut counters)?
+    };
     stats.n_two_hop_fallbacks += counters.n_two_hop_fallbacks;
     stats.n_levels += levels.len() as u32;
 
@@ -257,54 +260,60 @@ fn multilevel_node_bisection(
         Some(cg) => &cg.graph,
         None => graph,
     };
-    let total: i64 = coarsest.vwgt.iter().map(|&w| w as i64).sum();
-    let target = total / 2;
+    let mut labels = {
+        let _s = rsprobe::scope!(DEBUG, "bisect");
+        let total: i64 = coarsest.vwgt.iter().map(|&w| w as i64).sum();
+        let target = total / 2;
 
-    let mut best_labels: Vec<u8> = vec![PART_A; coarsest.nvtxs as usize];
-    let mut trial_labels: Vec<u8> = Vec::with_capacity(coarsest.nvtxs as usize);
-    let mut init_sc = InitScratch::new(coarsest);
-    let mut fm_ws = FmWorkspace::new(coarsest.nvtxs as usize);
-    let mut best_cut: i64 = i64::MAX;
-    let mut best_diff: i64 = i64::MAX;
-    for trial in 0..opts.niparts {
-        if trial % 2 == 0 {
-            initial_bisect_ggp_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
-        } else {
-            initial_bisect_bfs_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
+        let mut best_labels: Vec<u8> = vec![PART_A; coarsest.nvtxs as usize];
+        let mut trial_labels: Vec<u8> = Vec::with_capacity(coarsest.nvtxs as usize);
+        let mut init_sc = InitScratch::new(coarsest);
+        let mut fm_ws = FmWorkspace::new(coarsest.nvtxs as usize);
+        let mut best_cut: i64 = i64::MAX;
+        let mut best_diff: i64 = i64::MAX;
+        for trial in 0..opts.niparts {
+            if trial % 2 == 0 {
+                initial_bisect_ggp_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
+            } else {
+                initial_bisect_bfs_into(coarsest, rng, target, &mut init_sc, &mut trial_labels);
+            }
+            let cut = refine_bisection_with(
+                coarsest,
+                &mut trial_labels,
+                opts.max_imbalance,
+                opts.fm_passes,
+                &mut fm_ws,
+            );
+            stats.n_fm_passes += opts.fm_passes;
+            let a_w = crate::initial_partition::part_weight(coarsest, &trial_labels, PART_A);
+            let diff = (2 * a_w - total).abs();
+            if cut < best_cut || (cut == best_cut && diff < best_diff) {
+                best_cut = cut;
+                best_diff = diff;
+                std::mem::swap(&mut best_labels, &mut trial_labels);
+            }
         }
-        let cut = refine_bisection_with(
-            coarsest,
-            &mut trial_labels,
-            opts.max_imbalance,
-            opts.fm_passes,
-            &mut fm_ws,
-        );
+        best_labels
+    };
+
+    {
+        let _s = rsprobe::scope!(DEBUG, "refine");
+        let mut ws = Workspace::new(graph.nvtxs as usize);
+        construct_separator(coarsest, &mut labels);
+        refine_node_separator(coarsest, &mut labels, opts, rng, &mut ws);
         stats.n_fm_passes += opts.fm_passes;
-        let a_w = crate::initial_partition::part_weight(coarsest, &trial_labels, PART_A);
-        let diff = (2 * a_w - total).abs();
-        if cut < best_cut || (cut == best_cut && diff < best_diff) {
-            best_cut = cut;
-            best_diff = diff;
-            std::mem::swap(&mut best_labels, &mut trial_labels);
+
+        let mut proj: Vec<u8> = Vec::with_capacity(graph.nvtxs as usize);
+        while let Some(cg) = levels.pop() {
+            stopped(opts)?;
+            let prev_graph: &Graph = levels.last().map_or(graph, |l| &l.graph);
+            let prev_n = prev_graph.nvtxs as usize;
+            proj.clear();
+            proj.extend((0..prev_n).map(|v| labels[cg.cmap[v] as usize]));
+            std::mem::swap(&mut labels, &mut proj);
+            balance_and_refine_separator(prev_graph, &mut labels, opts, rng, &mut ws);
+            stats.n_fm_passes += opts.fm_passes;
         }
-    }
-    let mut labels = best_labels;
-
-    let mut ws = Workspace::new(graph.nvtxs as usize);
-    construct_separator(coarsest, &mut labels);
-    refine_node_separator(coarsest, &mut labels, opts, rng, &mut ws);
-    stats.n_fm_passes += opts.fm_passes;
-
-    let mut proj: Vec<u8> = Vec::with_capacity(graph.nvtxs as usize);
-    while let Some(cg) = levels.pop() {
-        stopped(opts)?;
-        let prev_graph: &Graph = levels.last().map_or(graph, |l| &l.graph);
-        let prev_n = prev_graph.nvtxs as usize;
-        proj.clear();
-        proj.extend((0..prev_n).map(|v| labels[cg.cmap[v] as usize]));
-        std::mem::swap(&mut labels, &mut proj);
-        balance_and_refine_separator(prev_graph, &mut labels, opts, rng, &mut ws);
-        stats.n_fm_passes += opts.fm_passes;
     }
 
     Ok(labels)

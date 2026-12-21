@@ -387,7 +387,9 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
                 let joined = rows.end > ((g + 1) * PANEL_BLOCK).min(view.w);
                 {
                     let _s = rsprobe::scope!(TRACE, "product");
-                    unsafe { view.fwd_own(yn, blk, rows, nr) };
+                    unsafe {
+                        view.fwd_own(yn.add(rows.start * nr), yn.add(blk.0 * nr), blk, rows, nr)
+                    };
                 }
                 if s + 1 == g {
                     ready.push(FwdTask::Tri(ti as u32, g as u32));
@@ -405,7 +407,17 @@ impl<T: Scalar> Dag for Fwd<'_, T> {
                 let acc = unsafe { self.acc.ptr().add(plan.top_acc_off[ti] * nr) };
                 {
                     let _s = rsprobe::scope!(TRACE, "product");
-                    unsafe { view.fwd_below(acc, yn, jb, je, rows, nr, s > 0) };
+                    unsafe {
+                        view.fwd_below(
+                            acc.add(rows.start * nr),
+                            yn.add(jb * nr),
+                            jb,
+                            je,
+                            rows,
+                            nr,
+                            s > 0,
+                        );
+                    }
                 }
                 if s + 1 < nd.nb {
                     if dag.close(nd.below(c, s + 1)) {
@@ -480,9 +492,15 @@ impl<T: Scalar> Bwd<'_, T> {
         // SAFETY: the chunk writes its own rows of tile `b`; inputs are final.
         unsafe {
             if inner {
-                view.bwd_in(xn, blk, rows, self.nr);
+                view.bwd_in(
+                    xn.add(rows.start * self.nr),
+                    xn.add(je * self.nr),
+                    blk,
+                    rows,
+                    self.nr,
+                );
             } else {
-                view.bwd_off(xn, g, rows, self.nr);
+                view.bwd_off(xn.add(rows.start * self.nr), g, rows, self.nr);
             }
         }
     }

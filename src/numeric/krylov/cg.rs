@@ -73,6 +73,10 @@ fn short_recurrence<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<
     settings: &KrylovSettings,
     x0: Option<&[T]>,
 ) -> Result<KrylovResult<T>, RslabError> {
+    let _s = match minimised {
+        Minimised::Error => rsprobe::scope!("cocg"),
+        Minimised::Residual => rsprobe::scope!("cocr"),
+    };
     let n = op.n();
     let mut x = start(n, b, x0)?;
     let bnorm = norm2(b);
@@ -85,6 +89,7 @@ fn short_recurrence<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<
     let (mut iters, mut breakdown) = (0, false);
     let final_res = loop {
         op.apply(&x, &mut r);
+        rsprobe::add!("matvecs", 1);
         for i in 0..n {
             r[i] = b[i] - r[i];
         }
@@ -92,10 +97,11 @@ fn short_recurrence<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<
         if res <= tol || iters >= max_iter || breakdown {
             break res;
         }
-        let (steps, broke) = work.cycle(op, precond, &mut x, &mut r, bnorm, max_iter - iters)?;
+        let (steps, broke) = work.cycle(op, precond, &mut x, &mut r, bnorm, iters, max_iter)?;
         iters += steps;
         breakdown = broke;
     };
+    rsprobe::add!("iterations", iters);
     Ok(KrylovResult::finish(x, iters, final_res, tol, breakdown))
 }
 
@@ -129,6 +135,7 @@ impl<T: Scalar> Work<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cycle<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
         &mut self,
         op: &A,
@@ -136,8 +143,10 @@ impl<T: Scalar> Work<T> {
         x: &mut [T],
         r: &mut [T],
         bnorm: f64,
-        budget: usize,
+        done: usize,
+        max_iter: usize,
     ) -> Result<(usize, bool), RslabError> {
+        let budget = max_iter - done;
         let residual = self.minimised == Minimised::Residual;
         let tol = self.tol;
         let Work {
@@ -153,6 +162,7 @@ impl<T: Scalar> Work<T> {
         p.copy_from_slice(z);
         let mut rho = if residual {
             op.apply(p, ap);
+            rsprobe::add!("matvecs", 1);
             az.copy_from_slice(ap);
             dotu(z, az)
         } else {
@@ -166,9 +176,11 @@ impl<T: Scalar> Work<T> {
             let denom = if residual {
                 precond.apply(ap, w)?;
                 op.apply(w, aw);
+                rsprobe::add!("matvecs", 1);
                 dotu(ap, w)
             } else {
                 op.apply(p, ap);
+                rsprobe::add!("matvecs", 1);
                 dotu(p, ap)
             };
             if denom == T::zero() {
@@ -182,7 +194,9 @@ impl<T: Scalar> Work<T> {
                 axpy(aw, -alpha, az);
             }
             steps += 1;
-            if norm2(r) / bnorm <= tol {
+            let res = norm2(r) / bnorm;
+            rsprobe::progress!(DEBUG, done + steps, max_iter; "residual {:.2e}", res);
+            if res <= tol {
                 break;
             }
             let rho_new = if residual {

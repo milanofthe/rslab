@@ -45,7 +45,9 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
+    let _s = rsprobe::scope!("gmres");
     let r = gmres_block(op, b, 1, precond, settings, x0, None)?;
+    rsprobe::add!("iterations", r.iters);
     Ok(KrylovResult {
         x: r.x,
         iters: r.iters,
@@ -69,6 +71,7 @@ where
     A: LinearOperator<T> + ?Sized,
     M: Preconditioner<T> + ?Sized,
 {
+    let _s = rsprobe::scope!("gmres");
     let n = op.n();
     let mut x = start(n, b, x0)?;
     let (tol, max_iter, reorth_eta) = (settings.tol, settings.max_iter, settings.tuning.reorth_eta);
@@ -108,6 +111,7 @@ where
 
     let final_res = loop {
         op.apply(&x, &mut r);
+        rsprobe::add!("matvecs", 1);
         for (ri, &bi) in r.iter_mut().zip(b) {
             *ri = bi - *ri;
         }
@@ -136,6 +140,7 @@ where
             None => {
                 let want = ncur.min(max_iter - total);
                 let (pmat, cmat, kept) = rebuild(op, precond, &mut u, n, want)?;
+                rsprobe::add!("matvecs", want);
                 total += want;
                 ncur = kept;
                 (pmat, cmat)
@@ -169,6 +174,7 @@ where
             let (vj, zj) = (&v[j * n..(j + 1) * n], &mut zb[j * n..(j + 1) * n]);
             precond.apply(vj, zj)?;
             op.apply(zj, &mut w);
+            rsprobe::add!("matvecs", 1);
             let wnorm0 = norm2(&w);
             if ncur > 0 {
                 mgs_sweep(&cmat, ncur, n, &mut w, |i, s| bmat[i * m + j] = s);
@@ -193,7 +199,9 @@ where
             qr.push(j, &raw_col);
             total += 1;
             jdim = j + 1;
-            if qr.estimate(j + 1, bnorm) <= tol {
+            let est = qr.estimate(j + 1, bnorm);
+            rsprobe::progress!(DEBUG, total, max_iter; "residual {:.2e}", est);
+            if est <= tol {
                 break;
             }
         }
@@ -253,5 +261,6 @@ where
     rec.kc = ncur;
     rec.n = n;
 
+    rsprobe::add!("iterations", total);
     Ok(KrylovResult::finish(x, total, final_res, tol, false))
 }

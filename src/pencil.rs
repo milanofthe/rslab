@@ -79,6 +79,7 @@ impl Pencil {
         a1: (&[usize], &[usize]),
         extra: (&[usize], &[usize]),
     ) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!(DEBUG, "pencil_new");
         let (a0, a1, extra) = (
             pattern("A0", a0)?,
             pattern("A1", a1)?,
@@ -119,6 +120,7 @@ impl Pencil {
     /// values. Every member factored before is a member of other values
     /// after it.
     pub fn update(&mut self, f: impl FnOnce(&mut [f64], &mut [f64])) {
+        let _s = rsprobe::scope!(DEBUG, "pencil_update");
         f(&mut self.a0, &mut self.a1);
         self.base.fill(0.0);
         for (&s, &v) in self.layout.slot().iter().zip(&self.a0) {
@@ -165,6 +167,7 @@ impl Pencil {
     /// slots run in chunks on the pool where their work is worth it, every
     /// slot summed in the order of the type docs.
     pub fn fill<T: Scalar>(&self, alpha: T, extra: &[T], out: &mut [T]) {
+        let _s = rsprobe::scope!(DEBUG, "pencil_fill");
         assert_eq!(
             out.len(),
             self.base.len(),
@@ -234,6 +237,7 @@ impl EntryRows {
         y: &mut [T],
         term: impl Fn(f64, T) -> T + Sync,
     ) {
+        let _s = rsprobe::scope!(DEBUG, "entry_rows_mul");
         assert_eq!(vals.len(), self.entries(), "EntryRows: one value per entry");
         assert!(
             x.len() == self.n() && y.len() == self.n(),

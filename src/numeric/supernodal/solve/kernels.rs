@@ -1,7 +1,7 @@
 //! This module provides the triangular, dense-panel, row-transfer, and
 //! diagonal sweep kernels.
 
-use super::{Shared, FIRST_WRITE, NONE};
+use super::{FIRST_WRITE, NONE};
 use crate::constants::{SCAN_NS_PER_ENTRY, SOLVE_GEMV_ROWS, SOLVE_RHS_TILE, TILE_ROWS};
 use crate::error::RslabError;
 use crate::numeric::ldlt::LdltPivots;
@@ -42,7 +42,8 @@ impl<'a, T: Scalar> NodeView<'a, T> {
     #[inline(always)]
     pub(super) unsafe fn fwd_own(
         &self,
-        y: *mut T,
+        dst: *mut T,
+        src: *const T,
         (jb, je, off, ld): (usize, usize, usize, usize),
         rows: std::ops::Range<usize>,
         nr: usize,
@@ -52,11 +53,11 @@ impl<'a, T: Scalar> NodeView<'a, T> {
             rows.len(),
             nr,
             je - jb,
-            y.add(rows.start * nr),
+            dst,
             true,
             self.panel.as_ptr().add(off + rows.start - jb),
             ld,
-            y.add(jb * nr),
+            src,
         );
     }
 
@@ -64,8 +65,8 @@ impl<'a, T: Scalar> NodeView<'a, T> {
     #[inline(always)]
     pub(super) unsafe fn fwd_below(
         &self,
-        t: *mut T,
-        y: *const T,
+        dst: *mut T,
+        src: *const T,
         jb: usize,
         je: usize,
         rows: std::ops::Range<usize>,
@@ -76,20 +77,20 @@ impl<'a, T: Scalar> NodeView<'a, T> {
             rows.len(),
             nr,
             je - jb,
-            t.add(rows.start * nr),
+            dst,
             add,
             self.panel
                 .as_ptr()
                 .add(self.lay.rect() + jb * self.m + rows.start),
             self.m,
-            y.add(jb * nr),
+            src,
         );
     }
 
     #[inline(always)]
     pub(super) unsafe fn bwd_off(
         &self,
-        x: *mut T,
+        dst: *mut T,
         g: *const T,
         rows: std::ops::Range<usize>,
         nr: usize,
@@ -98,7 +99,7 @@ impl<'a, T: Scalar> NodeView<'a, T> {
             rows.len(),
             nr,
             self.m,
-            x.add(rows.start * nr),
+            dst,
             true,
             self.panel
                 .as_ptr()
@@ -111,7 +112,8 @@ impl<'a, T: Scalar> NodeView<'a, T> {
     #[inline(always)]
     pub(super) unsafe fn bwd_in(
         &self,
-        x: *mut T,
+        dst: *mut T,
+        src: *const T,
         (jb, je, off, ld): (usize, usize, usize, usize),
         rows: std::ops::Range<usize>,
         nr: usize,
@@ -121,13 +123,13 @@ impl<'a, T: Scalar> NodeView<'a, T> {
             rows.len(),
             nr,
             self.w - je,
-            x.add(rows.start * nr),
+            dst,
             true,
             self.panel
                 .as_ptr()
                 .add(off + je - jb + (rows.start - jb) * ld),
             ld,
-            x.add(je * nr),
+            src,
         );
     }
 }
@@ -582,15 +584,13 @@ pub(super) fn solve_diagonal_par<T: Scalar>(
         }
     };
     let work = rspool::Work::of((f.n * nr) as f64, DIAG_RATE.of::<T>());
-    let shared = Shared(y.as_mut_ptr(), y.len());
+    let shared = rspool::Disjoint::new(y);
     rspool::ranges(pieces, work, |r| {
         let lo = snap(r.start * step);
         let hi = snap(r.end * step);
         if lo < hi {
             // SAFETY: snapped ranges are disjoint and never split a 2x2 pivot.
-            let slice = unsafe {
-                std::slice::from_raw_parts_mut(shared.ptr().add(lo * nr), (hi - lo) * nr)
-            };
+            let slice = unsafe { shared.range(lo * nr..hi * nr) };
             let _ = solve_diagonal(f, slice, nr, lo..hi);
         }
     });

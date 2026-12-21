@@ -651,6 +651,7 @@ fn factor_cm_slots<T: Scalar>(
     pivots: &mut PivotSlots<'_>,
     small: &mut Small,
 ) -> Result<(), RslabError> {
+    let _s = rsprobe::scope!(DEBUG, "dense_lu_factor");
     if TypeId::of::<T>() == TypeId::of::<f64>() && small.is_exact() {
         // SAFETY: `T` is `f64`, so the slice has identical layout.
         let data =
@@ -688,6 +689,7 @@ fn solve_cm_view<T: Scalar>(
     nrhs: usize,
     transpose: bool,
 ) {
+    let _s = rsprobe::scope!(DEBUG, "dense_lu_solve");
     if n == 0 || nrhs == 0 {
         return;
     }
@@ -911,6 +913,7 @@ pub fn solve_dense_many_into(
     out: &mut [f64],
     scratch: &mut [f64],
 ) -> Result<(), RslabError> {
+    let _s = rsprobe::scope!(DEBUG, "solve_dense");
     check_len(a.len(), n * n)?;
     check_len(b.len(), n * nrhs)?;
     check_len(out.len(), n * nrhs)?;

@@ -1040,7 +1040,10 @@ impl<T: Scalar> H2Matrix<T> {
     pub fn lu_memory_plan(&self, tol: f64, nrhs: usize) -> Result<MemoryPlan, RslabError> {
         validate_square(self)?;
         let (st, _) = build_structural_tree(self);
-        let plan = Plan::new(&st.nodes)?;
+        let plan = {
+            let _s = rsprobe::scope!(DEBUG, "plan");
+            Plan::new(&st.nodes)?
+        };
         let (panel_specs, _, _) = plan_panels(&st);
 
         let scalar_bytes = std::mem::size_of::<T>() as u64;
@@ -1120,6 +1123,7 @@ impl<T: Scalar> H2Matrix<T> {
     /// scalar rescaling. A diagonal pivot whose magnitude is at most `floor` is
     /// raised to `floor` in its own direction.
     pub fn into_lu(self, tol: f64, floor: f64) -> Result<H2Lu<T>, RslabError> {
+        let _s = rsprobe::scope!("h2_lu");
         validate_square(&self)?;
         let (st, maps) = build_structural_tree(&self);
         let (panel_specs, panel_of_node, barriers) = plan_panels(&st);
@@ -1138,7 +1142,10 @@ impl<T: Scalar> H2Matrix<T> {
         let elim_bound = Bound::Absolute(tol * (diag_sq / n.max(1) as f64).sqrt());
         let basis_opts = H2Options::new(tol);
 
-        let plan = Plan::new(&st.nodes)?;
+        let plan = {
+            let _s = rsprobe::scope!(DEBUG, "plan");
+            Plan::new(&st.nodes)?
+        };
         let (leaves, pivots, panels, raised) = {
             let store = H2Store {
                 nodes: &st.nodes,
@@ -1249,8 +1256,21 @@ impl<T: Scalar> H2Matrix<T> {
             )?);
         }
 
-        let (l_row_basis, l_col_basis, l_far) = merge_side_panels(&tree, l_panels, &basis_opts)?;
-        let (u_row_basis, u_col_basis, u_far) = merge_side_panels(&tree, u_panels, &basis_opts)?;
+        let (l_row_basis, l_col_basis, l_far, u_row_basis, u_col_basis, u_far) = {
+            let _s = rsprobe::scope!(DEBUG, "merge");
+            let (l_row_basis, l_col_basis, l_far) =
+                merge_side_panels(&tree, l_panels, &basis_opts)?;
+            let (u_row_basis, u_col_basis, u_far) =
+                merge_side_panels(&tree, u_panels, &basis_opts)?;
+            (
+                l_row_basis,
+                l_col_basis,
+                l_far,
+                u_row_basis,
+                u_col_basis,
+                u_far,
+            )
+        };
 
         let mut far_couplings = Vec::with_capacity(l_far.len() + u_far.len());
         for (orig_idx, fb) in l_far.into_iter().chain(u_far) {
@@ -1258,7 +1278,7 @@ impl<T: Scalar> H2Matrix<T> {
             far_couplings.push(fb);
         }
 
-        Ok(H2Lu::from_parts(H2LuParts {
+        let h2_lu = H2Lu::from_parts(H2LuParts {
             order: tree.order().to_vec(),
             bases: [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
             nodes: st.nodes,
@@ -1269,7 +1289,9 @@ impl<T: Scalar> H2Matrix<T> {
             orig_to_near: &orig_to_near,
             orig_to_far: &orig_to_far,
             raised,
-        }))
+        });
+        rsprobe::max!(DEBUG, "max_rank", h2_lu.max_rank());
+        Ok(h2_lu)
     }
 
     /// Factors this square or symmetric [`H2Matrix`] natively into an [`H2Lu`]

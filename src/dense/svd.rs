@@ -673,6 +673,7 @@ fn bidiag_core<T: Scalar>(
 }
 
 fn svd_tall<T: Scalar>(a: MatRef<'_, T>, need_v: bool) -> Result<SvdParts<T>, RslabError> {
+    let _s = rsprobe::scope!(DEBUG, "dense_svd");
     let mut g = a.to_mat();
     if g.col_major().iter().any(|x| !x.is_finite()) {
         return Err(RslabError::NotConverged {
