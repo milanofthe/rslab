@@ -27,15 +27,15 @@ pub fn qr_triangle<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Result<Vec<T
 
 /// The solution `X` of least norm among those that minimize the Frobenius
 /// norm of `A X - B` (`a` `rows x cols`, `b` `rows x nrhs`, `X` `cols x nrhs`,
-/// all row-major). The QR factorization of `[A B]` in the order of the columns
-/// turns the problem into that of the triangle `R` of `A` and the rows of
-/// `Q^H B` next to it, which has the same solutions. The QR factorization of
-/// `R` with column pivoting decides the rank: it ends where the Frobenius norm
-/// of the columns left is at the rounding of `R`, its unit roundoff times its
-/// Frobenius norm, which is that of `A`. Where it keeps every column, `X` is
-/// its solution, and otherwise `V S^+ U^H (Q^H B)` of the [`svd`] of `R` over
-/// the singular values within that rank. `DimensionMismatch` where `a` or `b`
-/// has another size, `NotConverged` as [`svd`].
+/// all row-major). The QR factorization `A = Q R` turns the problem into that
+/// of the triangle `R` of `A` and the top `min(rows, cols)` rows of `Q^H B`,
+/// which has the same solutions. The QR factorization of `R` with column
+/// pivoting decides the rank: it ends where the Frobenius norm of the columns
+/// left is at the rounding of `R`, its unit roundoff times its Frobenius norm,
+/// which is that of `A`. Where it keeps every column, `X` is its solution, and
+/// otherwise `V S^+ U^H (Q^H B)` of the [`svd`] of `R` over the singular
+/// values within that rank. `DimensionMismatch` where `a` or `b` has another
+/// size, `NotConverged` as [`svd`].
 ///
 /// ```
 /// let x: Vec<f64> = rslab::dense::least_squares(&[1.0, 1.0, 1.0], 3, 1, &[1.0, 2.0, 6.0], 1).unwrap();
@@ -52,17 +52,12 @@ pub fn least_squares<T: Scalar>(
 ) -> Result<Vec<T>, RslabError> {
     check(a.len(), rows * cols)?;
     check(b.len(), rows * nrhs)?;
-    let joined = Mat::from_fn(rows, cols + nrhs, |i, j| {
-        if j < cols {
-            a[i * cols + j]
-        } else {
-            b[i * nrhs + j - cols]
-        }
-    });
-    let reduced = Qr::of(joined).r();
+    let qr_a = Qr::of(from_row_major(a, rows, cols));
+    let triangle = qr_a.r();
+    let mut qb = from_row_major(b, rows, nrhs);
+    qr_a.apply_reflectors(&mut qb, true);
     let top = rows.min(cols);
-    let triangle = Mat::from_fn(top, cols, |i, j| reduced[(i, j)]);
-    let b = Mat::from_fn(top, nrhs, |i, j| reduced[(i, cols + j)]);
+    let b = Mat::from_fn(top, nrhs, |i, j| qb[(i, j)]);
     let qr = Qr::pivoted(triangle.clone(), Bound::Relative(0.0));
     if qr.rank() == cols {
         return Ok(to_row_major(&qr.least_squares(b.as_ref())));

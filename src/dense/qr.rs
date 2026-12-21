@@ -548,7 +548,7 @@ fn apply_householder_reflectors<T: Scalar>(
 }
 
 impl<T: Scalar> Qr<T> {
-    fn apply_reflectors(&self, x: &mut Mat<T>, forward: bool) {
+    pub(crate) fn apply_reflectors(&self, x: &mut Mat<T>, forward: bool) {
         apply_householder_reflectors(&self.reduced, &self.reflects, x, forward);
     }
 
