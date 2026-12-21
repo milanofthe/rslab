@@ -7,7 +7,7 @@ use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{gather_columns, Ordered, ScalarRates};
+use crate::parallel::{gather_columns_into, scatter_columns_into, Ordered, ScalarRates, Scratch};
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, map, map_owned, Work};
 
@@ -241,10 +241,21 @@ impl ClusterTree {
         self.cluster_blocks(admissible, false)
     }
 
-    /// The blocks that a matrix in symmetric storage holds on this tree
-    /// ([`HMatrix::build_symmetric`]), as [`blocks`](Self::blocks) gives
-    /// those of a full one.
+    /// The blocks that a matrix in symmetric triangle storage holds on this tree
+    /// ([`HMatrix::build_triangle`]), splitting the larger side when one side
+    /// is a leaf.
     pub fn blocks_of_a_triangle(
+        &self,
+        admissible: impl Fn(usize, usize) -> bool,
+    ) -> Vec<(usize, usize, bool)> {
+        let mut places = Vec::new();
+        between((self, self), &admissible, (0, 0), true, &mut places);
+        places
+    }
+
+    /// The blocks that a factorable symmetric matrix holds on this tree
+    /// ([`HMatrix::build_symmetric`]), matching [`blocks`](Self::blocks).
+    pub fn blocks_symmetric(
         &self,
         admissible: impl Fn(usize, usize) -> bool,
     ) -> Vec<(usize, usize, bool)> {
@@ -600,6 +611,7 @@ pub struct HMatrix<T: Scalar> {
     pub(super) places: Vec<Place>,
     schedule: Schedule,
     index: std::sync::OnceLock<Index>,
+    scratch: Scratch<(Vec<T>, Vec<T>)>,
 }
 
 impl<T: Scalar> LinearOperator<T> for HMatrix<T> {
@@ -688,6 +700,22 @@ impl<T: Scalar> HMatrix<T> {
         Self::build_square(tree, source, true)
     }
 
+    /// The matrix of a symmetric `source` on `tree`, `A = A^T` without a
+    /// conjugation, in half the memory using unbalanced leaf splitting
+    /// ([`ClusterTree::blocks_of_a_triangle`]). Suited to operator matrices on
+    /// grouped trees with unequal layer depths; [`ldlt`](Self::ldlt) and
+    /// [`lu`](Self::lu) fail on it.
+    pub fn build_triangle(
+        tree: &ClusterTree,
+        source: &impl BlockSource<T>,
+    ) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!("hmatrix_build");
+        let mut places = Vec::new();
+        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
+        between((tree, tree), &admissible, (0, 0), true, &mut places);
+        Self::filled((tree, tree), source, &places, true)
+    }
+
     /// The matrix of `source` between two trees: the rows are the unknowns
     /// of `rows` and the columns those of `cols`, which number two sets of
     /// unknowns of their own. The source takes a row cluster of the first
@@ -742,6 +770,7 @@ impl<T: Scalar> HMatrix<T> {
             mirrored,
             schedule: Schedule::new(trees.0.n(), &places, &leaves, mirrored),
             index: std::sync::OnceLock::new(),
+            scratch: Scratch::default(),
             nodes: Vec::new(),
             leaves,
             places,
@@ -774,6 +803,7 @@ impl<T: Scalar> HMatrix<T> {
             places,
             schedule,
             index: std::sync::OnceLock::new(),
+            scratch: Scratch::default(),
         }
     }
 
@@ -843,6 +873,7 @@ impl<T: Scalar> HMatrix<T> {
             places: self.places.clone(),
             schedule,
             index: std::sync::OnceLock::new(),
+            scratch: Scratch::default(),
         })
     }
 
@@ -865,6 +896,7 @@ impl<T: Scalar> HMatrix<T> {
             places: self.places.clone(),
             schedule: self.schedule.clone(),
             index: std::sync::OnceLock::new(),
+            scratch: Scratch::default(),
         }
     }
 
@@ -1064,6 +1096,38 @@ pub(super) fn apply_precond_block<T: Scalar>(
     in_the_order_of(order, r, s, solved, z)
 }
 
+pub(super) fn apply_precond_block_in<T: Scalar>(
+    order: &[usize],
+    r: &[T],
+    z: &mut [T],
+    s: usize,
+    n: usize,
+    scratch: &Scratch<Vec<T>>,
+    solved: impl FnOnce(MatMut<'_, T>) -> Result<(), RslabError>,
+) -> Result<(), RslabError> {
+    if n != order.len() {
+        return Err(RslabError::DimensionMismatch {
+            expected: order.len(),
+            got: n,
+        });
+    }
+    for (got, expected) in [(r.len(), n * s), (z.len(), n * s)] {
+        if got != expected {
+            return Err(RslabError::DimensionMismatch { expected, got });
+        }
+    }
+    scratch.with(|buf| {
+        if buf.len() < n * s {
+            buf.resize(n * s, T::zero());
+        }
+        let cols = &mut buf[..n * s];
+        gather_columns_into(r, order, cols, |_, entry| entry);
+        solved(MatMut::from_col_major(cols, n, s))?;
+        scatter_columns_into(cols, order, z);
+        Ok(())
+    })
+}
+
 pub(super) fn in_the_order_of<T: Scalar>(
     order: &[usize],
     x: &[T],
@@ -1077,16 +1141,11 @@ pub(super) fn in_the_order_of<T: Scalar>(
             return Err(RslabError::DimensionMismatch { expected, got });
         }
     }
-    let mut columns = Mat::from_col_major(n, s, gather_columns(x, order, |_, entry| entry));
+    let mut raw = vec![T::zero(); n * s];
+    gather_columns_into(x, order, &mut raw, |_, entry| entry);
+    let mut columns = Mat::from_col_major(n, s, raw);
     solved(&mut columns)?;
-    let work = Work::of(y.len() as f64, COPY_RATE.of::<T>());
-    chunks_mut(y, n, work, |first, part| {
-        for (c, column) in (first..).zip(part.chunks_mut(n)) {
-            for (p, &unknown) in order.iter().enumerate() {
-                column[unknown] = columns[(p, c)];
-            }
-        }
-    });
+    scatter_columns_into(columns.col_major(), order, y);
     Ok(())
 }
 
@@ -1107,16 +1166,34 @@ impl<T: Scalar> HMatrix<T> {
             }
         }
         let moved = |entries: usize| Work::of(entries as f64, COPY_RATE.of::<T>());
-        let columns = Mat::from_col_major(n, s, gather_columns(x, from, |_, entry| entry));
-        let mut product = Mat::zeros(m, s);
-        let (places, leaves) = (&self.places, &self.leaves);
-        self.schedule
-            .apply_add(places, leaves, T::one(), columns.as_ref(), product.as_mut());
-        let (product, position) = (product.col_major(), &self.position);
-        chunks_mut(y, 1, moved(m * s), |first, part| {
-            for (at, entry) in (first..).zip(part) {
-                *entry = product[at - at % m + position[at % m]];
+        self.scratch.with(|(col_buf, prod_buf)| {
+            if col_buf.len() < n * s {
+                col_buf.resize(n * s, T::zero());
             }
+            if prod_buf.len() < m * s {
+                prod_buf.resize(m * s, T::zero());
+            }
+            let cols = &mut col_buf[..n * s];
+            gather_columns_into(x, from, cols, |_, entry| entry);
+            let prod = &mut prod_buf[..m * s];
+            chunks_mut(prod, m.max(1), moved(m * s), |_, part| part.fill(T::zero()));
+            let (places, leaves) = (&self.places, &self.leaves);
+            self.schedule.apply_add(
+                places,
+                leaves,
+                T::one(),
+                MatRef::from_col_major(cols, n, s),
+                MatMut::from_col_major(prod, m, s),
+            );
+            let position = &self.position;
+            chunks_mut(y, m.max(1), moved(m * s), |first, part| {
+                for (c, dst_col) in (first..).zip(part.chunks_exact_mut(m)) {
+                    let src_col = &prod[c * m..(c + 1) * m];
+                    for (dst, &pos) in dst_col.iter_mut().zip(position) {
+                        *dst = src_col[pos];
+                    }
+                }
+            });
         });
         Ok(())
     }

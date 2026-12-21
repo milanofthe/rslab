@@ -236,7 +236,7 @@ impl<T: Scalar> H2Lu<T> {
         let [l_row_basis, l_col_basis, u_row_basis, u_col_basis] = bases;
         let mut off_diag: Vec<Option<OffDiagBlock>> = (0..nodes.len()).map(|_| None).collect();
         let mut leaf_subset = Vec::new();
-        for_each_off_diag_coupling(&nodes, |coupling_node, origin| {
+        for_each_off_diag_coupling(&nodes, |coupling_node, origin, _| {
             leaf_subset.clear();
             collect_leaves(&nodes, coupling_node, &mut leaf_subset);
             let mut near_indices = Vec::new();
@@ -260,6 +260,7 @@ impl<T: Scalar> H2Lu<T> {
                     &near_places,
                     &near_leaves,
                     &near_indices,
+                    false,
                 );
                 (sched.slabs_len() > 1).then(|| Box::new(sched))
             } else {

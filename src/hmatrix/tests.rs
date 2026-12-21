@@ -1256,10 +1256,19 @@ fn symmetric_between_and_reads<T: Sample>() {
     assert_eq!(
         src_c
             .tree
-            .blocks_of_a_triangle(|r, c| BlockSource::<T>::admissible(&src_c, r, c))
+            .blocks_symmetric(|r, c| BlockSource::<T>::admissible(&src_c, r, c))
             .len(),
         half_c.leaves.len()
     );
+    let tri_c = HMatrix::<T>::build_triangle(&src_c.tree, &src_c).unwrap();
+    assert_eq!(
+        src_c
+            .tree
+            .blocks_of_a_triangle(|r, c| BlockSource::<T>::admissible(&src_c, r, c))
+            .len(),
+        tri_c.leaves.len()
+    );
+    assert!(distance(&Mat::from_fn(n, n, |i, j| tri_c.entry(i, j)), &exact_c) <= bound_c);
 
     let between = Between::scattered(CROSS_TOL);
     let (m, k) = (between.at.0.len(), between.at.1.len());
