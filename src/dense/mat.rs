@@ -170,7 +170,11 @@ impl<T> IndexMut<(usize, usize)> for Mat<T> {
     }
 }
 
-pub(crate) struct MatRef<'a, T> {
+/// A borrowed strided view of a dense matrix of scalars.
+///
+/// The view stores row and column strides so transposes ([`Self::t`]) and
+/// submatrices ([`Self::sub`]) require no copy.
+pub struct MatRef<'a, T> {
     ptr: *const T,
     rows: usize,
     cols: usize,
@@ -190,7 +194,11 @@ impl<T> Copy for MatRef<'_, T> {}
 unsafe impl<T: Sync> Send for MatRef<'_, T> {}
 unsafe impl<T: Sync> Sync for MatRef<'_, T> {}
 
-pub(crate) struct MatMut<'a, T> {
+/// A mutably borrowed strided view of a dense matrix of scalars.
+///
+/// The view stores row and column strides so transposes ([`Self::t`]) and
+/// submatrices ([`Self::sub`]) require no copy.
+pub struct MatMut<'a, T> {
     ptr: *mut T,
     rows: usize,
     cols: usize,
@@ -210,7 +218,10 @@ fn offset(i: usize, j: usize, rs: isize, cs: isize) -> isize {
 }
 
 impl<'a, T: Scalar> MatRef<'a, T> {
-    pub(crate) fn from_col_major(data: &'a [T], rows: usize, cols: usize) -> Self {
+    /// Views `data` as a `rows x cols` column-major matrix.
+    ///
+    /// Panics if `data.len() != rows * cols`.
+    pub fn from_col_major(data: &'a [T], rows: usize, cols: usize) -> Self {
         assert_eq!(
             data.len(),
             rows * cols,
@@ -226,11 +237,20 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         }
     }
 
-    pub(crate) fn rows(self) -> usize {
+    /// Views `data` as a `rows x cols` row-major matrix.
+    ///
+    /// Panics if `data.len() != rows * cols`.
+    pub fn from_row_major(data: &'a [T], rows: usize, cols: usize) -> Self {
+        Self::from_col_major(data, cols, rows).t()
+    }
+
+    /// Returns the number of rows in the view.
+    pub fn rows(self) -> usize {
         self.rows
     }
 
-    pub(crate) fn cols(self) -> usize {
+    /// Returns the number of columns in the view.
+    pub fn cols(self) -> usize {
         self.cols
     }
 
@@ -255,7 +275,8 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         })
     }
 
-    pub(crate) fn t(self) -> Self {
+    /// Returns the unconjugated transpose of the view without copying.
+    pub fn t(self) -> Self {
         MatRef {
             rows: self.cols,
             cols: self.rows,
@@ -265,7 +286,10 @@ impl<'a, T: Scalar> MatRef<'a, T> {
         }
     }
 
-    pub(crate) fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
+    /// Returns the `nr x nc` submatrix starting at row `r0` and column `c0`.
+    ///
+    /// Panics if `r0 + nr > self.rows()` or `c0 + nc > self.cols()`.
+    pub fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
         assert!(
             r0 + nr <= self.rows && c0 + nc <= self.cols,
             "rows {r0}..{} and columns {c0}..{} of {} x {}",
@@ -309,7 +333,10 @@ impl<'a, T: Scalar> MatRef<'a, T> {
 }
 
 impl<'a, T: Scalar> MatMut<'a, T> {
-    pub(crate) fn from_col_major(data: &'a mut [T], rows: usize, cols: usize) -> Self {
+    /// Views `data` as a mutable `rows x cols` column-major matrix.
+    ///
+    /// Panics if `data.len() != rows * cols`.
+    pub fn from_col_major(data: &'a mut [T], rows: usize, cols: usize) -> Self {
         assert_eq!(
             data.len(),
             rows * cols,
@@ -325,11 +352,20 @@ impl<'a, T: Scalar> MatMut<'a, T> {
         }
     }
 
-    pub(crate) fn rows(&self) -> usize {
+    /// Views `data` as a mutable `rows x cols` row-major matrix.
+    ///
+    /// Panics if `data.len() != rows * cols`.
+    pub fn from_row_major(data: &'a mut [T], rows: usize, cols: usize) -> Self {
+        Self::from_col_major(data, cols, rows).t()
+    }
+
+    /// Returns the number of rows in the view.
+    pub fn rows(&self) -> usize {
         self.rows
     }
 
-    pub(crate) fn cols(&self) -> usize {
+    /// Returns the number of columns in the view.
+    pub fn cols(&self) -> usize {
         self.cols
     }
 
@@ -377,11 +413,15 @@ impl<'a, T: Scalar> MatMut<'a, T> {
         }
     }
 
-    pub(crate) fn t(self) -> Self {
+    /// Returns the unconjugated transpose of the mutable view without copying.
+    pub fn t(self) -> Self {
         Self::unique(self.shared().t())
     }
 
-    pub(crate) fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
+    /// Returns the mutable `nr x nc` submatrix starting at row `r0` and column `c0`.
+    ///
+    /// Panics if `r0 + nr > self.rows()` or `c0 + nc > self.cols()`.
+    pub fn sub(self, r0: usize, nr: usize, c0: usize, nc: usize) -> Self {
         Self::unique(self.shared().sub(r0, nr, c0, nc))
     }
 
@@ -462,7 +502,26 @@ pub(crate) fn add<T: Scalar>(mut dst: MatMut<'_, T>, scale: T, src: MatRef<'_, T
     }
 }
 
-pub(crate) fn gemm<T: Scalar>(
+/// Computes `dst <- dst + beta * a * b` when `keep` is true, or `dst <- beta * a * b`
+/// when `keep` is false, on the calling thread through the shared pure-Rust GEMM backend.
+///
+/// Panics if the matrix dimensions are incompatible.
+///
+/// ```
+/// use rslab::dense::{gemm, MatMut, MatRef};
+/// let a = [1.0, 2.0, 3.0, 4.0];
+/// let b = [5.0, 6.0];
+/// let mut c = [0.0; 2];
+/// gemm(
+///     MatMut::from_col_major(&mut c, 2, 1),
+///     false,
+///     MatRef::from_row_major(&a, 2, 2),
+///     MatRef::from_col_major(&b, 2, 1),
+///     1.0,
+/// );
+/// assert_eq!(c, [17.0, 39.0]);
+/// ```
+pub fn gemm<T: Scalar>(
     dst: MatMut<'_, T>,
     keep: bool,
     a: MatRef<'_, T>,
@@ -472,7 +531,11 @@ pub(crate) fn gemm<T: Scalar>(
     product(dst, keep, (a, false), (b, false), beta)
 }
 
-pub(crate) fn gemm_conj<T: Scalar>(
+/// Computes `dst <- dst + beta * conj(a) * b` when `keep` is true, or
+/// `dst <- beta * conj(a) * b` when `keep` is false, on the calling thread.
+///
+/// Panics if the matrix dimensions are incompatible.
+pub fn gemm_conj<T: Scalar>(
     dst: MatMut<'_, T>,
     keep: bool,
     a: MatRef<'_, T>,

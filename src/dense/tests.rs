@@ -543,3 +543,49 @@ fn roots_validate_slice_lengths() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn public_gemm_views_handle_layouts_submatrices_and_conjugation() {
+    let i = Complex::new(0.0, 1.0);
+    let a = [i, Complex::new(2.0, 0.0), Complex::new(3.0, 0.0), i];
+    let b = [
+        Complex::new(0.0, 0.0),
+        i,
+        Complex::new(1.0, 0.0),
+        Complex::new(0.0, 0.0),
+    ];
+    let mut out = [Complex::new(10.0, 0.0); 4];
+    crate::dense::gemm(
+        crate::dense::MatMut::from_col_major(&mut out, 4, 1).sub(1, 2, 0, 1),
+        false,
+        crate::dense::MatRef::from_col_major(&a, 2, 2).t(),
+        crate::dense::MatRef::from_col_major(&b, 4, 1).sub(1, 2, 0, 1),
+        Complex::new(1.0, 0.0),
+    );
+    assert_eq!(out[0], Complex::new(10.0, 0.0));
+    assert_eq!(out[1], Complex::new(1.0, 0.0));
+    assert_eq!(out[2], Complex::new(0.0, 4.0));
+    assert_eq!(out[3], Complex::new(10.0, 0.0));
+
+    crate::dense::gemm_conj(
+        crate::dense::MatMut::from_col_major(&mut out, 4, 1).sub(1, 2, 0, 1),
+        true,
+        crate::dense::MatRef::from_col_major(&a, 2, 2),
+        crate::dense::MatRef::from_col_major(&b, 4, 1).sub(1, 2, 0, 1),
+        Complex::new(1.0, 0.0),
+    );
+    assert_eq!(out[1], Complex::new(5.0, 0.0));
+    assert_eq!(out[2], Complex::new(0.0, 5.0));
+
+    let rm_a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let cm_b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+    let mut rm_c = [0.0; 4];
+    crate::dense::gemm(
+        crate::dense::MatMut::from_row_major(&mut rm_c, 2, 2),
+        false,
+        crate::dense::MatRef::from_row_major(&rm_a, 2, 3),
+        crate::dense::MatRef::from_col_major(&cm_b, 3, 2),
+        1.0,
+    );
+    assert_eq!(rm_c, [50.0, 68.0, 122.0, 167.0]);
+}
