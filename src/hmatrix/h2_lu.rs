@@ -13,7 +13,7 @@ use crate::dense::mat::{MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, join, threads, Work};
+use rspool::{chunks_mut, join, ranges_init, threads, Disjoint, Work};
 
 use super::basis::{BasisBuf, ClusterBasis, H2Options, RawFar};
 use super::coupling::{
@@ -93,6 +93,7 @@ impl<T: Scalar> HLu<T> {
     /// Lower (`L`) and upper (`U`) far-field blocks receive separate row and
     /// column cluster bases so their ranks do not inflate each other.
     pub fn into_h2(self, tree: &ClusterTree, opts: &H2Options) -> Result<H2Lu<T>, RslabError> {
+        let _s = rsprobe::scope!("h2_lu_compress");
         validate_tree_order(tree, &self.order)?;
         if self.nodes.is_empty() {
             return Err(RslabError::InvalidInput(
@@ -173,7 +174,7 @@ impl<T: Scalar> HLu<T> {
             }
         }
 
-        Ok(H2Lu::from_parts(H2LuParts {
+        let h2_lu = H2Lu::from_parts(H2LuParts {
             order: self.order,
             bases: [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
             nodes: self.nodes,
@@ -184,7 +185,9 @@ impl<T: Scalar> HLu<T> {
             orig_to_near: &orig_to_near,
             orig_to_far: &orig_to_far,
             raised: self.raised,
-        }))
+        });
+        rsprobe::max!(DEBUG, "max_rank", h2_lu.max_rank());
+        Ok(h2_lu)
     }
 }
 
@@ -581,12 +584,22 @@ impl<T: Scalar> H2Lu<T> {
                     c0 += w;
                 }
             }
-            chunks_mut(&mut tasks, 1, dispatch, |_, part| {
-                let mut local = (Vec::new(), Vec::new());
-                for (ids, c0, w, dst) in part {
-                    self.apply_far_row(ids, x_hat, (*c0, *w), dst.rb_mut(), &mut local);
-                }
-            });
+            let n_tasks = tasks.len();
+            let tasks_disjoint = Disjoint::new(&mut tasks);
+            ranges_init(
+                n_tasks,
+                dispatch,
+                || (Vec::new(), Vec::new()),
+                |local, r| {
+                    local.0.clear();
+                    local.1.clear();
+                    // SAFETY: the ranges of a section are disjoint.
+                    let part = unsafe { tasks_disjoint.range(r) };
+                    for (ids, c0, w, dst) in part {
+                        self.apply_far_row(ids, x_hat, (*c0, *w), dst.rb_mut(), local);
+                    }
+                },
+            );
             return;
         }
 
@@ -608,14 +621,24 @@ impl<T: Scalar> H2Lu<T> {
         if !current.is_empty() {
             buckets.push(current);
         }
-        chunks_mut(&mut buckets, 1, dispatch, |_, part| {
-            let mut local = (Vec::new(), Vec::new());
-            for bucket in part {
-                for (ids, dst) in bucket {
-                    self.apply_far_row(ids, x_hat, (0, cols), dst.rb_mut(), &mut local);
+        let n_buckets = buckets.len();
+        let buckets_disjoint = Disjoint::new(&mut buckets);
+        ranges_init(
+            n_buckets,
+            dispatch,
+            || (Vec::new(), Vec::new()),
+            |local, r| {
+                local.0.clear();
+                local.1.clear();
+                // SAFETY: the ranges of a section are disjoint.
+                let part = unsafe { buckets_disjoint.range(r) };
+                for bucket in part {
+                    for (ids, dst) in bucket {
+                        self.apply_far_row(ids, x_hat, (0, cols), dst.rb_mut(), local);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     fn apply_off_diag(
@@ -922,6 +945,7 @@ impl<T: Scalar> Preconditioner<T> for H2Lu<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!("h2_lu_apply");
         apply_precond_block(&self.order, r, z, s, n, |x| {
             let mut l_work = SweepWork {
                 x_hat: BasisBuf::zeros(&self.l_col_basis, s),

@@ -583,6 +583,7 @@ impl<T: Scalar> HMatrix<T> {
     /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
     /// block do not have the sizes of its clusters.
     pub fn build(tree: &ClusterTree, source: &impl BlockSource<T>) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!("hmatrix_build");
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
         shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
@@ -611,6 +612,7 @@ impl<T: Scalar> HMatrix<T> {
         tree: &ClusterTree,
         source: &impl BlockSource<T>,
     ) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!("hmatrix_build");
         let mut places = Vec::new();
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
         between((tree, tree), &admissible, (0, 0), true, &mut places);
@@ -633,6 +635,7 @@ impl<T: Scalar> HMatrix<T> {
         cols: &ClusterTree,
         source: &impl BlockSource<T>,
     ) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!("hmatrix_build");
         let mut places = Vec::new();
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
         between((rows, cols), &admissible, (0, 0), false, &mut places);
@@ -651,6 +654,11 @@ impl<T: Scalar> HMatrix<T> {
             .into_iter()
             .map(Held::Full)
             .collect();
+        rsprobe::max!(
+            DEBUG,
+            "max_rank",
+            leaves.iter().map(Held::rank).max().unwrap_or(0)
+        );
         let places: Vec<Place> = clusters
             .iter()
             .map(|&(rows, cols, _)| Place {
@@ -923,6 +931,7 @@ impl<T: Scalar> HMatrix<T> {
     /// Fails with [`RslabError::DimensionMismatch`] where `x` or `y` do not
     /// have these lengths.
     pub fn product(&self, x: &[T], y: &mut [T], s: usize) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!("hmatrix_apply");
         let from = self.columns.as_deref().unwrap_or(&self.order);
         let (m, n) = (self.order.len(), from.len());
         for (got, expected) in [(x.len(), n * s), (y.len(), m * s)] {

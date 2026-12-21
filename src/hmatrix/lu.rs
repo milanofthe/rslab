@@ -818,7 +818,7 @@ fn eliminated<T: Scalar>(
         };
     }
     let schedules = build_coupling_schedules(&nodes, &places, &leaves);
-    Ok(HLu {
+    let hlu = HLu {
         order,
         nodes,
         leaves,
@@ -826,7 +826,9 @@ fn eliminated<T: Scalar>(
         schedules,
         pivots,
         raised,
-    })
+    };
+    rsprobe::max!(DEBUG, "max_rank", hlu.max_rank());
+    Ok(hlu)
 }
 
 impl<T: Scalar> HLu<T> {
@@ -854,6 +856,7 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!("hlu_apply");
         let factors = Factors {
             blocks: Blocks {
                 nodes: &self.nodes,

@@ -453,6 +453,7 @@ impl<T: Scalar> HMatrix<T> {
         col_tree: &ClusterTree,
         opts: &H2Options,
     ) -> Result<H2Matrix<T>, RslabError> {
+        let _s = rsprobe::scope!("h2_build");
         validate_tree_order(row_tree, &self.order)?;
         let col_order = self.columns.as_deref().unwrap_or(&self.order);
         validate_tree_order(col_tree, col_order)?;
@@ -496,6 +497,14 @@ impl<T: Scalar> HMatrix<T> {
             self.mirrored,
         );
 
+        rsprobe::max!(
+            DEBUG,
+            "max_rank",
+            row_basis
+                .max_rank()
+                .max(col_basis.as_ref().map_or(0, ClusterBasis::max_rank))
+        );
+
         Ok(H2Matrix {
             row_basis,
             col_basis,
@@ -519,6 +528,7 @@ impl<T: Scalar> H2Matrix<T> {
         mirrored: bool,
         opts: &H2Options,
     ) -> Result<Self, RslabError> {
+        let _s = rsprobe::scope!("h2_build");
         let mut far_specs: Vec<Clusters> = Vec::new();
         let mut near_specs: Vec<Clusters> = Vec::new();
         for &spec in clusters {
@@ -572,6 +582,14 @@ impl<T: Scalar> H2Matrix<T> {
             trees.0.clusters().len(),
             far.iter().map(|b| (b.row, b.col)),
             mirrored,
+        );
+
+        rsprobe::max!(
+            DEBUG,
+            "max_rank",
+            row_basis
+                .max_rank()
+                .max(col_basis.as_ref().map_or(0, ClusterBasis::max_rank))
         );
 
         Ok(H2Matrix {
@@ -1242,6 +1260,7 @@ impl<T: Scalar> H2Matrix<T> {
     /// deterministic coupling multiply, top-down backward transform) plus the
     /// near-field dense schedule.
     pub fn product(&self, x: &[T], y: &mut [T], s: usize) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!("h2_apply");
         let row_order = self.row_basis.tree().order();
         let col_order = self.col_basis().tree().order();
         let (m, n) = (row_order.len(), col_order.len());

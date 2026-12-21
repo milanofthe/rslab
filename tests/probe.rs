@@ -2,14 +2,18 @@
 //! scopes, its counts as measures at them, its log lines as events there. A
 //! setting the chosen path does not read is a WARN event the record keeps.
 
+use num_complex::Complex64;
+use rslab::hmatrix::{H2Matrix, H2Options, HMatrix};
 use rslab::{
-    CscMatrix, GeneralCsc, KluSymbolic, LdltSolver, LdltSymbolic, LuSymbolic, OrderingMethod,
+    cocg, cocr, gmres, AutoSolver, CscMatrix, GeneralCsc, KluSymbolic, KrylovSettings, LdltSolver,
+    LdltSymbolic, LuSolver, LuSymbolic, NoPreconditioner, OrderingMethod, Pencil, Preconditioner,
     Settings,
 };
 use rsprobe::{Buffer, Context, Kind, Level};
 
 pub mod common;
 use common::grid::{grid2d_general, grid2d_lower};
+use common::hmatrix::GridKernel;
 
 fn grid_lower(k: usize) -> CscMatrix<f64> {
     grid2d_lower(k, 4.5, -1.0)
@@ -156,10 +160,21 @@ fn a_factorization_and_its_solves_write_no_line_at_info_and_debug() {
         .build();
     let (sym, unsym) = (grid_lower(20), grid_unsym(20));
     let b = vec![1.0; sym.n];
+    let (tree, kernel) = GridKernel::new(12, 12, 12, true);
+    let hn = tree.n();
+    let hb = vec![Complex64::new(1.0, 0.0); hn];
+    let mut hy = vec![Complex64::new(0.0, 0.0); hn];
     {
         let _on = ctx.enter();
         let f = LdltSolver::factor(&sym, &Settings::default()).unwrap();
         f.solve(&b).unwrap();
+
+        let lu = LuSolver::factor(&unsym, &Settings::default()).unwrap();
+        lu.solve(&b).unwrap();
+
+        let auto = AutoSolver::factor(&unsym, &Settings::default()).unwrap();
+        auto.solve(&b).unwrap();
+
         let s = Settings::default();
         let mut k = KluSymbolic::analyze(&unsym, &s)
             .unwrap()
@@ -167,9 +182,146 @@ fn a_factorization_and_its_solves_write_no_line_at_info_and_debug() {
             .unwrap();
         k.refactor(&unsym).unwrap();
         k.solve(&b).unwrap();
+
+        let h = HMatrix::build(&tree, &kernel).unwrap();
+        h.product(&hb, &mut hy, 1).unwrap();
+        let hlu = h.lu(1e-3, 0.0).unwrap();
+        hlu.apply(&hb, &mut hy).unwrap();
+        let h2_lu_from_hlu = hlu.into_h2(&tree, &H2Options::new(1e-3)).unwrap();
+        h2_lu_from_hlu.apply(&hb, &mut hy).unwrap();
+
+        let h2 = H2Matrix::build(&tree, &kernel, &H2Options::new(1e-4)).unwrap();
+        h2.product(&hb, &mut hy, 1).unwrap();
+        let h2_lu = h2.lu(1e-3, 0.0).unwrap();
+        h2_lu.apply(&hb, &mut hy).unwrap();
+
+        let ks = KrylovSettings::default().with_tol(1e-6).with_max_iter(40);
+        gmres(&unsym, &b, &NoPreconditioner, &ks, None).unwrap();
+        cocg(&sym, &b, &NoPreconditioner, &ks, None).unwrap();
+        cocr(&sym, &b, &NoPreconditioner, &ks, None).unwrap();
     }
     for level in [Level::INFO, Level::DEBUG] {
         assert_eq!(tally.at(level), 0, "{:?}", tally.sites(level));
+    }
+}
+
+#[test]
+fn krylov_hmatrix_metis_dense_and_pencil_record_scopes() {
+    let tally = rsprobe::Tally::default();
+    let ctx = Context::builder()
+        .threshold(Level::DEBUG)
+        .sink(tally.clone())
+        .build();
+    let (sym, unsym) = (grid_lower(20), grid_unsym(12));
+    let b_sym = vec![1.0; sym.n];
+    let b_unsym = vec![1.0; unsym.n];
+    let (tree, kernel) = GridKernel::new(12, 12, 12, true);
+    let hn = tree.n();
+    let hb = vec![Complex64::new(1.0, 0.0); hn];
+    let mut hy = vec![Complex64::new(0.0, 0.0); hn];
+    {
+        let _on = ctx.enter();
+
+        let nd_opts = Settings::default().with_ordering(OrderingMethod::MetisND);
+        LdltSymbolic::analyze(&sym, &nd_opts).unwrap();
+
+        let ks = KrylovSettings::default().with_tol(1e-6).with_max_iter(40);
+        let g = gmres(&unsym, &b_unsym, &NoPreconditioner, &ks, None).unwrap();
+        assert!(g.iters > 0);
+        let cg = cocg(&sym, &b_sym, &NoPreconditioner, &ks, None).unwrap();
+        assert!(cg.iters > 0);
+        let cr = cocr(&sym, &b_sym, &NoPreconditioner, &ks, None).unwrap();
+        assert!(cr.iters > 0);
+
+        let h = HMatrix::build(&tree, &kernel).unwrap();
+        h.product(&hb, &mut hy, 1).unwrap();
+        let hlu = h.lu(1e-3, 0.0).unwrap();
+        hlu.apply(&hb, &mut hy).unwrap();
+        let h2_lu_from_hlu = hlu.into_h2(&tree, &H2Options::new(1e-3)).unwrap();
+        h2_lu_from_hlu.apply(&hb, &mut hy).unwrap();
+
+        let h2 = H2Matrix::build(&tree, &kernel, &H2Options::new(1e-4)).unwrap();
+        h2.product(&hb, &mut hy, 1).unwrap();
+        let h2_lu = h2.lu(1e-3, 0.0).unwrap();
+        h2_lu.apply(&hb, &mut hy).unwrap();
+
+        let mut packed = [4.0, 1.0, 1.0, 3.0];
+        let mut pivots = [0usize; 2];
+        let mut out = [0.0; 2];
+        let dlu = rslab::dense::DenseLu::factor_in_place(2, &mut packed, &mut pivots).unwrap();
+        dlu.solve_into(&[1.0, 2.0], &mut out).unwrap();
+        let mut scratch = vec![0.0; rslab::dense::solve_dense_scratch_len(2, 1)];
+        rslab::dense::solve_dense_into(
+            &[4.0, 1.0, 1.0, 3.0],
+            &[1.0, 2.0],
+            2,
+            &mut out,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let mut pencil =
+            Pencil::new(2, (&[0, 1], &[0, 1]), (&[0, 1], &[0, 1]), (&[], &[])).unwrap();
+        pencil.update(|a0, a1| {
+            a0.copy_from_slice(&[2.0, 3.0]);
+            a1.copy_from_slice(&[1.0, 1.0]);
+        });
+        let mut vals = vec![0.0; pencil.layout().nnz()];
+        pencil.fill(2.0, &[], &mut vals);
+        let mut y_row = vec![0.0; 2];
+        pencil
+            .a0_rows()
+            .mul_into(pencil.a0(), &[1.0, 2.0], &mut y_row);
+    }
+
+    for level in [Level::INFO, Level::DEBUG] {
+        assert_eq!(tally.at(level), 0, "{:?}", tally.sites(level));
+    }
+
+    let r = ctx.record();
+    let has = |path: &[&str]| {
+        r.find(path)
+            .unwrap_or_else(|| panic!("expected scope {path:?}"))
+    };
+    let gm = has(&["gmres"]);
+    assert!(r.nodes[gm as usize].get("iterations") > 0);
+    let bgm = has(&["gmres", "block_gmres"]);
+    assert!(r.nodes[bgm as usize].get("matvecs") > 0);
+
+    for name in ["cocg", "cocr"] {
+        let id = has(&[name]);
+        assert!(r.nodes[id as usize].get("iterations") > 0, "{name}");
+        assert!(r.nodes[id as usize].get("matvecs") > 0, "{name}");
+    }
+
+    let hb_node = has(&["hmatrix_build"]);
+    assert!(r.nodes[hb_node as usize].get("max_rank") > 0);
+    has(&["hmatrix_apply"]);
+    has(&["hlu"]);
+    has(&["hlu_apply"]);
+
+    let h2b_node = has(&["h2_build"]);
+    assert!(r.nodes[h2b_node as usize].get("max_rank") > 0);
+    has(&["h2_apply"]);
+    let h2lu_node = has(&["h2_lu"]);
+    assert!(r.nodes[h2lu_node as usize].get("max_rank") > 0);
+    has(&["h2_lu_compress"]);
+    has(&["h2_lu_apply"]);
+
+    for sub in ["coarsen", "bisect", "refine"] {
+        has(&["analyze", "ordering", "nested dissection", sub]);
+    }
+
+    for name in [
+        "dense_lu_factor",
+        "dense_lu_solve",
+        "solve_dense",
+        "pencil_new",
+        "pencil_update",
+        "pencil_fill",
+        "entry_rows_mul",
+    ] {
+        has(&[name]);
     }
 }
 

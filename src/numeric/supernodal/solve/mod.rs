@@ -341,19 +341,30 @@ impl<T: Scalar> SolvePlan<T> {
         for blk @ (jb, je, _, _) in nd.lay.blocks() {
             nd.tri_block::<false>(&mut yb[jb * nr..je * nr], blk, nr);
             if je < nd.w {
+                let (solved, rest) = yb.split_at_mut(je * nr);
+                let src = &solved[jb * nr..je * nr];
                 if par {
                     let own = self.node_chunks(true, nd.w - je, je - jb, nr);
-                    let yp = Shared(yb.as_mut_ptr(), yb.len());
+                    let below = rspool::Disjoint::new(rest);
                     run_chunks(own, |i| {
                         let r = chunk_rows(i, own, nd.w - je, nr);
                         // SAFETY: a chunk writes its own rows of `yb` (below `je`); the
                         // block's solved rows `jb..je` and the panel are only read.
-                        unsafe { nd.fwd_own(yp.ptr(), blk, je + r.start..je + r.end, nr) }
+                        unsafe {
+                            let dst = below.range(r.start * nr..r.end * nr);
+                            nd.fwd_own(
+                                dst.as_mut_ptr(),
+                                src.as_ptr(),
+                                blk,
+                                je + r.start..je + r.end,
+                                nr,
+                            );
+                        }
                     });
                 } else {
                     let _s = rsprobe::scope!(TRACE, "product");
                     // SAFETY: writes rows `je..nd.w`, reads `jb..je`.
-                    unsafe { nd.fwd_own(yb.as_mut_ptr(), blk, je..nd.w, nr) };
+                    unsafe { nd.fwd_own(rest.as_mut_ptr(), src.as_ptr(), blk, je..nd.w, nr) };
                 }
             }
         }
@@ -363,23 +374,43 @@ impl<T: Scalar> SolvePlan<T> {
         grow(t, nd.m * nr);
         if par {
             let below = self.node_chunks(true, nd.m, nd.w, nr);
-            let (yp, tp) = (
-                Shared(yb.as_mut_ptr(), yb.len()),
-                Shared(t.as_mut_ptr(), t.len()),
-            );
+            let tp = rspool::Disjoint::new(t);
+            let yb: &[T] = yb;
             run_chunks(below, |i| {
                 let r = chunk_rows(i, below, nd.m, nr);
+                // SAFETY: a chunk writes its own rows of `t`; the solved rows of `yb`
+                // and the panel are only read.
+                let dst = unsafe { tp.range(r.start * nr..r.end * nr) };
                 for (b, (jb, je, _, _)) in nd.lay.blocks().enumerate() {
-                    // SAFETY: a chunk writes its own rows of `t`; the solved rows of `yb`
-                    // and the panel are only read.
-                    unsafe { nd.fwd_below(tp.ptr(), yp.ptr(), jb, je, r.clone(), nr, b > 0) }
+                    // SAFETY: `dst` covers `r`, `yb[jb * nr..je * nr]` is read-only.
+                    unsafe {
+                        nd.fwd_below(
+                            dst.as_mut_ptr(),
+                            yb[jb * nr..].as_ptr(),
+                            jb,
+                            je,
+                            r.clone(),
+                            nr,
+                            b > 0,
+                        );
+                    }
                 }
             });
         } else {
             let _s = rsprobe::scope!(TRACE, "product");
             for (b, (jb, je, _, _)) in nd.lay.blocks().enumerate() {
                 // SAFETY: writes `t[..nd.m * nr]`, reads `yb` and `panel`.
-                unsafe { nd.fwd_below(t.as_mut_ptr(), yb.as_ptr(), jb, je, 0..nd.m, nr, b > 0) };
+                unsafe {
+                    nd.fwd_below(
+                        t.as_mut_ptr(),
+                        yb[jb * nr..].as_ptr(),
+                        jb,
+                        je,
+                        0..nd.m,
+                        nr,
+                        b > 0,
+                    );
+                }
             }
         }
     }
@@ -394,13 +425,16 @@ impl<T: Scalar> SolvePlan<T> {
         let xb = &mut x[nd.c0 * nr..(nd.c0 + nd.w) * nr];
         if nd.m > 0 {
             if par {
-                let xp = Shared(xb.as_mut_ptr(), xb.len());
+                let xp = rspool::Disjoint::new(xb);
                 let count = self.node_chunks(true, nd.w, nd.m, nr);
                 run_chunks(count, |q| {
                     let r = chunk_rows(q, count, nd.w, nr);
                     // SAFETY: the chunk writes its own rows of the node; the panel and
                     // the gathered rows are only read.
-                    unsafe { nd.bwd_off(xp.ptr(), g.as_ptr(), r, nr) }
+                    unsafe {
+                        let dst = xp.range(r.start * nr..r.end * nr);
+                        nd.bwd_off(dst.as_mut_ptr(), g.as_ptr(), r, nr);
+                    }
                 });
             } else {
                 let _s = rsprobe::scope!(TRACE, "product");
@@ -410,19 +444,31 @@ impl<T: Scalar> SolvePlan<T> {
         }
         for blk @ (jb, je, _, _) in nd.lay.blocks().rev() {
             if je < nd.w {
+                let (above, solved) = xb.split_at_mut(je * nr);
                 if par {
-                    let xp = Shared(xb.as_mut_ptr(), xb.len());
+                    let xp = rspool::Disjoint::new(above);
                     let count = self.node_chunks(true, je - jb, nd.w - je, nr);
                     run_chunks(count, |q| {
                         let rows = tile_chunk_rows(q, count, jb, je, nr);
                         // SAFETY: the chunk writes its own rows of `jb..je`, rows `je..w`
                         // are read: disjoint.
-                        unsafe { nd.bwd_in(xp.ptr(), blk, rows, nr) }
+                        unsafe {
+                            let dst = xp.range(rows.start * nr..rows.end * nr);
+                            nd.bwd_in(dst.as_mut_ptr(), solved.as_ptr(), blk, rows, nr);
+                        }
                     });
                 } else {
                     let _s = rsprobe::scope!(TRACE, "product");
                     // SAFETY: writes rows `jb..je`, reads `je..nd.w`.
-                    unsafe { nd.bwd_in(xb.as_mut_ptr(), blk, jb..je, nr) };
+                    unsafe {
+                        nd.bwd_in(
+                            above[jb * nr..].as_mut_ptr(),
+                            solved.as_ptr(),
+                            blk,
+                            jb..je,
+                            nr,
+                        );
+                    }
                 }
             }
             nd.tri_block::<true>(&mut xb[jb * nr..je * nr], blk, nr);

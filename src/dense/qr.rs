@@ -240,10 +240,12 @@ fn downdate_norm<T: Scalar>(pivot_val: T, partial: &mut f64, reference: f64) -> 
 
 impl<T: Scalar> Qr<T> {
     pub(crate) fn of(a: Mat<T>) -> Self {
+        let _s = rsprobe::scope!(DEBUG, "dense_qr");
         Self::reduce_unpivoted(a)
     }
 
     pub(crate) fn pivoted(a: Mat<T>, bound: Bound) -> Self {
+        let _s = rsprobe::scope!(DEBUG, "dense_qr_pivoted");
         Self::reduce_pivoted(a, bound)
     }
 
@@ -551,6 +553,7 @@ impl<T: Scalar> Qr<T> {
     }
 
     pub(crate) fn least_squares(&self, b: MatRef<'_, T>) -> Mat<T> {
+        let _s = rsprobe::scope!(DEBUG, "dense_qr_solve");
         let (m, k, rank) = (self.reduced.rows(), self.reduced.cols(), self.rank());
         assert_eq!(b.rows(), m, "a row for each row of the matrix");
         let mut z = b.to_mat();

@@ -1,5 +1,6 @@
 pub mod constants;
 pub mod grid;
+pub mod hmatrix;
 pub mod pool;
 pub mod residual;
 

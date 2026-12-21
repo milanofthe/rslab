@@ -473,33 +473,34 @@ fn contract(
         x_rest = xr;
         a_rest = ar;
         w_rest = wr;
-        jobs.push(ContractJob {
+        jobs.push(std::sync::Mutex::new(ContractJob {
             c0,
             c1,
             deg,
             adj,
             wgt,
             count: 0,
-        });
+        }));
     }
     let work = rspool::Work::ns(f64::INFINITY);
-    rspool::chunks_mut(&mut jobs, 1, work, |_, part| {
-        let mut table = MergeTable::default();
-        for job in part.iter_mut() {
-            let mut out = EdgeBuf {
-                adj: job.adj,
-                wgt: job.wgt,
-                len: 0,
-            };
-            for c in job.c0..job.c1 {
+    rspool::ranges_init(blocks, work, MergeTable::default, |table, r| {
+        for slot in &jobs[r] {
+            let mut job = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let (c0, c1) = (job.c0, job.c1);
+            let ContractJob { deg, adj, wgt, .. } = &mut *job;
+            let mut out = EdgeBuf { adj, wgt, len: 0 };
+            for c in c0..c1 {
                 let before = out.len;
                 table.merge(fine, cmap, head, next, c, &mut out);
-                job.deg[c - job.c0] = (out.len - before) as i32;
+                deg[c - c0] = (out.len - before) as i32;
             }
             job.count = out.len;
         }
     });
-    let counts: Vec<usize> = jobs.into_iter().map(|job| job.count).collect();
+    let counts: Vec<usize> = jobs
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()).count)
+        .collect();
     let mut len = 0usize;
     for (b, count) in counts.into_iter().enumerate() {
         let src = block_starts[b];

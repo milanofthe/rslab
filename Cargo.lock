@@ -1244,6 +1244,7 @@ version = "2.0.0"
 dependencies = [
  "rslab-ordering-core",
  "rspool",
+ "rsprobe",
 ]
 
 [[package]]
