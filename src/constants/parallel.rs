@@ -108,14 +108,6 @@ pub const SCAN_NS_PER_ENTRY: f32 = 1.0;
 /// Contract: timing.
 pub const SORT_NS_PER_ENTRY: f32 = 10.0;
 
-/// Updaters of a supernode from which their release after its
-/// factorization runs on the pool (updaters).
-/// Used by: `supernodal::forest::ll_forest`.
-/// Why: the wide top-of-tree frees are disjoint and worth spreading; a
-/// short list is cheaper on the calling thread.
-/// Contract: timing.
-pub const FREE_PAR_MIN_UPDATERS: usize = 64;
-
 /// ns per entry of the symmetrized pattern a fill-reducing ordering takes
 /// (ns per entry).
 /// Used by: `symbolic::race` (whether the candidates run side by side).
@@ -123,15 +115,6 @@ pub const FREE_PAR_MIN_UPDATERS: usize = 64;
 /// Machine: an estimate, not measured at run time.
 /// Contract: timing.
 pub const ORDER_NS_PER_ENTRY: f32 = 50.0;
-
-/// ns per vertex of a nested-dissection subproblem, from which its two
-/// sides are ordered side by side (ns per vertex).
-/// Used by: `symbolic::ordering_graph` (`MetisOptions::parallel_min_vertices`
-/// left unset).
-/// Why: a multilevel bisection with refinement and the recursion below it.
-/// Machine: a prior; the section cost it is set against is measured.
-/// Contract: timing.
-pub const ND_NS_PER_VERTEX: f32 = 1_000.0;
 
 /// ns per adjacency entry of a coarse-graph contraction, from which a level
 /// contracts in parallel blocks (ns per entry).
@@ -143,7 +126,7 @@ pub const ND_NS_PER_VERTEX: f32 = 1_000.0;
 pub const CONTRACT_NS_PER_ENTRY: f32 = 10.0;
 
 /// Entries per chunk of the parallel zero fill of a new factor (entries).
-/// Used by: `supernodal::panel::PanelArena::new_in`.
+/// Used by: `supernodal::panel::PanelArena::zero_slot`.
 /// Why: the factor is often hundreds of MB (41 ms serial on a 465 MB
 /// factor); 64k entries per chunk keep the scheduling overhead negligible.
 /// Contract: timing.

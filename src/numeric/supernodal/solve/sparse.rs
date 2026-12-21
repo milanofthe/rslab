@@ -345,7 +345,6 @@ impl<T: Scalar> SolvePlan<T> {
         debug_assert!(bj.nodes.windows(2).all(|n| n[0] < n[1]));
         let (li, lj) = (bi.cols.len(), bj.cols.len());
         let mut out = vec![T::zero(); li * lj];
-        let mode = gemm::Parallelism::None;
         let (mut p, mut q) = (0, 0);
         while p < bi.nodes.len() && q < bj.nodes.len() {
             let (s, t) = (bi.nodes[p], bj.nodes[q]);
@@ -383,7 +382,7 @@ impl<T: Scalar> SolvePlan<T> {
                     false,
                     false,
                     false,
-                    mode,
+                    false,
                 );
             }
             p += 1;

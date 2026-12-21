@@ -508,7 +508,6 @@ pub(crate) fn product<T: Scalar>(
         }
         return;
     }
-    let parallelism = gemm::Parallelism::None;
     // SAFETY: the views describe valid matrices of these sizes and strides;
     // `dst` holds its entries uniquely, so neither factor overlaps it.
     unsafe {
@@ -531,7 +530,7 @@ pub(crate) fn product<T: Scalar>(
             false,
             conj_a,
             conj_b,
-            parallelism,
+            false,
         )
     }
 }

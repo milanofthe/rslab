@@ -390,7 +390,7 @@ pub(super) fn panel_project<T: Scalar>(
             // rs=1, cs=n) are valid non-overlapping submatrices; `out` is `cols x q`
             // row-major (`rs=q, cs=1`).
             unsafe {
-                T::gemm(
+                crate::dense::gemm_backend::gemm(
                     cols,
                     q,
                     rows,
@@ -409,7 +409,7 @@ pub(super) fn panel_project<T: Scalar>(
                     false,
                     true,
                     false,
-                    gemm::Parallelism::None,
+                    false,
                 );
             }
         }
@@ -467,7 +467,7 @@ pub(super) fn panel_subtract<T: Scalar>(
         } else {
             // SAFETY: chunk `ci` uniquely owns rows `r0..r0 + rows` of all `q` columns of `w`.
             unsafe {
-                T::gemm(
+                crate::dense::gemm_backend::gemm(
                     rows,
                     q,
                     cols,
@@ -486,7 +486,7 @@ pub(super) fn panel_subtract<T: Scalar>(
                     false,
                     false,
                     false,
-                    gemm::Parallelism::None,
+                    false,
                 );
             }
         }

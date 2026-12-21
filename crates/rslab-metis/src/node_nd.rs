@@ -76,6 +76,8 @@ impl AtomicStats {
     }
 }
 
+static ND_RATE: rspool::Rate = rspool::Rate::new(crate::constants::ND_NS_PER_VERTEX);
+
 // https://github.com/milanofthe/rslab/issues/291
 fn child_seed(seed: u64, which: u64) -> u64 {
     SplitMix::new(seed ^ which.wrapping_mul(crate::rng::GOLDEN_GAMMA)).next_u64()
@@ -116,9 +118,14 @@ pub(crate) fn nd_order(
             })
             .collect()
     };
+    let total_vertices: usize = work
+        .iter()
+        .filter(|(sub, _, _, _)| sub.nvtxs > 1)
+        .map(|(sub, _, _, _)| sub.nvtxs as usize)
+        .sum();
     let results: Vec<Result<(), OrderingError>> = rspool::map_owned(
         work,
-        rspool::Work::ns(f64::INFINITY),
+        rspool::Work::of(total_vertices as f64, &ND_RATE),
         |(sub, vtx_map, offset, seed)| {
             nd_subproblem(sub, vtx_map, offset, seed, opts, &writer, &acc)
         },

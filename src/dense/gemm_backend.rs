@@ -12,18 +12,18 @@ static GEMM_RATE: crate::parallel::ScalarRates =
     crate::parallel::ScalarRates::new(crate::constants::GEMM_NS_PER_FLOP);
 
 #[inline]
-pub(crate) fn gemm_work<T: Scalar>(flops: f64) -> rspool::Work<'static> {
-    rspool::Work::of(flops, GEMM_RATE.of::<T>())
+pub(crate) fn gemm_rate<T: Scalar>() -> &'static rspool::Rate {
+    GEMM_RATE.of::<T>()
 }
 
-/// See the module docs; the arguments are those of `gemm::gemm`.
-///
-/// # Safety
-/// The pointers and strides must describe valid, non-overlapping matrices
-/// of the given sizes (the contract of `gemm::gemm`).
+#[inline]
+pub(crate) fn gemm_work<T: Scalar>(flops: f64) -> rspool::Work<'static> {
+    rspool::Work::of(flops, gemm_rate::<T>())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub unsafe fn gemm<T: Scalar>(
+pub(crate) unsafe fn gemm<T: Scalar>(
     m: usize,
     n: usize,
     k: usize,
@@ -42,11 +42,10 @@ pub unsafe fn gemm<T: Scalar>(
     conj_dst: bool,
     conj_lhs: bool,
     conj_rhs: bool,
-    mode: gemm::Parallelism,
+    parallel: bool,
 ) {
-    let parallel = !matches!(mode, gemm::Parallelism::None) && rspool::threads() > 1;
-    let one = gemm::Parallelism::Rayon(1);
-    if parallel {
+    let one = gemm::Parallelism::None;
+    if parallel && rspool::threads() > 1 {
         let per = GEMM_PIECE_MIN_COLS;
         let work = gemm_work::<T>((m as f64) * (n as f64) * (k as f64));
         let (dst, lhs, rhs) = (Ptr(dst), Ptr(lhs as *mut T), Ptr(rhs as *mut T));

@@ -15,7 +15,6 @@ pub(super) unsafe fn lower_tile_gemm<T: Scalar>(
     lhs_cs: isize,
     rhs: *const T,
     rhs_rs: isize,
-    par_cdiv: usize,
 ) {
     debug_assert!(ncols <= m);
     debug_assert!(tmp.len() >= m * ncols);
@@ -23,11 +22,6 @@ pub(super) unsafe fn lower_tile_gemm<T: Scalar>(
     while c0 < ncols {
         let tw = SCHUR_TILE.min(ncols - c0);
         let mrows = m - c0;
-        let par = if (mrows as u128) * (tw as u128) * (k as u128) >= par_cdiv as u128 {
-            gemm::Parallelism::Rayon(0)
-        } else {
-            gemm::Parallelism::None
-        };
         crate::dense::gemm_backend::gemm(
             mrows,
             tw,
@@ -47,7 +41,7 @@ pub(super) unsafe fn lower_tile_gemm<T: Scalar>(
             false,
             false,
             false,
-            par,
+            false,
         );
         c0 += tw;
     }

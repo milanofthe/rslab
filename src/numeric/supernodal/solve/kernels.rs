@@ -555,7 +555,7 @@ unsafe fn rhs_gemm<T: Scalar, const TRANS_A: bool, const SUB: bool>(
         false,
         false,
         false,
-        gemm::Parallelism::None,
+        false,
     );
 }
 

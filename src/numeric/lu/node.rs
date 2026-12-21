@@ -1270,7 +1270,7 @@ pub(super) fn lu_ll_factor_node<T: Scalar>(
                                         false,
                                         false,
                                         false,
-                                        gemm::Parallelism::None,
+                                        false,
                                     );
                                 },
                             );
