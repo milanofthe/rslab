@@ -637,7 +637,7 @@ impl<T: Scalar> H2Matrix<T> {
     ) -> Result<Self, RslabError> {
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
+        shape(tree, &admissible, (0, 0), false, &mut nodes, &mut places);
         Self::build_streaming((tree, tree), source, &places, false, opts)
     }
 

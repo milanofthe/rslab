@@ -115,7 +115,7 @@ impl<'a> Plan<'a> {
             cols: node.cols as u32,
             kids: match node.kind {
                 Kind::Split(kids) => Some(kids.map(|k| k as u32)),
-                Kind::Leaf(_) => None,
+                Kind::SymSplit(_) | Kind::Leaf(_) => None,
             },
         });
         let mut plan = Plan {
@@ -132,7 +132,7 @@ impl<'a> Plan<'a> {
     pub(super) fn halves(&self, at: usize) -> Option<[usize; 4]> {
         match self.nodes.get(at)?.kind {
             Kind::Split(kids) => Some(kids),
-            Kind::Leaf(_) => None,
+            Kind::SymSplit(_) | Kind::Leaf(_) => None,
         }
     }
 
@@ -189,6 +189,11 @@ impl<'a> Plan<'a> {
     ) -> Result<u32, RslabError> {
         let [first, upper, lower, second] = match self.nodes[diagonal].kind {
             Kind::Split(kids) => kids,
+            Kind::SymSplit(_) => {
+                return Err(RslabError::InvalidInput(
+                    "an unsymmetric LU plan met a symmetric split".to_string(),
+                ));
+            }
             Kind::Leaf(leaf) => {
                 for (left, right) in pending {
                     self.update(diagonal, diagonal, left, right, gate);
@@ -239,7 +244,7 @@ impl<'a> Plan<'a> {
                 );
                 return Ok(());
             }
-            (Kind::Leaf(_), Kind::Split(_)) => {
+            (Kind::Leaf(_), Kind::Split(_)) | (Kind::SymSplit(_), _) | (_, Kind::SymSplit(_)) => {
                 return Err(RslabError::InvalidInput(
                     "a block has halves where one of its clusters has none".to_string(),
                 ))

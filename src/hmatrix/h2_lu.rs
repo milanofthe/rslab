@@ -304,6 +304,7 @@ impl<T: Scalar> H2Lu<T> {
                     }
                 }
                 Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+                Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
             };
         }
 

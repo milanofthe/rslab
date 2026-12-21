@@ -435,6 +435,7 @@ fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<
                 }
                 (count, sc)
             }
+            Kind::SymSplit(_) => (0, 0),
         };
     }
 
@@ -765,6 +766,7 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
                     },
                 );
             }
+            Kind::SymSplit(_) => {}
         }
     }
 
@@ -785,6 +787,7 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
                     self.to_dense(c, t, o);
                 });
             }
+            Kind::SymSplit(_) => {}
         }
     }
 

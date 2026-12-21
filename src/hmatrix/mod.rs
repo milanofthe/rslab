@@ -32,6 +32,7 @@ mod h2_lu;
 mod h2_matrix;
 #[cfg(test)]
 mod h2_tests;
+mod ldlt;
 mod low_rank;
 mod lu;
 mod matrix;
@@ -48,6 +49,7 @@ pub use cross::cross;
 pub use geometry::{Bounds, Halving};
 pub use h2_lu::H2Lu;
 pub use h2_matrix::H2Matrix;
+pub use ldlt::HLdlt;
 pub use low_rank::LowRank;
 pub use lu::HLu;
 pub use matrix::{BlockSource, Entries, HMatrix};

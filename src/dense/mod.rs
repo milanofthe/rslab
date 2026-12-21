@@ -10,6 +10,7 @@ pub(crate) mod eig;
 pub(crate) mod gemm_backend;
 mod general;
 pub(crate) mod hessenberg;
+pub(crate) mod ldlt;
 pub(crate) mod lu;
 pub(crate) mod mat;
 #[cfg(test)]

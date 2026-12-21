@@ -102,6 +102,11 @@ fn sweep_node<T: Scalar>(
             return Ok(());
         }
         Kind::Split(kids) => kids,
+        Kind::SymSplit(_) => {
+            return Err(RslabError::InvalidInput(
+                "an unsymmetric LU sweep met a symmetric split".to_string(),
+            ));
+        }
     };
     let (x0, x1) = x.split_rows(nodes[kids[0]].rows);
     let (coupling, transposed) = match pass {
@@ -701,7 +706,7 @@ impl<T: Scalar> HMatrix<T> {
     }
 }
 
-fn cut_held<T: Scalar>(held: Held<T>, bound: Bound) -> Result<Leaf<T>, RslabError> {
+pub(super) fn cut_held<T: Scalar>(held: Held<T>, bound: Bound) -> Result<Leaf<T>, RslabError> {
     let mut leaf = held.full();
     if let Leaf::LowRank(block) = &mut leaf {
         block.truncate_to(bound)?;
@@ -710,8 +715,7 @@ fn cut_held<T: Scalar>(held: Held<T>, bound: Bound) -> Result<Leaf<T>, RslabErro
 }
 
 impl<T: Scalar> HMatrix<T> {
-    fn lu_setup(&self, tol: f64) -> Result<(Bound, Work<'static>), RslabError> {
-        self.holds_every_block()?;
+    pub(super) fn diagonal_bound(&self, tol: f64) -> (Bound, Work<'static>) {
         let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
         let _s = rsprobe::scope!(DEBUG, "scale");
         let (mut diagonal, mut open) = (Vec::new(), vec![0]);
@@ -719,6 +723,7 @@ impl<T: Scalar> HMatrix<T> {
             match self.nodes.get(at).map(|node| node.kind) {
                 Some(Kind::Leaf(leaf)) => diagonal.push(leaf),
                 Some(Kind::Split(kids)) => open.extend([kids[0], kids[3]]),
+                Some(Kind::SymSplit(kids)) => open.extend([kids[0], kids[2]]),
                 None => {}
             }
         }
@@ -731,10 +736,16 @@ impl<T: Scalar> HMatrix<T> {
         });
         let squares: f64 = norms.iter().map(|norm| norm * norm).sum();
         let bound = Bound::Absolute(tol * (squares / self.order.len().max(1) as f64).sqrt());
-        Ok((bound, entries))
+        (bound, entries)
     }
+
+    fn lu_setup(&self, tol: f64) -> Result<(Bound, Work<'static>), RslabError> {
+        self.holds_every_block()?;
+        Ok(self.diagonal_bound(tol))
+    }
+
     fn holds_every_block(&self) -> Result<(), RslabError> {
-        if self.nodes.is_empty() {
+        if self.mirrored || self.nodes.is_empty() {
             return Err(RslabError::InvalidInput(
                 "the LU takes a square matrix on one tree that holds every block".into(),
             ));
@@ -747,6 +758,11 @@ pub(super) fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
     match nodes[at].kind {
         Kind::Leaf(leaf) => out.push(leaf),
         Kind::Split(kids) => {
+            for kid in kids {
+                collect_leaves(nodes, kid, out);
+            }
+        }
+        Kind::SymSplit(kids) => {
             for kid in kids {
                 collect_leaves(nodes, kid, out);
             }
@@ -815,6 +831,7 @@ fn eliminated<T: Scalar>(
                 .get()
                 .map_or_else(|| leaves[leaf].stored(), |lu| lu.n() * lu.n()),
             Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+            Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
         };
     }
     let schedules = build_coupling_schedules(&nodes, &places, &leaves);

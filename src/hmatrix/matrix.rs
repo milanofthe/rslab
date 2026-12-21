@@ -86,6 +86,7 @@ pub(super) enum Leaf<T> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Kind {
     Split([usize; 4]),
+    SymSplit([usize; 3]),
     Leaf(usize),
 }
 
@@ -131,6 +132,7 @@ pub(super) fn shape(
     tree: &ClusterTree,
     admissible: &impl Fn(usize, usize) -> bool,
     (rows, cols): (usize, usize),
+    triangle: bool,
     nodes: &mut Vec<Node>,
     places: &mut Vec<Clusters>,
 ) -> usize {
@@ -146,9 +148,15 @@ pub(super) fn shape(
     });
     match clusters[rows].children.zip(clusters[cols].children) {
         Some(((r0, r1), (c0, c1))) if !is_admissible => {
-            let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)]
-                .map(|halves| shape(tree, admissible, halves, nodes, places));
-            nodes[at].kind = Kind::Split(kids);
+            if triangle && rows == cols {
+                let kids = [(r0, c0), (r0, c1), (r1, c1)]
+                    .map(|halves| shape(tree, admissible, halves, true, nodes, places));
+                nodes[at].kind = Kind::SymSplit(kids);
+            } else {
+                let kids = [(r0, c0), (r0, c1), (r1, c0), (r1, c1)]
+                    .map(|halves| shape(tree, admissible, halves, false, nodes, places));
+                nodes[at].kind = Kind::Split(kids);
+            }
         }
         _ => places.push((rows, cols, is_admissible)),
     }
@@ -221,7 +229,7 @@ impl ClusterTree {
     /// the matrix of an operator takes before any of its entries is formed.
     pub fn blocks(&self, admissible: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, bool)> {
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
-        shape(self, &admissible, (0, 0), &mut nodes, &mut places);
+        shape(self, &admissible, (0, 0), false, &mut nodes, &mut places);
         places
     }
 
@@ -232,8 +240,8 @@ impl ClusterTree {
         &self,
         admissible: impl Fn(usize, usize) -> bool,
     ) -> Vec<(usize, usize, bool)> {
-        let mut places = Vec::new();
-        between((self, self), &admissible, (0, 0), true, &mut places);
+        let (mut nodes, mut places) = (Vec::new(), Vec::new());
+        shape(self, &admissible, (0, 0), true, &mut nodes, &mut places);
         places
     }
 
@@ -498,6 +506,15 @@ impl<L: ?Sized> Blocks<'_, L> {
                     },
                 );
             }
+            Kind::SymSplit([first, upper, second]) => {
+                let r = self.nodes[first].rows;
+                let (x0, x1) = x.split_rows(r);
+                let (mut y0, mut y1) = y.split_rows(r);
+                self.apply_add(first, false, alpha, x0, y0.rb_mut());
+                self.apply_add(upper, false, alpha, x1, y0);
+                self.apply_add(upper, true, alpha, x0, y1.rb_mut());
+                self.apply_add(second, false, alpha, x1, y1);
+            }
         }
     }
 
@@ -511,6 +528,16 @@ impl<L: ?Sized> Blocks<'_, L> {
                 split_to_dense(self.nodes, kids, transposed, out, &|c, t, o| {
                     self.to_dense(c, t, o);
                 });
+            }
+            Kind::SymSplit([first, upper, second]) => {
+                let r = self.nodes[first].rows;
+                let (top, bot) = out.split_rows(r);
+                let (tl, tr) = top.split_cols(r);
+                let (bl, br) = bot.split_cols(r);
+                self.to_dense(first, false, tl);
+                self.to_dense(upper, false, tr);
+                self.to_dense(upper, true, bl);
+                self.to_dense(second, false, br);
             }
         }
     }
@@ -586,12 +613,13 @@ impl<T: Scalar> HMatrix<T> {
         let _s = rsprobe::scope!("hmatrix_build");
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        shape(tree, &admissible, (0, 0), &mut nodes, &mut places);
+        shape(tree, &admissible, (0, 0), false, &mut nodes, &mut places);
         let mut matrix = Self::filled((tree, tree), source, &places, false)?;
         for at in (0..nodes.len()).rev() {
             nodes[at].stored = match nodes[at].kind {
                 Kind::Leaf(leaf) => matrix.leaves[leaf].stored(),
                 Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+                Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
             };
         }
         matrix.nodes = nodes;
@@ -604,8 +632,9 @@ impl<T: Scalar> HMatrix<T> {
     /// above the diagonal a second time, transposed. The source is asked
     /// for those blocks alone.
     ///
-    /// The matrix is a [`LinearOperator`]. [`lu`](Self::lu) takes a matrix
-    /// that holds every block and fails on this one.
+    /// The matrix is a [`LinearOperator`] and factors symmetrically via
+    /// [`ldlt`](Self::ldlt) and [`into_ldlt`](Self::into_ldlt). [`lu`](Self::lu)
+    /// takes a full matrix and fails on this one.
     ///
     /// Fails as [`build`](Self::build) does.
     pub fn build_symmetric(
@@ -613,10 +642,19 @@ impl<T: Scalar> HMatrix<T> {
         source: &impl BlockSource<T>,
     ) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!("hmatrix_build");
-        let mut places = Vec::new();
+        let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        between((tree, tree), &admissible, (0, 0), true, &mut places);
-        Self::filled((tree, tree), source, &places, true)
+        shape(tree, &admissible, (0, 0), true, &mut nodes, &mut places);
+        let mut matrix = Self::filled((tree, tree), source, &places, true)?;
+        for at in (0..nodes.len()).rev() {
+            nodes[at].stored = match nodes[at].kind {
+                Kind::Leaf(leaf) => matrix.leaves[leaf].stored(),
+                Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+                Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+            };
+        }
+        matrix.nodes = nodes;
+        Ok(matrix)
     }
 
     /// The matrix of `source` between two trees: the rows are the unknowns
@@ -676,6 +714,104 @@ impl<T: Scalar> HMatrix<T> {
             nodes: Vec::new(),
             leaves,
             places,
+        })
+    }
+
+    pub(super) fn from_symmetric_leaves(
+        order: Vec<usize>,
+        position: Vec<usize>,
+        mut nodes: Vec<Node>,
+        leaves: Vec<Leaf<T>>,
+        places: Vec<Place>,
+    ) -> Self {
+        let leaves: Vec<Held<T>> = leaves.into_iter().map(Held::Full).collect();
+        for at in (0..nodes.len()).rev() {
+            nodes[at].stored = match nodes[at].kind {
+                Kind::Leaf(leaf) => leaves[leaf].stored(),
+                Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+                Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
+            };
+        }
+        let schedule = Schedule::new(order.len(), &places, &leaves, true);
+        HMatrix {
+            order,
+            position,
+            columns: None,
+            mirrored: true,
+            nodes,
+            leaves,
+            places,
+            schedule,
+            index: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Returns `D A D` for a symmetric matrix (`self.mirrored`) and real
+    /// diagonal scaling `diag` (indexed in caller numbering), scaling every
+    /// dense and low-rank leaf in place on its existing block tree without
+    /// recompressing any block.
+    pub fn scaled_symmetric(&self, diag: &[f64]) -> Result<Self, RslabError> {
+        if !self.mirrored || self.nodes.is_empty() {
+            return Err(RslabError::InvalidInput(
+                "scaled_symmetric takes a symmetric HMatrix built with build_symmetric".into(),
+            ));
+        }
+        let n = self.order.len();
+        if diag.len() != n {
+            return Err(RslabError::DimensionMismatch {
+                expected: n,
+                got: diag.len(),
+            });
+        }
+        let d_ord: Vec<f64> = self.order.iter().map(|&u| diag[u]).collect();
+        fn scale_leaf<S: Scalar>(leaf: &Leaf<S>, place: Place, d_ord: &[f64]) -> Leaf<S> {
+            match leaf {
+                Leaf::Dense(m) => {
+                    let mut out = m.clone();
+                    let (rows, cols) = (out.rows(), out.cols());
+                    for c in 0..cols {
+                        let dc = S::from_real(d_ord[place.col + c]);
+                        let col = out.col_mut(c);
+                        for (r, entry) in col.iter_mut().enumerate().take(rows) {
+                            *entry = *entry * S::from_real(d_ord[place.row + r]) * dc;
+                        }
+                    }
+                    Leaf::Dense(out)
+                }
+                Leaf::LowRank(lr) => {
+                    let mut out = lr.clone();
+                    let (rows, cols, rank) = (out.rows(), out.cols(), out.rank());
+                    let (mut u, mut v) = out.factors_mut();
+                    for k in 0..rank {
+                        for r in 0..rows {
+                            let dr = S::from_real(d_ord[place.row + r]);
+                            u.set(r, k, u.get(r, k) * dr);
+                        }
+                        for c in 0..cols {
+                            let dc = S::from_real(d_ord[place.col + c]);
+                            v.set(c, k, v.get(c, k) * dc);
+                        }
+                    }
+                    Leaf::LowRank(out)
+                }
+            }
+        }
+        let entries = Work::of(self.stored() as f64, COPY_RATE.of::<T>());
+        let leaves = map(self.leaves.len(), entries, |i| match &self.leaves[i] {
+            Held::Full(leaf) => Held::Full(scale_leaf(leaf, self.places[i], &d_ord)),
+            Held::Low(leaf) => Held::Low(scale_leaf(leaf, self.places[i], &d_ord)),
+        });
+        let schedule = Schedule::new(n, &self.places, &leaves, true);
+        Ok(HMatrix {
+            order: self.order.clone(),
+            position: self.position.clone(),
+            columns: None,
+            mirrored: true,
+            nodes: self.nodes.clone(),
+            leaves,
+            places: self.places.clone(),
+            schedule,
+            index: std::sync::OnceLock::new(),
         })
     }
 
