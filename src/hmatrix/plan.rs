@@ -47,6 +47,7 @@ pub(super) enum Op {
     Product {
         into: u32,
         left: u32,
+        diag: u32,
         right: u32,
     },
     Factor {
@@ -63,21 +64,38 @@ pub(super) enum Op {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) enum SpotKids {
+    None,
+    Sym([u32; 3]),
+    Full([u32; 4]),
+}
+
+impl SpotKids {
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            SpotKids::None => &[],
+            SpotKids::Sym(kids) => kids,
+            SpotKids::Full(kids) => kids,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Spot {
     pub(super) rows: u32,
     pub(super) cols: u32,
-    pub(super) kids: Option<[u32; 4]>,
+    pub(super) kids: SpotKids,
 }
 
 pub(super) struct Plan<'a> {
     pub(super) nodes: &'a [Node],
     pub(super) spots: Vec<Spot>,
     pub(super) ops: Vec<Op>,
-    spot_owner: Vec<u32>,
-    gates: Vec<(u32, u32)>,
+    pub(super) spot_owner: Vec<u32>,
+    pub(super) gates: Vec<(u32, u32)>,
 }
 
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = u32::MAX;
 
 struct Uses {
     writer: Vec<u32>,
@@ -108,23 +126,183 @@ impl Uses {
     }
 }
 
+pub(super) struct GraphMeta<'a> {
+    pub(super) ops_len: usize,
+    pub(super) nodes: usize,
+    pub(super) sums: usize,
+    pub(super) spot_owner: &'a [u32],
+    pub(super) gates: &'a [(u32, u32)],
+    pub(super) barriers: &'a [bool],
+}
+
+pub(super) fn build_op_graph(
+    meta: GraphMeta<'_>,
+    kids_of: impl Fn(usize, &mut Vec<usize>),
+    ops: &[Op],
+) -> Graph {
+    let GraphMeta {
+        ops_len,
+        nodes,
+        sums,
+        spot_owner,
+        gates,
+        barriers,
+    } = meta;
+    let resources = sums + nodes;
+    let mut uses = Uses {
+        writer: vec![NONE; resources],
+        readers: vec![Vec::new(); resources],
+        seen: vec![NONE; ops_len],
+        edges: Vec::new(),
+    };
+    let mut push_of = vec![NONE; nodes];
+    let mut gate_idx = 0;
+    let mut desc_stack = Vec::new();
+    let mut kids = Vec::new();
+    for (op, &what) in ops.iter().enumerate() {
+        let op = op as u32;
+        if let Some(&(gop, gate)) = gates.get(gate_idx) {
+            if gop == op {
+                uses.after(op, gate);
+                gate_idx += 1;
+            }
+        }
+        match what {
+            Op::Push(at) => {
+                let at = at as usize;
+                uses.write(op, at);
+                kids.clear();
+                kids_of(at, &mut kids);
+                for &kid in &kids {
+                    uses.write(op, kid);
+                    if kid < nodes {
+                        push_of[kid] = op;
+                    }
+                }
+            }
+            Op::Merge(at) => {
+                let at = at as usize;
+                uses.write(op, at);
+                kids.clear();
+                kids_of(at, &mut kids);
+                for &kid in &kids {
+                    uses.write(op, kid);
+                }
+            }
+            Op::Product {
+                into,
+                left,
+                diag,
+                right,
+            } => {
+                let into = into as usize;
+                if into >= nodes {
+                    let owner = spot_owner[into - nodes] as usize;
+                    uses.after(op, push_of[owner]);
+                }
+                uses.read(op, sums + left as usize);
+                if diag != NONE {
+                    uses.read(op, sums + diag as usize);
+                }
+                uses.read(op, sums + right as usize);
+                uses.write(op, into);
+            }
+            Op::Factor { at, .. } => {
+                let at = at as usize;
+                uses.write(op, at);
+                uses.write(op, sums + at);
+            }
+            Op::Solve { pivot, block, .. } => {
+                let (pivot, block) = (pivot as usize, block as usize);
+                uses.read(op, sums + pivot);
+                uses.write(op, block);
+                uses.write(op, sums + block);
+            }
+            Op::Done(at) => {
+                let at = at as usize;
+                if barriers.get(at).copied().unwrap_or(false) {
+                    desc_stack.clear();
+                    desc_stack.push(at);
+                    while let Some(cur) = desc_stack.pop() {
+                        uses.write(op, sums + cur);
+                        kids.clear();
+                        kids_of(cur, &mut kids);
+                        for &kid in &kids {
+                            if kid < nodes {
+                                desc_stack.push(kid);
+                            }
+                        }
+                    }
+                } else {
+                    kids.clear();
+                    kids_of(at, &mut kids);
+                    for &kid in &kids {
+                        uses.read(op, sums + kid);
+                    }
+                    uses.write(op, sums + at);
+                }
+            }
+        }
+    }
+    let edges = uses.edges;
+    drop(uses.writer);
+    drop(uses.readers);
+    drop(uses.seen);
+    drop(push_of);
+    Graph::new(ops_len, &edges)
+}
+
+pub(super) fn alloc_quad_spots<S>(
+    spots: &mut Vec<S>,
+    spot_owner: &mut Vec<u32>,
+    owner: usize,
+    mut make: impl FnMut(&[S], usize, usize) -> S,
+) -> [u32; 4] {
+    let first = spots.len() as u32;
+    let built = [
+        make(spots, 0, 0),
+        make(spots, 0, 1),
+        make(spots, 1, 0),
+        make(spots, 1, 1),
+    ];
+    for spot in built {
+        spots.push(spot);
+        spot_owner.push(owner as u32);
+    }
+    std::array::from_fn(|kid| first + kid as u32)
+}
+
+pub(super) fn for_each_quad(kids: [u32; 4], mut f: impl FnMut(usize, usize, usize)) {
+    for (at, child) in kids.into_iter().enumerate() {
+        f(child as usize, at / 2, at % 2);
+    }
+}
+
 impl<'a> Plan<'a> {
-    pub(super) fn new(nodes: &'a [Node]) -> Result<Self, RslabError> {
-        let spots = nodes.iter().map(|node| Spot {
-            rows: node.rows as u32,
-            cols: node.cols as u32,
-            kids: match node.kind {
-                Kind::Split(kids) => Some(kids.map(|k| k as u32)),
-                Kind::SymSplit(_) | Kind::Leaf(_) => None,
-            },
-        });
-        let mut plan = Plan {
+    pub(super) fn empty(nodes: &'a [Node]) -> Self {
+        let spots = nodes
+            .iter()
+            .map(|node| Spot {
+                rows: node.rows as u32,
+                cols: node.cols as u32,
+                kids: match node.kind {
+                    Kind::Split(kids) => SpotKids::Full(kids.map(|k| k as u32)),
+                    Kind::SymSplit(kids) => SpotKids::Sym(kids.map(|k| k as u32)),
+                    Kind::Leaf(_) => SpotKids::None,
+                },
+            })
+            .collect();
+        Plan {
             nodes,
-            spots: spots.collect(),
+            spots,
             ops: Vec::new(),
             spot_owner: Vec::new(),
             gates: Vec::new(),
-        };
+        }
+    }
+
+    pub(super) fn new(nodes: &'a [Node]) -> Result<Self, RslabError> {
+        let mut plan = Self::empty(nodes);
         plan.lu(0, Vec::new(), NONE, NONE)?;
         Ok(plan)
     }
@@ -136,14 +314,38 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub(super) fn places(&self, kids: [u32; 4]) -> [(usize, (usize, usize)); 4] {
-        let first = self.spots[kids[0] as usize];
-        let (r, c) = (first.rows as usize, first.cols as usize);
-        let at = [(0, 0), (0, c), (r, 0), (r, c)];
-        std::array::from_fn(|kid| (kids[kid] as usize, at[kid]))
+    pub(super) fn sym_halves(&self, at: usize) -> Option<[usize; 3]> {
+        match self.nodes.get(at)?.kind {
+            Kind::SymSplit(kids) => Some(kids),
+            Kind::Split(_) | Kind::Leaf(_) => None,
+        }
     }
 
-    fn push_op(&mut self, op: Op, gate: u32) -> u32 {
+    pub(super) fn spot_places(&self, at: usize) -> Vec<(usize, (usize, usize))> {
+        match self.spots[at].kids {
+            SpotKids::None => Vec::new(),
+            SpotKids::Sym([k0, k1, k2]) => {
+                let r = self.spots[k0 as usize].rows as usize;
+                vec![
+                    (k0 as usize, (0, 0)),
+                    (k1 as usize, (0, r)),
+                    (k2 as usize, (r, r)),
+                ]
+            }
+            SpotKids::Full([k0, k1, k2, k3]) => {
+                let first = self.spots[k0 as usize];
+                let (r, c) = (first.rows as usize, first.cols as usize);
+                vec![
+                    (k0 as usize, (0, 0)),
+                    (k1 as usize, (0, c)),
+                    (k2 as usize, (r, 0)),
+                    (k3 as usize, (r, c)),
+                ]
+            }
+        }
+    }
+
+    pub(super) fn push_op(&mut self, op: Op, gate: u32) -> u32 {
         let idx = self.ops.len() as u32;
         self.ops.push(op);
         if gate != NONE {
@@ -171,6 +373,7 @@ impl<'a> Plan<'a> {
                     Op::Product {
                         into: into as u32,
                         left: left as u32,
+                        diag: NONE,
                         right: right as u32,
                     },
                     gate,
@@ -272,44 +475,59 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
+    pub(super) fn ensure_quad_kids(
+        &mut self,
+        into: usize,
+        owner: usize,
+        mut dims: impl FnMut(&[Spot], usize, usize) -> (u32, u32),
+    ) -> [u32; 4] {
+        match self.spots[into].kids {
+            SpotKids::Full(kids) => kids,
+            SpotKids::None => {
+                let kids = alloc_quad_spots(
+                    &mut self.spots,
+                    &mut self.spot_owner,
+                    owner,
+                    |spots, i, j| {
+                        let (rows, cols) = dims(spots, i, j);
+                        Spot {
+                            rows,
+                            cols,
+                            kids: SpotKids::None,
+                        }
+                    },
+                );
+                self.spots[into].kids = SpotKids::Full(kids);
+                kids
+            }
+            SpotKids::Sym(_) => unreachable!("update only targets leaf spots"),
+        }
+    }
+
     fn update(&mut self, owner: usize, into: usize, left: usize, right: usize, gate: u32) {
         let (Some(a), Some(b)) = (self.halves(left), self.halves(right)) else {
             self.push_op(
                 Op::Product {
                     into: into as u32,
                     left: left as u32,
+                    diag: NONE,
                     right: right as u32,
                 },
                 gate,
             );
             return;
         };
-        let kids = match self.spots[into].kids {
-            Some(kids) => kids,
-            None => {
-                let first = self.spots.len() as u32;
-                for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                    self.spots.push(Spot {
-                        rows: self.spots[a[2 * i]].rows,
-                        cols: self.spots[b[j]].cols,
-                        kids: None,
-                    });
-                    self.spot_owner.push(owner as u32);
-                }
-                let kids = std::array::from_fn(|kid| first + kid as u32);
-                self.spots[into].kids = Some(kids);
-                kids
-            }
-        };
-        for (at, into) in kids.into_iter().enumerate() {
-            let (i, j) = (at / 2, at % 2);
-            self.update(owner, into as usize, a[2 * i], b[j], gate);
-            self.update(owner, into as usize, a[2 * i + 1], b[2 + j], gate);
-        }
+        let kids = self.ensure_quad_kids(into, owner, |spots, i, j| {
+            (spots[a[2 * i]].rows, spots[b[j]].cols)
+        });
+        for_each_quad(kids, |child, i, j| {
+            self.update(owner, child, a[2 * i], b[j], gate);
+            self.update(owner, child, a[2 * i + 1], b[2 + j], gate);
+        });
     }
 
-    fn merge(&mut self, at: usize) {
-        if let Some(kids) = self.spots[at].kids {
+    pub(super) fn merge(&mut self, at: usize) {
+        if let SpotKids::Full(kids) = self.spots[at].kids {
             for kid in kids {
                 self.merge(kid as usize);
             }
@@ -318,96 +536,17 @@ impl<'a> Plan<'a> {
     }
 
     pub(super) fn graph_with_barriers(&self, barriers: &[bool]) -> Graph {
-        let sums = self.spots.len();
-        let nodes = self.nodes.len();
-        let resources = sums + nodes;
-        let mut uses = Uses {
-            writer: vec![NONE; resources],
-            readers: vec![Vec::new(); resources],
-            seen: vec![NONE; self.ops.len()],
-            edges: Vec::new(),
-        };
-        let mut push_of = vec![NONE; nodes];
-        let mut gate_idx = 0;
-        let mut desc_stack = Vec::new();
-        for (op, &what) in self.ops.iter().enumerate() {
-            let op = op as u32;
-            if let Some(&(gop, gate)) = self.gates.get(gate_idx) {
-                if gop == op {
-                    uses.after(op, gate);
-                    gate_idx += 1;
-                }
-            }
-            match what {
-                Op::Push(at) => {
-                    let at = at as usize;
-                    uses.write(op, at);
-                    for kid in self.spots[at].kids.into_iter().flatten() {
-                        let kid = kid as usize;
-                        uses.write(op, kid);
-                        if kid < nodes {
-                            push_of[kid] = op;
-                        }
-                    }
-                }
-                Op::Merge(at) => {
-                    let at = at as usize;
-                    uses.write(op, at);
-                    for kid in self.spots[at].kids.into_iter().flatten() {
-                        uses.write(op, kid as usize);
-                    }
-                }
-                Op::Product { into, left, right } => {
-                    let (into, left, right) = (into as usize, left as usize, right as usize);
-                    if into >= nodes {
-                        let owner = self.spot_owner[into - nodes] as usize;
-                        uses.after(op, push_of[owner]);
-                    }
-                    uses.read(op, sums + left);
-                    uses.read(op, sums + right);
-                    uses.write(op, into);
-                }
-                Op::Factor { at, .. } => {
-                    let at = at as usize;
-                    uses.write(op, at);
-                    uses.write(op, sums + at);
-                }
-                Op::Solve { pivot, block, .. } => {
-                    let (pivot, block) = (pivot as usize, block as usize);
-                    uses.read(op, sums + pivot);
-                    uses.write(op, block);
-                    uses.write(op, sums + block);
-                }
-                Op::Done(at) => {
-                    let at = at as usize;
-                    if barriers.get(at).copied().unwrap_or(false) {
-                        desc_stack.clear();
-                        desc_stack.push(at);
-                        while let Some(cur) = desc_stack.pop() {
-                            uses.write(op, sums + cur);
-                            if let Some(kids) = self.spots[cur].kids {
-                                for kid in kids {
-                                    let kid = kid as usize;
-                                    if kid < nodes {
-                                        desc_stack.push(kid);
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for kid in self.spots[at].kids.into_iter().flatten() {
-                            uses.read(op, sums + kid as usize);
-                        }
-                        uses.write(op, sums + at);
-                    }
-                }
-            }
-        }
-        let edges = uses.edges;
-        drop(uses.writer);
-        drop(uses.readers);
-        drop(uses.seen);
-        drop(push_of);
-        Graph::new(self.ops.len(), &edges)
+        build_op_graph(
+            GraphMeta {
+                ops_len: self.ops.len(),
+                nodes: self.nodes.len(),
+                sums: self.spots.len(),
+                spot_owner: &self.spot_owner,
+                gates: &self.gates,
+                barriers,
+            },
+            |at, out| out.extend(self.spot_places(at).into_iter().map(|(kid, _)| kid)),
+            &self.ops,
+        )
     }
 }

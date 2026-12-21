@@ -6,18 +6,11 @@
 //! diagonals.
 //! <https://github.com/milanofthe/rslab/issues/452>
 
+use super::lu::exchange_rows;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::numeric::ldlt::bk_alpha;
 use crate::scalar::Scalar;
 
-/// Symmetric Bunch-Kaufman factorization `P^T A P = L D L^T` of a dense square
-/// matrix (`A = A^T`, without conjugation).
-///
-/// `l` holds the unit lower triangular factor `L` in its strictly lower
-/// triangle (with `L[(k+1, k)] = 0` on 2x2 pivot blocks). `d_diag` and `d_sub`
-/// hold the block-diagonal symmetric factor `D` (1x1 and 2x2 blocks), and
-/// `swaps` lists the symmetric permutations applied during factorization in
-/// forward order.
 #[derive(Clone, Debug)]
 pub(crate) struct Ldlt<T> {
     l: Mat<T>,
@@ -30,31 +23,50 @@ pub(crate) struct Ldlt<T> {
 fn swap_sym_lower<T: Scalar>(a: &mut Mat<T>, p: usize, q: usize) {
     debug_assert!(p < q && q < a.rows());
     let n = a.rows();
-    // Columns 0..p (both already-computed L and column k when p = k + 1): swap rows p and q.
     for j in 0..p {
         let vp = a[(p, j)];
         let vq = a[(q, j)];
         a[(p, j)] = vq;
         a[(q, j)] = vp;
     }
-    // Diagonal entries (p, p) <-> (q, q).
     let dpp = a[(p, p)];
     let dqq = a[(q, q)];
     a[(p, p)] = dqq;
     a[(q, q)] = dpp;
-    // Strictly between p and q: (i, p) <-> (q, i).
     for i in (p + 1)..q {
         let v1 = a[(i, p)];
         let v2 = a[(q, i)];
         a[(i, p)] = v2;
         a[(q, i)] = v1;
     }
-    // Strictly below q: (i, p) <-> (i, q).
     for i in (q + 1)..n {
         let v1 = a[(i, p)];
         let v2 = a[(i, q)];
         a[(i, p)] = v2;
         a[(i, q)] = v1;
+    }
+}
+
+fn eliminate_one_by_one<T: Scalar>(
+    a: &mut Mat<T>,
+    k: usize,
+    d: T,
+    col1: &mut [T],
+    d_diag: &mut [T],
+) {
+    let n = a.rows();
+    d_diag[k] = d;
+    for i in (k + 1)..n {
+        let aik = a[(i, k)];
+        col1[i] = aik;
+        a[(i, k)] = aik / d;
+    }
+    for j in (k + 1)..n {
+        let ajk = col1[j];
+        for i in j..n {
+            let lik = a[(i, k)];
+            a[(i, j)] = a[(i, j)] - lik * ajk;
+        }
     }
 }
 
@@ -64,17 +76,6 @@ fn raise_scalar<T: Scalar>(v: T, floor: f64) -> T {
         v * T::from_real(floor / mag)
     } else {
         T::from_real(floor)
-    }
-}
-
-fn exchange_rows<T: Scalar>(x: &mut MatMut<'_, T>, i: usize, j: usize) {
-    if i != j {
-        for c in 0..x.cols() {
-            let a = x.get(i, c);
-            let b = x.get(j, c);
-            x.set(i, c, b);
-            x.set(j, c, a);
-        }
     }
 }
 
@@ -99,7 +100,6 @@ impl<T: Scalar> Ldlt<T> {
             }
             let omega1 = akk.magnitude();
 
-            // Largest off-diagonal entry in column k below the diagonal.
             let mut r = k;
             let mut lambda = 0.0_f64;
             for i in (k + 1)..n {
@@ -120,19 +120,7 @@ impl<T: Scalar> Ldlt<T> {
                 }
                 let d = raise_scalar(akk, floor);
                 raised += 1;
-                d_diag[k] = d;
-                for i in (k + 1)..n {
-                    let aik = a[(i, k)];
-                    col1[i] = aik;
-                    a[(i, k)] = aik / d;
-                }
-                for j in (k + 1)..n {
-                    let ajk = col1[j];
-                    for i in j..n {
-                        let lij = a[(i, k)];
-                        a[(i, j)] = a[(i, j)] - lij * ajk;
-                    }
-                }
+                eliminate_one_by_one(&mut a, k, d, &mut col1, &mut d_diag);
                 k += 1;
                 continue;
             }
@@ -140,7 +128,6 @@ impl<T: Scalar> Ldlt<T> {
             let step = if k + 1 == n || omega1 >= alpha * lambda {
                 1
             } else {
-                // Largest off-diagonal entry in column/row r of the active submatrix k..n.
                 let mut sigma = 0.0_f64;
                 for j in k..r {
                     let v = a[(r, j)];
@@ -194,19 +181,7 @@ impl<T: Scalar> Ldlt<T> {
                     d = raise_scalar(d, floor);
                     raised += 1;
                 }
-                d_diag[k] = d;
-                for i in (k + 1)..n {
-                    let aik = a[(i, k)];
-                    col1[i] = aik;
-                    a[(i, k)] = aik / d;
-                }
-                for j in (k + 1)..n {
-                    let ajk = col1[j];
-                    for i in j..n {
-                        let lik = a[(i, k)];
-                        a[(i, j)] = a[(i, j)] - lik * ajk;
-                    }
-                }
+                eliminate_one_by_one(&mut a, k, d, &mut col1, &mut d_diag);
                 k += 1;
             } else {
                 let mut d11 = a[(k, k)];
@@ -281,13 +256,11 @@ impl<T: Scalar> Ldlt<T> {
         self.d_diag.len()
     }
 
-    /// Lower-triangle storage equivalent in scalars (diagonal + strictly lower).
     pub(crate) fn stored(&self) -> usize {
         let n = self.n();
         n * (n + 1) / 2
     }
 
-    /// `X <- L^{-1} P^T X` in place.
     pub(crate) fn forward(&self, mut x: MatMut<'_, T>) {
         let n = self.n();
         let cols = x.cols();
@@ -318,19 +291,27 @@ impl<T: Scalar> Ldlt<T> {
         }
     }
 
-    /// `X <- D^{-1} X` in place.
-    pub(crate) fn diagonal(&self, mut x: MatMut<'_, T>) {
+    fn visit_pivots(&self, mut step: impl FnMut(usize, T, Option<(T, T)>)) {
         let n = self.n();
-        let cols = x.cols();
-        if n == 0 || cols == 0 {
-            return;
-        }
         let mut k = 0;
         while k < n {
             if self.two_by_two[k] {
-                let d11 = self.d_diag[k];
-                let d21 = self.d_sub[k];
-                let d22 = self.d_diag[k + 1];
+                step(k, self.d_diag[k], Some((self.d_sub[k], self.d_diag[k + 1])));
+                k += 2;
+            } else {
+                step(k, self.d_diag[k], None);
+                k += 1;
+            }
+        }
+    }
+
+    pub(crate) fn diagonal(&self, mut x: MatMut<'_, T>) {
+        let cols = x.cols();
+        if self.n() == 0 || cols == 0 {
+            return;
+        }
+        self.visit_pivots(|k, d11, pair| match pair {
+            Some((d21, d22)) => {
                 let det = d11 * d22 - d21 * d21;
                 for c in 0..cols {
                     let x1 = x.get(k, c);
@@ -338,49 +319,38 @@ impl<T: Scalar> Ldlt<T> {
                     x.set(k, c, (d22 * x1 - d21 * x2) / det);
                     x.set(k + 1, c, (d11 * x2 - d21 * x1) / det);
                 }
-                k += 2;
-            } else {
-                let d = self.d_diag[k];
+            }
+            None => {
                 for c in 0..cols {
                     let v = x.get(k, c);
-                    x.set(k, c, v / d);
+                    x.set(k, c, v / d11);
                 }
-                k += 1;
             }
-        }
+        });
     }
 
-    /// `Y <- D X` (row-wise multiplication by the 1x1 / 2x2 block-diagonal `D`).
     pub(crate) fn mul_diagonal(&self, x: MatRef<'_, T>, mut y: MatMut<'_, T>) {
-        let n = self.n();
         let cols = x.cols();
-        debug_assert_eq!(x.rows(), n);
-        debug_assert_eq!(y.rows(), n);
+        debug_assert_eq!(x.rows(), self.n());
+        debug_assert_eq!(y.rows(), self.n());
         debug_assert_eq!(y.cols(), cols);
-        let mut k = 0;
-        while k < n {
-            if self.two_by_two[k] {
-                let d11 = self.d_diag[k];
-                let d21 = self.d_sub[k];
-                let d22 = self.d_diag[k + 1];
+        self.visit_pivots(|k, d11, pair| match pair {
+            Some((d21, d22)) => {
                 for c in 0..cols {
                     let x1 = x.get(k, c);
                     let x2 = x.get(k + 1, c);
                     y.set(k, c, d11 * x1 + d21 * x2);
                     y.set(k + 1, c, d21 * x1 + d22 * x2);
                 }
-                k += 2;
-            } else {
-                let d = self.d_diag[k];
-                for c in 0..cols {
-                    y.set(k, c, d * x.get(k, c));
-                }
-                k += 1;
             }
-        }
+            None => {
+                for c in 0..cols {
+                    y.set(k, c, d11 * x.get(k, c));
+                }
+            }
+        });
     }
 
-    /// `X <- P L^{-T} X` in place.
     pub(crate) fn backward(&self, mut x: MatMut<'_, T>) {
         let n = self.n();
         let cols = x.cols();
@@ -412,14 +382,12 @@ impl<T: Scalar> Ldlt<T> {
         }
     }
 
-    /// `X <- A^{-1} X` in place.
     pub(crate) fn solve(&self, mut x: MatMut<'_, T>) {
         self.forward(x.rb_mut());
         self.diagonal(x.rb_mut());
         self.backward(x);
     }
 
-    /// Dense inverse `A^{-1}` of the factored leaf.
     pub(crate) fn invert(&self) -> Mat<T> {
         let mut inv = Mat::identity(self.n());
         self.solve(inv.as_mut());
@@ -431,22 +399,12 @@ impl<T: Scalar> Ldlt<T> {
 mod tests {
     use super::*;
     use crate::dense::mat::gemm;
+    use crate::dense::tests::{distance, frobenius};
+    use crate::test_constants::{solve_backward_error, U64, UC64};
     use num_complex::Complex;
-
-    fn max_abs_diff<T: Scalar>(a: &Mat<T>, b: &Mat<T>) -> f64 {
-        assert_eq!((a.rows(), a.cols()), (b.rows(), b.cols()));
-        let mut worst = 0.0_f64;
-        for j in 0..a.cols() {
-            for i in 0..a.rows() {
-                worst = worst.max((a[(i, j)] - b[(i, j)]).magnitude());
-            }
-        }
-        worst
-    }
 
     #[test]
     fn real_indefinite_and_saddle_2x2() {
-        // Pure zero-diagonal saddle-point matrix [[0, D^T], [D, 0]] forcing 2x2 pivots.
         let n = 16;
         let mut a = Mat::<f64>::zeros(n, n);
         for i in 0..(n / 2) {
@@ -469,20 +427,23 @@ mod tests {
 
         let mut ax = Mat::zeros(n, 3);
         gemm(ax.as_mut(), false, a.as_ref(), x.as_ref(), 1.0);
-        let err = max_abs_diff(&ax, &rhs);
-        assert!(err < 1e-13, "saddle residual {err:.2e}");
+        let omega = solve_backward_error(n, U64);
+        let residual_bound = omega * (frobenius(&a) * frobenius(&x) + frobenius(&rhs));
+        let err = distance(&ax, &rhs);
+        assert!(err <= residual_bound, "saddle residual {err:.2e}");
 
-        // Check invert and mul_diagonal * diagonal == I.
         let inv = fac.invert();
         let mut prod = Mat::zeros(n, n);
         gemm(prod.as_mut(), false, a.as_ref(), inv.as_ref(), 1.0);
-        let inv_err = max_abs_diff(&prod, &Mat::identity(n));
-        assert!(inv_err < 1e-13, "invert error {inv_err:.2e}");
+        let eye = Mat::identity(n);
+        let inv_bound = omega * (frobenius(&a) * frobenius(&inv) + frobenius(&eye));
+        let inv_err = distance(&prod, &eye);
+        assert!(inv_err <= inv_bound, "invert error {inv_err:.2e}");
 
         let mut dx = Mat::zeros(n, 3);
         fac.mul_diagonal(rhs.as_ref(), dx.as_mut());
         fac.diagonal(dx.as_mut());
-        assert!(max_abs_diff(&dx, &rhs) < 1e-14);
+        assert!(distance(&dx, &rhs) <= omega * frobenius(&rhs));
     }
 
     #[test]
@@ -515,13 +476,18 @@ mod tests {
             x.as_ref(),
             Complex::new(1.0, 0.0),
         );
-        let err = max_abs_diff(&ax, &rhs);
-        assert!(err < 1e-12, "complex symmetric residual {err:.2e}");
+        let omega = solve_backward_error(n, UC64);
+        let residual_bound = omega * (frobenius(&a) * frobenius(&x) + frobenius(&rhs));
+        let err = distance(&ax, &rhs);
+        assert!(
+            err <= residual_bound,
+            "complex symmetric residual {err:.2e}"
+        );
 
-        // Check symmetry of inverse: inv == inv^T (no conjugation).
         let inv = fac.invert();
         let inv_t = inv.as_ref().t().to_mat();
-        assert!(max_abs_diff(&inv, &inv_t) < 1e-12);
+        let sym_bound = omega * frobenius(&a) * frobenius(&inv) * frobenius(&inv);
+        assert!(distance(&inv, &inv_t) <= sym_bound);
     }
 
     #[test]

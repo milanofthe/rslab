@@ -94,16 +94,17 @@ impl<T: Scalar> HLu<T> {
     /// column cluster bases so their ranks do not inflate each other.
     pub fn into_h2(self, tree: &ClusterTree, opts: &H2Options) -> Result<H2Lu<T>, RslabError> {
         let _s = rsprobe::scope!("h2_lu_compress");
-        validate_tree_order(tree, &self.order)?;
-        if self.nodes.is_empty() {
+        let inner = self.inner;
+        validate_tree_order(tree, &inner.order)?;
+        if inner.nodes.is_empty() {
             return Err(RslabError::InvalidInput(
                 "cannot compress an empty HLu into H2Lu".to_string(),
             ));
         }
-        validate_diag_tree(&self.nodes, 0, tree, 0)?;
+        validate_diag_tree(&inner.nodes, 0, tree, 0)?;
 
         let cmap = cluster_map(tree);
-        let n_orig_leaves = self.leaves.len();
+        let n_orig_leaves = inner.leaves.len();
         let mut pivots: Vec<Option<Lu<T>>> = Vec::with_capacity(n_orig_leaves);
         let mut near_places = Vec::new();
         let mut near_leaves: Vec<Held<T>> = Vec::new();
@@ -112,13 +113,13 @@ impl<T: Scalar> HLu<T> {
         let mut orig_to_near: Vec<Option<usize>> = vec![None; n_orig_leaves];
         let mut orig_to_l_far: Vec<Option<usize>> = vec![None; n_orig_leaves];
         let mut orig_to_u_far: Vec<Option<usize>> = vec![None; n_orig_leaves];
-        drop(self.schedules);
+        drop(inner.schedules);
 
-        for (orig_idx, ((place, leaf), pivot_cell)) in self
+        for (orig_idx, ((place, leaf), pivot_cell)) in inner
             .places
             .into_iter()
-            .zip(self.leaves)
-            .zip(self.pivots)
+            .zip(inner.leaves)
+            .zip(inner.pivots)
             .enumerate()
         {
             if let Some(lu) = pivot_cell.into_inner() {
@@ -175,16 +176,16 @@ impl<T: Scalar> HLu<T> {
         }
 
         let h2_lu = H2Lu::from_parts(H2LuParts {
-            order: self.order,
+            order: inner.order,
             bases: [l_row_basis, l_col_basis, u_row_basis, u_col_basis],
-            nodes: self.nodes,
+            nodes: inner.nodes,
             pivots,
             near_places,
             near_leaves,
             far_couplings,
             orig_to_near: &orig_to_near,
             orig_to_far: &orig_to_far,
-            raised: self.raised,
+            raised: inner.raised,
         });
         rsprobe::max!(DEBUG, "max_rank", h2_lu.max_rank());
         Ok(h2_lu)

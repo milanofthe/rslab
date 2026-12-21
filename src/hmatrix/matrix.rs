@@ -224,13 +224,21 @@ pub(super) fn leaf<T: Scalar>(
 }
 
 impl ClusterTree {
+    fn cluster_blocks(
+        &self,
+        admissible: impl Fn(usize, usize) -> bool,
+        triangle: bool,
+    ) -> Vec<(usize, usize, bool)> {
+        let (mut nodes, mut places) = (Vec::new(), Vec::new());
+        shape(self, &admissible, (0, 0), triangle, &mut nodes, &mut places);
+        places
+    }
+
     /// The blocks that an [`HMatrix`] on this tree holds, each as its two
     /// clusters `(rows, cols)` and whether `admissible` holds for them: what
     /// the matrix of an operator takes before any of its entries is formed.
     pub fn blocks(&self, admissible: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, bool)> {
-        let (mut nodes, mut places) = (Vec::new(), Vec::new());
-        shape(self, &admissible, (0, 0), false, &mut nodes, &mut places);
-        places
+        self.cluster_blocks(admissible, false)
     }
 
     /// The blocks that a matrix in symmetric storage holds on this tree
@@ -240,9 +248,7 @@ impl ClusterTree {
         &self,
         admissible: impl Fn(usize, usize) -> bool,
     ) -> Vec<(usize, usize, bool)> {
-        let (mut nodes, mut places) = (Vec::new(), Vec::new());
-        shape(self, &admissible, (0, 0), true, &mut nodes, &mut places);
-        places
+        self.cluster_blocks(admissible, true)
     }
 
     /// The blocks that a matrix between this tree of its rows and the tree
@@ -481,6 +487,36 @@ pub(super) fn split_to_dense<T: Scalar>(
 }
 
 impl<L: ?Sized> Blocks<'_, L> {
+    pub(super) fn apply_into<T: Scalar>(
+        self,
+        at: usize,
+        transposed: bool,
+        rows: usize,
+        x: MatRef<'_, T>,
+    ) -> Mat<T>
+    where
+        L: Leaves<T>,
+    {
+        let mut out = Mat::zeros(rows, x.cols());
+        self.apply_add(at, transposed, T::one(), x, out.as_mut());
+        out
+    }
+
+    pub(super) fn dense_into<T: Scalar>(
+        self,
+        at: usize,
+        transposed: bool,
+        rows: usize,
+        cols: usize,
+    ) -> Mat<T>
+    where
+        L: Leaves<T>,
+    {
+        let mut out = Mat::zeros(rows, cols);
+        self.to_dense(at, transposed, out.as_mut());
+        out
+    }
+
     pub(super) fn apply_add<T: Scalar>(
         self,
         at: usize,
@@ -602,19 +638,16 @@ pub(super) fn fill_blocks<T: Scalar>(
 }
 
 impl<T: Scalar> HMatrix<T> {
-    /// The matrix of `source` on `tree`. The blocks are filled side by
-    /// side on the current workers ([`rspool`]), the largest
-    /// first, each by one call of [`Entries::dense`] or
-    /// [`BlockSource::low_rank`].
-    ///
-    /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
-    /// block do not have the sizes of its clusters.
-    pub fn build(tree: &ClusterTree, source: &impl BlockSource<T>) -> Result<Self, RslabError> {
+    fn build_square(
+        tree: &ClusterTree,
+        source: &impl BlockSource<T>,
+        mirrored: bool,
+    ) -> Result<Self, RslabError> {
         let _s = rsprobe::scope!("hmatrix_build");
         let (mut nodes, mut places) = (Vec::new(), Vec::new());
         let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        shape(tree, &admissible, (0, 0), false, &mut nodes, &mut places);
-        let mut matrix = Self::filled((tree, tree), source, &places, false)?;
+        shape(tree, &admissible, (0, 0), mirrored, &mut nodes, &mut places);
+        let mut matrix = Self::filled((tree, tree), source, &places, mirrored)?;
         for at in (0..nodes.len()).rev() {
             nodes[at].stored = match nodes[at].kind {
                 Kind::Leaf(leaf) => matrix.leaves[leaf].stored(),
@@ -624,6 +657,17 @@ impl<T: Scalar> HMatrix<T> {
         }
         matrix.nodes = nodes;
         Ok(matrix)
+    }
+
+    /// The matrix of `source` on `tree`. The blocks are filled side by
+    /// side on the current workers ([`rspool`]), the largest
+    /// first, each by one call of [`Entries::dense`] or
+    /// [`BlockSource::low_rank`].
+    ///
+    /// Fails with [`RslabError::DimensionMismatch`] where the factors of a
+    /// block do not have the sizes of its clusters.
+    pub fn build(tree: &ClusterTree, source: &impl BlockSource<T>) -> Result<Self, RslabError> {
+        Self::build_square(tree, source, false)
     }
 
     /// The matrix of a symmetric `source` on `tree`, `A = A^T` without a
@@ -641,20 +685,7 @@ impl<T: Scalar> HMatrix<T> {
         tree: &ClusterTree,
         source: &impl BlockSource<T>,
     ) -> Result<Self, RslabError> {
-        let _s = rsprobe::scope!("hmatrix_build");
-        let (mut nodes, mut places) = (Vec::new(), Vec::new());
-        let admissible = |rows: usize, cols: usize| source.admissible(rows, cols);
-        shape(tree, &admissible, (0, 0), true, &mut nodes, &mut places);
-        let mut matrix = Self::filled((tree, tree), source, &places, true)?;
-        for at in (0..nodes.len()).rev() {
-            nodes[at].stored = match nodes[at].kind {
-                Kind::Leaf(leaf) => matrix.leaves[leaf].stored(),
-                Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
-                Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
-            };
-        }
-        matrix.nodes = nodes;
-        Ok(matrix)
+        Self::build_square(tree, source, true)
     }
 
     /// The matrix of `source` between two trees: the rows are the unknowns

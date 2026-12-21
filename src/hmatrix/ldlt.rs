@@ -12,29 +12,26 @@
 //! DAG order so the factors are independent of the thread count.
 //! <https://github.com/milanofthe/rslab/issues/452>
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 
-use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
 use crate::dense::ldlt::Ldlt;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::{Graph, Ordered};
+use crate::parallel::Ordered;
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, join, map, map_owned, threads, Work};
+use rspool::{join, map, Work};
 
-use super::lu::{collect_leaves, cut_held, BlockKind};
-use super::matrix::{apply_precond_block, Blocks, HMatrix, Held, Kind, Leaf, Node, APPLY_RATE};
-use super::product::{Place, Schedule};
+use super::low_rank::LowRank;
+use super::lu::{
+    execute_plan, leaf_pivot, run_h1_elimination, sweep_store, BlockKind, ElimKernel, ElimWork,
+    FactorBlocks, FactorInput, FactorStore, H1Store, LeafSweep, SplitPlan, SumTable, SweepRule,
+    SweepState,
+};
+use super::matrix::{Blocks, HMatrix, Kind, Leaf, Leaves, Node, APPLY_RATE};
+use super::plan::{for_each_quad, Op, Plan, Side, NONE};
 use super::sum::Sum;
-
-const NONE: u32 = u32::MAX;
-
-fn lock<X>(held: &Mutex<X>) -> MutexGuard<'_, X> {
-    held.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 #[derive(Clone, Copy)]
 enum SymSweep {
@@ -43,481 +40,224 @@ enum SymSweep {
     Backward,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum SymOp {
-    Push(u32),
-    Merge(u32),
-    Product {
-        into: u32,
-        left: u32,
-        diag: u32,
-        right: u32,
-    },
-    Factor {
-        at: u32,
-        leaf: u32,
-    },
-    Solve {
-        pivot: u32,
-        block: u32,
-        leaf: u32,
-    },
-    Done(u32),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SpotKids {
-    None,
-    Sym([u32; 3]),
-    Full([u32; 4]),
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Spot {
-    rows: u32,
-    cols: u32,
-    kids: SpotKids,
-}
-
-struct SymPlan<'a> {
-    nodes: &'a [Node],
-    spots: Vec<Spot>,
-    ops: Vec<SymOp>,
-    spot_owner: Vec<u32>,
-    gates: Vec<(u32, u32)>,
-}
-
-struct Uses {
-    writer: Vec<u32>,
-    readers: Vec<Vec<u32>>,
-    seen: Vec<u32>,
-    edges: Vec<(u32, u32)>,
-}
-
-impl Uses {
-    fn after(&mut self, op: u32, before: u32) {
-        if before != NONE && before != op && self.seen[before as usize] != op {
-            self.seen[before as usize] = op;
-            self.edges.push((before, op));
-        }
-    }
-
-    fn read(&mut self, op: u32, resource: usize) {
-        self.after(op, self.writer[resource]);
-        self.readers[resource].push(op);
-    }
-
-    fn write(&mut self, op: u32, resource: usize) {
-        self.after(op, self.writer[resource]);
-        for reader in std::mem::take(&mut self.readers[resource]) {
-            self.after(op, reader);
-        }
-        self.writer[resource] = op;
-    }
-}
-
 type Pending = Vec<(usize, usize, usize)>;
 
-impl<'a> SymPlan<'a> {
-    fn new(nodes: &'a [Node]) -> Result<Self, RslabError> {
-        let spots = nodes
-            .iter()
-            .map(|node| Spot {
-                rows: node.rows as u32,
-                cols: node.cols as u32,
-                kids: match node.kind {
-                    Kind::Split(kids) => SpotKids::Full(kids.map(|k| k as u32)),
-                    Kind::SymSplit(kids) => SpotKids::Sym(kids.map(|k| k as u32)),
-                    Kind::Leaf(_) => SpotKids::None,
-                },
-            })
-            .collect();
-        let mut plan = SymPlan {
-            nodes,
-            spots,
-            ops: Vec::new(),
-            spot_owner: Vec::new(),
-            gates: Vec::new(),
-        };
-        plan.ldlt(0, Vec::new(), NONE, NONE)?;
-        Ok(plan)
-    }
-
-    fn full_halves(&self, at: usize) -> Option<[usize; 4]> {
-        match self.nodes.get(at)?.kind {
-            Kind::Split(kids) => Some(kids),
-            Kind::SymSplit(_) | Kind::Leaf(_) => None,
-        }
-    }
-
-    fn sym_halves(&self, at: usize) -> Option<[usize; 3]> {
-        match self.nodes.get(at)?.kind {
-            Kind::SymSplit(kids) => Some(kids),
-            Kind::Split(_) | Kind::Leaf(_) => None,
-        }
-    }
-
-    fn push_op(&mut self, op: SymOp, gate: u32) -> u32 {
-        let idx = self.ops.len() as u32;
-        self.ops.push(op);
-        if gate != NONE {
-            self.gates.push((idx, gate));
-        }
-        idx
-    }
-
-    fn split_pending_sym(&mut self, into: usize, pending: Pending, gate: u32) -> [Pending; 3] {
-        let mut quadrants: [Pending; 3] = Default::default();
-        for (left, diag, right) in pending {
-            if let (Some(l), Some(d), Some(r)) = (
-                self.full_halves(left),
-                self.sym_halves(diag),
-                self.full_halves(right),
-            ) {
-                // left^T D right into [first=(0,0), upper=(0,1), second=(1,1)].
-                // l = [l00, l01, l10, l11], r = [r00, r01, r10, r11], d = [d0, _, d1].
-                quadrants[0].push((l[0], d[0], r[0]));
-                quadrants[0].push((l[2], d[2], r[2]));
-                quadrants[1].push((l[0], d[0], r[1]));
-                quadrants[1].push((l[2], d[2], r[3]));
-                quadrants[2].push((l[1], d[0], r[1]));
-                quadrants[2].push((l[3], d[2], r[3]));
-            } else {
-                self.push_op(
-                    SymOp::Product {
-                        into: into as u32,
-                        left: left as u32,
-                        diag: diag as u32,
-                        right: right as u32,
-                    },
-                    gate,
-                );
-            }
-        }
-        quadrants
-    }
-
-    fn split_pending_full(&mut self, into: usize, pending: Pending, gate: u32) -> [Pending; 4] {
-        let mut quadrants: [Pending; 4] = Default::default();
-        for (left, diag, right) in pending {
-            if let (Some(l), Some(d), Some(r)) = (
-                self.full_halves(left),
-                self.sym_halves(diag),
-                self.full_halves(right),
-            ) {
-                // (i, j) quadrant of left^T D right:
-                // row i of left^T uses col i of left: (l[i], d[0]) and (l[2 + i], d[2]).
-                // col j of right uses col j of right: (r[j], d[0]) and (r[2 + j], d[2]).
-                for (at, dst) in quadrants.iter_mut().enumerate() {
-                    let (i, j) = (at / 2, at % 2);
-                    dst.push((l[i], d[0], r[j]));
-                    dst.push((l[2 + i], d[2], r[2 + j]));
-                }
-            } else {
-                self.push_op(
-                    SymOp::Product {
-                        into: into as u32,
-                        left: left as u32,
-                        diag: diag as u32,
-                        right: right as u32,
-                    },
-                    gate,
-                );
-            }
-        }
-        quadrants
-    }
-
-    fn ldlt(
-        &mut self,
-        diagonal: usize,
-        pending: Pending,
-        gate: u32,
-        sibling_gate: u32,
-    ) -> Result<u32, RslabError> {
-        let [first, upper, second] = match self.nodes[diagonal].kind {
-            Kind::SymSplit(kids) => kids,
-            Kind::Leaf(leaf) => {
-                for (left, diag, right) in pending {
-                    self.update(diagonal, diagonal, left, diag, right, gate);
-                }
-                self.merge(diagonal);
-                return Ok(self.push_op(
-                    SymOp::Factor {
-                        at: diagonal as u32,
-                        leaf: leaf as u32,
-                    },
-                    NONE,
-                ));
-            }
-            Kind::Split(_) => {
-                return Err(RslabError::InvalidInput(
-                    "symmetric LDL^T met an unsymmetric diagonal split".to_string(),
-                ));
-            }
-        };
-        let [q0, q1, mut q2] = self.split_pending_sym(diagonal, pending, gate);
-        self.push_op(SymOp::Push(diagonal as u32), gate);
-        let first_done = self.ldlt(first, q0, NONE, NONE)?;
-        self.solve(first, upper, q1, sibling_gate)?;
-        q2.push((upper, first, upper));
-        self.ldlt(second, q2, sibling_gate, first_done)?;
-        Ok(self.push_op(SymOp::Done(diagonal as u32), NONE))
-    }
-
-    fn solve(
-        &mut self,
-        pivot: usize,
-        block: usize,
-        pending: Pending,
-        gate: u32,
-    ) -> Result<(), RslabError> {
-        let (p, b) = match (self.nodes[pivot].kind, self.nodes[block].kind) {
-            (Kind::SymSplit(p), Kind::Split(b)) => (p, b),
-            (_, Kind::Leaf(leaf)) => {
-                for (left, diag, right) in pending {
-                    self.update(block, block, left, diag, right, gate);
-                }
-                self.merge(block);
-                self.push_op(
-                    SymOp::Solve {
-                        pivot: pivot as u32,
-                        block: block as u32,
-                        leaf: leaf as u32,
-                    },
-                    NONE,
-                );
-                return Ok(());
-            }
-            (Kind::Leaf(_), Kind::Split(_)) | (Kind::Split(_), _) | (_, Kind::SymSplit(_)) => {
-                return Err(RslabError::InvalidInput(
-                    "a symmetric block has halves incompatible with its diagonal cluster"
-                        .to_string(),
-                ));
-            }
-        };
-        let [q0, q1, mut q2, mut q3] = self.split_pending_full(block, pending, gate);
-        self.push_op(SymOp::Push(block as u32), gate);
-        self.solve(p[0], b[0], q0, NONE)?;
-        self.solve(p[0], b[1], q1, NONE)?;
-        q2.push((p[1], p[0], b[0]));
-        q3.push((p[1], p[0], b[1]));
-        self.solve(p[2], b[2], q2, NONE)?;
-        self.solve(p[2], b[3], q3, NONE)?;
-        self.push_op(SymOp::Done(block as u32), NONE);
-        Ok(())
-    }
-
-    fn update(
-        &mut self,
-        owner: usize,
-        into: usize,
-        left: usize,
-        diag: usize,
-        right: usize,
-        gate: u32,
-    ) {
-        let (Some(l), Some(d), Some(r)) = (
-            self.full_halves(left),
-            self.sym_halves(diag),
-            self.full_halves(right),
-        ) else {
-            self.push_op(
-                SymOp::Product {
-                    into: into as u32,
-                    left: left as u32,
-                    diag: diag as u32,
-                    right: right as u32,
-                },
-                gate,
-            );
-            return;
-        };
-        let kids = match self.spots[into].kids {
-            SpotKids::Full(kids) => kids,
-            SpotKids::None => {
-                let first = self.spots.len() as u32;
-                for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                    self.spots.push(Spot {
-                        rows: self.spots[l[i]].cols,
-                        cols: self.spots[r[j]].cols,
-                        kids: SpotKids::None,
-                    });
-                    self.spot_owner.push(owner as u32);
-                }
-                let kids = std::array::from_fn(|kid| first + kid as u32);
-                self.spots[into].kids = SpotKids::Full(kids);
-                kids
-            }
-            SpotKids::Sym(_) => unreachable!("update only targets leaf spots"),
-        };
-        for (at, child) in kids.into_iter().enumerate() {
-            let (i, j) = (at / 2, at % 2);
-            self.update(owner, child as usize, l[i], d[0], r[j], gate);
-            self.update(owner, child as usize, l[2 + i], d[2], r[2 + j], gate);
-        }
-    }
-
-    fn merge(&mut self, at: usize) {
-        match self.spots[at].kids {
-            SpotKids::Full(kids) => {
-                for kid in kids {
-                    self.merge(kid as usize);
-                }
-                self.ops.push(SymOp::Merge(at as u32));
-            }
-            SpotKids::Sym(_) | SpotKids::None => {}
-        }
-    }
-
-    fn spot_places(&self, at: usize) -> Vec<(usize, (usize, usize))> {
-        match self.spots[at].kids {
-            SpotKids::None => Vec::new(),
-            SpotKids::Sym([k0, k1, k2]) => {
-                let first = self.spots[k0 as usize];
-                let r = first.rows as usize;
-                vec![
-                    (k0 as usize, (0, 0)),
-                    (k1 as usize, (0, r)),
-                    (k2 as usize, (r, r)),
-                ]
-            }
-            SpotKids::Full([k0, k1, k2, k3]) => {
-                let first = self.spots[k0 as usize];
-                let (r, c) = (first.rows as usize, first.cols as usize);
-                vec![
-                    (k0 as usize, (0, 0)),
-                    (k1 as usize, (0, c)),
-                    (k2 as usize, (r, 0)),
-                    (k3 as usize, (r, c)),
-                ]
-            }
-        }
-    }
-
-    fn graph(&self) -> Graph {
-        let sums = self.spots.len();
-        let nodes = self.nodes.len();
-        let resources = sums + nodes;
-        let mut uses = Uses {
-            writer: vec![NONE; resources],
-            readers: vec![Vec::new(); resources],
-            seen: vec![NONE; self.ops.len()],
-            edges: Vec::new(),
-        };
-        let mut push_of = vec![NONE; nodes];
-        let mut gate_idx = 0;
-        for (op, &what) in self.ops.iter().enumerate() {
-            let op = op as u32;
-            if let Some(&(gop, gate)) = self.gates.get(gate_idx) {
-                if gop == op {
-                    uses.after(op, gate);
-                    gate_idx += 1;
-                }
-            }
-            match what {
-                SymOp::Push(at) => {
-                    let at = at as usize;
-                    uses.write(op, at);
-                    for (kid, _) in self.spot_places(at) {
-                        uses.write(op, kid);
-                        if kid < nodes {
-                            push_of[kid] = op;
-                        }
-                    }
-                }
-                SymOp::Merge(at) => {
-                    let at = at as usize;
-                    uses.write(op, at);
-                    for (kid, _) in self.spot_places(at) {
-                        uses.write(op, kid);
-                    }
-                }
-                SymOp::Product {
-                    into,
-                    left,
-                    diag,
-                    right,
-                } => {
-                    let (into, left, diag, right) =
-                        (into as usize, left as usize, diag as usize, right as usize);
-                    if into >= nodes {
-                        let owner = self.spot_owner[into - nodes] as usize;
-                        uses.after(op, push_of[owner]);
-                    }
-                    uses.read(op, sums + left);
-                    uses.read(op, sums + diag);
-                    uses.read(op, sums + right);
-                    uses.write(op, into);
-                }
-                SymOp::Factor { at, .. } => {
-                    let at = at as usize;
-                    uses.write(op, at);
-                    uses.write(op, sums + at);
-                }
-                SymOp::Solve { pivot, block, .. } => {
-                    let (pivot, block) = (pivot as usize, block as usize);
-                    uses.read(op, sums + pivot);
-                    uses.write(op, block);
-                    uses.write(op, sums + block);
-                }
-                SymOp::Done(at) => {
-                    let at = at as usize;
-                    for (kid, _) in self.spot_places(at) {
-                        uses.read(op, sums + kid);
-                    }
-                    uses.write(op, sums + at);
-                }
-            }
-        }
-        Graph::new(self.ops.len(), &uses.edges)
-    }
+fn build_sym_plan(nodes: &[Node]) -> Result<Plan<'_>, RslabError> {
+    let mut plan = Plan::empty(nodes);
+    plan_ldlt(&mut plan, 0, Vec::new(), NONE, NONE)?;
+    Ok(plan)
 }
 
-fn sweep_sym_node<T: Scalar>(
-    nodes: &[Node],
-    pivots: &[OnceLock<Ldlt<T>>],
-    at: usize,
-    pass: SymSweep,
-    x: MatMut<'_, T>,
-    mut recurse: impl FnMut(usize, SymSweep, MatMut<'_, T>) -> Result<(), RslabError>,
-    apply_upper: impl FnOnce(usize, bool, MatRef<'_, T>, MatMut<'_, T>),
-) -> Result<(), RslabError> {
-    let [first, upper, second] = match nodes[at].kind {
-        Kind::Leaf(leaf) => {
-            let fac = pivots[leaf].get().ok_or_else(|| {
-                RslabError::InvalidInput("a solve with a leaf that is not factored".to_string())
-            })?;
-            match pass {
-                SymSweep::Forward => fac.forward(x),
-                SymSweep::Diagonal => fac.diagonal(x),
-                SymSweep::Backward => fac.backward(x),
-            }
-            return Ok(());
+fn push_sym_product(
+    plan: &mut Plan<'_>,
+    into: usize,
+    left: usize,
+    diag: usize,
+    right: usize,
+    gate: u32,
+) {
+    plan.push_op(
+        Op::Product {
+            into: into as u32,
+            left: left as u32,
+            diag: diag as u32,
+            right: right as u32,
+        },
+        gate,
+    );
+}
+
+fn split_pending_sym(
+    plan: &mut Plan<'_>,
+    into: usize,
+    pending: Pending,
+    gate: u32,
+) -> [Pending; 3] {
+    let mut quadrants: [Pending; 3] = Default::default();
+    for (left, diag, right) in pending {
+        if let (Some(l), Some(d), Some(r)) =
+            (plan.halves(left), plan.sym_halves(diag), plan.halves(right))
+        {
+            quadrants[0].push((l[0], d[0], r[0]));
+            quadrants[0].push((l[2], d[2], r[2]));
+            quadrants[1].push((l[0], d[0], r[1]));
+            quadrants[1].push((l[2], d[2], r[3]));
+            quadrants[2].push((l[1], d[0], r[1]));
+            quadrants[2].push((l[3], d[2], r[3]));
+        } else {
+            push_sym_product(plan, into, left, diag, right, gate);
         }
+    }
+    quadrants
+}
+
+fn split_pending_full(
+    plan: &mut Plan<'_>,
+    into: usize,
+    pending: Pending,
+    gate: u32,
+) -> [Pending; 4] {
+    let mut quadrants: [Pending; 4] = Default::default();
+    for (left, diag, right) in pending {
+        if let (Some(l), Some(d), Some(r)) =
+            (plan.halves(left), plan.sym_halves(diag), plan.halves(right))
+        {
+            for (at, dst) in quadrants.iter_mut().enumerate() {
+                let (i, j) = (at / 2, at % 2);
+                dst.push((l[i], d[0], r[j]));
+                dst.push((l[2 + i], d[2], r[2 + j]));
+            }
+        } else {
+            push_sym_product(plan, into, left, diag, right, gate);
+        }
+    }
+    quadrants
+}
+
+fn flush_sym_leaf(plan: &mut Plan<'_>, at: usize, pending: Pending, gate: u32) {
+    for (left, diag, right) in pending {
+        sym_update(plan, at, at, left, diag, right, gate);
+    }
+    plan.merge(at);
+}
+
+fn plan_ldlt(
+    plan: &mut Plan<'_>,
+    diagonal: usize,
+    pending: Pending,
+    gate: u32,
+    sibling_gate: u32,
+) -> Result<u32, RslabError> {
+    let [first, upper, second] = match plan.nodes[diagonal].kind {
         Kind::SymSplit(kids) => kids,
+        Kind::Leaf(leaf) => {
+            flush_sym_leaf(plan, diagonal, pending, gate);
+            return Ok(plan.push_op(
+                Op::Factor {
+                    at: diagonal as u32,
+                    leaf: leaf as u32,
+                },
+                NONE,
+            ));
+        }
         Kind::Split(_) => {
             return Err(RslabError::InvalidInput(
-                "symmetric sweep met an unsymmetric diagonal split".to_string(),
+                "symmetric LDL^T met an unsymmetric diagonal split".to_string(),
             ));
         }
     };
-    let (mut x0, mut x1) = x.split_rows(nodes[first].rows);
-    match pass {
-        SymSweep::Forward => {
-            recurse(first, pass, x0.rb_mut())?;
-            apply_upper(upper, true, x0.rb(), x1.rb_mut());
-            recurse(second, pass, x1)
+    let [q0, q1, mut q2] = split_pending_sym(plan, diagonal, pending, gate);
+    plan.push_op(Op::Push(diagonal as u32), gate);
+    let first_done = plan_ldlt(plan, first, q0, NONE, NONE)?;
+    plan_sym_solve(plan, first, upper, q1, sibling_gate)?;
+    q2.push((upper, first, upper));
+    plan_ldlt(plan, second, q2, sibling_gate, first_done)?;
+    Ok(plan.push_op(Op::Done(diagonal as u32), NONE))
+}
+
+fn plan_sym_solve(
+    plan: &mut Plan<'_>,
+    pivot: usize,
+    block: usize,
+    pending: Pending,
+    gate: u32,
+) -> Result<(), RslabError> {
+    if let Kind::Leaf(leaf) = plan.nodes[block].kind {
+        flush_sym_leaf(plan, block, pending, gate);
+        plan.push_op(
+            Op::Solve {
+                side: Side::Lower,
+                pivot: pivot as u32,
+                block: block as u32,
+                leaf: leaf as u32,
+            },
+            NONE,
+        );
+        return Ok(());
+    }
+    let (Kind::SymSplit(p), Kind::Split(b)) = (plan.nodes[pivot].kind, plan.nodes[block].kind)
+    else {
+        return Err(RslabError::InvalidInput(
+            "a symmetric block has halves incompatible with its diagonal cluster".to_string(),
+        ));
+    };
+    let [q0, q1, mut q2, mut q3] = split_pending_full(plan, block, pending, gate);
+    plan.push_op(Op::Push(block as u32), gate);
+    plan_sym_solve(plan, p[0], b[0], q0, NONE)?;
+    plan_sym_solve(plan, p[0], b[1], q1, NONE)?;
+    q2.push((p[1], p[0], b[0]));
+    q3.push((p[1], p[0], b[1]));
+    plan_sym_solve(plan, p[2], b[2], q2, NONE)?;
+    plan_sym_solve(plan, p[2], b[3], q3, NONE)?;
+    plan.push_op(Op::Done(block as u32), NONE);
+    Ok(())
+}
+
+fn sym_update(
+    plan: &mut Plan<'_>,
+    owner: usize,
+    into: usize,
+    left: usize,
+    diag: usize,
+    right: usize,
+    gate: u32,
+) {
+    let (Some(l), Some(d), Some(r)) =
+        (plan.halves(left), plan.sym_halves(diag), plan.halves(right))
+    else {
+        push_sym_product(plan, into, left, diag, right, gate);
+        return;
+    };
+    let kids = plan.ensure_quad_kids(into, owner, |spots, i, j| {
+        (spots[l[i]].cols, spots[r[j]].cols)
+    });
+    for_each_quad(kids, |child, i, j| {
+        sym_update(plan, owner, child, l[i], d[0], r[j], gate);
+        sym_update(plan, owner, child, l[2 + i], d[2], r[2 + j], gate);
+    });
+}
+
+impl<T: Scalar> LeafSweep<T, SymSweep> for Ldlt<T> {
+    fn sweep_leaf(&self, pass: SymSweep, x: MatMut<'_, T>) {
+        match pass {
+            SymSweep::Forward => self.forward(x),
+            SymSweep::Diagonal => self.diagonal(x),
+            SymSweep::Backward => self.backward(x),
         }
-        SymSweep::Diagonal => {
-            recurse(first, pass, x0)?;
-            recurse(second, pass, x1)
-        }
-        SymSweep::Backward => {
-            recurse(second, pass, x1.rb_mut())?;
-            apply_upper(upper, false, x1.rb(), x0.rb_mut());
-            recurse(first, pass, x0)
-        }
+    }
+}
+
+impl SweepRule for SymSweep {
+    fn plan_split(self, nodes: &[Node], kind: Kind) -> Result<SplitPlan, RslabError> {
+        let Kind::SymSplit([first, upper, second]) = kind else {
+            return Err(RslabError::InvalidInput(
+                "symmetric sweep met an unsymmetric diagonal split".to_string(),
+            ));
+        };
+        let split_rows = nodes[first].rows;
+        Ok(match self {
+            SymSweep::Forward => SplitPlan {
+                split_rows,
+                reverse: false,
+                first,
+                second,
+                coupling: Some((upper, true)),
+            },
+            SymSweep::Diagonal => SplitPlan {
+                split_rows,
+                reverse: false,
+                first,
+                second,
+                coupling: None,
+            },
+            SymSweep::Backward => SplitPlan {
+                split_rows,
+                reverse: true,
+                first: second,
+                second: first,
+                coupling: Some((upper, false)),
+            },
+        })
     }
 }
 
@@ -530,10 +270,7 @@ fn mul_diagonal_sweep<T: Scalar>(
 ) -> Result<(), RslabError> {
     match nodes[diag].kind {
         Kind::Leaf(leaf) => {
-            let fac = pivots[leaf].get().ok_or_else(|| {
-                RslabError::InvalidInput("diagonal scale with an unfactored leaf".to_string())
-            })?;
-            fac.mul_diagonal(x, y);
+            leaf_pivot(pivots, leaf)?.mul_diagonal(x, y);
             Ok(())
         }
         Kind::SymSplit([first, _, second]) => {
@@ -550,90 +287,43 @@ fn mul_diagonal_sweep<T: Scalar>(
 }
 
 struct SymElimination<'a, T> {
-    plan: &'a SymPlan<'a>,
-    leaves: Ordered<Leaf<T>>,
-    pivots: Vec<OnceLock<Ldlt<T>>>,
-    sums: Vec<Mutex<Option<Box<Sum<T>>>>>,
+    plan: &'a Plan<'a>,
+    store: &'a H1Store<'a, T>,
+    work: ElimWork<T, Ldlt<T>>,
     bound: Bound,
     floor: f64,
-    raised: AtomicUsize,
 }
 
 impl<T: Scalar> SymElimination<'_, T> {
-    fn taken(&self, at: usize) -> Option<Box<Sum<T>>> {
-        lock(&self.sums[at]).take()
-    }
-
-    fn with_sum<R>(&self, at: usize, f: impl FnOnce(&mut Sum<T>) -> R) -> R {
-        let spot = self.plan.spots[at];
-        let mut held = lock(&self.sums[at]);
-        let sum =
-            held.get_or_insert_with(|| Box::new(Sum::zero(spot.rows as usize, spot.cols as usize)));
-        f(sum)
-    }
-
-    fn blocks(&self) -> Blocks<'_, Ordered<Leaf<T>>> {
-        Blocks {
-            nodes: self.plan.nodes,
-            leaves: &self.leaves,
-        }
-    }
-
-    fn block_kind(&self, at: usize) -> BlockKind {
-        let Some(node) = self.plan.nodes.get(at) else {
-            return BlockKind::Split;
-        };
-        let Kind::Leaf(leaf) = node.kind else {
-            return BlockKind::Split;
-        };
-        match self.leaves.read(leaf) {
-            Leaf::Dense(_) => BlockKind::Dense,
-            Leaf::LowRank(lr) => BlockKind::LowRank(lr.rank()),
-        }
-    }
-
-    fn dense_leaf(&self, at: usize) -> Option<&Mat<T>> {
-        let Kind::Leaf(leaf) = self.plan.nodes.get(at)?.kind else {
-            return None;
-        };
-        match self.leaves.read(leaf) {
-            Leaf::Dense(m) => Some(m),
-            Leaf::LowRank(_) => None,
-        }
-    }
-
-    fn low_rank_leaf(&self, at: usize) -> Option<&super::low_rank::LowRank<T>> {
-        let Kind::Leaf(leaf) = self.plan.nodes.get(at)?.kind else {
-            return None;
-        };
-        match self.leaves.read(leaf) {
-            Leaf::LowRank(lr) => Some(lr),
-            Leaf::Dense(_) => None,
-        }
-    }
-
     fn sweep_pivot(&self, at: usize, pass: SymSweep, x: MatMut<'_, T>) -> Result<(), RslabError> {
-        let blocks = self.blocks();
-        sweep_sym_node(
-            self.plan.nodes,
-            &self.pivots,
-            at,
-            pass,
-            x,
-            |node, p, v| self.sweep_pivot(node, p, v),
-            |upper, transposed, solved, open| {
-                blocks.apply_add(upper, transposed, -T::one(), solved, open);
-            },
-        )
+        sweep_store(self.plan.nodes, &self.work.pivots, self.store, at, pass, x)
     }
 
     fn mul_d(&self, diag: usize, x: MatRef<'_, T>) -> Result<Mat<T>, RslabError> {
         let mut out = Mat::zeros(x.rows(), x.cols());
-        mul_diagonal_sweep(self.plan.nodes, &self.pivots, diag, x, out.as_mut())?;
+        mul_diagonal_sweep(self.plan.nodes, &self.work.pivots, diag, x, out.as_mut())?;
         Ok(out)
     }
 
-    /// Computes `into -= left^T * D_diag * right`.
+    fn apply_t(&self, node: usize, rows: usize, x: MatRef<'_, T>) -> Mat<T> {
+        let mut out = Mat::zeros(rows, x.cols());
+        self.store.apply_add(node, true, T::one(), x, out.as_mut());
+        out
+    }
+
+    fn dense_of(&self, node: usize, transposed: bool, r: usize, c: usize) -> Mat<T> {
+        let mut out = Mat::zeros(r, c);
+        self.store.to_dense(node, transposed, out.as_mut());
+        out
+    }
+
+    fn add_neg(&self, into: usize, u: MatRef<'_, T>, v: MatRef<'_, T>) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!(TRACE, "add");
+        self.work
+            .sums
+            .with(into, |sum| sum.add(-T::one(), (0, 0), u, v, self.bound))
+    }
+
     fn product(
         &self,
         into: usize,
@@ -641,517 +331,163 @@ impl<T: Scalar> SymElimination<'_, T> {
         diag: usize,
         right: usize,
     ) -> Result<(), RslabError> {
-        let (plan, one) = (self.plan, T::one());
         let (inner, rows, cols) = (
-            plan.spots[left].rows as usize,
-            plan.spots[left].cols as usize,
-            plan.spots[right].cols as usize,
+            self.plan.spots[left].rows as usize,
+            self.plan.spots[left].cols as usize,
+            self.plan.spots[right].cols as usize,
         );
-        let blocks = self.blocks();
-        let left_t_times = |x: MatRef<'_, T>| {
-            let mut out = Mat::zeros(rows, x.cols());
-            blocks.apply_add(left, true, one, x, out.as_mut());
-            out
-        };
-        let right_t_times = |x: MatRef<'_, T>| {
-            let mut out = Mat::zeros(cols, x.cols());
-            blocks.apply_add(right, true, one, x, out.as_mut());
-            out
-        };
-        let add = |u: MatRef<'_, T>, v: MatRef<'_, T>| {
-            let _s = rsprobe::scope!(TRACE, "add");
-            self.with_sum(into, |sum| sum.add(-one, (0, 0), u, v, self.bound))
-        };
-        let dense_of = |at: usize, transposed: bool, r: usize, c: usize| {
-            let mut out = Mat::zeros(r, c);
-            blocks.to_dense(at, transposed, out.as_mut());
-            out
-        };
-
-        match (self.block_kind(left), self.block_kind(right)) {
+        match (self.store.block_kind(left), self.store.block_kind(right)) {
             (BlockKind::LowRank(0), _) | (_, BlockKind::LowRank(0)) => Ok(()),
-            (BlockKind::LowRank(ra), BlockKind::LowRank(rb)) if rb < ra => {
-                let Some(b) = self.low_rank_leaf(right) else {
+            (BlockKind::LowRank(ra), rk) if !matches!(rk, BlockKind::LowRank(rb) if rb < ra) => {
+                let Some(a) = self.store.low_rank_leaf(left) else {
                     return Ok(());
                 };
-                let (u, v) = b.factors();
+                let (u, v) = a.as_ref().factors();
                 let du = self.mul_d(diag, u)?;
-                add(left_t_times(du.as_ref()).as_ref(), v)
-            }
-            (BlockKind::LowRank(_), _) => {
-                let Some(a) = self.low_rank_leaf(left) else {
-                    return Ok(());
-                };
-                let (u, v) = a.factors();
-                let du = self.mul_d(diag, u)?;
-                add(v, right_t_times(du.as_ref()).as_ref())
+                self.add_neg(into, v, self.apply_t(right, cols, du.as_ref()).as_ref())
             }
             (_, BlockKind::LowRank(_)) => {
-                let Some(b) = self.low_rank_leaf(right) else {
+                let Some(b) = self.store.low_rank_leaf(right) else {
                     return Ok(());
                 };
-                let (u, v) = b.factors();
+                let (u, v) = b.as_ref().factors();
                 let du = self.mul_d(diag, u)?;
-                add(left_t_times(du.as_ref()).as_ref(), v)
-            }
-            (BlockKind::Dense, BlockKind::Dense) => {
-                let (Some(a), Some(b)) = (self.dense_leaf(left), self.dense_leaf(right)) else {
-                    return Ok(());
-                };
-                let db = self.mul_d(diag, b.as_ref())?;
-                add(a.as_ref().t(), db.as_ref().t())
+                self.add_neg(into, self.apply_t(left, rows, du.as_ref()).as_ref(), v)
             }
             (BlockKind::Dense, BlockKind::Split) if rows <= inner => {
-                let Some(a) = self.dense_leaf(left) else {
+                let Some(a) = self.store.dense_leaf(left) else {
                     return Ok(());
                 };
                 let da = self.mul_d(diag, a.as_ref())?;
-                add(
+                self.add_neg(
+                    into,
                     Mat::identity(rows).as_ref(),
-                    right_t_times(da.as_ref()).as_ref(),
+                    self.apply_t(right, cols, da.as_ref()).as_ref(),
                 )
             }
-            (BlockKind::Dense, BlockKind::Split) => {
-                let Some(a) = self.dense_leaf(left) else {
-                    return Ok(());
-                };
-                let r_dense = dense_of(right, false, inner, cols);
-                let dr = self.mul_d(diag, r_dense.as_ref())?;
-                add(a.as_ref().t(), dr.as_ref().t())
-            }
             (BlockKind::Split, BlockKind::Dense) if cols <= inner => {
-                let Some(b) = self.dense_leaf(right) else {
+                let Some(b) = self.store.dense_leaf(right) else {
                     return Ok(());
                 };
                 let db = self.mul_d(diag, b.as_ref())?;
-                add(
-                    left_t_times(db.as_ref()).as_ref(),
+                self.add_neg(
+                    into,
+                    self.apply_t(left, rows, db.as_ref()).as_ref(),
                     Mat::identity(cols).as_ref(),
                 )
             }
-            (BlockKind::Split, BlockKind::Dense) => {
-                let Some(b) = self.dense_leaf(right) else {
-                    return Ok(());
-                };
-                let db = self.mul_d(diag, b.as_ref())?;
-                add(dense_of(left, true, rows, inner).as_ref(), db.as_ref().t())
-            }
-            (BlockKind::Split, BlockKind::Split) => {
-                let r_dense = dense_of(right, false, inner, cols);
-                let dr = self.mul_d(diag, r_dense.as_ref())?;
-                add(dense_of(left, true, rows, inner).as_ref(), dr.as_ref().t())
-            }
-        }
-    }
-
-    fn run(&self, op: SymOp) -> Result<(), RslabError> {
-        match op {
-            SymOp::Push(at) => {
-                let _s = rsprobe::scope!(TRACE, "push");
-                let at = at as usize;
-                let Some(mut whole) = self.taken(at) else {
-                    return Ok(());
-                };
-                whole.settle(self.bound)?;
-                for (kid, place) in self.plan.spot_places(at) {
-                    self.with_sum(kid, |sum| sum.add_part_of(&whole, place, self.bound))?;
-                }
-                Ok(())
-            }
-            SymOp::Merge(at) => {
-                let _s = rsprobe::scope!(TRACE, "merge");
-                let at = at as usize;
-                for (kid, place) in self.plan.spot_places(at) {
-                    let Some(mut part) = self.taken(kid) else {
-                        continue;
-                    };
-                    part.settle(self.bound)?;
-                    self.with_sum(at, |sum| sum.add_part(&part, place, self.bound))?;
-                }
-                Ok(())
-            }
-            SymOp::Product {
-                into,
-                left,
-                diag,
-                right,
-            } => {
-                let _s = rsprobe::scope!(TRACE, "product");
-                self.product(into as usize, left as usize, diag as usize, right as usize)
-            }
-            SymOp::Done(_) => Ok(()),
-            SymOp::Factor { at, leaf } => {
-                let _s = rsprobe::scope!(TRACE, "leaf");
-                let (at, leaf) = (at as usize, leaf as usize);
-                // SAFETY: the graph runs Factor after all updates to leaf and before
-                // any downstream read of leaf.
-                let held_slot = unsafe { self.leaves.write(leaf) };
-                let mut held = std::mem::replace(held_slot, Leaf::Dense(Mat::zeros(0, 0)));
-                if let Some(sum) = self.taken(at) {
-                    sum.add_to(&mut held, self.bound)?;
-                }
-                let Leaf::Dense(entries) = held else {
-                    return Err(RslabError::InvalidInput(
-                        "a block of a cluster with itself is admissible".to_string(),
-                    ));
-                };
-                let (fac, raised) = Ldlt::factor_raising(entries, self.floor)
-                    .ok_or(RslabError::NumericallyRankDeficient)?;
-                self.raised.fetch_add(raised, Ordering::Relaxed);
-                self.pivots[leaf].get_or_init(|| fac);
-                Ok(())
-            }
-            SymOp::Solve { pivot, block, leaf } => {
-                let _s = rsprobe::scope!(TRACE, "solve");
-                let (pivot, block, leaf) = (pivot as usize, block as usize, leaf as usize);
-                // SAFETY: exclusive ownership of leaf during Solve.
-                let held_slot = unsafe { self.leaves.write(leaf) };
-                let mut held = std::mem::replace(held_slot, Leaf::Dense(Mat::zeros(0, 0)));
-                if let Some(sum) = self.taken(block) {
-                    sum.add_to(&mut held, self.bound)?;
-                }
-                {
-                    let _s = rsprobe::scope!(TRACE, "sweep");
-                    match &mut held {
-                        Leaf::Dense(entries) => {
-                            self.sweep_pivot(pivot, SymSweep::Forward, entries.as_mut())?;
-                            self.sweep_pivot(pivot, SymSweep::Diagonal, entries.as_mut())?;
-                        }
-                        Leaf::LowRank(lr) => {
-                            self.sweep_pivot(pivot, SymSweep::Forward, lr.factors_mut().0)?;
-                            self.sweep_pivot(pivot, SymSweep::Diagonal, lr.factors_mut().0)?;
-                        }
-                    }
-                }
-                // SAFETY: exclusive ownership of leaf during Solve.
-                let held_slot = unsafe { self.leaves.write(leaf) };
-                *held_slot = held;
-                Ok(())
+            _ => {
+                let r_mat = self.dense_of(right, false, inner, cols);
+                let dr = self.mul_d(diag, r_mat.as_ref())?;
+                let lt = self.dense_of(left, true, rows, inner);
+                self.add_neg(into, lt.as_ref(), dr.as_ref().t())
             }
         }
     }
 }
 
-struct SymScheduled<'a, T> {
-    places: &'a [Place],
-    leaves: &'a [Leaf<T>],
-    schedules: &'a [Option<Box<Schedule>>],
-}
-
-impl<T> Clone for SymScheduled<'_, T> {
-    fn clone(&self) -> Self {
-        *self
+impl<'a, T: Scalar> ElimKernel<T, Ldlt<T>, H1Store<'a, T>> for SymElimination<'a, T> {
+    fn plan(&self) -> &Plan<'_> {
+        self.plan
     }
-}
-impl<T> Copy for SymScheduled<'_, T> {}
-
-struct SymFactors<'a, T> {
-    blocks: Blocks<'a, [Leaf<T>]>,
-    pivots: &'a [OnceLock<Ldlt<T>>],
-    apply: Option<SymScheduled<'a, T>>,
-    grouped: bool,
-}
-
-impl<T> Clone for SymFactors<'_, T> {
-    fn clone(&self) -> Self {
-        *self
+    fn store(&self) -> &H1Store<'a, T> {
+        self.store
     }
-}
-impl<T> Copy for SymFactors<'_, T> {}
-
-impl<T: Scalar> SymFactors<'_, T> {
-    fn side_by_side(
-        self,
-        at: usize,
-        pass: SymSweep,
-        mut x: MatMut<'_, T>,
-        group: usize,
+    fn work(&self) -> &ElimWork<T, Ldlt<T>> {
+        &self.work
+    }
+    fn bound(&self) -> Bound {
+        self.bound
+    }
+    fn product(
+        &self,
+        into: usize,
+        left: usize,
+        diag: usize,
+        right: usize,
     ) -> Result<(), RslabError> {
-        let cols = x.cols();
-        let n_groups = cols.div_ceil(group);
-        let mut groups = Vec::with_capacity(n_groups);
-        for _ in 0..n_groups - 1 {
-            let (left, right) = x.split_cols(group);
-            groups.push(left);
-            x = right;
-        }
-        groups.push(x);
-        let alone = SymFactors {
-            apply: None,
-            grouped: false,
-            ..self
+        self.product(into, left, diag, right)
+    }
+    fn factor_leaf(&self, entries: Mat<T>) -> Option<(Ldlt<T>, usize)> {
+        Ldlt::factor_raising(entries, self.floor)
+    }
+    fn solve_leaf(&self, _: Side, pivot: usize, held: &mut Leaf<T>) -> Result<(), RslabError> {
+        let target = match held {
+            Leaf::Dense(entries) => entries.as_mut(),
+            Leaf::LowRank(lr) => lr.factors_mut().0,
         };
-        let flops = (self.blocks.nodes[at].stored * cols) as f64;
-        let failed = AtomicBool::new(false);
-        let error: Mutex<Option<RslabError>> = Mutex::new(None);
-        chunks_mut(
-            &mut groups,
-            1,
-            Work::of(flops, APPLY_RATE.of::<T>()),
-            |_, chunk| {
-                for part in chunk {
-                    if failed.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if let Err(e) = alone.sweep(at, pass, part.rb_mut()) {
-                        failed.store(true, Ordering::Relaxed);
-                        lock(&error).get_or_insert(e);
-                    }
-                }
-            },
-        );
-        match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-
-    fn sweep(self, at: usize, pass: SymSweep, x: MatMut<'_, T>) -> Result<(), RslabError> {
-        let small = self.blocks.nodes[at].stored <= SWEEP_GROUP_SCALARS;
-        if self.grouped && small && x.cols() > SWEEP_GROUP_COLS {
-            return self.side_by_side(at, pass, x, SWEEP_GROUP_COLS);
-        }
-        sweep_sym_node(
-            self.blocks.nodes,
-            self.pivots,
-            at,
-            pass,
-            x,
-            |node, p, v| self.sweep(node, p, v),
-            |upper, transposed, solved, open| {
-                if !transposed {
-                    if let Some(sched) = self.apply {
-                        let enough_work = self.blocks.nodes[upper]
-                            .stored
-                            .saturating_mul(solved.cols())
-                            >= COUPLING_SCHEDULE_MIN_SCALARS;
-                        if enough_work {
-                            if let Some(schedule) = sched.schedules[upper].as_deref() {
-                                schedule.apply_add(
-                                    sched.places,
-                                    sched.leaves,
-                                    -T::one(),
-                                    solved,
-                                    open,
-                                );
-                                return;
-                            }
-                        }
-                    }
-                }
-                self.blocks
-                    .apply_add(upper, transposed, -T::one(), solved, open);
-            },
-        )
-    }
-}
-
-fn build_sym_coupling_schedules<T: Scalar>(
-    nodes: &[Node],
-    places: &[Place],
-    leaves: &[Leaf<T>],
-) -> Vec<Option<Box<Schedule>>> {
-    let mut schedules: Vec<Option<Box<Schedule>>> = (0..nodes.len()).map(|_| None).collect();
-    let mut subset = Vec::new();
-    let mut stack = vec![(0usize, 0usize, 0usize)];
-    while let Some((at, row0, col0)) = stack.pop() {
-        let Kind::SymSplit([first, upper, second]) = nodes[at].kind else {
-            continue;
+        self.sweep_pivot(pivot, SymSweep::Forward, target)?;
+        let target = match held {
+            Leaf::Dense(entries) => entries.as_mut(),
+            Leaf::LowRank(lr) => lr.factors_mut().0,
         };
-        let r0 = nodes[first].rows;
-        if matches!(nodes[upper].kind, Kind::Split(_)) && nodes[upper].stored > 0 {
-            subset.clear();
-            collect_leaves(nodes, upper, &mut subset);
-            let sched = Schedule::for_leaves(
-                nodes[upper].rows,
-                (row0, col0 + r0),
-                places,
-                leaves,
-                &subset,
-            );
-            if sched.slabs_len() > 1 {
-                schedules[upper] = Some(Box::new(sched));
-            }
-        }
-        stack.push((first, row0, col0));
-        stack.push((second, row0 + r0, col0 + r0));
+        self.sweep_pivot(pivot, SymSweep::Diagonal, target)
     }
-    schedules
 }
 
 /// The symmetric LDL^T factorization (`A = L D L^T`, without conjugation) of a
 /// symmetric [`HMatrix`] at a truncation tolerance ([`HMatrix::ldlt`],
 /// [`HMatrix::into_ldlt`]).
 pub struct HLdlt<T> {
-    pub(super) order: Vec<usize>,
-    pub(super) position: Vec<usize>,
-    pub(super) nodes: Vec<Node>,
-    pub(super) leaves: Vec<Leaf<T>>,
-    pub(super) places: Vec<Place>,
-    pub(super) schedules: Vec<Option<Box<Schedule>>>,
-    pub(super) pivots: Vec<OnceLock<Ldlt<T>>>,
-    pub(super) raised: usize,
+    inner: FactorBlocks<T, Ldlt<T>>,
+    position: Vec<usize>,
 }
 
-fn eliminated_sym<T: Scalar>(
-    order: Vec<usize>,
-    position: Vec<usize>,
-    mut nodes: Vec<Node>,
-    leaves: Vec<Leaf<T>>,
-    places: Vec<Place>,
-    bound: Bound,
-    floor: f64,
-) -> Result<HLdlt<T>, RslabError> {
-    let (leaves, pivots, raised) = {
+fn eliminated_sym<T: Scalar>(input: FactorInput<T>, floor: f64) -> Result<HLdlt<T>, RslabError> {
+    let (inner, position) = run_h1_elimination(input, Ldlt::stored, |store, bound| {
         let plan = {
             let _s = rsprobe::scope!(DEBUG, "plan");
-            SymPlan::new(&nodes)?
+            build_sym_plan(store.nodes)?
         };
-        let work = SymElimination {
+        let elim = SymElimination {
             plan: &plan,
-            pivots: (0..leaves.len()).map(|_| OnceLock::new()).collect(),
-            leaves: Ordered::new(leaves),
-            sums: (0..plan.spots.len()).map(|_| Mutex::new(None)).collect(),
+            store,
+            work: ElimWork::for_plan(&plan, store.leaf_count()),
             bound,
             floor,
-            raised: AtomicUsize::new(0),
         };
-        if threads() == 1 {
-            plan.ops.iter().try_for_each(|&op| work.run(op))?;
-        } else {
-            let graph = {
-                let _s = rsprobe::scope!(DEBUG, "graph");
-                plan.graph()
-            };
-            let (failed, error) = (AtomicBool::new(false), Mutex::new(None));
-            graph.run(&|at| {
-                if failed.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Err(e) = work.run(plan.ops[at]) {
-                    failed.store(true, Ordering::Relaxed);
-                    lock(&error).get_or_insert(e);
-                }
-            });
-            if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                return Err(e);
-            }
-        }
-        (
-            work.leaves.into_inner(),
-            work.pivots,
-            work.raised.into_inner(),
-        )
-    };
-    for at in (0..nodes.len()).rev() {
-        nodes[at].stored = match nodes[at].kind {
-            Kind::Leaf(leaf) => pivots[leaf]
-                .get()
-                .map_or_else(|| leaves[leaf].stored(), Ldlt::stored),
-            Kind::Split(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
-            Kind::SymSplit(kids) => kids.iter().map(|&kid| nodes[kid].stored).sum(),
-        };
-    }
-    let schedules = build_sym_coupling_schedules(&nodes, &places, &leaves);
-    let hldlt = HLdlt {
-        order,
-        position,
-        nodes,
-        leaves,
-        places,
-        schedules,
-        pivots,
-        raised,
-    };
-    rsprobe::max!(DEBUG, "max_rank", hldlt.max_rank());
-    Ok(hldlt)
+        execute_plan(&elim, &[])?;
+        Ok((elim.work.pivots, elim.work.raised.into_inner()))
+    })?;
+    Ok(HLdlt { inner, position })
 }
 
 impl<T: Scalar> HMatrix<T> {
-    fn holds_symmetric_triangle(&self) -> Result<(), RslabError> {
-        if !self.mirrored || self.nodes.is_empty() {
-            return Err(RslabError::InvalidInput(
-                "LDL^T takes a symmetric HMatrix built with build_symmetric".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// The symmetric LDL^T factorization (`A = L D L^T`, without conjugation)
     /// of a matrix built with [`HMatrix::build_symmetric`], keeping the matrix.
     /// [`into_ldlt`](Self::into_ldlt) factors in place without copying blocks.
     pub fn ldlt(&self, tol: f64, floor: f64) -> Result<HLdlt<T>, RslabError> {
         let _s = rsprobe::scope!("hldlt");
-        self.holds_symmetric_triangle()?;
-        let (bound, entries) = self.diagonal_bound(tol);
-        let leaves = {
-            let _s = rsprobe::scope!(DEBUG, "copy");
-            let cut = map(self.leaves.len(), entries, |leaf| {
-                match &self.leaves[leaf] {
-                    Held::Full(Leaf::LowRank(block)) => {
-                        Ok(Leaf::LowRank(block.truncated_copy(bound)?))
-                    }
-                    Held::Full(Leaf::Dense(entries)) => Ok(Leaf::Dense(entries.clone())),
-                    Held::Low(_) => cut_held(self.leaves[leaf].clone(), bound),
-                }
-            });
-            cut.into_iter().collect::<Result<Vec<_>, RslabError>>()?
-        };
-        eliminated_sym(
-            self.order.clone(),
-            self.position.clone(),
-            self.nodes.clone(),
-            leaves,
-            self.places.clone(),
-            bound,
-            floor,
-        )
+        eliminated_sym(self.borrow_leaves(true, tol)?, floor)
     }
 
     /// The symmetric LDL^T factorization of [`ldlt`](Self::ldlt) in place,
     /// consuming the matrix so no block is held twice.
     pub fn into_ldlt(self, tol: f64, floor: f64) -> Result<HLdlt<T>, RslabError> {
         let _s = rsprobe::scope!("hldlt");
-        self.holds_symmetric_triangle()?;
-        let (bound, entries) = self.diagonal_bound(tol);
-        let leaves = {
-            let _s = rsprobe::scope!(DEBUG, "cut");
-            let cut = map_owned(self.leaves, entries, |held| cut_held(held, bound));
-            cut.into_iter().collect::<Result<Vec<_>, RslabError>>()?
-        };
-        eliminated_sym(
-            self.order,
-            self.position,
-            self.nodes,
-            leaves,
-            self.places,
-            bound,
-            floor,
-        )
+        eliminated_sym(self.take_leaves(true, tol)?, floor)
     }
 }
 
 impl<T: Scalar> HLdlt<T> {
     /// The scalars held by the symmetric factors (upper triangle + diagonal leaves).
     pub fn stored(&self) -> usize {
-        let pivots = self.pivots.iter().filter_map(OnceLock::get);
-        self.leaves.iter().map(Leaf::stored).sum::<usize>()
-            + pivots.map(Ldlt::stored).sum::<usize>()
+        self.inner.stored(Ldlt::stored)
     }
 
     /// The number of pivots raised to the floor during factorization.
     pub fn raised(&self) -> usize {
-        self.raised
+        self.inner.raised
     }
 
     /// The largest rank of a low-rank block in the factors.
     pub fn max_rank(&self) -> usize {
-        self.leaves.iter().map(Leaf::rank).max().unwrap_or(0)
+        self.inner.max_rank()
     }
 
     /// Matrix order `n`.
     pub fn n(&self) -> usize {
-        self.order.len()
+        self.inner.order.len()
     }
 
     /// Algebraic symmetric inverse `X = (L D L^T)^{-1}` on the same block tree,
@@ -1163,60 +499,66 @@ impl<T: Scalar> HLdlt<T> {
     /// `X01 = -Y01 X11`, and `X00 = X00_0 - Y01 X01^T` (upper triangle only).
     pub fn invert(&self, tol: f64) -> Result<HMatrix<T>, RslabError> {
         let _s = rsprobe::scope!("hldlt_invert");
-        let n = self.order.len();
+        let n = self.inner.order.len();
         if n == 0 {
             return Ok(HMatrix::from_symmetric_leaves(
-                self.order.clone(),
+                self.inner.order.clone(),
                 self.position.clone(),
-                self.nodes.clone(),
-                self.leaves.clone(),
-                self.places.clone(),
+                self.inner.nodes.clone(),
+                self.inner.leaves.clone(),
+                self.inner.places.clone(),
             ));
         }
 
-        // 1) Pre-invert every diagonal leaf in parallel and measure the scale of A^{-1}.
         let work_diag = Work::of(self.stored() as f64, APPLY_RATE.of::<T>());
-        let init_x: Vec<(Leaf<T>, f64)> = map(self.leaves.len(), work_diag, |leaf| {
-            if let Some(fac) = self.pivots[leaf].get() {
+        let init_x: Vec<(Leaf<T>, f64)> = map(self.inner.leaves.len(), work_diag, |leaf| {
+            if let Some(fac) = self.inner.pivots[leaf].get() {
                 let inv = fac.invert();
-                let mut sq = 0.0_f64;
-                for &v in inv.col_major() {
-                    let m = v.magnitude();
-                    sq += m * m;
-                }
+                let sq: f64 = inv
+                    .col_major()
+                    .iter()
+                    .map(|v| {
+                        let m = v.magnitude();
+                        m * m
+                    })
+                    .sum();
                 (Leaf::Dense(inv), sq)
             } else {
-                match &self.leaves[leaf] {
+                match &self.inner.leaves[leaf] {
                     Leaf::Dense(m) => (Leaf::Dense(Mat::zeros(m.rows(), m.cols())), 0.0),
-                    Leaf::LowRank(lr) => (
-                        Leaf::LowRank(super::low_rank::LowRank::zero(lr.rows(), lr.cols())),
-                        0.0,
-                    ),
+                    Leaf::LowRank(lr) => (Leaf::LowRank(LowRank::zero(lr.rows(), lr.cols())), 0.0),
                 }
             }
         });
         let squares: f64 = init_x.iter().map(|(_, sq)| *sq).sum();
-        let scale = (squares / n.max(1) as f64).sqrt();
-        let bound = Bound::Absolute(tol * scale);
+        let bound = Bound::Absolute(tol * (squares / n.max(1) as f64).sqrt());
 
+        let node_dims: Vec<(usize, usize)> = self
+            .inner
+            .nodes
+            .iter()
+            .map(|nd| (nd.rows, nd.cols))
+            .collect();
         let x_leaves = Ordered::new(init_x.into_iter().map(|(l, _)| l).collect());
-        let y_leaves = Ordered::new(self.leaves.clone());
+        let y_leaves = Ordered::new(self.inner.leaves.clone());
         let ctx = InvertCtx {
-            nodes: &self.nodes,
-            u_leaves: &self.leaves,
-            pivots: &self.pivots,
+            nodes: &self.inner.nodes,
+            u_leaves: &self.inner.leaves,
+            pivots: &self.inner.pivots,
             x_leaves: &x_leaves,
             y_leaves: &y_leaves,
+            x_sums: SumTable::new(node_dims.clone()),
+            y_sums: SumTable::new(node_dims),
             bound,
         };
         ctx.invert_node(0)?;
         drop(y_leaves);
         Ok(HMatrix::from_symmetric_leaves(
-            self.order.clone(),
+            self.inner.order.clone(),
             self.position.clone(),
-            self.nodes.clone(),
+            self.inner.nodes.clone(),
             x_leaves.into_inner(),
-            self.places.clone(),
+            self.inner.places.clone(),
         ))
     }
 }
@@ -1227,6 +569,8 @@ struct InvertCtx<'a, T> {
     pivots: &'a [OnceLock<Ldlt<T>>],
     x_leaves: &'a Ordered<Leaf<T>>,
     y_leaves: &'a Ordered<Leaf<T>>,
+    x_sums: SumTable<T>,
+    y_sums: SumTable<T>,
     bound: Bound,
 }
 
@@ -1247,6 +591,20 @@ fn node_children(nodes: &[Node], at: usize, transposed: bool) -> Option<[(usize,
     }
 }
 
+fn node_places(nodes: &[Node], at: usize) -> Vec<(usize, (usize, usize))> {
+    match nodes[at].kind {
+        Kind::Leaf(_) => Vec::new(),
+        Kind::SymSplit([k0, k1, k2]) => {
+            let r = nodes[k0].rows;
+            vec![(k0, (0, 0)), (k1, (0, r)), (k2, (r, r))]
+        }
+        Kind::Split([k0, k1, k2, k3]) => {
+            let (r, c) = (nodes[k0].rows, nodes[k0].cols);
+            vec![(k0, (0, 0)), (k1, (0, c)), (k2, (r, 0)), (k3, (r, c))]
+        }
+    }
+}
+
 fn node_dims(nodes: &[Node], at: usize, transposed: bool) -> (usize, usize) {
     let node = nodes[at];
     if transposed {
@@ -1256,180 +614,13 @@ fn node_dims(nodes: &[Node], at: usize, transposed: bool) -> (usize, usize) {
     }
 }
 
-fn leaf_kind<T: Scalar, L: super::matrix::Leaves<T> + ?Sized>(
-    nodes: &[Node],
-    leaves: &L,
-    at: usize,
-) -> BlockKind {
+fn leaf_kind<T: Scalar, L: Leaves<T> + ?Sized>(nodes: &[Node], leaves: &L, at: usize) -> BlockKind {
     match nodes[at].kind {
         Kind::Leaf(leaf) => match leaves.get(leaf) {
             Leaf::Dense(_) => BlockKind::Dense,
             Leaf::LowRank(lr) => BlockKind::LowRank(lr.rank()),
         },
         Kind::Split(_) | Kind::SymSplit(_) => BlockKind::Split,
-    }
-}
-
-/// Computes `(U, V)` such that `U V^T = op(left) * op(right)` when at least one
-/// operand is a leaf (or via dense conversion if both are splits).
-fn leaf_product_uv<T, LL, RL>(
-    nodes: &[Node],
-    left_leaves: &LL,
-    (left, lt): (usize, bool),
-    right_leaves: &RL,
-    (right, rt): (usize, bool),
-) -> Option<(Mat<T>, Mat<T>)>
-where
-    T: Scalar,
-    LL: super::matrix::Leaves<T> + ?Sized,
-    RL: super::matrix::Leaves<T> + ?Sized,
-{
-    let one = T::one();
-    let (rows, inner) = node_dims(nodes, left, lt);
-    let (_, cols) = node_dims(nodes, right, rt);
-    let l_blocks = Blocks {
-        nodes,
-        leaves: left_leaves,
-    };
-    let r_blocks = Blocks {
-        nodes,
-        leaves: right_leaves,
-    };
-    let left_times = |x: MatRef<'_, T>| {
-        let mut out = Mat::zeros(rows, x.cols());
-        l_blocks.apply_add(left, lt, one, x, out.as_mut());
-        out
-    };
-    let right_t_times = |x: MatRef<'_, T>| {
-        let mut out = Mat::zeros(cols, x.cols());
-        r_blocks.apply_add(right, !rt, one, x, out.as_mut());
-        out
-    };
-    fn dense_of<T: Scalar, L: super::matrix::Leaves<T> + ?Sized>(
-        blocks: Blocks<'_, L>,
-        at: usize,
-        t: bool,
-        r: usize,
-        c: usize,
-    ) -> Mat<T> {
-        let mut out = Mat::zeros(r, c);
-        blocks.to_dense(at, t, out.as_mut());
-        out
-    }
-    fn lr_factors<T: Scalar>(
-        leaf_ref: &Leaf<T>,
-        t: bool,
-    ) -> Option<(MatRef<'_, T>, MatRef<'_, T>)> {
-        match leaf_ref {
-            Leaf::LowRank(lr) => {
-                let (u, v) = lr.factors();
-                if t {
-                    Some((v, u))
-                } else {
-                    Some((u, v))
-                }
-            }
-            Leaf::Dense(_) => None,
-        }
-    }
-
-    match (
-        leaf_kind(nodes, left_leaves, left),
-        leaf_kind(nodes, right_leaves, right),
-    ) {
-        (BlockKind::LowRank(0), _) | (_, BlockKind::LowRank(0)) => None,
-        (BlockKind::LowRank(ra), BlockKind::LowRank(rb)) if rb < ra => {
-            let Kind::Leaf(rl) = nodes[right].kind else {
-                return None;
-            };
-            let (ru, rv) = lr_factors(right_leaves.get(rl), rt)?;
-            Some((left_times(ru), rv.to_mat()))
-        }
-        (BlockKind::LowRank(_), _) => {
-            let Kind::Leaf(ll) = nodes[left].kind else {
-                return None;
-            };
-            let (lu, lv) = lr_factors(left_leaves.get(ll), lt)?;
-            Some((lu.to_mat(), right_t_times(lv)))
-        }
-        (_, BlockKind::LowRank(_)) => {
-            let Kind::Leaf(rl) = nodes[right].kind else {
-                return None;
-            };
-            let (ru, rv) = lr_factors(right_leaves.get(rl), rt)?;
-            Some((left_times(ru), rv.to_mat()))
-        }
-        (BlockKind::Dense, BlockKind::Dense) => {
-            let a = dense_of(l_blocks, left, lt, rows, inner);
-            let b_t = dense_of(r_blocks, right, !rt, cols, inner);
-            Some((a, b_t))
-        }
-        (BlockKind::Dense, BlockKind::Split) if rows <= inner => {
-            let a_t = dense_of(l_blocks, left, !lt, inner, rows);
-            Some((Mat::identity(rows), right_t_times(a_t.as_ref())))
-        }
-        (BlockKind::Dense, BlockKind::Split) => {
-            let a = dense_of(l_blocks, left, lt, rows, inner);
-            let b_t = dense_of(r_blocks, right, !rt, cols, inner);
-            Some((a, b_t))
-        }
-        (BlockKind::Split, BlockKind::Dense) if cols <= inner => {
-            let b = dense_of(r_blocks, right, rt, inner, cols);
-            Some((left_times(b.as_ref()), Mat::identity(cols)))
-        }
-        (BlockKind::Split, BlockKind::Dense) => {
-            let a = dense_of(l_blocks, left, lt, rows, inner);
-            let b_t = dense_of(r_blocks, right, !rt, cols, inner);
-            Some((a, b_t))
-        }
-        (BlockKind::Split, BlockKind::Split) => {
-            let a = dense_of(l_blocks, left, lt, rows, inner);
-            let b_t = dense_of(r_blocks, right, !rt, cols, inner);
-            Some((a, b_t))
-        }
-    }
-}
-
-/// Pushes a rank-k update `alpha * u * v^T` down into the leaves of `into`
-/// (upper triangle only for `SymSplit`).
-fn push_uv_into<T: Scalar>(
-    nodes: &[Node],
-    into_leaves: &Ordered<Leaf<T>>,
-    into: usize,
-    alpha: T,
-    u: MatRef<'_, T>,
-    v: MatRef<'_, T>,
-    bound: Bound,
-) -> Result<(), RslabError> {
-    if u.cols() == 0 {
-        return Ok(());
-    }
-    match nodes[into].kind {
-        Kind::Leaf(leaf) => {
-            let mut sum = Sum::zero(u.rows(), v.rows());
-            sum.add(alpha, (0, 0), u, v, bound)?;
-            // SAFETY: caller ensures exclusive ownership of into's leaves.
-            let held = unsafe { into_leaves.write(leaf) };
-            sum.add_to(held, bound)
-        }
-        Kind::Split([k00, k01, k10, k11]) => {
-            let r = nodes[k00].rows;
-            let c = nodes[k00].cols;
-            let (u0, u1) = u.split_rows(r);
-            let (v0, v1) = v.split_rows(c);
-            push_uv_into(nodes, into_leaves, k00, alpha, u0, v0, bound)?;
-            push_uv_into(nodes, into_leaves, k01, alpha, u0, v1, bound)?;
-            push_uv_into(nodes, into_leaves, k10, alpha, u1, v0, bound)?;
-            push_uv_into(nodes, into_leaves, k11, alpha, u1, v1, bound)
-        }
-        Kind::SymSplit([first, upper, second]) => {
-            let r = nodes[first].rows;
-            let (u0, u1) = u.split_rows(r);
-            let (v0, v1) = v.split_rows(r);
-            push_uv_into(nodes, into_leaves, first, alpha, u0, v0, bound)?;
-            push_uv_into(nodes, into_leaves, upper, alpha, u0, v1, bound)?;
-            push_uv_into(nodes, into_leaves, second, alpha, u1, v1, bound)
-        }
     }
 }
 
@@ -1464,7 +655,86 @@ impl<'a, L: ?Sized> Operand<'a, L> {
     }
 }
 
-/// Accumulates `alpha * op(left) * op(right)` into `sum` at offset `at`.
+fn leaf_product_uv<T, LL, RL>(
+    nodes: &[Node],
+    left: Operand<'_, LL>,
+    right: Operand<'_, RL>,
+) -> Option<(Mat<T>, Mat<T>)>
+where
+    T: Scalar,
+    LL: Leaves<T> + ?Sized,
+    RL: Leaves<T> + ?Sized,
+{
+    let (rows, inner) = node_dims(nodes, left.node, left.transposed);
+    let (_, cols) = node_dims(nodes, right.node, right.transposed);
+    let l_blocks = Blocks {
+        nodes,
+        leaves: left.leaves,
+    };
+    let r_blocks = Blocks {
+        nodes,
+        leaves: right.leaves,
+    };
+    fn lr_factors<T: Scalar>(
+        leaf_ref: &Leaf<T>,
+        t: bool,
+    ) -> Option<(MatRef<'_, T>, MatRef<'_, T>)> {
+        match leaf_ref {
+            Leaf::LowRank(lr) => {
+                let (u, v) = lr.factors();
+                Some(if t { (v, u) } else { (u, v) })
+            }
+            Leaf::Dense(_) => None,
+        }
+    }
+
+    match (
+        leaf_kind(nodes, left.leaves, left.node),
+        leaf_kind(nodes, right.leaves, right.node),
+    ) {
+        (BlockKind::LowRank(0), _) | (_, BlockKind::LowRank(0)) => None,
+        (BlockKind::LowRank(ra), rk) if !matches!(rk, BlockKind::LowRank(rb) if rb < ra) => {
+            let Kind::Leaf(ll) = nodes[left.node].kind else {
+                return None;
+            };
+            let (lu, lv) = lr_factors(left.leaves.get(ll), left.transposed)?;
+            Some((
+                lu.to_mat(),
+                r_blocks.apply_into(right.node, !right.transposed, cols, lv),
+            ))
+        }
+        (_, BlockKind::LowRank(_)) => {
+            let Kind::Leaf(rl) = nodes[right.node].kind else {
+                return None;
+            };
+            let (ru, rv) = lr_factors(right.leaves.get(rl), right.transposed)?;
+            Some((
+                l_blocks.apply_into(left.node, left.transposed, rows, ru),
+                rv.to_mat(),
+            ))
+        }
+        (BlockKind::Dense, BlockKind::Split) if rows <= inner => {
+            let a_t = l_blocks.dense_into(left.node, !left.transposed, inner, rows);
+            Some((
+                Mat::identity(rows),
+                r_blocks.apply_into(right.node, !right.transposed, cols, a_t.as_ref()),
+            ))
+        }
+        (BlockKind::Split, BlockKind::Dense) if cols <= inner => {
+            let b = r_blocks.dense_into(right.node, right.transposed, inner, cols);
+            Some((
+                l_blocks.apply_into(left.node, left.transposed, rows, b.as_ref()),
+                Mat::identity(cols),
+            ))
+        }
+        _ => {
+            let a = l_blocks.dense_into(left.node, left.transposed, rows, inner);
+            let b_t = r_blocks.dense_into(right.node, !right.transposed, cols, inner);
+            Some((a, b_t))
+        }
+    }
+}
+
 fn accum_into_sum<T, LL, RL>(
     nodes: &[Node],
     left: Operand<'_, LL>,
@@ -1476,8 +746,8 @@ fn accum_into_sum<T, LL, RL>(
 ) -> Result<(), RslabError>
 where
     T: Scalar,
-    LL: super::matrix::Leaves<T> + ?Sized,
-    RL: super::matrix::Leaves<T> + ?Sized,
+    LL: Leaves<T> + ?Sized,
+    RL: Leaves<T> + ?Sized,
 {
     if let (Some(lc), Some(rc)) = (
         node_children(nodes, left.node, left.transposed),
@@ -1498,201 +768,162 @@ where
         }
         return Ok(());
     }
-    if let Some((u, v)) = leaf_product_uv(
-        nodes,
-        left.leaves,
-        (left.node, left.transposed),
-        right.leaves,
-        (right.node, right.transposed),
-    ) {
+    if let Some((u, v)) = leaf_product_uv(nodes, left, right) {
         sum.add(alpha, at, u.as_ref(), v.as_ref(), bound)?;
     }
     Ok(())
 }
 
-/// Hierarchical block multiply-add `into += alpha * op(left) * op(right)`.
-fn h_mul_add<T, LL, RL>(
+type MulPair = (usize, (usize, bool), (usize, bool));
+
+fn join_mul_pairs<T, LL, RL>(
     nodes: &[Node],
     left: Operand<'_, LL>,
     right: Operand<'_, RL>,
     alpha: T,
-    into: (&Ordered<Leaf<T>>, usize),
+    sums: &SumTable<T>,
+    bound: Bound,
+    (part_a, part_b): (&[MulPair], &[MulPair]),
+) -> Result<(), RslabError>
+where
+    T: Scalar,
+    LL: Leaves<T> + ?Sized,
+    RL: Leaves<T> + ?Sized,
+{
+    let work = Work::of(
+        nodes[left.node].stored.max(nodes[right.node].stored) as f64,
+        APPLY_RATE.of::<T>(),
+    );
+    let run = |pairs: &[MulPair]| -> Result<(), RslabError> {
+        for &(dst, l, r) in pairs {
+            accum_h_mul_add(nodes, left.sub(l), right.sub(r), alpha, sums, dst, bound)?;
+        }
+        Ok(())
+    };
+    let (r1, r2) = join(work, || run(part_a), || run(part_b));
+    r1?;
+    r2
+}
+
+fn accum_h_mul_add<T, LL, RL>(
+    nodes: &[Node],
+    left: Operand<'_, LL>,
+    right: Operand<'_, RL>,
+    alpha: T,
+    sums: &SumTable<T>,
+    into_node: usize,
     bound: Bound,
 ) -> Result<(), RslabError>
 where
     T: Scalar,
-    LL: super::matrix::Leaves<T> + ?Sized,
-    RL: super::matrix::Leaves<T> + ?Sized,
+    LL: Leaves<T> + ?Sized,
+    RL: Leaves<T> + ?Sized,
 {
-    let (into_leaves, into_node) = into;
-    let work_est = || {
-        let flops = (nodes[left.node].stored.max(nodes[right.node].stored)) as f64;
-        Work::of(flops, APPLY_RATE.of::<T>())
-    };
     match (
         nodes[into_node].kind,
         node_children(nodes, left.node, left.transposed),
         node_children(nodes, right.node, right.transposed),
     ) {
-        (Kind::SymSplit([i00, i01, i11]), Some(lc), Some(rc)) => {
-            let do_diag = || -> Result<(), RslabError> {
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[0]),
-                    right.sub(rc[0]),
-                    alpha,
-                    (into_leaves, i00),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[1]),
-                    right.sub(rc[2]),
-                    alpha,
-                    (into_leaves, i00),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[2]),
-                    right.sub(rc[1]),
-                    alpha,
-                    (into_leaves, i11),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[3]),
-                    right.sub(rc[3]),
-                    alpha,
-                    (into_leaves, i11),
-                    bound,
-                )
-            };
-            let do_upper = || -> Result<(), RslabError> {
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[0]),
-                    right.sub(rc[1]),
-                    alpha,
-                    (into_leaves, i01),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[1]),
-                    right.sub(rc[3]),
-                    alpha,
-                    (into_leaves, i01),
-                    bound,
-                )
-            };
-            let (r1, r2) = join(work_est(), do_diag, do_upper);
-            r1?;
-            r2
-        }
-        (Kind::Split([i00, i01, i10, i11]), Some(lc), Some(rc)) => {
-            let do_top = || -> Result<(), RslabError> {
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[0]),
-                    right.sub(rc[0]),
-                    alpha,
-                    (into_leaves, i00),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[1]),
-                    right.sub(rc[2]),
-                    alpha,
-                    (into_leaves, i00),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[0]),
-                    right.sub(rc[1]),
-                    alpha,
-                    (into_leaves, i01),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[1]),
-                    right.sub(rc[3]),
-                    alpha,
-                    (into_leaves, i01),
-                    bound,
-                )
-            };
-            let do_bot = || -> Result<(), RslabError> {
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[2]),
-                    right.sub(rc[0]),
-                    alpha,
-                    (into_leaves, i10),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[3]),
-                    right.sub(rc[2]),
-                    alpha,
-                    (into_leaves, i10),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[2]),
-                    right.sub(rc[1]),
-                    alpha,
-                    (into_leaves, i11),
-                    bound,
-                )?;
-                h_mul_add(
-                    nodes,
-                    left.sub(lc[3]),
-                    right.sub(rc[3]),
-                    alpha,
-                    (into_leaves, i11),
-                    bound,
-                )
-            };
-            let (r1, r2) = join(work_est(), do_top, do_bot);
-            r1?;
-            r2
-        }
-        (Kind::Leaf(leaf), _, _) => {
-            let (rows, cols) = (nodes[into_node].rows, nodes[into_node].cols);
-            let mut sum = Sum::zero(rows, cols);
-            accum_into_sum(nodes, left, right, alpha, (0, 0), &mut sum, bound)?;
-            // SAFETY: caller ensures exclusive ownership of into's leaf.
-            let held = unsafe { into_leaves.write(leaf) };
-            sum.add_to(held, bound)
-        }
-        (Kind::Split(_) | Kind::SymSplit(_), _, _) => {
-            if let Some((u, v)) = leaf_product_uv(
-                nodes,
-                left.leaves,
-                (left.node, left.transposed),
-                right.leaves,
-                (right.node, right.transposed),
-            ) {
-                push_uv_into(
-                    nodes,
-                    into_leaves,
-                    into_node,
-                    alpha,
-                    u.as_ref(),
-                    v.as_ref(),
-                    bound,
-                )?;
+        (Kind::SymSplit([i00, i01, i11]), Some(lc), Some(rc)) => join_mul_pairs(
+            nodes,
+            left,
+            right,
+            alpha,
+            sums,
+            bound,
+            (
+                &[
+                    (i00, lc[0], rc[0]),
+                    (i00, lc[1], rc[2]),
+                    (i11, lc[2], rc[1]),
+                    (i11, lc[3], rc[3]),
+                ],
+                &[(i01, lc[0], rc[1]), (i01, lc[1], rc[3])],
+            ),
+        ),
+        (Kind::Split([i00, i01, i10, i11]), Some(lc), Some(rc)) => join_mul_pairs(
+            nodes,
+            left,
+            right,
+            alpha,
+            sums,
+            bound,
+            (
+                &[
+                    (i00, lc[0], rc[0]),
+                    (i00, lc[1], rc[2]),
+                    (i01, lc[0], rc[1]),
+                    (i01, lc[1], rc[3]),
+                ],
+                &[
+                    (i10, lc[2], rc[0]),
+                    (i10, lc[3], rc[2]),
+                    (i11, lc[2], rc[1]),
+                    (i11, lc[3], rc[3]),
+                ],
+            ),
+        ),
+        (Kind::Leaf(_), Some(_), Some(_)) => sums.with(into_node, |sum| {
+            accum_into_sum(nodes, left, right, alpha, (0, 0), sum, bound)
+        }),
+        _ => {
+            if let Some((u, v)) = leaf_product_uv(nodes, left, right) {
+                sums.with(into_node, |sum| {
+                    sum.add(alpha, (0, 0), u.as_ref(), v.as_ref(), bound)
+                })?;
             }
             Ok(())
         }
     }
+}
+
+fn flush_slice<T: Scalar>(
+    nodes: &[Node],
+    sums: &SumTable<T>,
+    leaves: &Ordered<Leaf<T>>,
+    kids: &[usize],
+    work: Work<'static>,
+    bound: Bound,
+) -> Result<(), RslabError> {
+    match kids {
+        [] => Ok(()),
+        [one] => flush_sums(nodes, sums, leaves, *one, bound),
+        many => {
+            let mid = many.len() / 2;
+            let (left, right) = many.split_at(mid);
+            let (r1, r2) = join(
+                work,
+                || flush_slice(nodes, sums, leaves, left, work, bound),
+                || flush_slice(nodes, sums, leaves, right, work, bound),
+            );
+            r1?;
+            r2
+        }
+    }
+}
+
+fn flush_sums<T: Scalar>(
+    nodes: &[Node],
+    sums: &SumTable<T>,
+    leaves: &Ordered<Leaf<T>>,
+    at: usize,
+    bound: Bound,
+) -> Result<(), RslabError> {
+    let kids: &[usize] = match &nodes[at].kind {
+        Kind::Leaf(leaf) => {
+            if let Some(sum) = sums.take(at) {
+                // SAFETY: caller ensures exclusive ownership of at's subtree leaves.
+                let held = unsafe { leaves.write(*leaf) };
+                sum.add_to(held, bound)?;
+            }
+            return Ok(());
+        }
+        Kind::SymSplit(kids) => kids,
+        Kind::Split(kids) => kids,
+    };
+    sums.push(at, node_places(nodes, at), bound)?;
+    let work = Work::of(nodes[at].stored as f64, APPLY_RATE.of::<T>());
+    flush_slice(nodes, sums, leaves, kids, work, bound)
 }
 
 impl<T: Scalar> InvertCtx<'_, T> {
@@ -1701,9 +932,11 @@ impl<T: Scalar> InvertCtx<'_, T> {
             nodes: self.nodes,
             leaves: self.u_leaves,
         };
-        sweep_sym_node(
-            self.nodes,
-            self.pivots,
+        SweepState {
+            nodes: self.nodes,
+            pivots: self.pivots,
+        }
+        .sweep(
             pivot,
             SymSweep::Backward,
             x,
@@ -1714,42 +947,34 @@ impl<T: Scalar> InvertCtx<'_, T> {
         )
     }
 
-    /// Solves `L_pivot^T Y = B` in place inside `y_leaves[block]`.
+    fn update_top(&self, p_up: usize, src: usize, dst: usize) -> Result<(), RslabError> {
+        accum_h_mul_add(
+            self.nodes,
+            Operand::new(self.u_leaves, p_up, false),
+            Operand::new(self.y_leaves, src, false),
+            -T::one(),
+            &self.y_sums,
+            dst,
+            self.bound,
+        )
+    }
+
     fn solve_lt(&self, pivot: usize, block: usize) -> Result<(), RslabError> {
         match (self.nodes[pivot].kind, self.nodes[block].kind) {
             (Kind::SymSplit([p0, p_up, p1]), Kind::Split([b00, b01, b10, b11])) => {
+                self.y_sums
+                    .push(block, node_places(self.nodes, block), self.bound)?;
                 let w = Work::of(self.nodes[block].stored as f64, APPLY_RATE.of::<T>());
-                // 1) Solve bottom halves L_p1^T Y1* = B1* in parallel.
                 let (r1, r2) = join(w, || self.solve_lt(p1, b10), || self.solve_lt(p1, b11));
                 r1?;
                 r2?;
-                // 2) Update top halves B0* -= U_pup * Y1* in parallel.
                 let (r3, r4) = join(
                     w,
-                    || {
-                        h_mul_add(
-                            self.nodes,
-                            Operand::new(self.u_leaves, p_up, false),
-                            Operand::new(self.y_leaves, b10, false),
-                            -T::one(),
-                            (self.y_leaves, b00),
-                            self.bound,
-                        )
-                    },
-                    || {
-                        h_mul_add(
-                            self.nodes,
-                            Operand::new(self.u_leaves, p_up, false),
-                            Operand::new(self.y_leaves, b11, false),
-                            -T::one(),
-                            (self.y_leaves, b01),
-                            self.bound,
-                        )
-                    },
+                    || self.update_top(p_up, b10, b00),
+                    || self.update_top(p_up, b11, b01),
                 );
                 r3?;
                 r4?;
-                // 3) Solve top halves L_p0^T Y0* = B0* in parallel.
                 let (r5, r6) = join(w, || self.solve_lt(p0, b00), || self.solve_lt(p0, b01));
                 r5?;
                 r6
@@ -1757,6 +982,9 @@ impl<T: Scalar> InvertCtx<'_, T> {
             (_, Kind::Leaf(leaf)) => {
                 // SAFETY: exclusive ownership of y_leaves[leaf] during solve_lt(block).
                 let held = unsafe { self.y_leaves.write(leaf) };
+                if let Some(sum) = self.y_sums.take(block) {
+                    sum.add_to(held, self.bound)?;
+                }
                 match held {
                     Leaf::Dense(entries) => self.sweep_backward(pivot, entries.as_mut()),
                     Leaf::LowRank(lr) => self.sweep_backward(pivot, lr.factors_mut().0),
@@ -1779,8 +1007,6 @@ impl<T: Scalar> InvertCtx<'_, T> {
             }
         };
         let w = Work::of(self.nodes[at].stored as f64, APPLY_RATE.of::<T>());
-        // Step 1: X00_0 = inv(first), X11 = inv(second), and Y01 = L0^{-T} U01
-        // all touch disjoint leaves of x_leaves and y_leaves.
         let ((r_first, r_second), r_y) = join(
             w,
             || join(w, || self.invert_node(first), || self.invert_node(second)),
@@ -1790,53 +1016,40 @@ impl<T: Scalar> InvertCtx<'_, T> {
         r_second?;
         r_y?;
 
-        // Step 2: X01 = -Y01 * X11 (into x_leaves[upper]).
-        h_mul_add(
+        accum_h_mul_add(
             self.nodes,
             Operand::new(self.y_leaves, upper, false),
             Operand::new(self.x_leaves, second, false),
             -T::one(),
-            (self.x_leaves, upper),
+            &self.x_sums,
+            upper,
             self.bound,
         )?;
+        flush_sums(self.nodes, &self.x_sums, self.x_leaves, upper, self.bound)?;
 
-        // Step 3: X00 = X00_0 - Y01 * X01^T (upper triangle of x_leaves[first]).
-        h_mul_add(
+        accum_h_mul_add(
             self.nodes,
             Operand::new(self.y_leaves, upper, false),
             Operand::new(self.x_leaves, upper, true),
             -T::one(),
-            (self.x_leaves, first),
+            &self.x_sums,
+            first,
             self.bound,
-        )
+        )?;
+        flush_sums(self.nodes, &self.x_sums, self.x_leaves, first, self.bound)
     }
 }
 
+const SYM_PASSES: [SymSweep; 3] = [SymSweep::Forward, SymSweep::Diagonal, SymSweep::Backward];
+
 impl<T: Scalar> Preconditioner<T> for HLdlt<T> {
     fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
-        self.apply_block(r, z, 1, self.order.len())
+        self.inner.apply_one(r, z, &SYM_PASSES)
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("hldlt_apply");
-        let factors = SymFactors {
-            blocks: Blocks {
-                nodes: &self.nodes,
-                leaves: &self.leaves[..],
-            },
-            pivots: &self.pivots[..],
-            apply: Some(SymScheduled {
-                places: &self.places[..],
-                leaves: &self.leaves[..],
-                schedules: &self.schedules[..],
-            }),
-            grouped: true,
-        };
-        apply_precond_block(&self.order, r, z, s, n, |x| {
-            factors.sweep(0, SymSweep::Forward, x.as_mut())?;
-            factors.sweep(0, SymSweep::Diagonal, x.as_mut())?;
-            factors.sweep(0, SymSweep::Backward, x.as_mut())
-        })
+        self.inner.apply_passes(r, z, s, n, &SYM_PASSES)
     }
 }
 
@@ -1845,6 +1058,7 @@ mod tests {
     use super::*;
     use crate::hmatrix::{cross, BlockSource, Bounds, ClusterTree, Entries, Halving, LowRank};
     use crate::numeric::krylov::{LinearOperator, MixedPrecision};
+    use crate::test_constants::{solve_backward_error, LAPACK_THRESHOLD, U64, UC32, UC64};
     use num_complex::Complex;
 
     struct PotentialKernel {
@@ -1863,15 +1077,6 @@ mod tests {
         }
     }
 
-    impl BlockSource<f64> for PotentialKernel {
-        fn admissible(&self, rows: usize, cols: usize) -> bool {
-            rows != cols && self.boxes[rows].apart(&self.boxes[cols], self.eta)
-        }
-        fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<f64>> {
-            cross(self, rows, cols, Bound::Relative(self.tol))
-        }
-    }
-
     impl Entries<Complex<f64>> for PotentialKernel {
         fn entry(&self, i: usize, j: usize) -> Complex<f64> {
             let r = Bounds::point(self.pts[i]).gap(&Bounds::point(self.pts[j]));
@@ -1885,11 +1090,14 @@ mod tests {
         }
     }
 
-    impl BlockSource<Complex<f64>> for PotentialKernel {
+    impl<T: Scalar> BlockSource<T> for PotentialKernel
+    where
+        Self: Entries<T>,
+    {
         fn admissible(&self, rows: usize, cols: usize) -> bool {
             rows != cols && self.boxes[rows].apart(&self.boxes[cols], self.eta)
         }
-        fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<Complex<f64>>> {
+        fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<T>> {
             cross(self, rows, cols, Bound::Relative(self.tol))
         }
     }
@@ -1916,8 +1124,12 @@ mod tests {
             .map(|&y| y.magnitude().powi(2))
             .sum::<f64>()
             .sqrt()
-            .max(1e-30);
+            .max(f64::MIN_POSITIVE);
         num / den
+    }
+
+    fn h_solve_bound(n: usize, tol: f64, u: f64) -> f64 {
+        LAPACK_THRESHOLD * (n as f64).sqrt() * tol + solve_backward_error(n, u)
     }
 
     #[test]
@@ -1935,13 +1147,13 @@ mod tests {
             complex: true,
         };
 
-        // Complex-symmetric f64: compare HLdlt against HLu.
         let full = HMatrix::<Complex<f64>>::build(&tree, &src).unwrap();
         let sym = HMatrix::<Complex<f64>>::build_symmetric(&tree, &src).unwrap();
         assert!(sym.stored() < full.stored() * 6 / 10);
 
-        let hlu = full.lu(1e-7, 0.0).unwrap();
-        let hldlt = sym.ldlt(1e-7, 0.0).unwrap();
+        let tol = 1e-7;
+        let hlu = full.lu(tol, 0.0).unwrap();
+        let hldlt = sym.ldlt(tol, 0.0).unwrap();
         assert_eq!(hldlt.raised(), 0);
         assert!(
             hldlt.stored() < hlu.stored() * 6 / 10,
@@ -1962,37 +1174,43 @@ mod tests {
         let mut ax = vec![Complex::new(0.0, 0.0); n * s];
         sym.apply_block(&x, &mut ax, s);
         let err = rel_err(&ax, &rhs);
-        assert!(err < 1e-6, "complex HLdlt residual {err:.2e}");
+        let factor_bound = h_solve_bound(n, tol, UC64);
+        assert!(err <= factor_bound, "complex HLdlt residual {err:.2e}");
 
-        // Algebraic symmetric H-matrix inversion: X = A^{-1} as symmetric HMatrix.
-        let inv = hldlt.invert(1e-7).unwrap();
+        let inv = hldlt.invert(tol).unwrap();
         let mut ix = vec![Complex::new(0.0, 0.0); n * s];
         inv.apply_block(&rhs, &mut ix, s);
         sym.apply_block(&ix, &mut ax, s);
         let inv_err = rel_err(&ax, &rhs);
+        let invert_bound = 2.0 * factor_bound;
         assert!(
-            inv_err < 1e-5,
+            inv_err <= invert_bound,
             "complex HLdlt::invert residual {inv_err:.2e}"
         );
-        // Verify exact symmetry of inv entries: inv(i, j) == inv(j, i).
+        let sym_entry_bound = solve_backward_error(n, UC64);
         for i in (0..n).step_by(17) {
             for j in (0..n).step_by(23) {
                 let d = (inv.entry(i, j) - inv.entry(j, i)).magnitude();
-                assert!(d < 1e-12, "asymmetric inverse at ({i},{j}): {d:.2e}");
+                let scale = inv.entry(i, j).magnitude().max(1.0);
+                assert!(
+                    d <= sym_entry_bound * scale,
+                    "asymmetric inverse at ({i},{j}): {d:.2e}"
+                );
             }
         }
 
-        // MixedPrecision f32 HLdlt + f32 invert on Complex<f64>.
-        let hldlt_f32 = sym.demoted().into_ldlt(1e-4, 1e-7).unwrap();
-        let inv_f32 = hldlt_f32.invert(1e-4).unwrap();
+        let tol32 = 1e-4;
+        let hldlt_f32 = sym.demoted().into_ldlt(tol32, 1e-7).unwrap();
+        let inv_f32 = hldlt_f32.invert(tol32).unwrap();
         let rhs32: Vec<Complex<f32>> = rhs.iter().map(|v| v.demote()).collect();
         let mut ix32 = vec![Complex::new(0.0_f32, 0.0_f32); n * s];
         inv_f32.apply_block(&rhs32, &mut ix32, s);
         let ix32_64: Vec<Complex<f64>> = ix32.iter().map(|&v| Complex::<f64>::promote(v)).collect();
         sym.apply_block(&ix32_64, &mut ax, s);
         let inv32_err = rel_err(&ax, &rhs);
+        let bound32 = h_solve_bound(n, tol32, UC32);
         assert!(
-            inv32_err < 5e-3,
+            inv32_err <= 2.0 * bound32,
             "complex f32 HLdlt::invert residual {inv32_err:.2e}"
         );
 
@@ -2001,14 +1219,12 @@ mod tests {
         mp.apply_block(&rhs, &mut x32, s, n).unwrap();
         sym.apply_block(&x32, &mut ax, s);
         let err32 = rel_err(&ax, &rhs);
-        assert!(err32 < 2e-3, "complex f32 HLdlt residual {err32:.2e}");
+        assert!(err32 <= bound32, "complex f32 HLdlt residual {err32:.2e}");
     }
 
     #[test]
     fn symmetric_hldlt_indefinite_saddle_with_grouped_tree() {
-        // Build a 1D-mesh saddle system [[Z, -D^T], [-D, -jk0 * Y]] where Z is tiny/zero
-        // on some entries and Y -> 0 (quasi-static), pairing each patch with an incident edge.
-        let m = 96; // edges (nd) and patches (np = m)
+        let m = 96;
         let n = 2 * m;
         let mut pts = Vec::with_capacity(n);
         for i in 0..m {
@@ -2073,9 +1289,10 @@ mod tests {
             }
         }
 
+        let tol = 1e-9;
         let src = SaddleSrc { m, pts, boxes };
         let sym = HMatrix::<Complex<f64>>::build_symmetric(&tree, &src).unwrap();
-        let hldlt = sym.ldlt(1e-9, 0.0).unwrap();
+        let hldlt = sym.ldlt(tol, 0.0).unwrap();
         assert_eq!(hldlt.raised(), 0);
 
         let rhs: Vec<Complex<f64>> = (0..n)
@@ -2086,16 +1303,16 @@ mod tests {
         let mut ax = vec![Complex::new(0.0, 0.0); n];
         sym.apply(&x, &mut ax);
         let err = rel_err(&ax, &rhs);
-        assert!(err < 1e-7, "indefinite saddle HLdlt residual {err:.2e}");
+        let bound = h_solve_bound(n, tol, UC64);
+        assert!(err <= bound, "indefinite saddle HLdlt residual {err:.2e}");
 
-        // Algebraic inversion of the indefinite saddle matrix too!
-        let inv = hldlt.invert(1e-9).unwrap();
+        let inv = hldlt.invert(tol).unwrap();
         let mut ix = vec![Complex::new(0.0, 0.0); n];
         inv.apply(&rhs, &mut ix);
         sym.apply(&ix, &mut ax);
         let inv_err = rel_err(&ax, &rhs);
         assert!(
-            inv_err < 1e-6,
+            inv_err <= 2.0 * bound,
             "indefinite saddle HLdlt::invert residual {inv_err:.2e}"
         );
     }
@@ -2108,7 +1325,6 @@ mod tests {
         let tree = ClusterTree::bisected(&supports, 16, Halving::Median).unwrap();
         let boxes = tree.bounds(|u| supports[u]);
 
-        // 1) Error contracts: lu() rejects symmetric, ldlt() rejects unsymmetric.
         let base_src = PotentialKernel {
             pts: pts.clone(),
             boxes: boxes.clone(),
@@ -2118,10 +1334,10 @@ mod tests {
         };
         let full_r = HMatrix::<f64>::build(&tree, &base_src).unwrap();
         let sym_r = HMatrix::<f64>::build_symmetric(&tree, &base_src).unwrap();
-        assert!(sym_r.lu(1e-6, 0.0).is_err());
-        assert!(full_r.ldlt(1e-6, 0.0).is_err());
+        let reject_tol = 1e-6;
+        assert!(sym_r.lu(reject_tol, 0.0).is_err());
+        assert!(full_r.ldlt(reject_tol, 0.0).is_err());
 
-        // 2) Real f64 HLdlt + into_ldlt + invert + scale invariance across 1e-9 and 1e+9.
         struct Scaled<'a> {
             inner: &'a PotentialKernel,
             scale: f64,
@@ -2140,6 +1356,8 @@ mod tests {
             }
         }
 
+        let tol = 1e-7;
+        let bound = h_solve_bound(n, tol, U64);
         let rhs: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.17).sin()).collect();
         for scale in [1e-9_f64, 1.0, 1e9_f64] {
             let sc_src = Scaled {
@@ -2147,25 +1365,27 @@ mod tests {
                 scale,
             };
             let h = HMatrix::<f64>::build_symmetric(&tree, &sc_src).unwrap();
-            let fac = h.ldlt(1e-7, 0.0).unwrap();
-            let inv = fac.invert(1e-7).unwrap();
+            let fac = h.ldlt(tol, 0.0).unwrap();
+            let inv = fac.invert(tol).unwrap();
             let mut x = vec![0.0; n];
             fac.apply(&rhs, &mut x).unwrap();
             let mut ax = vec![0.0; n];
             h.apply(&x, &mut ax);
-            assert!(rel_err(&ax, &rhs) < 1e-6, "scale {scale} ldlt err");
+            assert!(rel_err(&ax, &rhs) <= bound, "scale {scale} ldlt err");
 
             let mut ix = vec![0.0; n];
             inv.apply(&rhs, &mut ix);
             h.apply(&ix, &mut ax);
-            assert!(rel_err(&ax, &rhs) < 1e-5, "scale {scale} invert err");
+            assert!(
+                rel_err(&ax, &rhs) <= 2.0 * bound,
+                "scale {scale} invert err"
+            );
         }
 
-        // 3) Thread determinism: 1 thread vs 4 threads give identical stored scalars and solves.
         let run_on = |t: usize| {
             crate::test_pool::on(t, || {
-                let fac = sym_r.ldlt(1e-7, 0.0).unwrap();
-                let inv = fac.invert(1e-7).unwrap();
+                let fac = sym_r.ldlt(tol, 0.0).unwrap();
+                let inv = fac.invert(tol).unwrap();
                 let mut x = vec![0.0; n];
                 fac.apply(&rhs, &mut x).unwrap();
                 let mut ix = vec![0.0; n];
@@ -2175,21 +1395,21 @@ mod tests {
         };
         let (s1, is1, x1, ix1) = run_on(1);
         let (s4, is4, x4, ix4) = run_on(4);
+        let det_bound = solve_backward_error(n, U64);
         assert_eq!(s1, s4, "HLdlt stored differs between 1 and 4 threads");
         assert_eq!(
             is1, is4,
             "HLdlt::invert stored differs between 1 and 4 threads"
         );
         assert!(
-            rel_err(&x1, &x4) < 1e-13,
+            rel_err(&x1, &x4) <= det_bound,
             "HLdlt solve differs across threads"
         );
         assert!(
-            rel_err(&ix1, &ix4) < 1e-13,
+            rel_err(&ix1, &ix4) <= det_bound,
             "HLdlt::invert differs across threads"
         );
 
-        // 4) scaled_symmetric: D A D matches direct product without recompression.
         let diag: Vec<f64> = (0..n)
             .map(|i| 0.5 + ((i * 7 + 3) % 11) as f64 * 0.2)
             .collect();
@@ -2202,6 +1422,9 @@ mod tests {
         for (o, &d) in y_ref.iter_mut().zip(&diag) {
             *o *= d;
         }
-        assert!(rel_err(&y_sc, &y_ref) < 1e-14, "scaled_symmetric mismatch");
+        assert!(
+            rel_err(&y_sc, &y_ref) <= det_bound,
+            "scaled_symmetric mismatch"
+        );
     }
 }

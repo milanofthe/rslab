@@ -106,6 +106,42 @@ impl Transversal {
         map
     }
 
+    /// Symmetric equilibration `s[i] = sqrt(r[i] * c[i])` (Duff and Pralet, 2005)
+    /// from the dual variables of a symmetric matrix's transversal.
+    pub fn symmetric_scale(&self) -> Vec<f64> {
+        self.row_scale
+            .iter()
+            .zip(&self.col_scale)
+            .map(|(&r, &c)| (r * c).sqrt())
+            .collect()
+    }
+
+    /// Decomposition of the matching permutation into groups of size one and two
+    /// for [`crate::hmatrix::ClusterTree::bisected_in_groups`]. Every 1-cycle
+    /// becomes a singleton, every 2-cycle becomes a pair, and longer cycles are
+    /// split into adjacent pairs with a trailing singleton when odd.
+    pub fn cycle_groups(&self) -> Vec<Vec<usize>> {
+        let n = self.row_of.len();
+        let mut visited = vec![false; n];
+        let mut groups = Vec::with_capacity(n);
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            let mut cycle = Vec::new();
+            let mut cur = start;
+            while !visited[cur] {
+                visited[cur] = true;
+                cycle.push(cur);
+                cur = self.row_of[cur];
+            }
+            for pair in cycle.chunks(2) {
+                groups.push(pair.to_vec());
+            }
+        }
+        groups
+    }
+
     /// The preconditioner of the matrix from `factors` of its matched form,
     /// an exact factorization or an approximate one.
     pub fn around<F>(self, factors: F) -> Matched<F> {
@@ -113,6 +149,81 @@ impl Transversal {
             transversal: self,
             factors,
         }
+    }
+}
+
+fn check_block_dims(
+    n: usize,
+    s: usize,
+    r_len: usize,
+    z_len: usize,
+    expected: usize,
+) -> Result<(), RslabError> {
+    for (got, want) in [(n, expected), (r_len, n * s), (z_len, n * s)] {
+        if got != want {
+            return Err(RslabError::DimensionMismatch {
+                expected: want,
+                got,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn scale_columns<T: Scalar>(data: &mut [T], n: usize, scale: &[f64]) {
+    static RATE: ScalarRates = ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
+    let work = rspool::Work::of(data.len() as f64, RATE.of::<T>());
+    rspool::chunks_mut(data, n, work, |_, part| {
+        for column in part.chunks_mut(n) {
+            for (entry, &s) in column.iter_mut().zip(scale) {
+                *entry = *entry * T::from_real(s);
+            }
+        }
+    });
+}
+
+/// A [`Preconditioner`] of a symmetric matrix `A` from the factors of its
+/// symmetrically scaled form `B = D A D` (`D = diag(scale)`):
+/// `A^-1 b = D B^-1 (D b)`.
+#[derive(Clone, Debug)]
+pub struct SymmetricScaled<F> {
+    scale: Vec<f64>,
+    factors: F,
+}
+
+impl<F> SymmetricScaled<F> {
+    /// Wrap `factors` of `D A D` with `scale = diag(D)` so it acts as a
+    /// preconditioner of `A`.
+    pub fn new(scale: Vec<f64>, factors: F) -> Self {
+        SymmetricScaled { scale, factors }
+    }
+
+    /// The diagonal scaling vector `D`.
+    pub fn scale(&self) -> &[f64] {
+        &self.scale
+    }
+
+    /// The factors of the scaled form `D A D`.
+    pub fn factors(&self) -> &F {
+        &self.factors
+    }
+}
+
+impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for SymmetricScaled<F> {
+    fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
+        self.apply_block(r, z, 1, self.scale.len())
+    }
+
+    fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
+        check_block_dims(n, s, r.len(), z.len(), self.scale.len())?;
+        if n == 0 || s == 0 {
+            return Ok(());
+        }
+        let mut scaled = r.to_vec();
+        scale_columns(&mut scaled, n, &self.scale);
+        self.factors.apply_block(&scaled, z, s, n)?;
+        scale_columns(z, n, &self.scale);
+        Ok(())
     }
 }
 
@@ -148,25 +259,13 @@ impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for Matched<F> {
             row_scale,
             col_scale,
         } = &self.transversal;
-        for (got, expected) in [(n, row_of.len()), (r.len(), n * s), (z.len(), n * s)] {
-            if got != expected {
-                return Err(RslabError::DimensionMismatch { expected, got });
-            }
-        }
+        check_block_dims(n, s, r.len(), z.len(), row_of.len())?;
         if n == 0 {
             return Ok(());
         }
         let matched = gather_columns(r, row_of, |row, entry| entry * T::from_real(row_scale[row]));
         self.factors.apply_block(&matched, z, s, n)?;
-        static RATE: ScalarRates = ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
-        let work = rspool::Work::of(z.len() as f64, RATE.of::<T>());
-        rspool::chunks_mut(z, n, work, |_, part| {
-            for column in part.chunks_mut(n) {
-                for (entry, &scale) in column.iter_mut().zip(col_scale) {
-                    *entry = *entry * T::from_real(scale);
-                }
-            }
-        });
+        scale_columns(z, n, col_scale);
         Ok(())
     }
 }
@@ -221,6 +320,44 @@ mod tests {
                     k != j || scaled >= 1.0 - bound,
                     "diagonal entry {j} of {scaled}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_scale_and_cycle_groups_equilibrate_symmetric_saddle() {
+        use crate::test_constants::U64;
+        let rows = [0, 0, 1, 2, 2, 3];
+        let cols = [0, 2, 3, 0, 2, 1];
+        let vals = [1e-6_f64, 1e2, 1e-3, 1e2, 1e-4, 1e-3];
+        let a = GeneralCsc::from_triplets(4, &rows, &cols, &vals).expect("valid triplets");
+        let tr = Transversal::of(&a).expect("non-singular symmetric saddle");
+        let s = tr.symmetric_scale();
+        let tol = 64.0 * U64;
+        for ((&i, &j), &v) in rows.iter().zip(&cols).zip(&vals) {
+            assert!(
+                (s[i] * v * s[j]).abs() <= 1.0 + tol,
+                "scaled ({i}, {j}) = {}",
+                s[i] * v * s[j]
+            );
+        }
+        let groups = tr.cycle_groups();
+        let mut seen = vec![false; 4];
+        for g in &groups {
+            assert!(g.len() == 1 || g.len() == 2);
+            for &u in g {
+                assert!(!std::mem::replace(&mut seen[u], true));
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+        let pc = SymmetricScaled::new(s.clone(), crate::NoPreconditioner);
+        let r = [1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -3.0];
+        let mut z = [0.0; 8];
+        pc.apply_block(&r, &mut z, 2, 4).expect("apply_block");
+        for col in 0..2 {
+            for i in 0..4 {
+                let want = r[col * 4 + i] * s[i] * s[i];
+                assert!((z[col * 4 + i] - want).abs() <= tol * want.abs().max(1.0));
             }
         }
     }
