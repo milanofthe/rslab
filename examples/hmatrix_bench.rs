@@ -255,13 +255,7 @@ fn main() {
     let settings = KrylovSettings::default().with_tol(1e-8);
     let (gmres_s, iterations) = run_timed(&ctx, w, || factors.gmres_iters(&h, &x[..n], &settings));
     let (factor_scalars, factor_rank) = factors.stats();
-    let peak_mb = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
-            line.split_whitespace().nth(1)?.parse::<usize>().ok()
-        })
-        .map_or(0, |kb| kb / 1024);
+    let peak_mb = rspool::resident_memory().1 / (1024 * 1024);
     println!(
         "{{\"n\": {n}, \"peak_mb\": {peak_mb}, \"leaf\": {leaf}, \"tol\": {tol:e}, \"threads\": {threads}, \"halving\": \"{halving:?}\", \"tree_s\": {tree_s:.4}, \"build_s\": {build_s:.3}, \
          \"lu_s\": {lu_s:.3}, \"apply_s\": {apply_s:.4}, \"symmetric_apply_s\": {symmetric_apply_s:.4}, \"symmetric_scalars\": {symmetric_scalars}, \"rounded_apply_s\": {rounded_apply_s:.4}, \"rounded_bytes\": {}, \"entry_ns\": {entry_ns:.0}, \"between_apply_s\": {between_apply_s:.4}, \"between_scalars\": {}, \"solve_s\": {solve_s:.4}, \"gmres_s\": {gmres_s:.3}, \"iterations\": {iterations}, \
@@ -275,7 +269,5 @@ fn main() {
     ctx.param("n", n);
     ctx.param("leaf", leaf);
     ctx.param("threads", threads);
-    if let Ok(path) = std::env::var("RSPROBE_RECORD") {
-        std::fs::write(path, ctx.record().to_string()).expect("writing the record");
-    }
+    ctx.record().save().expect("writing the record");
 }

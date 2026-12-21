@@ -158,7 +158,7 @@ fn ordered(
                 ..Default::default()
             };
             let d = rspool::dispatch();
-            let blocks = crate::constants::FINE_PIECES_PER_WORKER * d.threads();
+            let blocks = crate::constants::FINE_PIECES_PER_WORKER * rspool::threads();
             opts.parallel_min_vertices
                 .get_or_insert_with(|| units(d.least(2), crate::constants::ND_NS_PER_VERTEX));
             opts.parallel_min_edges.get_or_insert_with(|| {

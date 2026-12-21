@@ -1,8 +1,8 @@
 //! The workers every call of the bindings runs on: the pool the process
 //! holds ([`rslab::rspool::held`]), lent to the core around each call
-//! ([`crate::logging::run`]), with [`DEFAULT_THREADS`] workers from the
-//! import of the module on unless another library of the process held one
-//! first.
+//! ([`crate::logging::run`]). It starts lazily on the first call that uses or
+//! queries it with [`DEFAULT_THREADS`] workers, unless another library of the
+//! process or [`set_threads`] held one first.
 
 use std::sync::Arc;
 
@@ -10,11 +10,6 @@ use pyo3::prelude::*;
 use rslab::rspool::{Pool, Serial};
 
 use crate::constants::DEFAULT_THREADS;
-
-pub fn init() -> PyResult<()> {
-    rslab::rspool::held(DEFAULT_THREADS)?;
-    Ok(())
-}
 
 pub fn held() -> Arc<dyn Pool> {
     rslab::rspool::held(DEFAULT_THREADS).unwrap_or_else(|_| Arc::new(Serial))

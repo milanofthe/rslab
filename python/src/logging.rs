@@ -3,13 +3,11 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rslab::rsprobe::{Buffer, Context, Level};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 struct State {
     level: Option<Level>,
     sink: Option<PyObject>,
-    ctx: Option<Arc<Context>>,
-    buffer: Buffer,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -19,8 +17,6 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let s = guard.get_or_insert_with(|| State {
         level: Some(Level::WARN),
         sink: None,
-        ctx: None,
-        buffer: Buffer::default(),
     });
     f(s)
 }
@@ -46,35 +42,37 @@ fn name(level: Option<Level>) -> &'static str {
 }
 
 pub fn run<R: Send>(py: Python<'_>, f: impl Send + FnOnce() -> R) -> R {
-    let (ctx, buffer) = state(|s| {
-        if s.ctx.is_none() {
-            if let Some(level) = s.level {
-                let ctx = Context::builder()
-                    .threshold(level)
-                    .sink(s.buffer.clone())
-                    .build();
-                s.ctx = Some(Arc::new(ctx));
-            }
+    let (ctx, buffer) = match state(|s| s.level) {
+        Some(level) => {
+            let buffer = Buffer::default();
+            let ctx = Context::builder()
+                .threshold(level)
+                .sink(buffer.clone())
+                .build();
+            (Some(ctx), Some(buffer))
         }
-        (s.ctx.clone(), s.buffer.clone())
-    });
+        None => (None, None),
+    };
     let pool = crate::threads::held();
     let out = py.allow_threads(|| {
+        let ctx = ctx;
         rslab::rspool::install(pool, || {
-            let _on = ctx.as_ref().map(|c| c.enter());
+            let _on = ctx.as_ref().map(Context::enter);
             f()
         })
     });
-    let sink = state(|s| s.sink.as_ref().map(|f| f.clone_ref(py)));
-    buffer.drain(|event, path| match &sink {
-        Some(f) => {
-            let level = name(Some(event.level));
-            if let Err(e) = f.call1(py, (level, event.text(&path).to_string())) {
-                e.print(py);
+    if let Some(buffer) = buffer {
+        let sink = state(|s| s.sink.as_ref().map(|f| f.clone_ref(py)));
+        buffer.drain(|event, path| match &sink {
+            Some(f) => {
+                let level = name(Some(event.level));
+                if let Err(e) = f.call1(py, (level, event.text(&path).to_string())) {
+                    e.print(py);
+                }
             }
-        }
-        None => eprintln!("rslab {}", event.line(&path)),
-    });
+            None => eprintln!("rslab {}", event.line(&path)),
+        });
+    }
     out
 }
 
@@ -86,10 +84,7 @@ pub fn set_log_level(level: &str) -> PyResult<()> {
             "level must be 'trace', 'debug', 'info', 'warning', 'error' or 'off', got '{level}'"
         )));
     };
-    state(|s| {
-        s.level = l;
-        s.ctx = None;
-    });
+    state(|s| s.level = l);
     Ok(())
 }
 

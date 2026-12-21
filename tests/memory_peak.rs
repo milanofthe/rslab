@@ -7,12 +7,16 @@ use rslab::hmatrix::{
 };
 use rslab::{KluSymbolic, Settings};
 use rsprobe::Context;
+use std::alloc::System;
+use std::sync::Mutex;
 
 pub mod common;
 use common::grid::grid2d_general;
 
 #[global_allocator]
-static ALLOC: rsprobe::Alloc = rsprobe::Alloc::new();
+static ALLOC: rsprobe::Heap = rsprobe::Heap::track(System);
+
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct GridKernel {
     pts: Vec<[f64; 3]>,
@@ -72,6 +76,7 @@ impl BlockSource<Complex64> for GridKernel {
 
 #[test]
 fn h2_lu_plan_bounds_factorization_peak() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for n_threads in [1usize, 4] {
         common::on(n_threads, || {
             for symmetric in [true, false] {
@@ -85,15 +90,10 @@ fn h2_lu_plan_bounds_factorization_peak() {
                 for tol in [0.0, 1e-4] {
                     let plan = h2.lu_memory_plan(tol, 4).unwrap();
                     let h2_copy = h2.clone();
-                    let ctx = Context::builder().build();
-                    let _on = ctx.enter();
-                    let fac = {
-                        let _s = rsprobe::scope!(ERROR, "h2 lu factor");
-                        h2_copy.into_lu(tol, 0.0).unwrap()
-                    };
-                    let r = ctx.record();
-                    let at = r.find(&["h2 lu factor"]).expect("the scope");
-                    let peak = r.nodes[at as usize].get("peak");
+                    let base = ALLOC.live();
+                    ALLOC.reset_peak();
+                    let fac = h2_copy.into_lu(tol, 0.0).unwrap();
+                    let peak = ALLOC.peak().saturating_sub(base) as u64;
                     assert!(
                         peak <= plan.factor_peak_bytes,
                         "threads={n_threads} sym={symmetric} tol={tol}: peak {peak} above plan {}",
@@ -114,6 +114,7 @@ fn h2_lu_plan_bounds_factorization_peak() {
 
 #[test]
 fn klu_plan_bounds_the_first_factorization() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let s = Settings::default().with_klu_contest(true);
     common::on(1, || {
         for m in [30, 60] {
@@ -122,15 +123,16 @@ fn klu_plan_bounds_the_first_factorization() {
             let _on = ctx.enter();
             let sym = KluSymbolic::analyze(&a, &s).unwrap();
             let plan = sym.memory_plan::<f64>(&s, 1);
+            let base = ALLOC.live();
+            ALLOC.reset_peak();
             let f = {
                 let _s = rsprobe::scope!(ERROR, "first factorization");
                 sym.factor(&a, &s).unwrap()
             };
+            let peak = ALLOC.peak().saturating_sub(base) as u64;
             let r = ctx.record();
             let contested: u64 = r.nodes.iter().map(|n| n.get("contested")).sum();
             assert!(contested > 0, "grid {m}: a contested block");
-            let at = r.find(&["first factorization"]).expect("the scope");
-            let peak = r.nodes[at as usize].get("peak");
             assert!(
                 peak <= plan.factor_peak_bytes,
                 "grid {m}: peak {peak} above the plan {}",
