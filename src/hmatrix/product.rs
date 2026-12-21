@@ -353,11 +353,9 @@ impl Schedule {
         places: &[Place],
         leaves: &[L],
         subset: &[usize],
+        transposed: bool,
     ) -> Self {
-        let applies = subset.iter().map(|&leaf| Apply {
-            leaf,
-            transposed: false,
-        });
+        let applies = subset.iter().map(|&leaf| Apply { leaf, transposed });
         Self::build(rows, origin, places, leaves, applies)
     }
 

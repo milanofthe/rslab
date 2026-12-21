@@ -30,13 +30,13 @@ use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::Ordered;
+use crate::parallel::{Ordered, Scratch};
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, map, map_owned, threads, Work};
+use rspool::{chunks_mut, join, map, map_owned, threads, Work};
 
 use super::low_rank::LowRank;
 use super::matrix::{
-    apply_precond_block, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
+    apply_precond_block_in, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
 };
 use super::plan::{Op, Plan, Side};
 use super::product::{Place, Schedule};
@@ -56,7 +56,7 @@ enum Sweep {
 pub(super) struct Scheduled<'a, T> {
     pub(super) places: &'a [Place],
     pub(super) leaves: &'a [Leaf<T>],
-    pub(super) schedules: &'a [Option<Box<Schedule>>],
+    pub(super) schedules: &'a [[Option<Box<Schedule>>; 2]],
 }
 
 impl<T> Clone for Scheduled<'_, T> {
@@ -119,15 +119,13 @@ pub(super) fn apply_scheduled_coupling<T: Scalar, L: Leaves<T> + ?Sized>(
     solved: MatRef<'_, T>,
     open: MatMut<'_, T>,
 ) {
-    if !transposed {
-        if let Some(sched) = apply {
-            let enough_work = blocks.nodes[coupling].stored.saturating_mul(solved.cols())
-                >= COUPLING_SCHEDULE_MIN_SCALARS;
-            if enough_work {
-                if let Some(schedule) = sched.schedules[coupling].as_deref() {
-                    schedule.apply_add(sched.places, sched.leaves, -T::one(), solved, open);
-                    return;
-                }
+    if let Some(sched) = apply {
+        let enough_work = blocks.nodes[coupling].stored.saturating_mul(solved.cols())
+            >= COUPLING_SCHEDULE_MIN_SCALARS;
+        if enough_work {
+            if let Some(schedule) = sched.schedules[coupling][usize::from(transposed)].as_deref() {
+                schedule.apply_add(sched.places, sched.leaves, -T::one(), solved, open);
+                return;
             }
         }
     }
@@ -266,7 +264,7 @@ impl<P> SweepState<'_, P> {
         at: usize,
         pass: Pass,
         x: MatMut<'_, T>,
-        mut recurse: impl FnMut(usize, Pass, MatMut<'_, T>) -> Result<(), RslabError>,
+        recurse: impl Fn(usize, Pass, MatMut<'_, T>) -> Result<(), RslabError> + Sync,
         couple: impl FnOnce(usize, bool, MatRef<'_, T>, MatMut<'_, T>),
     ) -> Result<(), RslabError>
     where
@@ -277,17 +275,35 @@ impl<P> SweepState<'_, P> {
             return Ok(());
         }
         let step = pass.plan_split(self.nodes, self.nodes[at].kind)?;
+        let cols = x.cols();
         let (x0, x1) = x.split_rows(step.split_rows);
         let (mut solved, mut open) = if step.reverse { (x1, x0) } else { (x0, x1) };
-        recurse(step.first, pass, solved.rb_mut())?;
         if let Some((block, transposed)) = step.coupling {
+            recurse(step.first, pass, solved.rb_mut())?;
             couple(block, transposed, solved.rb(), open.rb_mut());
+            recurse(step.second, pass, open)
+        } else if self.nodes[at].stored.saturating_mul(cols) >= COUPLING_SCHEDULE_MIN_SCALARS {
+            let flops = (self.nodes[at].stored * cols) as f64;
+            let (r0, r1) = join(
+                Work::of(flops, APPLY_RATE.of::<T>()),
+                || recurse(step.first, pass, solved),
+                || recurse(step.second, pass, open),
+            );
+            r0?;
+            r1
+        } else {
+            recurse(step.first, pass, solved)?;
+            recurse(step.second, pass, open)
         }
-        recurse(step.second, pass, open)
     }
 }
 
-pub(super) fn sweep_store<T: Scalar, Pass: SweepRule, P: LeafSweep<T, Pass>, S: FactorStore<T>>(
+pub(super) fn sweep_store<
+    T: Scalar,
+    Pass: SweepRule,
+    P: LeafSweep<T, Pass> + Send + Sync,
+    S: FactorStore<T>,
+>(
     nodes: &[Node],
     pivots: &[OnceLock<P>],
     store: &S,
@@ -345,9 +361,10 @@ pub(super) struct FactorBlocks<T, P> {
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Leaf<T>>,
     pub(super) places: Vec<Place>,
-    pub(super) schedules: Vec<Option<Box<Schedule>>>,
+    pub(super) schedules: Vec<[Option<Box<Schedule>>; 2]>,
     pub(super) pivots: Vec<OnceLock<P>>,
     pub(super) raised: usize,
+    pub(super) scratch: Scratch<Vec<T>>,
 }
 
 impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
@@ -370,6 +387,7 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
             schedules,
             pivots,
             raised,
+            scratch: Scratch::default(),
         };
         rsprobe::max!(DEBUG, "max_rank", blocks.max_rank());
         blocks
@@ -409,9 +427,9 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
             }),
             grouped: true,
         };
-        apply_precond_block(&self.order, r, z, s, n, |x| {
+        apply_precond_block_in(&self.order, r, z, s, n, &self.scratch, |mut x| {
             for &pass in passes {
-                factors.sweep(0, pass, x.as_mut())?;
+                factors.sweep(0, pass, x.rb_mut())?;
             }
             Ok(())
         })
@@ -1112,21 +1130,24 @@ pub(super) fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
     }
 }
 
-pub(super) fn for_each_off_diag_coupling(nodes: &[Node], mut f: impl FnMut(usize, (usize, usize))) {
+pub(super) fn for_each_off_diag_coupling(
+    nodes: &[Node],
+    mut f: impl FnMut(usize, (usize, usize), bool),
+) {
     let mut stack = vec![(0usize, 0usize, 0usize)];
     while let Some((at, row0, col0)) = stack.pop() {
         match nodes[at].kind {
             Kind::Split(kids) => {
                 let r0 = nodes[kids[0]].rows;
                 let c0 = nodes[kids[0]].cols;
-                f(kids[2], (row0 + r0, col0));
-                f(kids[1], (row0, col0 + c0));
+                f(kids[2], (row0 + r0, col0), false);
+                f(kids[1], (row0, col0 + c0), true);
                 stack.push((kids[0], row0, col0));
                 stack.push((kids[3], row0 + r0, col0 + c0));
             }
             Kind::SymSplit([first, upper, second]) => {
                 let r0 = nodes[first].rows;
-                f(upper, (row0, col0 + r0));
+                f(upper, (row0, col0 + r0), true);
                 stack.push((first, row0, col0));
                 stack.push((second, row0 + r0, col0 + r0));
             }
@@ -1139,16 +1160,31 @@ pub(super) fn build_coupling_schedules<T: Scalar>(
     nodes: &[Node],
     places: &[Place],
     leaves: &[Leaf<T>],
-) -> Vec<Option<Box<Schedule>>> {
-    let mut schedules: Vec<Option<Box<Schedule>>> = (0..nodes.len()).map(|_| None).collect();
+) -> Vec<[Option<Box<Schedule>>; 2]> {
+    let mut schedules: Vec<[Option<Box<Schedule>>; 2]> =
+        (0..nodes.len()).map(|_| [None, None]).collect();
     let mut subset = Vec::new();
-    for_each_off_diag_coupling(nodes, |coupling, origin| {
+    for_each_off_diag_coupling(nodes, |coupling, origin, need_transposed| {
         if matches!(nodes[coupling].kind, Kind::Split(_)) && nodes[coupling].stored > 0 {
             subset.clear();
             collect_leaves(nodes, coupling, &mut subset);
-            let sched = Schedule::for_leaves(nodes[coupling].rows, origin, places, leaves, &subset);
-            if sched.slabs_len() > 1 {
-                schedules[coupling] = Some(Box::new(sched));
+            let normal =
+                Schedule::for_leaves(nodes[coupling].rows, origin, places, leaves, &subset, false);
+            if normal.slabs_len() > 1 {
+                schedules[coupling][0] = Some(Box::new(normal));
+            }
+            if need_transposed {
+                let transposed = Schedule::for_leaves(
+                    nodes[coupling].cols,
+                    (origin.1, origin.0),
+                    places,
+                    leaves,
+                    &subset,
+                    true,
+                );
+                if transposed.slabs_len() > 1 {
+                    schedules[coupling][1] = Some(Box::new(transposed));
+                }
             }
         }
     });

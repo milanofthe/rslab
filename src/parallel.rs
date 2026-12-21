@@ -80,13 +80,83 @@ pub(crate) fn gather_columns<T: crate::scalar::Scalar>(
     order: &[usize],
     transform: impl Fn(usize, T) -> T + Sync,
 ) -> Vec<T> {
-    let n = order.len();
-    let work = Work::of(x.len() as f64, SCAN_RATE.of::<T>());
-    rspool::map(x.len(), work, |at| {
-        let p = at % n;
-        let row = order[p];
-        transform(row, x[at - p + row])
-    })
+    let mut out = vec![T::zero(); x.len()];
+    gather_columns_into(x, order, &mut out, transform);
+    out
+}
+
+pub(crate) fn par_columns_into<T: crate::scalar::Scalar>(
+    src: &[T],
+    dst: &mut [T],
+    n: usize,
+    f: impl Fn(&[T], &mut [T]) + Sync,
+) {
+    debug_assert_eq!(src.len(), dst.len());
+    if n == 0 || dst.is_empty() {
+        return;
+    }
+    let work = Work::of(dst.len() as f64, SCAN_RATE.of::<T>());
+    chunks_mut(dst, n, work, |first, part| {
+        for (c, column) in (first..).zip(part.chunks_exact_mut(n)) {
+            f(&src[c * n..(c + 1) * n], column);
+        }
+    });
+}
+
+pub(crate) fn gather_columns_into<T: crate::scalar::Scalar>(
+    x: &[T],
+    order: &[usize],
+    out: &mut [T],
+    transform: impl Fn(usize, T) -> T + Sync,
+) {
+    par_columns_into(x, out, order.len(), |src, dst| {
+        for (slot, &row) in dst.iter_mut().zip(order) {
+            *slot = transform(row, src[row]);
+        }
+    });
+}
+
+pub(crate) fn scatter_columns_into<T: crate::scalar::Scalar>(
+    src: &[T],
+    order: &[usize],
+    dst: &mut [T],
+) {
+    par_columns_into(src, dst, order.len(), |col, column| {
+        for (p, &unknown) in order.iter().enumerate() {
+            column[unknown] = col[p];
+        }
+    });
+}
+
+pub(crate) struct Scratch<X>(std::sync::Mutex<X>);
+
+impl<X: Default> Default for Scratch<X> {
+    fn default() -> Self {
+        Scratch(std::sync::Mutex::new(X::default()))
+    }
+}
+
+impl<X: Default> Clone for Scratch<X> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<X> std::fmt::Debug for Scratch<X> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Scratch(..)")
+    }
+}
+
+impl<X: Default> Scratch<X> {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut X) -> R) -> R {
+        if let Ok(mut guard) = self.0.try_lock() {
+            f(&mut guard)
+        } else {
+            let mut local = X::default();
+            f(&mut local)
+        }
+    }
 }
 
 pub(crate) fn zip_mut<A: Sync, S: Send>(

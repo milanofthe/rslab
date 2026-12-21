@@ -189,13 +189,18 @@ fn scale_columns<T: Scalar>(data: &mut [T], n: usize, scale: &[f64]) {
 pub struct SymmetricScaled<F> {
     scale: Vec<f64>,
     factors: F,
+    scratch: crate::parallel::Scratch<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 impl<F> SymmetricScaled<F> {
     /// Wrap `factors` of `D A D` with `scale = diag(D)` so it acts as a
     /// preconditioner of `A`.
     pub fn new(scale: Vec<f64>, factors: F) -> Self {
-        SymmetricScaled { scale, factors }
+        SymmetricScaled {
+            scale,
+            factors,
+            scratch: crate::parallel::Scratch::default(),
+        }
     }
 
     /// The diagonal scaling vector `D`.
@@ -219,11 +224,34 @@ impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for SymmetricScaled<F> {
         if n == 0 || s == 0 {
             return Ok(());
         }
-        let mut scaled = r.to_vec();
-        scale_columns(&mut scaled, n, &self.scale);
-        self.factors.apply_block(&scaled, z, s, n)?;
-        scale_columns(z, n, &self.scale);
-        Ok(())
+        self.scratch.with(|slot| {
+            let mut vec = slot
+                .take()
+                .and_then(|b| b.downcast::<Vec<T>>().ok())
+                .map(|b| *b)
+                .unwrap_or_default();
+            let len = n * s;
+            if vec.len() < len {
+                vec.resize(len, T::zero());
+            }
+            let scaled = &mut vec[..len];
+            let scale = &self.scale;
+            static RATE: ScalarRates = ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
+            let work = rspool::Work::of(len as f64, RATE.of::<T>());
+            rspool::chunks_mut(scaled, n, work, |first, part| {
+                for (c, column) in (first..).zip(part.chunks_exact_mut(n)) {
+                    let src = &r[c * n..(c + 1) * n];
+                    for ((dst, &val), &sc) in column.iter_mut().zip(src).zip(scale) {
+                        *dst = val * T::from_real(sc);
+                    }
+                }
+            });
+            let res = self.factors.apply_block(scaled, z, s, n);
+            *slot = Some(Box::new(vec));
+            res?;
+            scale_columns(z, n, &self.scale);
+            Ok(())
+        })
     }
 }
 
