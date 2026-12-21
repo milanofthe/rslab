@@ -208,8 +208,6 @@ fn main() {
         ctx.param("n", n);
         ctx.param("nnz", nnz);
         ctx.param("threads", threads);
-        if let Some(path) = std::env::var_os("RSPROBE_RECORD") {
-            std::fs::write(path, ctx.record().to_string()).expect("writing the record");
-        }
+        ctx.record().save().expect("writing the record");
     })
 }

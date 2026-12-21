@@ -49,7 +49,6 @@ fn _rslab(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(krylov::gmres_block_plain, m)?)?;
     m.add_function(wrap_pyfunction!(krylov::cocg_plain, m)?)?;
     m.add_function(wrap_pyfunction!(krylov::cocr_plain, m)?)?;
-    threads::init()?;
     m.add_function(wrap_pyfunction!(threads::set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(threads::threads, m)?)?;
     m.add_function(wrap_pyfunction!(logging::set_log_level, m)?)?;

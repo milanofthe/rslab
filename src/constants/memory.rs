@@ -20,7 +20,7 @@ pub const SCRATCH_KEEP: u64 = 256 << 10;
 pub const BOOKKEEPING: u64 = 512 << 10;
 
 /// Nodes one worker can have in flight: a worker waiting inside a parallel
-/// product of its node runs other ready work meanwhile (rayon's work
+/// product of its node runs other ready work meanwhile (`rspool`'s work
 /// stealing), which can be another node (nodes).
 /// Used by: `memory::worker_bytes`, `memory::pooled_bytes`, the heaviest
 /// node set of the memory plan, the objects a shelf of

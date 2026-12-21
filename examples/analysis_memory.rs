@@ -24,17 +24,6 @@ fn restart_peak(base: usize) -> (f64, f64) {
     (above(HEAP.reset_peak()), above(HEAP.live()))
 }
 
-fn rss(key: &str) -> f64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with(key))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
-        })
-        .map_or(0.0, |kb| kb * 1024.0 / GB)
-}
-
 fn fingerprint(s: &LuSymbolic) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |x: u64| {
@@ -93,18 +82,17 @@ fn main() {
             LuSymbolic::analyze(&a, &opts).unwrap()
         };
         let ms = t.elapsed().as_secs_f64() * 1e3;
-        if let Some(path) = std::env::var_os("RSPROBE_RECORD") {
-            std::fs::write(path, ctx.record().to_string()).expect("writing the record");
-        }
         let (peak, held) = restart_peak(base);
+        let (rss_bytes, hwm_bytes) = rspool::resident_memory();
+        ctx.record().save().expect("writing the record");
         println!(
-        "analysis {ms:.0} ms (recorded), peak {peak:.2} GB, holds {held:.2} GB (heap_bytes {:.2} GB), \
-         VmHWM {:.2} GB, VmRSS {:.2} GB, fingerprint {:016x}",
-        s.heap_bytes() as f64 / GB,
-        rss("VmHWM"),
-        rss("VmRSS"),
-        fingerprint(&s)
-    );
+            "analysis {ms:.0} ms (recorded), peak {peak:.2} GB, holds {held:.2} GB (heap_bytes {:.2} GB), \
+             VmHWM {:.2} GB, VmRSS {:.2} GB, fingerprint {:016x}",
+            s.heap_bytes() as f64 / GB,
+            hwm_bytes as f64 / GB,
+            rss_bytes as f64 / GB,
+            fingerprint(&s)
+        );
         drop(s);
 
         let base = HEAP.live();

@@ -23,7 +23,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
 
 use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
 use crate::dense::lu::Lu;
@@ -578,7 +577,7 @@ pub(super) fn run_elimination<T: Scalar, S: FactorStore<T>>(
             plan.graph_with_barriers(barriers)
         };
         let (failed, error) = (AtomicBool::new(false), Mutex::new(None));
-        let probed = rsprobe::active!();
+        let probed = rsprobe::active!(DEBUG);
         let took: Vec<AtomicU64> = if probed {
             plan.ops.iter().map(|_| AtomicU64::new(0)).collect()
         } else {
@@ -588,7 +587,7 @@ pub(super) fn run_elimination<T: Scalar, S: FactorStore<T>>(
             if failed.load(Ordering::Relaxed) {
                 return;
             }
-            let started = probed.then(Instant::now);
+            let started = probed.then(rsprobe::Instant::now);
             if let Err(e) = work.run(plan.ops[at]) {
                 failed.store(true, Ordering::Relaxed);
                 lock(&error).get_or_insert(e);
@@ -600,11 +599,11 @@ pub(super) fn run_elimination<T: Scalar, S: FactorStore<T>>(
         if probed {
             let took: Vec<u64> = took.iter().map(|ns| ns.load(Ordering::Relaxed)).collect();
             let chain = graph.longest(&took);
-            rsprobe::add!(DEBUG, "work_ns", took.iter().sum::<u64>() as usize);
-            rsprobe::add!(
+            rsprobe::time!(DEBUG, "work_ns", took.iter().sum::<u64>());
+            rsprobe::time!(
                 DEBUG,
                 "chain_ns",
-                chain.iter().map(|&at| took[at]).sum::<u64>() as usize
+                chain.iter().map(|&at| took[at]).sum::<u64>()
             );
         }
         if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
