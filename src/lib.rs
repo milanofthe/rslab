@@ -239,7 +239,7 @@ pub use refine::{
 pub use rspool;
 pub use rsprobe;
 pub use scalar::Scalar;
-pub use scaling::{Matched, ScalingStrategy, Transversal};
+pub use scaling::{Matched, ScalingStrategy, SymmetricScaled, Transversal};
 pub use sparse::csc::{Csc, CscMatrix, CscPattern};
 pub use sparse::general::GeneralCsc;
 pub use sparse::layout::{CscLayout, Triplets};

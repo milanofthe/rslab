@@ -218,7 +218,7 @@ fn upper_tri<T: Scalar>(u: MatRef<'_, T>, unit: bool, x: MatMut<'_, T>) {
     lower_tri(u.reversed(), unit, x.rows_reversed());
 }
 
-fn exchange_rows<T: Scalar>(x: &mut MatMut<'_, T>, i: usize, j: usize) {
+pub(super) fn exchange_rows<T: Scalar>(x: &mut MatMut<'_, T>, i: usize, j: usize) {
     if i != j {
         for c in 0..x.cols() {
             let (a, b) = (x.get(i, c), x.get(j, c));

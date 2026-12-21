@@ -53,7 +53,7 @@ pub(crate) mod mc64;
 mod transversal;
 mod twosided;
 
-pub use transversal::{Matched, Transversal};
+pub use transversal::{Matched, SymmetricScaled, Transversal};
 
 pub(crate) use infnorm::{compute_infnorm, compute_onepass};
 pub(crate) use twosided::equilibrate_general;

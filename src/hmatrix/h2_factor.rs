@@ -435,6 +435,7 @@ fn plan_panels(st: &StructuralTree) -> (Vec<PanelSpec>, Vec<Option<usize>>, Vec<
                 }
                 (count, sc)
             }
+            Kind::SymSplit(_) => (0, 0),
         };
     }
 
@@ -765,6 +766,7 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
                     },
                 );
             }
+            Kind::SymSplit(_) => {}
         }
     }
 
@@ -785,6 +787,7 @@ impl<T: Scalar> FactorStore<T> for H2Store<'_, T> {
                     self.to_dense(c, t, o);
                 });
             }
+            Kind::SymSplit(_) => {}
         }
     }
 
@@ -1006,13 +1009,13 @@ fn estimate_sum_peak(plan: &Plan<'_>, avg_rank: u64) -> u64 {
             Op::Push(at) => {
                 let idx = at as usize;
                 clear(&mut spot_est, &mut live, idx);
-                for kid in plan.spots[idx].kids.into_iter().flatten() {
+                for &kid in plan.spots[idx].kids.as_slice() {
                     mark(&mut spot_est, &mut live, &mut peak, kid as usize);
                 }
             }
             Op::Merge(at) => {
                 let idx = at as usize;
-                for kid in plan.spots[idx].kids.into_iter().flatten() {
+                for &kid in plan.spots[idx].kids.as_slice() {
                     clear(&mut spot_est, &mut live, kid as usize);
                 }
                 mark(&mut spot_est, &mut live, &mut peak, idx);
