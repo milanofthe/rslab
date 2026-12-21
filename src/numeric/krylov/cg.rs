@@ -73,10 +73,26 @@ fn short_recurrence<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<
     settings: &KrylovSettings,
     x0: Option<&[T]>,
 ) -> Result<KrylovResult<T>, RslabError> {
-    let _s = match minimised {
-        Minimised::Error => rsprobe::scope!("cocg"),
-        Minimised::Residual => rsprobe::scope!("cocr"),
-    };
+    match minimised {
+        Minimised::Error => {
+            let _s = rsprobe::scope!("cocg");
+            run_short_recurrence(minimised, op, b, precond, settings, x0)
+        }
+        Minimised::Residual => {
+            let _s = rsprobe::scope!("cocr");
+            run_short_recurrence(minimised, op, b, precond, settings, x0)
+        }
+    }
+}
+
+fn run_short_recurrence<T: Scalar, A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
+    minimised: Minimised,
+    op: &A,
+    b: &[T],
+    precond: &M,
+    settings: &KrylovSettings,
+    x0: Option<&[T]>,
+) -> Result<KrylovResult<T>, RslabError> {
     let n = op.n();
     let mut x = start(n, b, x0)?;
     let bnorm = norm2(b);
