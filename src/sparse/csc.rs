@@ -193,6 +193,14 @@ impl<T: Scalar, const LOWER: bool> Csc<T, LOWER> {
             values: g.values,
         })
     }
+
+    /// Symmetric Knight-Ruiz infinity-norm equilibration `s` of a symmetric
+    /// sparse matrix (stored either as a lower triangle or with both
+    /// triangles), such that every nonzero row of `diag(s) A diag(s)` has
+    /// infinity-norm near one.
+    pub fn symmetric_infnorm_scale(&self) -> Vec<f64> {
+        crate::scaling::compute_infnorm(self).0
+    }
 }
 
 impl<T: Scalar> CscMatrix<T> {

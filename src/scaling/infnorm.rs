@@ -22,12 +22,15 @@
 //!    maximum within a factor `1 + tol` of 1, matching two-sided Ruiz).
 
 use crate::scaling::ScalingInfo;
-use crate::sparse::csc::CscMatrix;
+use crate::sparse::csc::{Csc, CscMatrix};
 
-/// Compute the Knight-Ruiz inf-norm symmetric scaling vector for a
-/// lower-triangular symmetric CSC matrix. Returns the diagonal `d`
-/// such that `D*A*D` has unit-inf rows, paired with `ScalingInfo::Applied`.
-pub fn compute_infnorm<T: crate::scalar::Scalar>(matrix: &CscMatrix<T>) -> (Vec<f64>, ScalingInfo) {
+/// Compute the Knight-Ruiz inf-norm symmetric scaling vector for a symmetric
+/// CSC matrix (stored either as a lower triangle or with both triangles).
+/// Returns the diagonal `d` such that `D*A*D` has unit-inf rows, paired with
+/// `ScalingInfo::Applied`.
+pub fn compute_infnorm<T: crate::scalar::Scalar, const LOWER: bool>(
+    matrix: &Csc<T, LOWER>,
+) -> (Vec<f64>, ScalingInfo) {
     let n = matrix.n;
     if n == 0 {
         return (Vec::new(), ScalingInfo::Applied);
@@ -116,6 +119,7 @@ mod tests {
     use super::*;
     use crate::constants::INFNORM_TOL;
     use crate::sparse::csc::CscMatrix;
+    use crate::sparse::general::GeneralCsc;
     use crate::test_constants::knight_ruiz_deviation;
 
     #[test]
@@ -276,5 +280,27 @@ mod tests {
                 INFNORM_TOL.ln_1p()
             );
         }
+    }
+
+    #[test]
+    fn symmetric_general_matches_lower_triangle() {
+        let lower = CscMatrix::from_triplets(
+            3,
+            &[0, 1, 2, 2],
+            &[0, 1, 0, 1],
+            &[0.0165, 0.0165, 1.0, -1.0],
+        )
+        .unwrap();
+        let full = GeneralCsc::from_triplets(
+            3,
+            &[0, 1, 2, 0, 2, 1],
+            &[0, 1, 0, 2, 1, 2],
+            &[0.0165, 0.0165, 1.0, 1.0, -1.0, -1.0],
+        )
+        .unwrap();
+        let s_lower = lower.symmetric_infnorm_scale();
+        let s_full = full.symmetric_infnorm_scale();
+        assert_eq!(s_lower, s_full);
+        assert_eq!(s_full, vec![1.0; 3]);
     }
 }
