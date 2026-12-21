@@ -484,11 +484,7 @@ impl<T: Scalar> Replay<'_, T> {
         } else {
             LU_PANEL_NB
         };
-        let gemm_mode = if threads >= 2 {
-            gemm::Parallelism::Rayon(threads)
-        } else {
-            gemm::Parallelism::None
-        };
+        let gemm_par = threads >= 2;
         let mut k0 = 0;
         while k0 < w {
             let kb = nb.min(w - k0);
@@ -551,7 +547,7 @@ impl<T: Scalar> Replay<'_, T> {
                         false,
                         false,
                         false,
-                        gemm_mode,
+                        gemm_par,
                     );
                 }
             }

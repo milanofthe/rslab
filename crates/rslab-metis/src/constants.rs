@@ -76,6 +76,15 @@ pub const MAX_OVERSHOOT: f64 = 0.25;
 /// Contract: timing.
 pub const PAR_MIN_VERTICES: usize = 4096;
 
+/// ns per vertex of a nested-dissection subproblem (ns per vertex).
+/// Used by: `node_nd::nd_order` (top-level connected components) and
+/// `rslab::symbolic::ordering_graph` (`MetisOptions::parallel_min_vertices`
+/// left unset).
+/// Why: a multilevel bisection with refinement and the recursion below it.
+/// Machine: a prior; the section cost it is set against is measured.
+/// Contract: timing.
+pub const ND_NS_PER_VERTEX: f32 = 1_000.0;
+
 /// Levels with at least this many adjacency entries contract in parallel
 /// blocks (entries).
 /// Used by: `MetisOptions::parallel_min_edges` (where unset).

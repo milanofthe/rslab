@@ -369,13 +369,19 @@ impl<T: Scalar> PanelArena<T> {
         if len <= chunk || rspool::threads() <= 1 {
             std::ptr::write_bytes(at.get(), 0, len);
         } else {
-            rspool::ranges(len.div_ceil(chunk), rspool::Work::ns(f64::INFINITY), |r| {
-                r.for_each(|c| {
-                    let c0 = c * chunk;
-                    // SAFETY: the claimed range, in the buffer's capacity.
-                    unsafe { std::ptr::write_bytes(at.get().add(c0), 0, chunk.min(len - c0)) };
-                })
-            });
+            let chunks = len.div_ceil(chunk);
+            let work = rspool::Work::of(len as f64, crate::parallel::SCAN_RATE.of::<T>());
+            if work.width(chunks) > 1 {
+                rspool::ranges(chunks, work, |r| {
+                    r.for_each(|c| {
+                        let c0 = c * chunk;
+                        // SAFETY: the claimed range, in the buffer's capacity.
+                        unsafe { std::ptr::write_bytes(at.get().add(c0), 0, chunk.min(len - c0)) };
+                    })
+                });
+            } else {
+                std::ptr::write_bytes(at.get(), 0, len);
+            }
         }
     }
 

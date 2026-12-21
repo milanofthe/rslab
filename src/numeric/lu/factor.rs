@@ -272,6 +272,8 @@ fn factor_lu_left_looking<T: Scalar>(
         sched,
         &emit.refcount,
         &early_targets,
+        crate::dense::gemm_backend::gemm_rate::<T>(),
+        crate::parallel::SCAN_RATE.of::<T>(),
         &advance_early,
         &factor_node,
         &emit_free,

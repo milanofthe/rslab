@@ -288,9 +288,6 @@ fn work_below_the_section_threshold_stays_off_the_lent_pool() {
     });
     for (i, node) in r.nodes.iter().enumerate() {
         let path = r.path(i as u32);
-        if path.iter().any(|s| s.name == "tree") {
-            continue;
-        }
         for measure in ["tasks", "pool", "worker_calls"] {
             assert_eq!(node.get(measure), 0, "{measure} at {path:?}");
         }

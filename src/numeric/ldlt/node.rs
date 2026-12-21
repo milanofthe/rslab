@@ -141,7 +141,6 @@ unsafe fn cmod_gemm_scatter<T: Scalar>(
             nok as isize,
             vd_buf.as_ptr(),
             npk as isize,
-            usize::MAX,
         );
     } else {
         gemm_outer::<T, false>(

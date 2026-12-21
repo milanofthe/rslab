@@ -4,8 +4,21 @@
 
 use crate::constants::{NODES_PER_WORKER, SCRATCH_KEEP};
 use crate::memory::HeapBytes;
-use crossbeam_utils::CachePadded;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), repr(align(128)))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    repr(align(64))
+)]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 pub(crate) struct PanelPtr<T>(pub *mut T);
 impl<T> Clone for PanelPtr<T> {
@@ -108,7 +121,7 @@ thread_local! {
 impl<S: Default + HeapBytes> ScratchPool<S> {
     pub fn new() -> Self {
         let shelves = (0..rspool::threads().max(1))
-            .map(|_| CachePadded::new(std::sync::Mutex::new(Vec::new())))
+            .map(|_| CachePadded(std::sync::Mutex::new(Vec::new())))
             .collect();
         ScratchPool(shelves)
     }

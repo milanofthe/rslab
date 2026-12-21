@@ -63,7 +63,7 @@ impl<'a, T> FactorCtx<'a, T> {
                 false,
                 false,
                 false,
-                gemm::Parallelism::None,
+                false,
             );
         }
     }
@@ -138,7 +138,7 @@ pub(crate) unsafe fn gemm_outer<T: Scalar, const ROW_MAJOR: bool>(
         false,
         false,
         false,
-        gemm::Parallelism::None,
+        false,
     );
 }
 
@@ -725,7 +725,6 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
         a = b;
     }
     let base = crate::numeric::supernodal::PanelPtr(base);
-    let mode = gemm::Parallelism::None;
     let piece = |q: usize| {
         let (a, b, r0, r1) = pieces[q];
         let w = b - a;
@@ -777,7 +776,7 @@ pub(crate) unsafe fn schur_tiles<T: Scalar>(
                     false,
                     false,
                     false,
-                    mode,
+                    false,
                 );
             }
         }
