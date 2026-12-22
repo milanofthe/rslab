@@ -22,11 +22,11 @@
 //! <https://github.com/milanofthe/rslab/issues/311>
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::constants::{
-    COUPLING_SCHEDULE_MIN_SCALARS, DIAG_COL_PARALLEL_MIN_COLS, SWEEP_GROUP_COLS,
-    SWEEP_GROUP_SCALARS,
+    COUPLING_SCHEDULE_MIN_SCALARS, DIAG_COL_PARALLEL_MIN_COLS, FORK_MIN_FLOPS,
+    SOLVE_LEAF_COL_GROUP, SOLVE_LEAF_COL_MIN, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS,
 };
 use crate::dense::lu::Lu;
 use crate::dense::mat::{Mat, MatMut, MatRef};
@@ -104,6 +104,21 @@ pub(super) fn sweep_side_by_side<T: Scalar>(
         }
     });
     errors.finish()
+}
+
+pub(super) fn sweep_leaf_target<T: Scalar>(
+    nodes: &[Node],
+    pivot: usize,
+    target: MatMut<'_, T>,
+    run: impl Fn(MatMut<'_, T>) -> Result<(), RslabError> + Sync,
+) -> Result<(), RslabError> {
+    let work_scalars = nodes[pivot].stored.saturating_mul(target.cols());
+    if target.cols() >= SOLVE_LEAF_COL_MIN && work_scalars >= FORK_MIN_FLOPS {
+        let work = Work::of(work_scalars as f64, APPLY_RATE.of::<T>());
+        sweep_side_by_side(work, target, SOLVE_LEAF_COL_GROUP, run)
+    } else {
+        run(target)
+    }
 }
 
 pub(super) fn apply_scheduled_coupling<T: Scalar, L: Leaves<T> + ?Sized>(
@@ -574,15 +589,122 @@ pub(super) struct H1Store<'a, T> {
     pub(super) leaves: Ordered<Leaf<T>>,
 }
 
+type SettledSlot<T> = Option<(Arc<Sum<T>>, usize)>;
+
 pub(super) struct SumTable<T> {
     dims: Vec<(usize, usize)>,
     sums: Vec<Mutex<Option<Box<Sum<T>>>>>,
+    settled: Vec<Mutex<SettledSlot<T>>>,
+}
+
+fn low_rank_truncation_work(rows: usize, cols: usize, rank: usize) -> usize {
+    rows.saturating_add(cols)
+        .saturating_mul(rank)
+        .saturating_mul(rank)
+}
+
+fn sum_work<T: Scalar>(sum: &Sum<T>) -> usize {
+    match sum {
+        Sum::Dense(entries) => {
+            let (r, c) = (entries.rows(), entries.cols());
+            r.saturating_mul(c).saturating_mul(r.min(c))
+        }
+        Sum::Factored { terms, .. } => {
+            low_rank_truncation_work(terms.rows(), terms.cols(), terms.rank())
+        }
+    }
+}
+
+fn settle_work<T: Scalar>(sum: &Sum<T>) -> usize {
+    match sum {
+        Sum::Factored { terms, settled } if terms.rank() > *settled => {
+            low_rank_truncation_work(terms.rows(), terms.cols(), terms.rank())
+        }
+        _ => 0,
+    }
+}
+
+fn join_push<T: Scalar, X: Sync>(
+    items: &[X],
+    ops: usize,
+    f: &(impl Fn(&X) -> Result<(), RslabError> + Sync),
+) -> Result<(), RslabError> {
+    match items {
+        [] => Ok(()),
+        [only] => f(only),
+        _ => {
+            let (left, right) = items.split_at(items.len() / 2);
+            let left_ops = ops / items.len() * left.len();
+            let right_ops = ops - left_ops;
+            let (r0, r1) = join(
+                Work::of(ops as f64, APPLY_RATE.of::<T>()),
+                || join_push::<T, X>(left, left_ops, f),
+                || join_push::<T, X>(right, right_ops, f),
+            );
+            r0?;
+            r1
+        }
+    }
+}
+
+type MergeSlot<T> = Option<(Box<Sum<T>>, (usize, usize))>;
+
+fn join_settle<T: Scalar>(
+    items: &mut [MergeSlot<T>],
+    works: &[usize],
+    bound: Bound,
+) -> Result<(), RslabError> {
+    debug_assert_eq!(items.len(), works.len());
+    let total = works.iter().copied().fold(0usize, usize::saturating_add);
+    if total == 0 {
+        return Ok(());
+    }
+    if total < FORK_MIN_FLOPS || items.len() == 1 {
+        for (item, &work) in items.iter_mut().zip(works) {
+            if work > 0 {
+                if let Some((part, _)) = item {
+                    part.settle(bound)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mid = items.len() / 2;
+    let (left_items, right_items) = items.split_at_mut(mid);
+    let (left_works, right_works) = works.split_at(mid);
+    let left_total = left_works
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let right_total = right_works
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    if left_total > 0 && right_total > 0 {
+        let (r0, r1) = join(
+            Work::of(total as f64, APPLY_RATE.of::<T>()),
+            || join_settle(left_items, left_works, bound),
+            || join_settle(right_items, right_works, bound),
+        );
+        r0?;
+        r1
+    } else if left_total > 0 {
+        join_settle(left_items, left_works, bound)
+    } else {
+        join_settle(right_items, right_works, bound)
+    }
 }
 
 impl<T: Scalar> SumTable<T> {
     pub(super) fn new(dims: Vec<(usize, usize)>) -> Self {
-        let sums = (0..dims.len()).map(|_| Mutex::new(None)).collect();
-        SumTable { dims, sums }
+        let n = dims.len();
+        let sums = (0..n).map(|_| Mutex::new(None)).collect();
+        let settled = (0..n).map(|_| Mutex::new(None)).collect();
+        SumTable {
+            dims,
+            sums,
+            settled,
+        }
     }
 
     pub(super) fn take(&self, at: usize) -> Option<Box<Sum<T>>> {
@@ -596,6 +718,47 @@ impl<T: Scalar> SumTable<T> {
         f(sum)
     }
 
+    pub(super) fn settle(&self, at: usize, kids: usize, bound: Bound) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!(TRACE, "settle");
+        let Some(mut whole) = self.take(at) else {
+            return Ok(());
+        };
+        whole.settle(bound)?;
+        *lock(&self.settled[at]) = Some((Arc::new(*whole), kids));
+        Ok(())
+    }
+
+    pub(super) fn push_to(
+        &self,
+        from: usize,
+        into: usize,
+        place: (usize, usize),
+        bound: Bound,
+    ) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!(TRACE, "push");
+        let whole = {
+            let mut slot = lock(&self.settled[from]);
+            let Some((arc, rem)) = slot.as_mut() else {
+                return Ok(());
+            };
+            let cloned = Arc::clone(arc);
+            *rem -= 1;
+            if *rem == 0 {
+                *slot = None;
+            }
+            cloned
+        };
+        self.with(into, |sum| sum.add_part_of(&whole, place, bound))
+    }
+
+    pub(super) fn combine(&self, into: usize, src: usize, bound: Bound) -> Result<(), RslabError> {
+        let _s = rsprobe::scope!(TRACE, "combine");
+        let Some(other) = self.take(src) else {
+            return Ok(());
+        };
+        self.with(into, |sum| sum.merge_full(*other, bound))
+    }
+
     pub(super) fn push(
         &self,
         at: usize,
@@ -607,7 +770,32 @@ impl<T: Scalar> SumTable<T> {
             return Ok(());
         };
         whole.settle(bound)?;
-        for (kid, place) in kids {
+        let mut buf = [
+            (0usize, (0usize, 0usize)),
+            (0, (0, 0)),
+            (0, (0, 0)),
+            (0, (0, 0)),
+        ];
+        let mut len = 0usize;
+        let mut iter = kids.into_iter();
+        while len < buf.len() {
+            let Some(item) = iter.next() else {
+                break;
+            };
+            buf[len] = item;
+            len += 1;
+        }
+        let work_ops = sum_work(&whole);
+        if len > 1 && work_ops >= FORK_MIN_FLOPS {
+            join_push::<T, _>(&buf[..len], work_ops, &|&(kid, place)| {
+                self.with(kid, |sum| sum.add_part_of(&whole, place, bound))
+            })?;
+        } else {
+            for &(kid, place) in &buf[..len] {
+                self.with(kid, |sum| sum.add_part_of(&whole, place, bound))?;
+            }
+        }
+        for (kid, place) in iter {
             self.with(kid, |sum| sum.add_part_of(&whole, place, bound))?;
         }
         Ok(())
@@ -620,7 +808,30 @@ impl<T: Scalar> SumTable<T> {
         bound: Bound,
     ) -> Result<(), RslabError> {
         let _s = rsprobe::scope!(TRACE, "merge");
-        for (kid, place) in kids {
+        let mut parts: [MergeSlot<T>; 4] = [None, None, None, None];
+        let mut works = [0usize, 0, 0, 0];
+        let mut len = 0usize;
+        let mut iter = kids.into_iter();
+        while len < parts.len() {
+            let Some((kid, place)) = iter.next() else {
+                break;
+            };
+            if let Some(part) = self.take(kid) {
+                works[len] = settle_work(&part);
+                parts[len] = Some((part, place));
+                len += 1;
+            }
+        }
+        if len > 0 {
+            join_settle(&mut parts[..len], &works[..len], bound)?;
+            self.with(at, |sum| {
+                for (part, place) in parts[..len].iter().flatten() {
+                    sum.add_part(part, *place, bound)?;
+                }
+                Ok::<(), RslabError>(())
+            })?;
+        }
+        for (kid, place) in iter {
             let Some(mut part) = self.take(kid) else {
                 continue;
             };
@@ -922,20 +1133,19 @@ impl<T: Scalar, S: FactorStore<T>> ElimKernel<T, Lu<T>, S> for Elimination<'_, T
         Lu::factor_raising(entries, self.floor)
     }
     fn solve_leaf(&self, side: Side, pivot: usize, held: &mut Leaf<T>) -> Result<(), RslabError> {
-        match (held, side) {
-            (Leaf::Dense(entries), Side::Lower) => {
-                self.sweep_pivot(pivot, Sweep::Forward, entries.as_mut())
-            }
-            (Leaf::LowRank(block), Side::Lower) => {
-                self.sweep_pivot(pivot, Sweep::Forward, block.factors_mut().0)
-            }
+        let (pass, target) = match (held, side) {
+            (Leaf::Dense(entries), Side::Lower) => (Sweep::Forward, entries.as_mut()),
+            (Leaf::LowRank(block), Side::Lower) => (Sweep::Forward, block.factors_mut().0),
             (Leaf::Dense(entries), Side::Upper) => {
-                self.sweep_pivot(pivot, Sweep::BackwardTransposed, entries.as_mut().t())
+                (Sweep::BackwardTransposed, entries.as_mut().t())
             }
             (Leaf::LowRank(block), Side::Upper) => {
-                self.sweep_pivot(pivot, Sweep::BackwardTransposed, block.factors_mut().1)
+                (Sweep::BackwardTransposed, block.factors_mut().1)
             }
-        }
+        };
+        sweep_leaf_target(self.plan.nodes, pivot, target, |group| {
+            self.sweep_pivot(pivot, pass, group)
+        })
     }
 }
 
@@ -968,10 +1178,18 @@ impl<T: Scalar, P> ElimWork<T, P> {
         solve: impl FnOnce(Side, usize, &mut Leaf<T>) -> Result<(), RslabError>,
     ) -> Result<(), RslabError> {
         match op {
-            Op::Push(at) => {
-                let at = at as usize;
-                self.sums.push(at, plan.spot_places(at), bound)
-            }
+            Op::Settle { at, kids } => self.sums.settle(at as usize, kids as usize, bound),
+            Op::PushTo {
+                from,
+                into,
+                row,
+                col,
+            } => self.sums.push_to(
+                from as usize,
+                into as usize,
+                (row as usize, col as usize),
+                bound,
+            ),
             Op::Merge(at) => {
                 let at = at as usize;
                 self.sums.merge(at, plan.spot_places(at), bound)
@@ -985,6 +1203,7 @@ impl<T: Scalar, P> ElimWork<T, P> {
                 let _s = rsprobe::scope!(TRACE, "product");
                 product(into as usize, left as usize, diag as usize, right as usize)
             }
+            Op::Combine { into, src } => self.sums.combine(into as usize, src as usize, bound),
             Op::Done(at) => store.finish_done(at as usize),
             Op::Factor { at, leaf } => {
                 let _s = rsprobe::scope!(TRACE, "leaf");
@@ -1156,15 +1375,38 @@ impl<T: Scalar> HMatrix<T> {
         entries: Work<'static>,
     ) -> Result<Vec<Leaf<T>>, RslabError> {
         let _s = rsprobe::scope!(DEBUG, "copy");
-        let cut = map(self.leaves.len(), entries, |leaf| {
-            match &self.leaves[leaf] {
-                Held::Full(Leaf::LowRank(block)) => Ok(Leaf::LowRank(block.truncated_copy(bound)?)),
-                Held::Full(Leaf::Dense(entries)) => Ok(Leaf::Dense(entries.clone())),
-                Held::Low(_) => cut_held(self.leaves[leaf].clone(), bound),
-            }
+        let mut order: Vec<usize> = (0..self.leaves.len()).collect();
+        order.sort_unstable_by_key(|&at| {
+            let leaf = &self.leaves[at];
+            std::cmp::Reverse(low_rank_truncation_work(
+                leaf.rows(),
+                leaf.cols(),
+                leaf.rank(),
+            ))
         });
-        cut.into_iter().collect()
+        let cut = map(order.len(), entries, |idx| {
+            let leaf = order[idx];
+            let out = match &self.leaves[leaf] {
+                Held::Full(Leaf::LowRank(block)) => Leaf::LowRank(block.truncated_copy(bound)?),
+                Held::Full(Leaf::Dense(entries)) => Leaf::Dense(entries.clone()),
+                Held::Low(_) => cut_held(self.leaves[leaf].clone(), bound)?,
+            };
+            Ok((leaf, out))
+        });
+        reorder_leaves(self.leaves.len(), cut)
     }
+}
+
+fn reorder_leaves<T>(
+    n: usize,
+    items: impl IntoIterator<Item = Result<(usize, Leaf<T>), RslabError>>,
+) -> Result<Vec<Leaf<T>>, RslabError> {
+    let mut slots: Vec<Option<Leaf<T>>> = (0..n).map(|_| None).collect();
+    for item in items {
+        let (at, leaf) = item?;
+        slots[at] = Some(leaf);
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 pub(super) fn cut_owned_leaves<T: Scalar>(
@@ -1173,8 +1415,19 @@ pub(super) fn cut_owned_leaves<T: Scalar>(
     entries: Work<'static>,
 ) -> Result<Vec<Leaf<T>>, RslabError> {
     let _s = rsprobe::scope!(DEBUG, "cut");
-    let cut = map_owned(leaves, entries, |held| cut_held(held, bound));
-    cut.into_iter().collect()
+    let n = leaves.len();
+    let mut indexed: Vec<(usize, Held<T>)> = leaves.into_iter().enumerate().collect();
+    indexed.sort_unstable_by_key(|(_, leaf)| {
+        std::cmp::Reverse(low_rank_truncation_work(
+            leaf.rows(),
+            leaf.cols(),
+            leaf.rank(),
+        ))
+    });
+    let cut = map_owned(indexed, entries, |(at, held)| {
+        Ok((at, cut_held(held, bound)?))
+    });
+    reorder_leaves(n, cut)
 }
 
 pub(super) fn cut_held<T: Scalar>(held: Held<T>, bound: Bound) -> Result<Leaf<T>, RslabError> {

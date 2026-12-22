@@ -582,7 +582,11 @@ fn hlu_matched_and_errors() {
         match *op {
             Op::Factor { leaf, .. } | Op::Solve { leaf, .. } => made_final[leaf as usize] += 1,
             Op::Merge(_) => merges += 1,
-            Op::Push(_) | Op::Product { .. } | Op::Done(_) => {}
+            Op::Settle { .. }
+            | Op::PushTo { .. }
+            | Op::Product { .. }
+            | Op::Combine { .. }
+            | Op::Done(_) => {}
         }
     }
     assert!(made_final.iter().all(|&t| t == 1) && merges > 0);
@@ -1460,4 +1464,75 @@ fn cross_stops_when_remaining_entries_lie_at_single_precision_roundoff() {
         "cross scanned {} entries on a rank-2 {m}x{m} block",
         src.reads.load(Ordering::Relaxed)
     );
+}
+
+fn check_lowered_plan(plan: &Plan<'_>) {
+    let _graph = plan.graph_with_barriers(&[]);
+    let mut settles = 0usize;
+    let mut push_tos = 0usize;
+    let mut combines = 0usize;
+    let mut expected_pushes = vec![0usize; plan.spots.len()];
+    let mut actual_pushes = vec![0usize; plan.spots.len()];
+    for &op in &plan.ops {
+        match op {
+            Op::Settle { at, kids } => {
+                settles += 1;
+                assert_eq!(expected_pushes[at as usize], 0);
+                expected_pushes[at as usize] = kids as usize;
+            }
+            Op::PushTo { from, .. } => {
+                push_tos += 1;
+                actual_pushes[from as usize] += 1;
+            }
+            Op::Combine { .. } => combines += 1,
+            Op::Merge(_)
+            | Op::Product { .. }
+            | Op::Factor { .. }
+            | Op::Solve { .. }
+            | Op::Done(_) => {}
+        }
+    }
+    assert_eq!(expected_pushes, actual_pushes);
+    assert!(
+        settles > 0 && push_tos > 0 && combines > 0,
+        "expected Settle/PushTo/Combine ops, got settles={settles} push_tos={push_tos} combines={combines}"
+    );
+}
+
+#[test]
+fn plan_lower_fan_in_and_hlu_hldlt_thread_bit_identity() {
+    let tol = U64.sqrt();
+    let source = Symmetric::scattered(tol);
+    let (_, full, half) = source.build_pair::<f64>();
+    check_lowered_plan(&Plan::new(&full.nodes).unwrap());
+    check_lowered_plan(&super::ldlt::build_sym_plan(&half.nodes).unwrap());
+
+    let n = full.n();
+    let b: Mat<f64> = random(n, 3, &mut Rng::new(71));
+    let solve_lu = |threads: usize| {
+        on(threads, || {
+            let fac = full.lu(tol, 0.0).unwrap();
+            let mut x = vec![0.0; n * 3];
+            fac.apply_block(b.col_major(), &mut x, 3, n).unwrap();
+            (fac.stored(), x)
+        })
+    };
+    let solve_ldlt = |threads: usize| {
+        on(threads, || {
+            let fac = half.ldlt(tol, 0.0).unwrap();
+            let mut x = vec![0.0; n * 3];
+            fac.apply_block(b.col_major(), &mut x, 3, n).unwrap();
+            (fac.stored(), x)
+        })
+    };
+    let lu1 = solve_lu(1);
+    let ldlt1 = solve_ldlt(1);
+    for threads in THREADS {
+        assert_eq!(solve_lu(threads), lu1, "HLu differs on {threads} threads");
+        assert_eq!(
+            solve_ldlt(threads),
+            ldlt1,
+            "HLdlt differs on {threads} threads"
+        );
+    }
 }

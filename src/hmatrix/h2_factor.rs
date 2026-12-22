@@ -1003,14 +1003,25 @@ fn estimate_sum_peak(plan: &Plan<'_>, avg_rank: u64) -> u64 {
         spot_est[idx] = 0;
     };
 
+    let mut settled_rem = vec![0u8; plan.spots.len()];
     for &op in &plan.ops {
         match op {
-            Op::Product { into, .. } => mark(&mut spot_est, &mut live, &mut peak, into as usize),
-            Op::Push(at) => {
-                let idx = at as usize;
-                clear(&mut spot_est, &mut live, idx);
-                for &kid in plan.spots[idx].kids.as_slice() {
-                    mark(&mut spot_est, &mut live, &mut peak, kid as usize);
+            Op::Product { into, .. } => {
+                mark(&mut spot_est, &mut live, &mut peak, into as usize);
+            }
+            Op::Combine { into, src } => {
+                clear(&mut spot_est, &mut live, src as usize);
+                mark(&mut spot_est, &mut live, &mut peak, into as usize);
+            }
+            Op::Settle { at, kids } => {
+                settled_rem[at as usize] = kids;
+            }
+            Op::PushTo { from, into, .. } => {
+                mark(&mut spot_est, &mut live, &mut peak, into as usize);
+                let idx = from as usize;
+                settled_rem[idx] = settled_rem[idx].saturating_sub(1);
+                if settled_rem[idx] == 0 {
+                    clear(&mut spot_est, &mut live, idx);
                 }
             }
             Op::Merge(at) => {

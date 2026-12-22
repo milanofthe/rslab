@@ -158,6 +158,36 @@ impl<T: Scalar> Sum<T> {
         }
     }
 
+    pub(super) fn merge_full(&mut self, other: Sum<T>, bound: Bound) -> Result<(), RslabError> {
+        debug_assert_eq!(self.dims(), other.dims());
+        match (&mut *self, other) {
+            (_, Sum::Factored { terms, .. }) if terms.rank() == 0 => Ok(()),
+            (Sum::Factored { terms, .. }, rhs) if terms.rank() == 0 => {
+                *self = rhs;
+                Ok(())
+            }
+            (Sum::Dense(a), Sum::Dense(b)) => {
+                add(a.as_mut(), T::one(), b.as_ref());
+                Ok(())
+            }
+            (Sum::Dense(a), Sum::Factored { terms, .. }) => {
+                let (u, v) = terms.factors();
+                gemm(a.as_mut(), true, u, v.t(), T::one());
+                Ok(())
+            }
+            (Sum::Factored { terms, .. }, Sum::Dense(mut b)) => {
+                let (u, v) = terms.factors();
+                gemm(b.as_mut(), true, u, v.t(), T::one());
+                *self = Sum::Dense(b);
+                Ok(())
+            }
+            (Sum::Factored { .. }, Sum::Factored { terms, .. }) => {
+                let (u, v) = terms.factors();
+                self.add(T::one(), (0, 0), u, v, bound)
+            }
+        }
+    }
+
     pub(super) fn add_to(self, leaf: &mut Leaf<T>, bound: Bound) -> Result<(), RslabError> {
         match (&mut *leaf, self) {
             (_, Sum::Factored { terms, .. }) if terms.rank() == 0 => {}
@@ -191,5 +221,139 @@ impl<T: Scalar> Sum<T> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use num_complex::Complex;
+
+    use super::*;
+    use crate::dense::tests::{distance, frobenius, random, Sample};
+    use crate::rng::Rng;
+    use crate::test_constants::LAPACK_THRESHOLD;
+
+    fn as_dense<T: Scalar>(sum: &Sum<T>) -> Mat<T> {
+        match sum {
+            Sum::Dense(entries) => entries.clone(),
+            Sum::Factored { terms, .. } => entries_of(terms),
+        }
+    }
+
+    fn dense_sum<T: Scalar>(a: &Mat<T>, b: &Mat<T>) -> Mat<T> {
+        assert_eq!((a.rows(), a.cols()), (b.rows(), b.cols()));
+        Mat::from_fn(a.rows(), a.cols(), |i, j| a[(i, j)] + b[(i, j)])
+    }
+
+    fn factored_sum<T: Sample>(u: &Mat<T>, v: &Mat<T>, bound: Bound) -> Sum<T> {
+        let mut sum = Sum::zero(u.rows(), v.rows());
+        sum.add(T::one(), (0, 0), u.as_ref(), v.as_ref(), bound)
+            .unwrap();
+        assert!(matches!(sum, Sum::Factored { .. }));
+        sum
+    }
+
+    fn merge_full_cases<T: Sample>() {
+        let mut rng = Rng::new(71);
+        let (m, n, k) = (40, 36, 2);
+        let tol = LAPACK_THRESHOLD * m.max(n) as f64 * T::UNIT_ROUNDOFF;
+        let bound = Bound::Relative(tol);
+
+        let da: Mat<T> = random(m, n, &mut rng);
+        let db: Mat<T> = random(m, n, &mut rng);
+        let u1: Mat<T> = random(m, k, &mut rng);
+        let v1: Mat<T> = random(n, k, &mut rng);
+        let u2: Mat<T> = random(m, k, &mut rng);
+        let v2: Mat<T> = random(n, k, &mut rng);
+
+        let check_dense_merge = |mut lhs: Sum<T>, rhs: Sum<T>, a: &Mat<T>, b: &Mat<T>| {
+            lhs.merge_full(rhs, bound).unwrap();
+            assert!(matches!(lhs, Sum::Dense(_)));
+            let expected = dense_sum(a, b);
+            assert!(distance(&as_dense(&lhs), &expected) <= tol * (frobenius(a) + frobenius(b)));
+        };
+
+        check_dense_merge(Sum::Dense(da.clone()), Sum::Dense(db.clone()), &da, &db);
+
+        let f1 = factored_sum(&u1, &v1, bound);
+        let f1_dense = as_dense(&f1);
+        check_dense_merge(Sum::Dense(da.clone()), f1, &da, &f1_dense);
+        check_dense_merge(
+            factored_sum(&u1, &v1, bound),
+            Sum::Dense(db.clone()),
+            &f1_dense,
+            &db,
+        );
+
+        let mut ff = factored_sum(&u1, &v1, bound);
+        let f2 = factored_sum(&u2, &v2, bound);
+        let f2_dense = as_dense(&f2);
+        ff.merge_full(f2, bound).unwrap();
+        assert!(matches!(ff, Sum::Factored { .. }));
+        let expected_ff = dense_sum(&f1_dense, &f2_dense);
+        let ff_limit = ((2 * k) as f64).sqrt() * tol * frobenius(&expected_ff)
+            + tol * (frobenius(&f1_dense) + frobenius(&f2_dense));
+        assert!(distance(&as_dense(&ff), &expected_ff) <= ff_limit);
+
+        let mut dup = factored_sum(&u1, &v1, bound);
+        let dup_rhs = factored_sum(&u1, &v1, bound);
+        let expected_dup = dense_sum(&f1_dense, &f1_dense);
+        dup.merge_full(dup_rhs, bound).unwrap();
+        assert!(matches!(&dup, Sum::Factored { terms, .. } if terms.rank() == k));
+        let dup_limit = ((2 * k) as f64).sqrt() * tol * frobenius(&expected_dup)
+            + tol * (frobenius(&f1_dense) + frobenius(&f1_dense));
+        assert!(distance(&as_dense(&dup), &expected_dup) <= dup_limit);
+
+        let k_promote = 3;
+        let up1: Mat<T> = random(m, k_promote, &mut rng);
+        let vp1: Mat<T> = random(n, k_promote, &mut rng);
+        let up2: Mat<T> = random(m, k_promote, &mut rng);
+        let vp2: Mat<T> = random(n, k_promote, &mut rng);
+        let mut promoted = factored_sum(&up1, &vp1, bound);
+        let promoted_rhs = factored_sum(&up2, &vp2, bound);
+        let p1_dense = as_dense(&promoted);
+        let p2_dense = as_dense(&promoted_rhs);
+        let expected_p = dense_sum(&p1_dense, &p2_dense);
+        promoted.merge_full(promoted_rhs, bound).unwrap();
+        assert!(matches!(promoted, Sum::Dense(_)));
+        let p_limit = ((2 * k_promote) as f64).sqrt() * tol * frobenius(&expected_p)
+            + tol * (frobenius(&p1_dense) + frobenius(&p2_dense));
+        assert!(distance(&as_dense(&promoted), &expected_p) <= p_limit);
+
+        let mut z_dense = Sum::zero(m, n);
+        z_dense.merge_full(Sum::Dense(da.clone()), bound).unwrap();
+        assert!(matches!(z_dense, Sum::Dense(_)));
+        assert_eq!(as_dense(&z_dense), da);
+
+        let mut z_factored = Sum::zero(m, n);
+        z_factored
+            .merge_full(factored_sum(&u1, &v1, bound), bound)
+            .unwrap();
+        assert!(matches!(&z_factored, Sum::Factored { terms, .. } if terms.rank() == k));
+        assert_eq!(as_dense(&z_factored), f1_dense);
+
+        let mut dense_z = Sum::Dense(da.clone());
+        dense_z.merge_full(Sum::zero(m, n), bound).unwrap();
+        assert!(matches!(dense_z, Sum::Dense(_)));
+        assert_eq!(as_dense(&dense_z), da);
+
+        let mut factored_z = factored_sum(&u1, &v1, bound);
+        factored_z.merge_full(Sum::zero(m, n), bound).unwrap();
+        assert!(matches!(&factored_z, Sum::Factored { terms, .. } if terms.rank() == k));
+        assert_eq!(as_dense(&factored_z), f1_dense);
+
+        let mut z_z: Sum<T> = Sum::zero(m, n);
+        z_z.merge_full(Sum::zero(m, n), bound).unwrap();
+        assert!(matches!(&z_z, Sum::Factored { terms, .. } if terms.rank() == 0));
+    }
+
+    #[test]
+    fn merge_full_f64() {
+        merge_full_cases::<f64>();
+    }
+
+    #[test]
+    fn merge_full_complex_f64() {
+        merge_full_cases::<Complex<f64>>();
     }
 }

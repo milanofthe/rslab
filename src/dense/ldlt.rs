@@ -538,25 +538,64 @@ impl<T: Scalar> Ldlt<T> {
     }
 
     pub(crate) fn mul_diagonal(&self, x: MatRef<'_, T>, mut y: MatMut<'_, T>) {
+        let n = self.n();
         let cols = x.cols();
-        debug_assert_eq!(x.rows(), self.n());
-        debug_assert_eq!(y.rows(), self.n());
+        debug_assert_eq!(x.rows(), n);
+        debug_assert_eq!(y.rows(), n);
         debug_assert_eq!(y.cols(), cols);
-        self.visit_pivots(|k, d11, pair| match pair {
-            Some((d21, d22)) => {
+        if n == 0 || cols == 0 {
+            return;
+        }
+        let contiguous = x.col(0).is_some() && y.col_mut(0).is_some();
+        if !self.two_by_two.iter().any(|&t| t) {
+            if contiguous {
                 for c in 0..cols {
-                    let x1 = x.get(k, c);
-                    let x2 = x.get(k + 1, c);
-                    y.set(k, c, d11 * x1 + d21 * x2);
-                    y.set(k + 1, c, d21 * x1 + d22 * x2);
+                    if let (Some(x_col), Some(y_col)) = (x.col(c), y.col_mut(c)) {
+                        for ((dst, &src), &d11) in y_col.iter_mut().zip(x_col).zip(&self.d_diag) {
+                            *dst = d11 * src;
+                        }
+                    }
+                }
+            } else {
+                for c in 0..cols {
+                    for (k, &d11) in self.d_diag.iter().enumerate() {
+                        y.set(k, c, d11 * x.get(k, c));
+                    }
                 }
             }
-            None => {
-                for c in 0..cols {
-                    y.set(k, c, d11 * x.get(k, c));
+            return;
+        }
+        if contiguous {
+            for c in 0..cols {
+                if let (Some(x_col), Some(y_col)) = (x.col(c), y.col_mut(c)) {
+                    self.visit_pivots(|k, d11, pair| match pair {
+                        Some((d21, d22)) => {
+                            let x1 = x_col[k];
+                            let x2 = x_col[k + 1];
+                            y_col[k] = d11 * x1 + d21 * x2;
+                            y_col[k + 1] = d21 * x1 + d22 * x2;
+                        }
+                        None => {
+                            y_col[k] = d11 * x_col[k];
+                        }
+                    });
                 }
             }
-        });
+        } else {
+            for c in 0..cols {
+                self.visit_pivots(|k, d11, pair| match pair {
+                    Some((d21, d22)) => {
+                        let x1 = x.get(k, c);
+                        let x2 = x.get(k + 1, c);
+                        y.set(k, c, d11 * x1 + d21 * x2);
+                        y.set(k + 1, c, d21 * x1 + d22 * x2);
+                    }
+                    None => {
+                        y.set(k, c, d11 * x.get(k, c));
+                    }
+                });
+            }
+        }
     }
 
     pub(crate) fn backward(&self, mut x: MatMut<'_, T>) {
@@ -830,5 +869,118 @@ mod tests {
         assert!(
             distance(&x_e, &expected_e) <= solve_backward_error(2, U64) * frobenius(&expected_e)
         );
+    }
+
+    #[test]
+    fn mul_diagonal_matches_contiguous_and_strided_views() {
+        fn check_case<T: Scalar>(fac: &Ldlt<T>, x_col: &Mat<T>) {
+            let (n, cols) = (x_col.rows(), x_col.cols());
+            let mut expected = Mat::<T>::zeros(n, cols);
+            fac.visit_pivots(|k, d11, pair| match pair {
+                Some((d21, d22)) => {
+                    for c in 0..cols {
+                        let x1 = x_col[(k, c)];
+                        let x2 = x_col[(k + 1, c)];
+                        expected[(k, c)] = d11 * x1 + d21 * x2;
+                        expected[(k + 1, c)] = d21 * x1 + d22 * x2;
+                    }
+                }
+                None => {
+                    for c in 0..cols {
+                        expected[(k, c)] = d11 * x_col[(k, c)];
+                    }
+                }
+            });
+
+            let mut y_cc = Mat::<T>::zeros(n, cols);
+            fac.mul_diagonal(x_col.as_ref(), y_cc.as_mut());
+            assert_eq!(y_cc, expected);
+
+            let x_row_buf = crate::dense::mat::to_row_major(x_col);
+            let x_row = MatRef::from_row_major(&x_row_buf, n, cols);
+            assert!(x_row.col(0).is_none());
+            let mut y_rc = Mat::<T>::zeros(n, cols);
+            fac.mul_diagonal(x_row, y_rc.as_mut());
+            assert_eq!(y_rc, expected);
+
+            let mut y_cr_buf = vec![T::zero(); n * cols];
+            let mut y_cr = MatMut::from_row_major(&mut y_cr_buf, n, cols);
+            assert!(y_cr.col_mut(0).is_none());
+            fac.mul_diagonal(x_col.as_ref(), y_cr);
+            assert_eq!(
+                crate::dense::mat::from_row_major(&y_cr_buf, n, cols),
+                expected
+            );
+
+            let mut y_rr_buf = vec![T::zero(); n * cols];
+            fac.mul_diagonal(x_row, MatMut::from_row_major(&mut y_rr_buf, n, cols));
+            assert_eq!(
+                crate::dense::mat::from_row_major(&y_rr_buf, n, cols),
+                expected
+            );
+
+            let x_rev = x_col.as_ref().rows_reversed().to_mat();
+            let mut y_rev = Mat::<T>::zeros(n, cols);
+            fac.mul_diagonal(
+                x_rev.as_ref().rows_reversed(),
+                y_rev.as_mut().rows_reversed(),
+            );
+            assert_eq!(y_rev.as_ref().rows_reversed().to_mat(), expected);
+        }
+
+        let cols = 5;
+
+        let n_1x1 = 12;
+        let mut a_1x1 = Mat::<f64>::zeros(n_1x1, n_1x1);
+        for i in 0..n_1x1 {
+            a_1x1[(i, i)] = 10.0 + i as f64;
+            if i + 1 < n_1x1 {
+                a_1x1[(i, i + 1)] = 0.25;
+                a_1x1[(i + 1, i)] = 0.25;
+            }
+        }
+        let fac_1x1 = Ldlt::factor(a_1x1, 0.0).expect("1x1 real factor");
+        assert!(!fac_1x1.two_by_two.iter().any(|&t| t));
+        let x_real_1x1 = Mat::from_fn(n_1x1, cols, |i, c| {
+            (i as f64) * 0.3 - (c as f64) * 0.7 + 1.0
+        });
+        check_case(&fac_1x1, &x_real_1x1);
+
+        let n_2x2 = 16;
+        let mut a_2x2 = Mat::<f64>::zeros(n_2x2, n_2x2);
+        for i in 0..(n_2x2 / 2) {
+            let j = n_2x2 / 2 + i;
+            let v = 1.0 + 0.3 * (i as f64);
+            a_2x2[(i, j)] = v;
+            a_2x2[(j, i)] = v;
+        }
+        a_2x2[(0, 0)] = 4.0;
+        let fac_2x2 = Ldlt::factor(a_2x2, 0.0).expect("2x2 real factor");
+        assert!(fac_2x2.two_by_two.iter().any(|&t| t));
+        let x_real_2x2 = Mat::from_fn(n_2x2, cols, |i, c| ((i + 1) as f64) * 0.5 - (c as f64));
+        check_case(&fac_2x2, &x_real_2x2);
+
+        let n_cplx = 16;
+        let mut a_cplx = Mat::<Complex<f64>>::zeros(n_cplx, n_cplx);
+        for i in 0..n_cplx {
+            for j in (i + 1)..n_cplx {
+                let d = (j - i) as f64;
+                let v = Complex::new(0.4 / (1.0 + d), 0.3 / (1.0 + 0.5 * d));
+                a_cplx[(i, j)] = v;
+                a_cplx[(j, i)] = v;
+            }
+        }
+        for i in 0..(n_cplx / 2) {
+            let v = Complex::new(3.0, 2.0);
+            a_cplx[(i, n_cplx / 2 + i)] = v;
+            a_cplx[(n_cplx / 2 + i, i)] = v;
+        }
+        a_cplx[(0, 0)] = Complex::new(5.0, -1.0);
+        let fac_cplx = Ldlt::factor(a_cplx, 0.0).expect("complex 2x2 factor");
+        assert!(fac_cplx.two_by_two.iter().any(|&t| t));
+        let x_cplx = Mat::from_fn(n_cplx, cols, |i, c| {
+            Complex::new((i as f64) * 0.2 + 0.5, -((c + 1) as f64) * 0.35)
+        });
+        check_case(&fac_cplx, &x_cplx);
     }
 }
