@@ -1164,13 +1164,12 @@ pub(super) fn apply_precond_block<T: Scalar>(
     in_the_order_of(order, r, s, solved, z)
 }
 
-pub(super) fn apply_precond_block_in<T: Scalar>(
+pub(super) fn apply_precond_block_converted<S: Scalar, T: Scalar>(
     (order, position): (&[usize], &[usize]),
-    r: &[T],
-    z: &mut [T],
-    s: usize,
-    n: usize,
+    (r, z): (&[S], &mut [S]),
+    (s, n): (usize, usize),
     scratch: &Scratch<Vec<T>>,
+    (demote, promote): (impl Fn(usize, S) -> T + Sync, impl Fn(usize, T) -> S + Sync),
     apply: impl FnOnce(MatMut<'_, T>) -> Result<(), RslabError>,
 ) -> Result<(), RslabError> {
     if n != order.len() {
@@ -1191,9 +1190,9 @@ pub(super) fn apply_precond_block_in<T: Scalar>(
             buf.resize(len, T::zero());
         }
         let cols = &mut buf[..len];
-        gather_columns_into(r, order, cols, |_, entry| entry);
+        gather_columns_into(r, order, cols, demote);
         apply(MatMut::from_col_major(cols, n, s))?;
-        gather_columns_into(cols, position, z, |_, entry| entry);
+        gather_columns_into(cols, position, z, promote);
         Ok(())
     })
 }

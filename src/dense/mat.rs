@@ -480,6 +480,44 @@ impl<'a, T: Scalar> MatMut<'a, T> {
     }
 }
 
+pub(crate) struct DisjointMat<'a, T>(MatMut<'a, T>);
+
+// SAFETY: Callers of `sub_mut` uphold disjoint `(row, col)` ranges across threads.
+unsafe impl<T: Send> Sync for DisjointMat<'_, T> {}
+unsafe impl<T: Send> Send for DisjointMat<'_, T> {}
+
+impl<'a, T> DisjointMat<'a, T> {
+    pub(crate) fn new(mat: MatMut<'a, T>) -> Self {
+        DisjointMat(mat)
+    }
+
+    pub(crate) unsafe fn sub_mut(
+        &self,
+        r0: usize,
+        nr: usize,
+        c0: usize,
+        nc: usize,
+    ) -> MatMut<'_, T> {
+        let m = &self.0;
+        assert!(
+            r0 + nr <= m.rows && c0 + nc <= m.cols,
+            "rows {r0}..{} and columns {c0}..{} of {} x {}",
+            r0 + nr,
+            c0 + nc,
+            m.rows,
+            m.cols
+        );
+        MatMut {
+            ptr: m.ptr.wrapping_offset(offset(r0, c0, m.rs, m.cs)),
+            rows: nr,
+            cols: nc,
+            rs: m.rs,
+            cs: m.cs,
+            life: PhantomData,
+        }
+    }
+}
+
 pub(crate) fn from_row_major<T: Scalar>(a: &[T], rows: usize, cols: usize) -> Mat<T> {
     MatRef::from_col_major(a, cols, rows).t().to_mat()
 }

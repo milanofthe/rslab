@@ -104,20 +104,20 @@ pub(crate) fn par_columns_into<T: crate::scalar::Scalar>(
 }
 
 #[inline]
-fn gather_strip<T: crate::scalar::Scalar, const W: usize>(
-    x: &[T],
+fn gather_strip<S: crate::scalar::Scalar, D: crate::scalar::Scalar, const W: usize>(
+    x: &[S],
     order: &[usize],
-    out: &Disjoint<'_, T>,
+    out: &Disjoint<'_, D>,
     n: usize,
     c0: usize,
     rows: std::ops::Range<usize>,
-    transform: &(impl Fn(usize, T) -> T + Sync),
+    transform: &(impl Fn(usize, S) -> D + Sync),
 ) {
     let ord = &order[rows.clone()];
-    let x_cols: [&[T]; W] = std::array::from_fn(|k| &x[(c0 + k) * n..(c0 + k + 1) * n]);
+    let x_cols: [&[S]; W] = std::array::from_fn(|k| &x[(c0 + k) * n..(c0 + k + 1) * n]);
     // SAFETY: columns `c0..c0 + W` and `rows` are disjoint across all
     // strips, row tiles, and lanes `k` in `0..W`.
-    let mut dst_cols: [&mut [T]; W] = std::array::from_fn(|k| unsafe {
+    let mut dst_cols: [&mut [D]; W] = std::array::from_fn(|k| unsafe {
         let base = (c0 + k) * n;
         out.range(base + rows.start..base + rows.end)
     });
@@ -131,11 +131,11 @@ fn gather_strip<T: crate::scalar::Scalar, const W: usize>(
     }
 }
 
-pub(crate) fn gather_columns_into<T: crate::scalar::Scalar>(
-    x: &[T],
+pub(crate) fn gather_columns_into<S: crate::scalar::Scalar, D: crate::scalar::Scalar>(
+    x: &[S],
     order: &[usize],
-    out: &mut [T],
-    transform: impl Fn(usize, T) -> T + Sync,
+    out: &mut [D],
+    transform: impl Fn(usize, S) -> D + Sync,
 ) {
     debug_assert_eq!(x.len(), out.len());
     let n = order.len();
@@ -150,7 +150,7 @@ pub(crate) fn gather_columns_into<T: crate::scalar::Scalar>(
     let col_strips = cols.div_ceil(SOLVE_RHS_TILE);
     let row_tiles = n.div_ceil(TRSM_ROWS);
     let total_tiles = col_strips * row_tiles;
-    let work = Work::of(out.len() as f64, SCAN_RATE.of::<T>());
+    let work = Work::of(out.len() as f64, SCAN_RATE.of::<S>());
     let out = Disjoint::new(out);
     ranges(total_tiles, work, |r| {
         let mut tile = r.start;
@@ -169,14 +169,14 @@ pub(crate) fn gather_columns_into<T: crate::scalar::Scalar>(
 
             match c1 - c0 {
                 SOLVE_RHS_TILE => {
-                    gather_strip::<T, SOLVE_RHS_TILE>(x, order, &out, n, c0, rows, &transform);
+                    gather_strip::<S, D, SOLVE_RHS_TILE>(x, order, &out, n, c0, rows, &transform);
                 }
-                1 => gather_strip::<T, 1>(x, order, &out, n, c0, rows, &transform),
-                2 => gather_strip::<T, 2>(x, order, &out, n, c0, rows, &transform),
-                3 => gather_strip::<T, 3>(x, order, &out, n, c0, rows, &transform),
+                1 => gather_strip::<S, D, 1>(x, order, &out, n, c0, rows, &transform),
+                2 => gather_strip::<S, D, 2>(x, order, &out, n, c0, rows, &transform),
+                3 => gather_strip::<S, D, 3>(x, order, &out, n, c0, rows, &transform),
                 _ => {
                     for c in c0..c1 {
-                        gather_strip::<T, 1>(x, order, &out, n, c, rows.clone(), &transform);
+                        gather_strip::<S, D, 1>(x, order, &out, n, c, rows.clone(), &transform);
                     }
                 }
             }
@@ -699,6 +699,37 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gather_columns_into_converts_between_scalar_types() {
+        use crate::scalar::Scalar;
+
+        let n = 300;
+        let cols = 5;
+        let order: Vec<usize> = (0..n).map(|i| (i * 11 + 5) % n).collect();
+        let x: Vec<f64> = (0..n * cols).map(|k| (k as f64) * 0.125 - 3.0).collect();
+        let mut expected_low = vec![0.0f32; n * cols];
+        let mut expected_high = vec![0.0f64; n * cols];
+        for c in 0..cols {
+            for (i, &row) in order.iter().enumerate() {
+                expected_low[c * n + i] = x[c * n + row].demote();
+            }
+            for (i, &row) in order.iter().enumerate() {
+                expected_high[c * n + i] = f64::promote(expected_low[c * n + row]);
+            }
+        }
+        for threads in [1, 4] {
+            let pool = std::sync::Arc::new(FreeTestPool::new(threads));
+            let mut low = vec![0.0f32; n * cols];
+            let mut high = vec![0.0f64; n * cols];
+            rspool::install(pool, || {
+                gather_columns_into(&x, &order, &mut low, |_, v| v.demote());
+                gather_columns_into(&low, &order, &mut high, |_, v| f64::promote(v));
+            });
+            assert_eq!(low, expected_low, "demote threads={threads}");
+            assert_eq!(high, expected_high, "promote threads={threads}");
         }
     }
 }

@@ -247,6 +247,11 @@ impl<T: Scalar> LeafSweep<T, SymSweep> for Ldlt<T> {
 }
 
 impl SweepRule for SymSweep {
+    fn scoped<R>(f: impl FnOnce() -> R) -> R {
+        let _s = rsprobe::scope!("hldlt_apply");
+        f()
+    }
+
     fn plan_split(self, nodes: &[Node], kind: Kind) -> Result<SplitPlan, RslabError> {
         let Kind::SymSplit([first, upper, second]) = kind else {
             return Err(RslabError::InvalidInput(
@@ -1483,8 +1488,17 @@ impl<T: Scalar> Preconditioner<T> for HLdlt<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        let _s = rsprobe::scope!("hldlt_apply");
         self.inner.apply_passes(r, z, s, n, &SYM_PASSES)
+    }
+
+    fn apply_block_converted<H: Scalar<Low = T>>(
+        &self,
+        r: &[H],
+        z: &mut [H],
+        s: usize,
+        n: usize,
+    ) -> Option<Result<(), RslabError>> {
+        Some(self.inner.apply_passes_wide((r, z), (s, n), &SYM_PASSES))
     }
 }
 

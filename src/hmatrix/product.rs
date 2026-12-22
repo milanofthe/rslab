@@ -15,11 +15,12 @@ use crate::constants::{
     COUPLING_PANEL_MIN_COLS, COUPLING_SLABS_MIN, DENSE_LU_BLOCK, PRODUCT_SLABS_MIN,
     PRODUCT_SLAB_SCALARS,
 };
-use crate::dense::mat::{gemm, MatMut, MatRef};
+use crate::dense::mat::{gemm, DisjointMat, MatMut, MatRef};
 use crate::parallel::Scratch;
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, Work};
+use rspool::{ranges_init, Disjoint, Work};
 
+use super::low_rank::with_scalar_scratch;
 use super::matrix::{Held, Leaf, APPLY_RATE};
 
 #[derive(Clone, Copy, Debug)]
@@ -262,7 +263,7 @@ impl<L> Blocks<'_, L> {
         projection: Option<MatRef<'_, T>>,
         x: MatRef<'_, T>,
         onto: MatMut<'_, T>,
-        (wide, inner): &mut (Vec<T>, Vec<T>),
+        wide: &mut Vec<T>,
     ) where
         L: Entry<T>,
     {
@@ -280,26 +281,49 @@ impl<L> Blocks<'_, L> {
             return;
         }
         let rank = self.leaves[apply.leaf].rank();
-        if rank == 0 {
+        if rank == 0 || x.cols() == 0 {
             return;
         }
-        let held = match projection {
-            Some(held) => held,
-            None => {
-                let need = rank * x.cols();
-                if inner.len() < need {
-                    inner.resize(need, T::zero());
-                }
-                self.project(apply, x, wide, &mut inner[..need]);
-                MatRef::from_col_major(&inner[..need], rank, x.cols())
+        if let Some(held) = projection {
+            if let Some(left) =
+                self.leaves[apply.leaf].lent(apply.transposed, Part::Left(within, len), wide)
+            {
+                gemm(onto, true, left, held, alpha);
             }
-        };
-        if let Some(left) =
-            self.leaves[apply.leaf].lent(apply.transposed, Part::Left(within, len), wide)
-        {
-            gemm(onto, true, left, held, alpha);
+            return;
         }
+        let need = rank * x.cols();
+        with_scalar_scratch(need, |inner| {
+            self.project(apply, x, wide, inner);
+            let held = MatRef::from_col_major(inner, rank, x.cols());
+            if let Some(left) =
+                self.leaves[apply.leaf].lent(apply.transposed, Part::Left(within, len), wide)
+            {
+                gemm(onto, true, left, held, alpha);
+            }
+        });
     }
+}
+
+fn panel_count(primary: usize, columns: usize, col_split: bool) -> usize {
+    if !col_split
+        || primary == 0
+        || primary >= COUPLING_SLABS_MIN
+        || columns < 2 * COUPLING_PANEL_MIN_COLS
+    {
+        return 1;
+    }
+    (COUPLING_SLABS_MIN / primary)
+        .min(columns / COUPLING_PANEL_MIN_COLS)
+        .max(1)
+}
+
+fn col_panel(columns: usize, n_panels: usize, panel: usize) -> (usize, usize) {
+    let base = columns / n_panels;
+    let extra = columns % n_panels;
+    let start = panel * base + panel.min(extra);
+    let len = base + usize::from(panel < extra);
+    (start, len)
 }
 
 fn cuts(
@@ -526,22 +550,31 @@ impl Schedule {
         }
         let need = self.ahead() * columns;
         let run_ahead = |held: &mut [T]| {
-            let mut parts: Vec<&mut [T]> = Vec::with_capacity(self.ahead.len());
-            let mut rest = held;
-            for ends in self.ahead_at.windows(2) {
-                let (part, after) = rest.split_at_mut((ends[1] - ends[0]) * columns);
-                parts.push(part);
-                rest = after;
-            }
+            let n_ahead = self.ahead.len();
+            let n_panels = panel_count(n_ahead, columns, self.col_split);
+            let total_tasks = n_ahead * n_panels;
             let flops = self.work_ahead * columns as f64;
-            chunks_mut(
-                &mut parts,
-                1,
+            let held_disjoint = Disjoint::new(held);
+            ranges_init(
+                total_tasks,
                 Work::of(flops, APPLY_RATE.of::<T>()),
-                |first, chunk| {
-                    let mut wide = Vec::new();
-                    for (inner, &apply) in chunk.iter_mut().zip(&self.ahead[first..]) {
-                        blocks.project(apply, x, &mut wide, inner);
+                Vec::<T>::new,
+                |wide, range| {
+                    for task in range {
+                        let ahead_idx = task / n_panels;
+                        let panel = task % n_panels;
+                        let (col_start, col_len) = col_panel(columns, n_panels, panel);
+                        let from = self.ahead_at[ahead_idx];
+                        let rank = self.ahead_at[ahead_idx + 1] - from;
+                        let offset = from * columns + col_start * rank;
+                        let len = rank * col_len;
+                        // SAFETY: The offsets in `ahead_at` partition `held` across `ahead_idx`,
+                        // and `col_panel` partitions `0..columns` across `panel` in column-major
+                        // `(rank, columns)` order, so each `(ahead_idx, panel)` owns a disjoint
+                        // slice of `held`.
+                        let dst = unsafe { held_disjoint.range(offset..offset + len) };
+                        let x_sub = cols(x, col_start, col_len);
+                        blocks.project(self.ahead[ahead_idx], x_sub, wide, dst);
                     }
                 },
             );
@@ -574,74 +607,36 @@ impl Schedule {
         let rate = APPLY_RATE.of::<T>();
         let flops = self.work * columns as f64;
         let n_slabs = self.slabs.len();
-        let n_panels =
-            if self.col_split && n_slabs > 0 && n_slabs < COUPLING_SLABS_MIN && columns > 1 {
-                COUPLING_SLABS_MIN
-                    .div_ceil(n_slabs)
-                    .min(columns.div_ceil(COUPLING_PANEL_MIN_COLS))
-                    .max(1)
-            } else {
-                1
-            };
-        if n_panels > 1 {
-            let mut tasks: Vec<(usize, usize, usize, MatMut<'_, T>)> =
-                Vec::with_capacity(n_slabs * n_panels);
-            let mut rest = y;
-            for (slab_idx, slab) in self.slabs.iter().enumerate() {
-                let (mut band, below) = rest.split_rows(slab.len);
-                rest = below;
-                let mut col_start = 0;
-                let mut rem = columns;
-                for p in 0..n_panels {
-                    let nc = rem.div_ceil(n_panels - p);
-                    let (panel, tail) = if p + 1 < n_panels {
-                        band.split_cols(nc)
-                    } else {
-                        (band, MatMut::from_col_major(&mut [], 0, 0))
-                    };
-                    tasks.push((slab_idx, col_start, nc, panel));
-                    band = tail;
-                    col_start += nc;
-                    rem -= nc;
-                }
-            }
-            chunks_mut(&mut tasks, 1, Work::of(flops, rate), |_, chunk| {
-                let mut scratch = (Vec::new(), Vec::new());
-                for (slab_idx, col_start, col_len, output) in chunk {
-                    let slab = &self.slabs[*slab_idx];
-                    let x_sub = x.sub(0, x.rows(), *col_start, *col_len);
+        let n_panels = panel_count(n_slabs, columns, self.col_split);
+        let total_tasks = n_slabs * n_panels;
+        let y_disjoint = DisjointMat::new(y);
+        ranges_init(
+            total_tasks,
+            Work::of(flops, rate),
+            Vec::<T>::new,
+            |wide, range| {
+                for task in range {
+                    let slab_idx = task / n_panels;
+                    let panel = task % n_panels;
+                    let slab = &self.slabs[slab_idx];
+                    let (col_start, col_len) = col_panel(columns, n_panels, panel);
+                    // SAFETY: The slabs in `self.slabs` partition rows `0..y.rows()`, and
+                    // `col_panel` partitions columns `0..columns`, so each `(slab_idx, panel)`
+                    // owns a disjoint rectangle of `y`.
+                    let output =
+                        unsafe { y_disjoint.sub_mut(slab.start, slab.len, col_start, col_len) };
+                    let x_sub = cols(x, col_start, col_len);
                     self.apply_slab(
                         (blocks, slab),
                         alpha,
                         x_sub,
-                        output.rb_mut(),
-                        (held, columns, *col_start, *col_len),
-                        &mut scratch,
+                        output,
+                        (held, columns, col_start, col_len),
+                        wide,
                     );
                 }
-            });
-            return;
-        }
-        let mut outputs = Vec::with_capacity(n_slabs);
-        let mut rest = y;
-        for slab in &self.slabs {
-            let (output, below) = rest.split_rows(slab.len);
-            outputs.push(output);
-            rest = below;
-        }
-        chunks_mut(&mut outputs, 1, Work::of(flops, rate), |first, part| {
-            let mut scratch = (Vec::new(), Vec::new());
-            for (output, slab) in part.iter_mut().zip(&self.slabs[first..]) {
-                self.apply_slab(
-                    (blocks, slab),
-                    alpha,
-                    x,
-                    output.rb_mut(),
-                    (held, columns, 0, columns),
-                    &mut scratch,
-                );
-            }
-        });
+            },
+        );
     }
 
     fn apply_slab<T: Scalar, L: Entry<T>>(
@@ -651,7 +646,7 @@ impl Schedule {
         x: MatRef<'_, T>,
         mut output: MatMut<'_, T>,
         (held, total_columns, col_start, col_len): (&[T], usize, usize, usize),
-        scratch: &mut (Vec<T>, Vec<T>),
+        wide: &mut Vec<T>,
     ) {
         for &(apply, cut) in &slab.applies {
             let (start, len) = blocks.onto::<T>(apply);
@@ -669,14 +664,7 @@ impl Schedule {
                 )
                 .sub(0, rank, col_start, col_len)
             });
-            blocks.apply_add(
-                (apply, alpha),
-                (lo - start, hi - lo),
-                proj,
-                x,
-                onto,
-                scratch,
-            );
+            blocks.apply_add((apply, alpha), (lo - start, hi - lo), proj, x, onto, wide);
         }
     }
 }
