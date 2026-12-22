@@ -167,7 +167,7 @@ impl Small {
     }
 }
 
-fn lower_tri<T: Scalar>(l: MatRef<'_, T>, unit: bool, mut x: MatMut<'_, T>) {
+pub(super) fn lower_tri<T: Scalar>(l: MatRef<'_, T>, unit: bool, mut x: MatMut<'_, T>) {
     lower_tri_range(l, unit, &mut x, 0, l.rows());
 }
 
@@ -214,7 +214,7 @@ fn lower_tri_range<T: Scalar>(
     lower_tri_range(l, unit, x, r0 + first, nr - first);
 }
 
-fn upper_tri<T: Scalar>(u: MatRef<'_, T>, unit: bool, x: MatMut<'_, T>) {
+pub(super) fn upper_tri<T: Scalar>(u: MatRef<'_, T>, unit: bool, x: MatMut<'_, T>) {
     lower_tri(u.reversed(), unit, x.rows_reversed());
 }
 

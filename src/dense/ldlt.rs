@@ -6,7 +6,8 @@
 //! diagonals.
 //! <https://github.com/milanofthe/rslab/issues/452>
 
-use super::lu::exchange_rows;
+use super::lu::{exchange_rows, lower_tri, upper_tri};
+use crate::constants::{DENSE_LU_BLOCK, DENSE_TRI_DIRECT_COLS};
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::numeric::ldlt::bk_alpha;
 use crate::scalar::Scalar;
@@ -66,6 +67,35 @@ fn eliminate_one_by_one<T: Scalar>(
         for i in j..n {
             let lik = a[(i, k)];
             a[(i, j)] = a[(i, j)] - lik * ajk;
+        }
+    }
+}
+
+fn apply_swaps<T: Scalar>(x: &mut MatMut<'_, T>, swaps: &[(usize, usize)], reverse: bool) {
+    if swaps.is_empty() {
+        return;
+    }
+    if x.col_mut(0).is_some() {
+        for c in 0..x.cols() {
+            if let Some(col) = x.col_mut(c) {
+                if reverse {
+                    for &(i, j) in swaps.iter().rev() {
+                        col.swap(i, j);
+                    }
+                } else {
+                    for &(i, j) in swaps {
+                        col.swap(i, j);
+                    }
+                }
+            }
+        }
+    } else if reverse {
+        for &(i, j) in swaps.iter().rev() {
+            exchange_rows(x, i, j);
+        }
+    } else {
+        for &(i, j) in swaps {
+            exchange_rows(x, i, j);
         }
     }
 }
@@ -267,8 +297,10 @@ impl<T: Scalar> Ldlt<T> {
         if n == 0 || cols == 0 {
             return;
         }
-        for &(i, j) in &self.swaps {
-            exchange_rows(&mut x, i, j);
+        apply_swaps(&mut x, &self.swaps, false);
+        if n > DENSE_LU_BLOCK && cols > DENSE_TRI_DIRECT_COLS {
+            lower_tri(self.l.as_ref(), true, x);
+            return;
         }
         for c in 0..cols {
             if let Some(col) = x.col_mut(c) {
@@ -310,23 +342,36 @@ impl<T: Scalar> Ldlt<T> {
         if self.n() == 0 || cols == 0 {
             return;
         }
-        self.visit_pivots(|k, d11, pair| match pair {
-            Some((d21, d22)) => {
-                let det = d11 * d22 - d21 * d21;
-                for c in 0..cols {
-                    let x1 = x.get(k, c);
-                    let x2 = x.get(k + 1, c);
-                    x.set(k, c, (d22 * x1 - d21 * x2) / det);
-                    x.set(k + 1, c, (d11 * x2 - d21 * x1) / det);
-                }
+        for c in 0..cols {
+            if let Some(col) = x.col_mut(c) {
+                self.visit_pivots(|k, d11, pair| match pair {
+                    Some((d21, d22)) => {
+                        let det = d11 * d22 - d21 * d21;
+                        let x1 = col[k];
+                        let x2 = col[k + 1];
+                        col[k] = (d22 * x1 - d21 * x2) / det;
+                        col[k + 1] = (d11 * x2 - d21 * x1) / det;
+                    }
+                    None => {
+                        col[k] = col[k] / d11;
+                    }
+                });
+            } else {
+                self.visit_pivots(|k, d11, pair| match pair {
+                    Some((d21, d22)) => {
+                        let det = d11 * d22 - d21 * d21;
+                        let x1 = x.get(k, c);
+                        let x2 = x.get(k + 1, c);
+                        x.set(k, c, (d22 * x1 - d21 * x2) / det);
+                        x.set(k + 1, c, (d11 * x2 - d21 * x1) / det);
+                    }
+                    None => {
+                        let v = x.get(k, c);
+                        x.set(k, c, v / d11);
+                    }
+                });
             }
-            None => {
-                for c in 0..cols {
-                    let v = x.get(k, c);
-                    x.set(k, c, v / d11);
-                }
-            }
-        });
+        }
     }
 
     pub(crate) fn mul_diagonal(&self, x: MatRef<'_, T>, mut y: MatMut<'_, T>) {
@@ -357,29 +402,31 @@ impl<T: Scalar> Ldlt<T> {
         if n == 0 || cols == 0 {
             return;
         }
-        for c in 0..cols {
-            if let Some(col) = x.col_mut(c) {
-                for k in (0..n).rev() {
-                    let mut sum = col[k];
-                    let l_col = &self.l.col(k)[k + 1..];
-                    for (&lv, &xv) in l_col.iter().zip(&col[k + 1..]) {
-                        sum = sum - lv * xv;
+        if n > DENSE_LU_BLOCK && cols > DENSE_TRI_DIRECT_COLS {
+            upper_tri(self.l.as_ref().t(), true, x.rb_mut());
+        } else {
+            for c in 0..cols {
+                if let Some(col) = x.col_mut(c) {
+                    for k in (0..n).rev() {
+                        let mut sum = col[k];
+                        let l_col = &self.l.col(k)[k + 1..];
+                        for (&lv, &xv) in l_col.iter().zip(&col[k + 1..]) {
+                            sum = sum - lv * xv;
+                        }
+                        col[k] = sum;
                     }
-                    col[k] = sum;
-                }
-            } else {
-                for k in (0..n).rev() {
-                    let mut sum = x.get(k, c);
-                    for i in (k + 1)..n {
-                        sum = sum - self.l[(i, k)] * x.get(i, c);
+                } else {
+                    for k in (0..n).rev() {
+                        let mut sum = x.get(k, c);
+                        for i in (k + 1)..n {
+                            sum = sum - self.l[(i, k)] * x.get(i, c);
+                        }
+                        x.set(k, c, sum);
                     }
-                    x.set(k, c, sum);
                 }
             }
         }
-        for &(i, j) in self.swaps.iter().rev() {
-            exchange_rows(&mut x, i, j);
-        }
+        apply_swaps(&mut x, &self.swaps, true);
     }
 
     pub(crate) fn solve(&self, mut x: MatMut<'_, T>) {
@@ -488,6 +535,63 @@ mod tests {
         let inv_t = inv.as_ref().t().to_mat();
         let sym_bound = omega * frobenius(&a) * frobenius(&inv) * frobenius(&inv);
         assert!(distance(&inv, &inv_t) <= sym_bound);
+    }
+
+    #[test]
+    fn blocked_complex_symmetric_multi_rhs() {
+        let n = 48;
+        let cols = 12;
+        let mut a = Mat::<Complex<f64>>::zeros(n, n);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = (j - i) as f64;
+                let v = Complex::new(1.0 / (1.0 + d), 0.7 / (1.0 + 0.5 * d));
+                a[(i, j)] = v;
+                a[(j, i)] = v;
+            }
+        }
+        for i in 0..(n / 2) {
+            let v = Complex::new(3.0, 2.0);
+            a[(i, n / 2 + i)] = v;
+            a[(n / 2 + i, i)] = v;
+        }
+        let fac = Ldlt::factor(a.clone(), 0.0).expect("complex symmetric blocked factor");
+        assert!(fac.two_by_two.iter().any(|&t| t), "expected 2x2 pivots");
+        assert!(!fac.swaps.is_empty(), "expected row swaps");
+
+        let rhs = Mat::from_fn(n, cols, |i, c| {
+            Complex::new((i as f64 * 0.13).sin() + 1.0, -((c + 1) as f64) * 0.25)
+        });
+        let mut x = rhs.clone();
+        fac.solve(x.as_mut());
+
+        let mut ax = Mat::zeros(n, cols);
+        gemm(
+            ax.as_mut(),
+            false,
+            a.as_ref(),
+            x.as_ref(),
+            Complex::new(1.0, 0.0),
+        );
+        let omega = solve_backward_error(n, UC64);
+        let residual_bound = omega * (frobenius(&a) * frobenius(&x) + frobenius(&rhs));
+        let err = distance(&ax, &rhs);
+        assert!(
+            err <= residual_bound,
+            "blocked complex symmetric residual {err:.2e}"
+        );
+
+        let mut x_direct = rhs.clone();
+        for c in 0..cols {
+            fac.solve(x_direct.as_mut().sub(0, n, c, 1));
+        }
+        let inv = fac.invert();
+        let diff = distance(&x, &x_direct);
+        let diff_bound = 2.0 * omega * frobenius(&a) * frobenius(&inv) * frobenius(&x_direct);
+        assert!(
+            diff <= diff_bound,
+            "blocked vs direct solve mismatch {diff:.2e}"
+        );
     }
 
     #[test]

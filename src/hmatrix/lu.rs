@@ -362,9 +362,33 @@ pub(super) struct FactorBlocks<T, P> {
     pub(super) leaves: Vec<Leaf<T>>,
     pub(super) places: Vec<Place>,
     pub(super) schedules: Vec<[Option<Box<Schedule>>; 2]>,
+    pub(super) diag_leaves: Vec<(usize, usize, usize)>,
     pub(super) pivots: Vec<OnceLock<P>>,
     pub(super) raised: usize,
     pub(super) scratch: Scratch<Vec<T>>,
+}
+
+fn collect_diag_leaves(nodes: &[Node]) -> Vec<(usize, usize, usize)> {
+    fn walk(nodes: &[Node], at: usize, row0: usize, out: &mut Vec<(usize, usize, usize)>) {
+        match nodes[at].kind {
+            Kind::Leaf(leaf) => out.push((leaf, row0, nodes[at].rows)),
+            Kind::Split([k00, _, _, k11]) => {
+                let r0 = nodes[k00].rows;
+                walk(nodes, k00, row0, out);
+                walk(nodes, k11, row0 + r0, out);
+            }
+            Kind::SymSplit([first, _, second]) => {
+                let r0 = nodes[first].rows;
+                walk(nodes, first, row0, out);
+                walk(nodes, second, row0 + r0, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if !nodes.is_empty() {
+        walk(nodes, 0, 0, &mut out);
+    }
+    out
 }
 
 impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
@@ -379,12 +403,14 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
     ) -> Self {
         update_node_stored(&mut nodes, &leaves, &pivots, pivot_stored);
         let schedules = build_coupling_schedules(&nodes, &places, &leaves);
+        let diag_leaves = collect_diag_leaves(&nodes);
         let blocks = FactorBlocks {
             order,
             nodes,
             leaves,
             places,
             schedules,
+            diag_leaves,
             pivots,
             raised,
             scratch: Scratch::default(),
@@ -401,6 +427,51 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
 
     pub(super) fn max_rank(&self) -> usize {
         self.leaves.iter().map(Leaf::rank).max().unwrap_or(0)
+    }
+
+    fn apply_diag_pass<Pass: SweepRule>(
+        &self,
+        pass: Pass,
+        x: MatMut<'_, T>,
+    ) -> Result<(), RslabError>
+    where
+        P: LeafSweep<T, Pass>,
+    {
+        let (n, cols) = (x.rows(), x.cols());
+        let mut slices = Vec::with_capacity(self.diag_leaves.len());
+        let mut rest = x;
+        for &(_, _row_start, rows) in &self.diag_leaves {
+            debug_assert_eq!(n - rest.rows(), _row_start);
+            let (head, tail) = rest.split_rows(rows);
+            slices.push(head);
+            rest = tail;
+        }
+        debug_assert_eq!(rest.rows(), 0);
+        let failed = AtomicBool::new(false);
+        let error: Mutex<Option<RslabError>> = Mutex::new(None);
+        chunks_mut(
+            &mut slices,
+            1,
+            Work::of((n * cols) as f64, COPY_RATE.of::<T>()),
+            |first, chunk| {
+                for (slice, &(leaf, _, _)) in chunk.iter_mut().zip(&self.diag_leaves[first..]) {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match leaf_pivot(&self.pivots, leaf) {
+                        Ok(pivot) => pivot.sweep_leaf(pass, slice.rb_mut()),
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            lock(&error).get_or_insert(e);
+                        }
+                    }
+                }
+            },
+        );
+        match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn apply_passes<Pass: SweepRule>(
@@ -429,7 +500,17 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
         };
         apply_precond_block_in(&self.order, r, z, s, n, &self.scratch, |mut x| {
             for &pass in passes {
-                factors.sweep(0, pass, x.rb_mut())?;
+                let diag_flat = self.diag_leaves.len() > 1
+                    && !matches!(self.nodes[0].kind, Kind::Leaf(_))
+                    && pass
+                        .plan_split(&self.nodes, self.nodes[0].kind)?
+                        .coupling
+                        .is_none();
+                if diag_flat {
+                    self.apply_diag_pass(pass, x.rb_mut())?;
+                } else {
+                    factors.sweep(0, pass, x.rb_mut())?;
+                }
             }
             Ok(())
         })
