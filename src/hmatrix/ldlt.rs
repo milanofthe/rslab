@@ -12,7 +12,8 @@
 //! DAG order so the factors are independent of the thread count.
 //! <https://github.com/milanofthe/rslab/issues/452>
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::dense::ldlt::Ldlt;
 use crate::dense::mat::{Mat, MatMut, MatRef};
@@ -21,13 +22,13 @@ use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::parallel::Ordered;
 use crate::scalar::Scalar;
-use rspool::{join, map, Work};
+use rspool::{map, scope, Spawn, Work};
 
 use super::low_rank::LowRank;
 use super::lu::{
-    execute_plan, leaf_pivot, run_h1_elimination, sweep_store, BlockKind, ElimKernel, ElimWork,
-    FactorBlocks, FactorInput, FactorStore, H1Store, LeafSweep, SplitPlan, SumTable, SweepRule,
-    SweepState,
+    execute_plan, leaf_pivot, lock, run_h1_elimination, sweep_store, BlockKind, ElimKernel,
+    ElimWork, FactorBlocks, FactorInput, FactorStore, H1Store, LeafSweep, SplitPlan, SumTable,
+    SweepRule, SweepState,
 };
 use super::matrix::{Blocks, HMatrix, Kind, Leaf, Leaves, Node, APPLY_RATE};
 use super::plan::{for_each_quad, Op, Plan, Side, NONE};
@@ -531,7 +532,44 @@ impl<T: Scalar> HLdlt<T> {
             }
         });
         let squares: f64 = init_x.iter().map(|(_, sq)| *sq).sum();
-        let bound = Bound::Absolute(tol * (squares / n.max(1) as f64).sqrt());
+        let x_bound = Bound::Absolute(tol * (squares / n.max(1) as f64).sqrt());
+        let y_bound = Bound::Relative(tol).halved();
+
+        let u_overrides: Vec<Option<Leaf<T>>> = if tol > 0.0 {
+            let trunc_ops: f64 = self
+                .inner
+                .leaves
+                .iter()
+                .map(|l| match l {
+                    Leaf::LowRank(lr) => l.stored() as f64 * lr.rank().max(1) as f64,
+                    Leaf::Dense(_) => 0.0,
+                })
+                .sum();
+            let work_trunc = Work::of(trunc_ops, APPLY_RATE.of::<T>());
+            let results = map(self.inner.leaves.len(), work_trunc, |leaf| {
+                if let Leaf::LowRank(lr) = &self.inner.leaves[leaf] {
+                    if lr.rank() > 0 {
+                        let truncated = lr.truncated_copy(y_bound)?;
+                        if truncated.rank() < lr.rank() {
+                            return Ok::<_, RslabError>(Some(Leaf::LowRank(truncated)));
+                        }
+                    }
+                }
+                Ok(None)
+            });
+            let mut overrides = Vec::with_capacity(results.len());
+            for item in results {
+                overrides.push(item?);
+            }
+            overrides
+        } else {
+            Vec::new()
+        };
+        let u_leaves = TruncatedLeaves {
+            base: &self.inner.leaves,
+            overrides: u_overrides,
+        };
+        let node_work = compute_node_work(&self.inner.nodes, &u_leaves, &self.inner.pivots);
 
         let node_dims: Vec<(usize, usize)> = self
             .inner
@@ -540,38 +578,175 @@ impl<T: Scalar> HLdlt<T> {
             .map(|nd| (nd.rows, nd.cols))
             .collect();
         let x_leaves = Ordered::new(init_x.into_iter().map(|(l, _)| l).collect());
-        let y_leaves = Ordered::new(self.inner.leaves.clone());
-        let ctx = InvertCtx {
-            nodes: &self.inner.nodes,
-            u_leaves: &self.inner.leaves,
-            pivots: &self.inner.pivots,
-            x_leaves: &x_leaves,
-            y_leaves: &y_leaves,
-            x_sums: SumTable::new(node_dims.clone()),
-            y_sums: SumTable::new(node_dims),
-            bound,
-        };
-        ctx.invert_node(0)?;
+        let y_leaves = Ordered::new(
+            (0..self.inner.leaves.len())
+                .map(|_| Leaf::Dense(Mat::zeros(0, 0)))
+                .collect(),
+        );
+        {
+            let ctx = InvertCtx {
+                nodes: &self.inner.nodes,
+                node_work: &node_work,
+                u_leaves: &u_leaves,
+                pivots: &self.inner.pivots,
+                x_leaves: &x_leaves,
+                y_leaves: &y_leaves,
+                x_sums: SumTable::new(node_dims.clone()),
+                y_sums: SumTable::new(node_dims),
+                x_bound,
+                y_bound,
+                failed: AtomicBool::new(false),
+                error: Mutex::new(None),
+            };
+            let root_ops = node_work.first().copied().unwrap_or(0.0) * (n as f64).log2().max(1.0);
+            let root_work = Work::of(root_ops, APPLY_RATE.of::<T>());
+            scope(root_work, |sc| {
+                ctx.invert_node_in(sc, 0, cont(|_| {}));
+            });
+            ctx.finish()?;
+        }
         drop(y_leaves);
+        drop(u_leaves);
+        let mut x_final = x_leaves.into_inner();
+        let half = T::from_real(0.5);
+        for (leaf, place) in x_final.iter_mut().zip(&self.inner.places) {
+            if place.row == place.col {
+                if let Leaf::Dense(mat) = leaf {
+                    let m = mat.rows();
+                    for j in 0..m {
+                        for i in (j + 1)..m {
+                            let avg = (mat[(i, j)] + mat[(j, i)]) * half;
+                            mat[(i, j)] = avg;
+                            mat[(j, i)] = avg;
+                        }
+                    }
+                }
+            }
+        }
         Ok(HMatrix::from_symmetric_leaves(
             self.inner.order.clone(),
             self.position.clone(),
             self.inner.nodes.clone(),
-            x_leaves.into_inner(),
+            x_final,
             self.inner.places.clone(),
         ))
     }
 }
 
+struct TruncatedLeaves<'a, T> {
+    base: &'a [Leaf<T>],
+    overrides: Vec<Option<Leaf<T>>>,
+}
+
+impl<T: Scalar> Leaves<T> for TruncatedLeaves<'_, T> {
+    fn get(&self, leaf: usize) -> &Leaf<T> {
+        self.overrides
+            .get(leaf)
+            .and_then(|o| o.as_ref())
+            .unwrap_or(&self.base[leaf])
+    }
+}
+
 struct InvertCtx<'a, T> {
     nodes: &'a [Node],
-    u_leaves: &'a [Leaf<T>],
+    node_work: &'a [f64],
+    u_leaves: &'a TruncatedLeaves<'a, T>,
     pivots: &'a [OnceLock<Ldlt<T>>],
     x_leaves: &'a Ordered<Leaf<T>>,
     y_leaves: &'a Ordered<Leaf<T>>,
     x_sums: SumTable<T>,
     y_sums: SumTable<T>,
-    bound: Bound,
+    x_bound: Bound,
+    y_bound: Bound,
+    failed: AtomicBool,
+    error: Mutex<Option<RslabError>>,
+}
+
+fn compute_node_work<T: Scalar, L: Leaves<T> + ?Sized>(
+    nodes: &[Node],
+    leaves: &L,
+    pivots: &[OnceLock<Ldlt<T>>],
+) -> Vec<f64> {
+    let mut work = vec![0.0_f64; nodes.len()];
+    for at in (0..nodes.len()).rev() {
+        work[at] = match nodes[at].kind {
+            Kind::Leaf(leaf) => {
+                if pivots[leaf].get().is_some() {
+                    let n = nodes[at].rows as f64;
+                    n * n * n
+                } else {
+                    match leaves.get(leaf) {
+                        Leaf::Dense(m) => {
+                            let (r, c) = (m.rows() as f64, m.cols() as f64);
+                            r * c * r.min(c)
+                        }
+                        Leaf::LowRank(lr) => {
+                            let rank = lr.rank() as f64;
+                            (lr.rows() + lr.cols()) as f64 * rank * rank
+                        }
+                    }
+                }
+            }
+            Kind::Split(kids) => kids.iter().map(|&k| work[k]).sum(),
+            Kind::SymSplit(kids) => kids.iter().map(|&k| work[k]).sum(),
+        };
+    }
+    work
+}
+
+fn clear_subtree_leaves<T: Scalar>(nodes: &[Node], leaves: &Ordered<Leaf<T>>, at: usize) {
+    match nodes[at].kind {
+        Kind::Leaf(leaf) => {
+            // SAFETY: callers clear a finished upper subtree after all reads of it complete.
+            *unsafe { leaves.write(leaf) } = Leaf::Dense(Mat::zeros(0, 0));
+        }
+        Kind::Split(kids) => {
+            for kid in kids {
+                clear_subtree_leaves(nodes, leaves, kid);
+            }
+        }
+        Kind::SymSplit(kids) => {
+            for kid in kids {
+                clear_subtree_leaves(nodes, leaves, kid);
+            }
+        }
+    }
+}
+
+fn worth_fork<T: Scalar>(ops: f64) -> bool {
+    Work::of(ops, APPLY_RATE.of::<T>()).width(2) >= 2
+}
+
+type Cont<'s> = Box<dyn FnOnce(&dyn Spawn<'s>) + Send + 's>;
+
+fn cont<'s>(f: impl FnOnce(&dyn Spawn<'s>) + Send + 's) -> Cont<'s> {
+    Box::new(f)
+}
+
+fn spawn<'s>(sc: &dyn Spawn<'s>, f: impl FnOnce(&dyn Spawn<'s>) + Send + 's) {
+    sc.spawn(Box::new(f));
+}
+
+struct JoinLatch<'s> {
+    remaining: AtomicUsize,
+    then: Mutex<Option<Cont<'s>>>,
+}
+
+impl<'s> JoinLatch<'s> {
+    fn new(count: usize, then: Cont<'s>) -> Arc<Self> {
+        Arc::new(JoinLatch {
+            remaining: AtomicUsize::new(count),
+            then: Mutex::new(Some(then)),
+        })
+    }
+
+    fn arrive(&self, sc: &dyn Spawn<'s>) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(then) = lock(&self.then).take() {
+                then(sc);
+            }
+        }
+    }
 }
 
 fn node_children(nodes: &[Node], at: usize, transposed: bool) -> Option<[(usize, bool); 4]> {
@@ -774,135 +949,206 @@ where
     Ok(())
 }
 
-type MulPair = (usize, (usize, bool), (usize, bool));
+type MulPair = ((usize, bool), (usize, bool));
 
-fn join_mul_pairs<T, LL, RL>(
-    nodes: &[Node],
-    left: Operand<'_, LL>,
-    right: Operand<'_, RL>,
+struct AccumParams<'a, T, LL: ?Sized, RL: ?Sized> {
+    nodes: &'a [Node],
+    node_work: &'a [f64],
+    left_leaves: &'a LL,
+    right_leaves: &'a RL,
     alpha: T,
-    sums: &SumTable<T>,
+    sums: &'a SumTable<T>,
     bound: Bound,
-    (part_a, part_b): (&[MulPair], &[MulPair]),
-) -> Result<(), RslabError>
+    failed: &'a AtomicBool,
+    error: &'a Mutex<Option<RslabError>>,
+}
+
+impl<T: Copy, LL: ?Sized, RL: ?Sized> Clone for AccumParams<'_, T, LL, RL> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Copy, LL: ?Sized, RL: ?Sized> Copy for AccumParams<'_, T, LL, RL> {}
+
+impl<T, LL, RL> AccumParams<'_, T, LL, RL>
 where
     T: Scalar,
     LL: Leaves<T> + ?Sized,
     RL: Leaves<T> + ?Sized,
 {
-    let work = Work::of(
-        nodes[left.node].stored.max(nodes[right.node].stored) as f64,
-        APPLY_RATE.of::<T>(),
-    );
-    let run = |pairs: &[MulPair]| -> Result<(), RslabError> {
-        for &(dst, l, r) in pairs {
-            accum_h_mul_add(nodes, left.sub(l), right.sub(r), alpha, sums, dst, bound)?;
+    fn is_failed(self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn record_err(self, err: RslabError) {
+        self.failed.store(true, Ordering::Relaxed);
+        lock(self.error).get_or_insert(err);
+    }
+
+    fn add_leaf_product(
+        self,
+        left: (usize, bool),
+        right: (usize, bool),
+        into_node: usize,
+    ) -> Result<(), RslabError> {
+        let l = Operand::new(self.left_leaves, left.0, left.1);
+        let r = Operand::new(self.right_leaves, right.0, right.1);
+        if let Some((u, v)) = leaf_product_uv(self.nodes, l, r) {
+            self.sums.with(into_node, |sum| {
+                sum.add(self.alpha, (0, 0), u.as_ref(), v.as_ref(), self.bound)
+            })?;
         }
         Ok(())
-    };
-    let (r1, r2) = join(work, || run(part_a), || run(part_b));
-    r1?;
-    r2
-}
+    }
 
-fn accum_h_mul_add<T, LL, RL>(
-    nodes: &[Node],
-    left: Operand<'_, LL>,
-    right: Operand<'_, RL>,
-    alpha: T,
-    sums: &SumTable<T>,
-    into_node: usize,
-    bound: Bound,
-) -> Result<(), RslabError>
-where
-    T: Scalar,
-    LL: Leaves<T> + ?Sized,
-    RL: Leaves<T> + ?Sized,
-{
-    match (
-        nodes[into_node].kind,
-        node_children(nodes, left.node, left.transposed),
-        node_children(nodes, right.node, right.transposed),
-    ) {
-        (Kind::SymSplit([i00, i01, i11]), Some(lc), Some(rc)) => join_mul_pairs(
-            nodes,
-            left,
-            right,
-            alpha,
-            sums,
-            bound,
-            (
-                &[
-                    (i00, lc[0], rc[0]),
-                    (i00, lc[1], rc[2]),
-                    (i11, lc[2], rc[1]),
-                    (i11, lc[3], rc[3]),
-                ],
-                &[(i01, lc[0], rc[1]), (i01, lc[1], rc[3])],
-            ),
-        ),
-        (Kind::Split([i00, i01, i10, i11]), Some(lc), Some(rc)) => join_mul_pairs(
-            nodes,
-            left,
-            right,
-            alpha,
-            sums,
-            bound,
-            (
-                &[
-                    (i00, lc[0], rc[0]),
-                    (i00, lc[1], rc[2]),
-                    (i01, lc[0], rc[1]),
-                    (i01, lc[1], rc[3]),
-                ],
-                &[
-                    (i10, lc[2], rc[0]),
-                    (i10, lc[3], rc[2]),
-                    (i11, lc[2], rc[1]),
-                    (i11, lc[3], rc[3]),
-                ],
-            ),
-        ),
-        (Kind::Leaf(_), Some(_), Some(_)) => sums.with(into_node, |sum| {
-            accum_into_sum(nodes, left, right, alpha, (0, 0), sum, bound)
-        }),
-        _ => {
-            if let Some((u, v)) = leaf_product_uv(nodes, left, right) {
-                sums.with(into_node, |sum| {
-                    sum.add(alpha, (0, 0), u.as_ref(), v.as_ref(), bound)
-                })?;
+    fn accum_one_serial(
+        self,
+        left: (usize, bool),
+        right: (usize, bool),
+        into_node: usize,
+    ) -> Result<(), RslabError> {
+        match (
+            self.nodes[into_node].kind,
+            node_children(self.nodes, left.0, left.1),
+            node_children(self.nodes, right.0, right.1),
+        ) {
+            (kind @ (Kind::SymSplit(_) | Kind::Split(_)), Some(lc), Some(rc)) => {
+                for (dst, p0, p1) in split_mul_branches(kind, lc, rc) {
+                    self.accum_one_serial(p0.0, p0.1, dst)?;
+                    self.accum_one_serial(p1.0, p1.1, dst)?;
+                }
+                Ok(())
             }
-            Ok(())
+            (Kind::Leaf(_), Some(_), Some(_)) => {
+                let l = Operand::new(self.left_leaves, left.0, left.1);
+                let r = Operand::new(self.right_leaves, right.0, right.1);
+                self.sums.with(into_node, |sum| {
+                    accum_into_sum(self.nodes, l, r, self.alpha, (0, 0), sum, self.bound)
+                })
+            }
+            _ => self.add_leaf_product(left, right, into_node),
         }
     }
 }
 
-fn flush_slice<T: Scalar>(
-    nodes: &[Node],
-    sums: &SumTable<T>,
-    leaves: &Ordered<Leaf<T>>,
-    kids: &[usize],
-    work: Work<'static>,
-    bound: Bound,
-) -> Result<(), RslabError> {
-    match kids {
-        [] => Ok(()),
-        [one] => flush_sums(nodes, sums, leaves, *one, bound),
-        many => {
-            let mid = many.len() / 2;
-            let (left, right) = many.split_at(mid);
-            let (r1, r2) = join(
-                work,
-                || flush_slice(nodes, sums, leaves, left, work, bound),
-                || flush_slice(nodes, sums, leaves, right, work, bound),
-            );
-            r1?;
-            r2
+fn split_mul_branches(
+    kind: Kind,
+    lc: [(usize, bool); 4],
+    rc: [(usize, bool); 4],
+) -> Vec<(usize, MulPair, MulPair)> {
+    let q00 = ((lc[0], rc[0]), (lc[1], rc[2]));
+    let q01 = ((lc[0], rc[1]), (lc[1], rc[3]));
+    let q10 = ((lc[2], rc[0]), (lc[3], rc[2]));
+    let q11 = ((lc[2], rc[1]), (lc[3], rc[3]));
+    match kind {
+        Kind::SymSplit([i00, i01, i11]) => vec![
+            (i00, q00.0, q00.1),
+            (i01, q01.0, q01.1),
+            (i11, q11.0, q11.1),
+        ],
+        Kind::Split([i00, i01, i10, i11]) => vec![
+            (i00, q00.0, q00.1),
+            (i01, q01.0, q01.1),
+            (i10, q10.0, q10.1),
+            (i11, q11.0, q11.1),
+        ],
+        Kind::Leaf(_) => Vec::new(),
+    }
+}
+
+fn accum_h_mul_add_in<'s, T, LL, RL>(
+    sc: &dyn Spawn<'s>,
+    params: AccumParams<'s, T, LL, RL>,
+    into_node: usize,
+    pairs: Vec<MulPair>,
+    done: Cont<'s>,
+) where
+    T: Scalar,
+    LL: Leaves<T> + ?Sized + 's,
+    RL: Leaves<T> + ?Sized + 's,
+{
+    if params.is_failed() || pairs.is_empty() {
+        done(sc);
+        return;
+    }
+    let ops: f64 = pairs
+        .iter()
+        .map(|&(l, r)| params.node_work[l.0].max(params.node_work[r.0]))
+        .sum();
+    if !worth_fork::<T>(ops) || matches!(params.nodes[into_node].kind, Kind::Leaf(_)) {
+        for (l, r) in pairs {
+            if let Err(e) = params.accum_one_serial(l, r, into_node) {
+                params.record_err(e);
+                break;
+            }
+        }
+        done(sc);
+        return;
+    }
+
+    let kind = params.nodes[into_node].kind;
+    let kids: &[usize] = match &params.nodes[into_node].kind {
+        Kind::SymSplit(kids) => kids,
+        Kind::Split(kids) => kids,
+        Kind::Leaf(_) => &[],
+    };
+    let mut by_child: Vec<(usize, Vec<MulPair>)> = kids.iter().map(|&c| (c, Vec::new())).collect();
+    for (l, r) in pairs {
+        if let (Some(lc), Some(rc)) = (
+            node_children(params.nodes, l.0, l.1),
+            node_children(params.nodes, r.0, r.1),
+        ) {
+            for (slot, (_, p0, p1)) in by_child.iter_mut().zip(split_mul_branches(kind, lc, rc)) {
+                slot.1.push(p0);
+                slot.1.push(p1);
+            }
+        } else if let Err(e) = params.add_leaf_product(l, r, into_node) {
+            params.record_err(e);
+            done(sc);
+            return;
+        }
+    }
+    let branches: Vec<(usize, Vec<MulPair>)> = by_child
+        .into_iter()
+        .filter(|(_, p)| !p.is_empty())
+        .collect();
+
+    match branches.len() {
+        0 => done(sc),
+        1 => {
+            if let Some((child, child_pairs)) = branches.into_iter().next() {
+                accum_h_mul_add_in(sc, params, child, child_pairs, done);
+            }
+        }
+        n => {
+            let latch = JoinLatch::new(n, done);
+            let mut iter = branches.into_iter();
+            if let Some((first_child, first_pairs)) = iter.next() {
+                for (child, child_pairs) in iter {
+                    let latch_i = Arc::clone(&latch);
+                    spawn(sc, move |sc| {
+                        accum_h_mul_add_in(
+                            sc,
+                            params,
+                            child,
+                            child_pairs,
+                            cont(move |sc| latch_i.arrive(sc)),
+                        );
+                    });
+                }
+                accum_h_mul_add_in(
+                    sc,
+                    params,
+                    first_child,
+                    first_pairs,
+                    cont(move |sc| latch.arrive(sc)),
+                );
+            }
         }
     }
 }
 
-fn flush_sums<T: Scalar>(
+fn flush_sums_serial<T: Scalar>(
     nodes: &[Node],
     sums: &SumTable<T>,
     leaves: &Ordered<Leaf<T>>,
@@ -922,11 +1168,57 @@ fn flush_sums<T: Scalar>(
         Kind::Split(kids) => kids,
     };
     sums.push(at, node_places(nodes, at), bound)?;
-    let work = Work::of(nodes[at].stored as f64, APPLY_RATE.of::<T>());
-    flush_slice(nodes, sums, leaves, kids, work, bound)
+    for &kid in kids {
+        flush_sums_serial(nodes, sums, leaves, kid, bound)?;
+    }
+    Ok(())
 }
 
 impl<T: Scalar> InvertCtx<'_, T> {
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn record_err(&self, err: RslabError) {
+        self.failed.store(true, Ordering::Relaxed);
+        lock(&self.error).get_or_insert(err);
+    }
+
+    fn finish(self) -> Result<(), RslabError> {
+        match self.error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn accum_params<'a, LL: ?Sized, RL: ?Sized>(
+        &'a self,
+        left_leaves: &'a LL,
+        right_leaves: &'a RL,
+        sums: &'a SumTable<T>,
+        bound: Bound,
+    ) -> AccumParams<'a, T, LL, RL> {
+        AccumParams {
+            nodes: self.nodes,
+            node_work: self.node_work,
+            left_leaves,
+            right_leaves,
+            alpha: -T::one(),
+            sums,
+            bound,
+            failed: &self.failed,
+            error: &self.error,
+        }
+    }
+
+    fn y_params(&self) -> AccumParams<'_, T, TruncatedLeaves<'_, T>, Ordered<Leaf<T>>> {
+        self.accum_params(self.u_leaves, self.y_leaves, &self.y_sums, self.y_bound)
+    }
+
+    fn x_params(&self) -> AccumParams<'_, T, Ordered<Leaf<T>>, Ordered<Leaf<T>>> {
+        self.accum_params(self.y_leaves, self.x_leaves, &self.x_sums, self.x_bound)
+    }
+
     fn sweep_backward(&self, pivot: usize, x: MatMut<'_, T>) -> Result<(), RslabError> {
         let blocks = Blocks {
             nodes: self.nodes,
@@ -947,43 +1239,66 @@ impl<T: Scalar> InvertCtx<'_, T> {
         )
     }
 
-    fn update_top(&self, p_up: usize, src: usize, dst: usize) -> Result<(), RslabError> {
-        accum_h_mul_add(
-            self.nodes,
-            Operand::new(self.u_leaves, p_up, false),
-            Operand::new(self.y_leaves, src, false),
-            -T::one(),
-            &self.y_sums,
-            dst,
-            self.bound,
-        )
+    fn update_top_serial(&self, p_up: usize, src: usize, dst: usize) -> Result<(), RslabError> {
+        self.y_params()
+            .accum_one_serial((p_up, false), (src, false), dst)
     }
 
-    fn solve_lt(&self, pivot: usize, block: usize) -> Result<(), RslabError> {
+    fn update_top_in<'s>(
+        &'s self,
+        sc: &dyn Spawn<'s>,
+        p_up: usize,
+        src: usize,
+        dst: usize,
+        done: Cont<'s>,
+    ) {
+        accum_h_mul_add_in(
+            sc,
+            self.y_params(),
+            dst,
+            vec![((p_up, false), (src, false))],
+            done,
+        );
+    }
+
+    fn accum_x_serial(
+        &self,
+        left: (usize, bool),
+        right: (usize, bool),
+        dst: usize,
+    ) -> Result<(), RslabError> {
+        self.x_params().accum_one_serial(left, right, dst)
+    }
+
+    fn accum_x_in<'s>(
+        &'s self,
+        sc: &dyn Spawn<'s>,
+        left: (usize, bool),
+        right: (usize, bool),
+        dst: usize,
+        done: Cont<'s>,
+    ) {
+        accum_h_mul_add_in(sc, self.x_params(), dst, vec![(left, right)], done);
+    }
+
+    fn solve_lt_serial(&self, pivot: usize, block: usize) -> Result<(), RslabError> {
         match (self.nodes[pivot].kind, self.nodes[block].kind) {
             (Kind::SymSplit([p0, p_up, p1]), Kind::Split([b00, b01, b10, b11])) => {
                 self.y_sums
-                    .push(block, node_places(self.nodes, block), self.bound)?;
-                let w = Work::of(self.nodes[block].stored as f64, APPLY_RATE.of::<T>());
-                let (r1, r2) = join(w, || self.solve_lt(p1, b10), || self.solve_lt(p1, b11));
-                r1?;
-                r2?;
-                let (r3, r4) = join(
-                    w,
-                    || self.update_top(p_up, b10, b00),
-                    || self.update_top(p_up, b11, b01),
-                );
-                r3?;
-                r4?;
-                let (r5, r6) = join(w, || self.solve_lt(p0, b00), || self.solve_lt(p0, b01));
-                r5?;
-                r6
+                    .push(block, node_places(self.nodes, block), self.y_bound)?;
+                self.solve_lt_serial(p1, b10)?;
+                self.update_top_serial(p_up, b10, b00)?;
+                self.solve_lt_serial(p0, b00)?;
+                self.solve_lt_serial(p1, b11)?;
+                self.update_top_serial(p_up, b11, b01)?;
+                self.solve_lt_serial(p0, b01)
             }
             (_, Kind::Leaf(leaf)) => {
                 // SAFETY: exclusive ownership of y_leaves[leaf] during solve_lt(block).
                 let held = unsafe { self.y_leaves.write(leaf) };
+                *held = self.u_leaves.get(leaf).clone();
                 if let Some(sum) = self.y_sums.take(block) {
-                    sum.add_to(held, self.bound)?;
+                    sum.add_to(held, self.y_bound)?;
                 }
                 match held {
                     Leaf::Dense(entries) => self.sweep_backward(pivot, entries.as_mut()),
@@ -996,7 +1311,129 @@ impl<T: Scalar> InvertCtx<'_, T> {
         }
     }
 
-    fn invert_node(&self, at: usize) -> Result<(), RslabError> {
+    fn flush_x_in<'s>(&'s self, sc: &dyn Spawn<'s>, at: usize, done: Cont<'s>) {
+        if self.is_failed() {
+            done(sc);
+            return;
+        }
+        if !worth_fork::<T>(self.node_work[at]) || matches!(self.nodes[at].kind, Kind::Leaf(_)) {
+            if let Err(e) =
+                flush_sums_serial(self.nodes, &self.x_sums, self.x_leaves, at, self.x_bound)
+            {
+                self.record_err(e);
+            }
+            done(sc);
+            return;
+        }
+        let kids: &[usize] = match &self.nodes[at].kind {
+            Kind::SymSplit(kids) => kids,
+            Kind::Split(kids) => kids,
+            Kind::Leaf(_) => {
+                done(sc);
+                return;
+            }
+        };
+        if let Err(e) = self
+            .x_sums
+            .push(at, node_places(self.nodes, at), self.x_bound)
+        {
+            self.record_err(e);
+            done(sc);
+            return;
+        }
+        let latch = JoinLatch::new(kids.len(), done);
+        for &kid in &kids[1..] {
+            let latch_i = Arc::clone(&latch);
+            spawn(sc, move |sc| {
+                self.flush_x_in(sc, kid, cont(move |sc| latch_i.arrive(sc)));
+            });
+        }
+        self.flush_x_in(sc, kids[0], cont(move |sc| latch.arrive(sc)));
+    }
+
+    fn solve_lt_col<'s>(
+        &'s self,
+        sc: &dyn Spawn<'s>,
+        (p0, p_up, p1): (usize, usize, usize),
+        (bottom, top): (usize, usize),
+        done: Cont<'s>,
+    ) {
+        self.solve_lt_in(
+            sc,
+            p1,
+            bottom,
+            cont(move |sc| {
+                if self.is_failed() {
+                    done(sc);
+                    return;
+                }
+                self.update_top_in(
+                    sc,
+                    p_up,
+                    bottom,
+                    top,
+                    cont(move |sc| {
+                        if self.is_failed() {
+                            done(sc);
+                            return;
+                        }
+                        self.solve_lt_in(sc, p0, top, done);
+                    }),
+                );
+            }),
+        );
+    }
+
+    fn solve_lt_in<'s>(&'s self, sc: &dyn Spawn<'s>, pivot: usize, block: usize, done: Cont<'s>) {
+        if self.is_failed() {
+            done(sc);
+            return;
+        }
+        if !worth_fork::<T>(self.node_work[block])
+            || matches!(self.nodes[block].kind, Kind::Leaf(_))
+        {
+            if let Err(e) = self.solve_lt_serial(pivot, block) {
+                self.record_err(e);
+            }
+            done(sc);
+            return;
+        }
+        let (Kind::SymSplit([p0, p_up, p1]), Kind::Split([b00, b01, b10, b11])) =
+            (self.nodes[pivot].kind, self.nodes[block].kind)
+        else {
+            self.record_err(RslabError::InvalidInput(
+                "invert solve_lt met incompatible node kinds".to_string(),
+            ));
+            done(sc);
+            return;
+        };
+        if let Err(e) = self
+            .y_sums
+            .push(block, node_places(self.nodes, block), self.y_bound)
+        {
+            self.record_err(e);
+            done(sc);
+            return;
+        }
+        let latch = JoinLatch::new(2, done);
+        let latch_right = Arc::clone(&latch);
+        spawn(sc, move |sc| {
+            self.solve_lt_col(
+                sc,
+                (p0, p_up, p1),
+                (b11, b01),
+                cont(move |sc| latch_right.arrive(sc)),
+            );
+        });
+        self.solve_lt_col(
+            sc,
+            (p0, p_up, p1),
+            (b10, b00),
+            cont(move |sc| latch.arrive(sc)),
+        );
+    }
+
+    fn invert_node_serial(&self, at: usize) -> Result<(), RslabError> {
         let [first, upper, second] = match self.nodes[at].kind {
             Kind::Leaf(_) => return Ok(()),
             Kind::SymSplit(kids) => kids,
@@ -1006,37 +1443,99 @@ impl<T: Scalar> InvertCtx<'_, T> {
                 ));
             }
         };
-        let w = Work::of(self.nodes[at].stored as f64, APPLY_RATE.of::<T>());
-        let ((r_first, r_second), r_y) = join(
-            w,
-            || join(w, || self.invert_node(first), || self.invert_node(second)),
-            || self.solve_lt(first, upper),
+        self.invert_node_serial(first)?;
+        self.invert_node_serial(second)?;
+        self.solve_lt_serial(first, upper)?;
+        self.accum_x_serial((upper, false), (second, false), upper)?;
+        flush_sums_serial(self.nodes, &self.x_sums, self.x_leaves, upper, self.x_bound)?;
+        self.accum_x_serial((upper, false), (upper, true), first)?;
+        clear_subtree_leaves(self.nodes, self.y_leaves, upper);
+        flush_sums_serial(self.nodes, &self.x_sums, self.x_leaves, first, self.x_bound)
+    }
+
+    fn invert_node_in<'s>(&'s self, sc: &dyn Spawn<'s>, at: usize, done: Cont<'s>) {
+        if self.is_failed() {
+            done(sc);
+            return;
+        }
+        let [first, upper, second] = match self.nodes[at].kind {
+            Kind::Leaf(_) => {
+                done(sc);
+                return;
+            }
+            Kind::SymSplit(kids) => kids,
+            Kind::Split(_) => {
+                self.record_err(RslabError::InvalidInput(
+                    "invert met an unsymmetric diagonal split".to_string(),
+                ));
+                done(sc);
+                return;
+            }
+        };
+        if !worth_fork::<T>(self.node_work[at]) {
+            if let Err(e) = self.invert_node_serial(at) {
+                self.record_err(e);
+            }
+            done(sc);
+            return;
+        }
+
+        let latch_x00 = JoinLatch::new(
+            2,
+            cont(move |sc| {
+                if self.is_failed() {
+                    done(sc);
+                    return;
+                }
+                self.accum_x_in(
+                    sc,
+                    (upper, false),
+                    (upper, true),
+                    first,
+                    cont(move |sc| {
+                        clear_subtree_leaves(self.nodes, self.y_leaves, upper);
+                        if self.is_failed() {
+                            done(sc);
+                            return;
+                        }
+                        self.flush_x_in(sc, first, done);
+                    }),
+                );
+            }),
         );
-        r_first?;
-        r_second?;
-        r_y?;
 
-        accum_h_mul_add(
-            self.nodes,
-            Operand::new(self.y_leaves, upper, false),
-            Operand::new(self.x_leaves, second, false),
-            -T::one(),
-            &self.x_sums,
-            upper,
-            self.bound,
-        )?;
-        flush_sums(self.nodes, &self.x_sums, self.x_leaves, upper, self.bound)?;
+        let latch_x00_from_x01 = Arc::clone(&latch_x00);
+        let latch_x01 = JoinLatch::new(
+            2,
+            cont(move |sc| {
+                if self.is_failed() {
+                    latch_x00_from_x01.arrive(sc);
+                    return;
+                }
+                self.accum_x_in(
+                    sc,
+                    (upper, false),
+                    (second, false),
+                    upper,
+                    cont(move |sc| {
+                        if self.is_failed() {
+                            latch_x00_from_x01.arrive(sc);
+                            return;
+                        }
+                        self.flush_x_in(sc, upper, cont(move |sc| latch_x00_from_x01.arrive(sc)));
+                    }),
+                );
+            }),
+        );
 
-        accum_h_mul_add(
-            self.nodes,
-            Operand::new(self.y_leaves, upper, false),
-            Operand::new(self.x_leaves, upper, true),
-            -T::one(),
-            &self.x_sums,
-            first,
-            self.bound,
-        )?;
-        flush_sums(self.nodes, &self.x_sums, self.x_leaves, first, self.bound)
+        let latch_second = Arc::clone(&latch_x01);
+        spawn(sc, move |sc| {
+            self.invert_node_in(sc, second, cont(move |sc| latch_second.arrive(sc)));
+        });
+        spawn(sc, move |sc| {
+            self.solve_lt_in(sc, first, upper, cont(move |sc| latch_x01.arrive(sc)));
+        });
+        self.invert_node_in(sc, first, cont(move |sc| latch_x00.arrive(sc)));
     }
 }
 
@@ -1426,5 +1925,147 @@ mod tests {
             rel_err(&y_sc, &y_ref) <= det_bound,
             "scaled_symmetric mismatch"
         );
+    }
+
+    #[test]
+    fn symmetric_hldlt_invert_coarser_tol_p_regime_and_scale_invariance() {
+        let pts = grid_points(16, 16);
+        let n = pts.len();
+        let supports: Vec<_> = pts.iter().map(|&p| Bounds::point(p)).collect();
+        let tree = ClusterTree::bisected(&supports, 16, Halving::Median).unwrap();
+        let boxes = tree.bounds(|u| supports[u]);
+        let src = PotentialKernel {
+            pts,
+            boxes,
+            eta: 1.5,
+            tol: 1e-6,
+            complex: true,
+        };
+
+        let factor_tol = 1e-5;
+        let invert_tol = 3e-4;
+        let sym = HMatrix::<Complex<f64>>::build_symmetric(&tree, &src).unwrap();
+        let s = 4;
+        let mut rhs = vec![Complex::new(0.0, 0.0); n * s];
+        for c in 0..s {
+            for i in 0..n {
+                rhs[c * n + i] =
+                    Complex::new(((i + 1) as f64 * 0.11).sin(), ((c + 1) as f64 * 0.23).cos());
+            }
+        }
+        let rhs32: Vec<Complex<f32>> = rhs.iter().map(|v| v.demote()).collect();
+
+        let run_f64 = |t: usize| {
+            crate::test_pool::on(t, || {
+                let fac = sym.ldlt(factor_tol, 0.0).unwrap();
+                let inv = fac.invert(invert_tol).unwrap();
+                let mut ix = vec![Complex::new(0.0, 0.0); n * s];
+                inv.apply_block(&rhs, &mut ix, s);
+                (inv, ix)
+            })
+        };
+        let (inv64_1, ix64_1) = run_f64(1);
+        let (inv64_4, ix64_4) = run_f64(4);
+        assert_eq!(
+            inv64_1.stored(),
+            inv64_4.stored(),
+            "complex f64 P-regime invert stored differs between 1 and 4 threads"
+        );
+        let det64 = solve_backward_error(n, UC64);
+        assert!(
+            rel_err(&ix64_1, &ix64_4) <= det64,
+            "complex f64 P-regime invert differs across threads"
+        );
+        let mut ax = vec![Complex::new(0.0, 0.0); n * s];
+        sym.apply_block(&ix64_4, &mut ax, s);
+        let bound64 = 2.0 * h_solve_bound(n, invert_tol, UC64);
+        let err64 = rel_err(&ax, &rhs);
+        assert!(
+            err64 <= bound64,
+            "complex f64 P-regime invert residual {err64:.2e} > {bound64:.2e}"
+        );
+        for i in (0..n).step_by(17) {
+            for j in (0..n).step_by(23) {
+                let d = (inv64_4.entry(i, j) - inv64_4.entry(j, i)).magnitude();
+                let scale = inv64_4.entry(i, j).magnitude().max(1.0);
+                assert!(
+                    d <= det64 * scale,
+                    "complex f64 asymmetric inverse at ({i},{j}): {d:.2e}"
+                );
+            }
+        }
+
+        let run_f32 = |t: usize| {
+            crate::test_pool::on(t, || {
+                let fac = sym.demoted().into_ldlt(factor_tol, 1e-7).unwrap();
+                let inv = fac.invert(invert_tol).unwrap();
+                let mut ix = vec![Complex::new(0.0_f32, 0.0_f32); n * s];
+                inv.apply_block(&rhs32, &mut ix, s);
+                (inv, ix)
+            })
+        };
+        let (inv32_1, ix32_1) = run_f32(1);
+        let (inv32_4, ix32_4) = run_f32(4);
+        assert_eq!(
+            inv32_1.stored(),
+            inv32_4.stored(),
+            "complex f32 P-regime invert stored differs between 1 and 4 threads"
+        );
+        let det32 = solve_backward_error(n, UC32);
+        assert!(
+            rel_err(&ix32_1, &ix32_4) <= det32,
+            "complex f32 P-regime invert differs across threads"
+        );
+        let ix32_64: Vec<Complex<f64>> =
+            ix32_4.iter().map(|&v| Complex::<f64>::promote(v)).collect();
+        sym.apply_block(&ix32_64, &mut ax, s);
+        let bound32 = 2.0 * h_solve_bound(n, invert_tol, UC32);
+        let err32 = rel_err(&ax, &rhs);
+        assert!(
+            err32 <= bound32,
+            "complex f32 P-regime invert residual {err32:.2e} > {bound32:.2e}"
+        );
+        for i in (0..n).step_by(17) {
+            for j in (0..n).step_by(23) {
+                let d = (inv32_4.entry(i, j) - inv32_4.entry(j, i)).magnitude();
+                let scale = inv32_4.entry(i, j).magnitude().max(1.0);
+                assert!(
+                    d <= det32 * scale,
+                    "complex f32 asymmetric inverse at ({i},{j}): {d:.2e}"
+                );
+            }
+        }
+
+        struct ScaledComplex<'a> {
+            inner: &'a PotentialKernel,
+            scale: f64,
+        }
+        impl Entries<Complex<f64>> for ScaledComplex<'_> {
+            fn entry(&self, i: usize, j: usize) -> Complex<f64> {
+                Entries::<Complex<f64>>::entry(self.inner, i, j) * self.scale
+            }
+        }
+        impl BlockSource<Complex<f64>> for ScaledComplex<'_> {
+            fn admissible(&self, rows: usize, cols: usize) -> bool {
+                BlockSource::<Complex<f64>>::admissible(self.inner, rows, cols)
+            }
+            fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<Complex<f64>>> {
+                cross(self, rows, cols, Bound::Relative(self.inner.tol))
+            }
+        }
+        for scale in [1e-9_f64, 1e12_f64] {
+            let sc_src = ScaledComplex { inner: &src, scale };
+            let h = HMatrix::<Complex<f64>>::build_symmetric(&tree, &sc_src).unwrap();
+            let fac = h.ldlt(factor_tol, 0.0).unwrap();
+            let inv = fac.invert(invert_tol).unwrap();
+            let mut ix = vec![Complex::new(0.0, 0.0); n * s];
+            inv.apply_block(&rhs, &mut ix, s);
+            h.apply_block(&ix, &mut ax, s);
+            let err = rel_err(&ax, &rhs);
+            assert!(
+                err <= bound64,
+                "complex f64 P-regime invert residual at scale {scale:.0e}: {err:.2e} > {bound64:.2e}"
+            );
+        }
     }
 }
