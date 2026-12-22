@@ -104,14 +104,19 @@ pub(crate) fn par_columns_into<T: crate::scalar::Scalar>(
 }
 
 #[inline]
-fn gather_strip<S: crate::scalar::Scalar, D: crate::scalar::Scalar, const W: usize>(
+fn gather_strip<
+    S: crate::scalar::Scalar,
+    D: crate::scalar::Scalar,
+    const W: usize,
+    const ADD: bool,
+>(
     x: &[S],
     order: &[usize],
     out: &Disjoint<'_, D>,
     n: usize,
     c0: usize,
     rows: std::ops::Range<usize>,
-    transform: &(impl Fn(usize, S) -> D + Sync),
+    transform: &(impl Fn(usize, usize, S) -> D + Sync),
 ) {
     let ord = &order[rows.clone()];
     let x_cols: [&[S]; W] = std::array::from_fn(|k| &x[(c0 + k) * n..(c0 + k + 1) * n]);
@@ -124,18 +129,21 @@ fn gather_strip<S: crate::scalar::Scalar, D: crate::scalar::Scalar, const W: usi
     for dst in &dst_cols {
         assert_eq!(dst.len(), ord.len());
     }
+    let r0 = rows.start;
     for (i, &row) in ord.iter().enumerate() {
+        let dst_row = r0 + i;
         for (dst, src) in dst_cols.iter_mut().zip(&x_cols) {
-            dst[i] = transform(row, src[row]);
+            let val = transform(dst_row, row, src[row]);
+            dst[i] = if ADD { dst[i] + val } else { val };
         }
     }
 }
 
-pub(crate) fn gather_columns_into<S: crate::scalar::Scalar, D: crate::scalar::Scalar>(
+fn gather_columns_mode<S: crate::scalar::Scalar, D: crate::scalar::Scalar, const ADD: bool>(
     x: &[S],
     order: &[usize],
     out: &mut [D],
-    transform: impl Fn(usize, S) -> D + Sync,
+    transform: impl Fn(usize, usize, S) -> D + Sync,
 ) {
     debug_assert_eq!(x.len(), out.len());
     let n = order.len();
@@ -169,20 +177,53 @@ pub(crate) fn gather_columns_into<S: crate::scalar::Scalar, D: crate::scalar::Sc
 
             match c1 - c0 {
                 SOLVE_RHS_TILE => {
-                    gather_strip::<S, D, SOLVE_RHS_TILE>(x, order, &out, n, c0, rows, &transform);
+                    gather_strip::<S, D, SOLVE_RHS_TILE, ADD>(
+                        x, order, &out, n, c0, rows, &transform,
+                    );
                 }
-                1 => gather_strip::<S, D, 1>(x, order, &out, n, c0, rows, &transform),
-                2 => gather_strip::<S, D, 2>(x, order, &out, n, c0, rows, &transform),
-                3 => gather_strip::<S, D, 3>(x, order, &out, n, c0, rows, &transform),
+                1 => gather_strip::<S, D, 1, ADD>(x, order, &out, n, c0, rows, &transform),
+                2 => gather_strip::<S, D, 2, ADD>(x, order, &out, n, c0, rows, &transform),
+                3 => gather_strip::<S, D, 3, ADD>(x, order, &out, n, c0, rows, &transform),
                 _ => {
                     for c in c0..c1 {
-                        gather_strip::<S, D, 1>(x, order, &out, n, c, rows.clone(), &transform);
+                        gather_strip::<S, D, 1, ADD>(
+                            x,
+                            order,
+                            &out,
+                            n,
+                            c,
+                            rows.clone(),
+                            &transform,
+                        );
                     }
                 }
             }
             tile = rt_end_tile;
         }
     });
+}
+
+pub(crate) fn gather_columns_indexed<S: crate::scalar::Scalar, D: crate::scalar::Scalar>(
+    x: &[S],
+    order: &[usize],
+    out: &mut [D],
+    add: bool,
+    transform: impl Fn(usize, usize, S) -> D + Sync,
+) {
+    if add {
+        gather_columns_mode::<S, D, true>(x, order, out, transform);
+    } else {
+        gather_columns_mode::<S, D, false>(x, order, out, transform);
+    }
+}
+
+pub(crate) fn gather_columns_into<S: crate::scalar::Scalar, D: crate::scalar::Scalar>(
+    x: &[S],
+    order: &[usize],
+    out: &mut [D],
+    transform: impl Fn(usize, S) -> D + Sync,
+) {
+    gather_columns_mode::<S, D, false>(x, order, out, |_, row, val| transform(row, val));
 }
 
 pub(crate) fn scatter_columns_into<T: crate::scalar::Scalar>(

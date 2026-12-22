@@ -19,7 +19,7 @@ use crate::dense::ldlt::Ldlt;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
-use crate::numeric::krylov::Preconditioner;
+use crate::numeric::krylov::{ApplyMode, Preconditioner};
 use crate::parallel::{cont, spawn, Cont, ErrorSlot, JoinLatch, Ordered};
 use crate::scalar::Scalar;
 use rspool::{join, map, scope, Spawn, Work};
@@ -27,15 +27,15 @@ use rspool::{join, map, scope, Spawn, Work};
 use super::low_rank::LowRank;
 use super::lu::{
     execute_plan, leaf_pivot, run_h1_elimination, sweep_leaf_target, sweep_store, BlockKind,
-    ElimKernel, ElimWork, FactorBlocks, FactorInput, FactorStore, H1Store, LeafSweep, SplitPlan,
-    SumTable, SweepRule, SweepState,
+    ElimKernel, ElimWork, FactorBlocks, FactorInput, FactorPasses, FactorStore, H1Store, LeafSweep,
+    SplitPlan, SumTable, SweepRule, SweepState,
 };
 use super::matrix::{Blocks, HMatrix, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE};
 use super::plan::{for_each_quad, Op, ParentPush, Plan, Side, NONE};
 use super::sum::Sum;
 
 #[derive(Clone, Copy)]
-enum SymSweep {
+pub(super) enum SymSweep {
     Forward,
     Diagonal,
     Backward,
@@ -1480,25 +1480,37 @@ impl<T: Scalar> InvertCtx<'_, T> {
     }
 }
 
-const SYM_PASSES: [SymSweep; 3] = [SymSweep::Forward, SymSweep::Diagonal, SymSweep::Backward];
+impl<T: Scalar> FactorPasses<T> for Ldlt<T> {
+    type Pass = SymSweep;
+    const PASSES: &'static [SymSweep] =
+        &[SymSweep::Forward, SymSweep::Diagonal, SymSweep::Backward];
+}
 
 impl<T: Scalar> Preconditioner<T> for HLdlt<T> {
     fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
-        self.apply_block(r, z, 1, self.inner.order.len())
+        self.inner.apply(r, z)
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        self.inner.apply_passes(r, z, s, n, &SYM_PASSES)
+        self.inner.apply_block(r, z, s, n)
+    }
+
+    fn apply_block_scaled(
+        &self,
+        vecs: (&[T], &mut [T]),
+        dims: (usize, usize),
+        mode: ApplyMode<'_>,
+    ) -> Option<Result<(), RslabError>> {
+        self.inner.apply_block_scaled(vecs, dims, mode)
     }
 
     fn apply_block_converted<H: Scalar<Low = T>>(
         &self,
-        r: &[H],
-        z: &mut [H],
-        s: usize,
-        n: usize,
+        vecs: (&[H], &mut [H]),
+        dims: (usize, usize),
+        mode: ApplyMode<'_>,
     ) -> Option<Result<(), RslabError>> {
-        Some(self.inner.apply_passes_wide((r, z), (s, n), &SYM_PASSES))
+        self.inner.apply_block_converted(vecs, dims, mode)
     }
 }
 
