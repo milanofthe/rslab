@@ -324,19 +324,25 @@ impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<
             crate::parallel::ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
         let len = n * s;
         let mut scratch = self.take_scratch::<H::Low>();
-        scratch.r.resize(len, H::Low::zero());
-        scratch.z.resize(len, H::Low::zero());
+        let MixedScratch { r: r_buf, z: z_buf } = &mut *scratch;
+        if r_buf.len() < len {
+            r_buf.resize(len, H::Low::zero());
+        }
+        if z_buf.len() < len {
+            z_buf.resize(len, H::Low::zero());
+        }
+        let r_low = &mut r_buf[..len];
+        let z_low = &mut z_buf[..len];
         let work = rspool::Work::of(len as f64, COPY_RATE.of::<H>());
-        rspool::chunks_mut(&mut scratch.r, 1, work, |first, dst| {
+        rspool::chunks_mut(r_low, 1, work, |first, dst| {
             for (d, &src) in dst.iter_mut().zip(&r[first..]) {
                 *d = src.demote();
             }
         });
-        rspool::chunks_mut(&mut scratch.z, 1, work, |_, dst| dst.fill(H::Low::zero()));
-        let res = self.factor.apply_block(&scratch.r, &mut scratch.z, s, n);
+        let res = self.factor.apply_block(r_low, z_low, s, n);
         if res.is_ok() {
             rspool::chunks_mut(&mut z[..len], 1, work, |first, dst| {
-                for (d, &src) in dst.iter_mut().zip(&scratch.z[first..]) {
+                for (d, &src) in dst.iter_mut().zip(&z_low[first..]) {
                     *d = H::promote(src);
                 }
             });

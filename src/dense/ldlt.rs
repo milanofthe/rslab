@@ -7,7 +7,7 @@
 //! <https://github.com/milanofthe/rslab/issues/452>
 
 use super::lu::{exchange_rows, lower_tri, upper_tri};
-use crate::constants::{DENSE_LU_BLOCK, DENSE_TRI_DIRECT_COLS};
+use crate::constants::{DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS};
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::numeric::ldlt::bk_alpha;
 use crate::scalar::Scalar;
@@ -106,6 +106,64 @@ fn raise_scalar<T: Scalar>(v: T, floor: f64) -> T {
         v * T::from_real(floor / mag)
     } else {
         T::from_real(floor)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiagOp<T> {
+    OneMul { k: usize, inv: T },
+    OneDiv { k: usize },
+    TwoMul { k: usize, i11: T, i21: T, i22: T },
+    TwoDiv { k: usize },
+}
+
+fn fill_inv_diag<T: Scalar>(d_diag: &[T], out: &mut [T]) -> bool {
+    for (dst, &d) in out.iter_mut().zip(d_diag) {
+        let inv = d.recip();
+        if !inv.is_finite() || inv.magnitude() < T::SAFE_MIN {
+            return false;
+        }
+        *dst = inv;
+    }
+    true
+}
+
+fn invert_two_by_two<T: Scalar>(d11: T, d21: T, d22: T) -> Option<(T, T, T)> {
+    let (i11, i21, i22) = if d21 != T::zero() {
+        let inv_d21 = d21.recip();
+        if !inv_d21.is_finite() {
+            return None;
+        }
+        let a = d11 * inv_d21;
+        let b = d22 * inv_d21;
+        let t = a * b - T::one();
+        let s = (d21 * t).recip();
+        (b * s, -s, a * s)
+    } else {
+        (d11.recip(), T::zero(), d22.recip())
+    };
+    let ok =
+        |src: T, inv: T| inv.is_finite() && (src == T::zero() || inv.magnitude() >= T::SAFE_MIN);
+    if ok(d22, i11) && ok(d21, i21) && ok(d11, i22) {
+        Some((i11, i21, i22))
+    } else {
+        None
+    }
+}
+
+fn apply_inv_diag<T: Scalar>(inv: &[T], mut x: MatMut<'_, T>) {
+    let cols = x.cols();
+    for c in 0..cols {
+        if let Some(col) = x.col_mut(c) {
+            for (v, &d_inv) in col.iter_mut().zip(inv) {
+                *v = *v * d_inv;
+            }
+        } else {
+            for (k, &d_inv) in inv.iter().enumerate() {
+                let v = x.get(k, c);
+                x.set(k, c, v * d_inv);
+            }
+        }
     }
 }
 
@@ -337,13 +395,93 @@ impl<T: Scalar> Ldlt<T> {
         }
     }
 
-    pub(crate) fn diagonal(&self, mut x: MatMut<'_, T>) {
+    fn fill_diag_ops(&self, buf: &mut [DiagOp<T>]) -> usize {
+        let mut len = 0;
+        self.visit_pivots(|k, d11, pair| {
+            buf[len] = match pair {
+                Some((d21, d22)) => match invert_two_by_two(d11, d21, d22) {
+                    Some((i11, i21, i22)) => DiagOp::TwoMul { k, i11, i21, i22 },
+                    None => DiagOp::TwoDiv { k },
+                },
+                None => {
+                    let inv = d11.recip();
+                    if inv.is_finite() && inv.magnitude() >= T::SAFE_MIN {
+                        DiagOp::OneMul { k, inv }
+                    } else {
+                        DiagOp::OneDiv { k }
+                    }
+                }
+            };
+            len += 1;
+        });
+        len
+    }
+
+    fn apply_diag_ops(&self, ops: &[DiagOp<T>], mut x: MatMut<'_, T>) {
         let cols = x.cols();
-        if self.n() == 0 || cols == 0 {
-            return;
-        }
         for c in 0..cols {
             if let Some(col) = x.col_mut(c) {
+                for &op in ops {
+                    match op {
+                        DiagOp::OneMul { k, inv } => col[k] = col[k] * inv,
+                        DiagOp::OneDiv { k } => col[k] = col[k] / self.d_diag[k],
+                        DiagOp::TwoMul { k, i11, i21, i22 } => {
+                            let x1 = col[k];
+                            let x2 = col[k + 1];
+                            col[k] = i11 * x1 + i21 * x2;
+                            col[k + 1] = i21 * x1 + i22 * x2;
+                        }
+                        DiagOp::TwoDiv { k } => {
+                            let (d11, d21, d22) =
+                                (self.d_diag[k], self.d_sub[k], self.d_diag[k + 1]);
+                            let det = d11 * d22 - d21 * d21;
+                            let x1 = col[k];
+                            let x2 = col[k + 1];
+                            col[k] = (d22 * x1 - d21 * x2) / det;
+                            col[k + 1] = (d11 * x2 - d21 * x1) / det;
+                        }
+                    }
+                }
+            } else {
+                for &op in ops {
+                    match op {
+                        DiagOp::OneMul { k, inv } => {
+                            let v = x.get(k, c);
+                            x.set(k, c, v * inv);
+                        }
+                        DiagOp::OneDiv { k } => {
+                            let v = x.get(k, c);
+                            x.set(k, c, v / self.d_diag[k]);
+                        }
+                        DiagOp::TwoMul { k, i11, i21, i22 } => {
+                            let x1 = x.get(k, c);
+                            let x2 = x.get(k + 1, c);
+                            x.set(k, c, i11 * x1 + i21 * x2);
+                            x.set(k + 1, c, i21 * x1 + i22 * x2);
+                        }
+                        DiagOp::TwoDiv { k } => {
+                            let (d11, d21, d22) =
+                                (self.d_diag[k], self.d_sub[k], self.d_diag[k + 1]);
+                            let det = d11 * d22 - d21 * d21;
+                            let x1 = x.get(k, c);
+                            let x2 = x.get(k + 1, c);
+                            x.set(k, c, (d22 * x1 - d21 * x2) / det);
+                            x.set(k + 1, c, (d11 * x2 - d21 * x1) / det);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn diagonal(&self, mut x: MatMut<'_, T>) {
+        let n = self.n();
+        let cols = x.cols();
+        if n == 0 || cols == 0 {
+            return;
+        }
+        if cols == 1 {
+            if let Some(col) = x.col_mut(0) {
                 self.visit_pivots(|k, d11, pair| match pair {
                     Some((d21, d22)) => {
                         let det = d11 * d22 - d21 * d21;
@@ -360,17 +498,42 @@ impl<T: Scalar> Ldlt<T> {
                 self.visit_pivots(|k, d11, pair| match pair {
                     Some((d21, d22)) => {
                         let det = d11 * d22 - d21 * d21;
-                        let x1 = x.get(k, c);
-                        let x2 = x.get(k + 1, c);
-                        x.set(k, c, (d22 * x1 - d21 * x2) / det);
-                        x.set(k + 1, c, (d11 * x2 - d21 * x1) / det);
+                        let x1 = x.get(k, 0);
+                        let x2 = x.get(k + 1, 0);
+                        x.set(k, 0, (d22 * x1 - d21 * x2) / det);
+                        x.set(k + 1, 0, (d11 * x2 - d21 * x1) / det);
                     }
                     None => {
-                        let v = x.get(k, c);
-                        x.set(k, c, v / d11);
+                        let v = x.get(k, 0);
+                        x.set(k, 0, v / d11);
                     }
                 });
             }
+            return;
+        }
+        if !self.two_by_two.iter().any(|&t| t) {
+            if n <= DENSE_LU_UNBLOCKED_MAX {
+                let mut inv = [T::zero(); DENSE_LU_UNBLOCKED_MAX];
+                if fill_inv_diag(&self.d_diag, &mut inv[..n]) {
+                    apply_inv_diag(&inv[..n], x);
+                    return;
+                }
+            } else {
+                let mut inv = vec![T::zero(); n];
+                if fill_inv_diag(&self.d_diag, &mut inv) {
+                    apply_inv_diag(&inv, x);
+                    return;
+                }
+            }
+        }
+        if n <= DENSE_LU_UNBLOCKED_MAX {
+            let mut ops = [DiagOp::OneDiv { k: 0 }; DENSE_LU_UNBLOCKED_MAX];
+            let len = self.fill_diag_ops(&mut ops);
+            self.apply_diag_ops(&ops[..len], x);
+        } else {
+            let mut ops = vec![DiagOp::OneDiv { k: 0 }; n];
+            let len = self.fill_diag_ops(&mut ops);
+            self.apply_diag_ops(&ops[..len], x);
         }
     }
 
@@ -605,5 +768,67 @@ mod tests {
         let mut x = Mat::from_fn(4, 1, |i, _| (i + 1) as f64);
         fac.solve(x.as_mut());
         assert!(x.col_major().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn diagonal_multi_rhs_handles_large_n_and_extreme_scales() {
+        let n = DENSE_LU_UNBLOCKED_MAX + 16;
+        let cols = 6;
+        let mut a = Mat::<Complex<f64>>::zeros(n, n);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = (j - i) as f64;
+                let v = Complex::new(0.2 / (1.0 + d), 0.15 / (1.0 + 0.5 * d));
+                a[(i, j)] = v;
+                a[(j, i)] = v;
+            }
+            a[(i, i)] = if i.is_multiple_of(4) {
+                Complex::new(0.0, 0.0)
+            } else {
+                Complex::new(4.0 + (i as f64) * 0.01, -1.5)
+            };
+        }
+        let fac = Ldlt::factor(a, 0.0).expect("large mixed complex symmetric factor");
+        assert!(fac.two_by_two.iter().any(|&t| t), "expected 2x2 pivots");
+        let rhs = Mat::from_fn(n, cols, |i, c| {
+            Complex::new((i as f64) * 0.1 + 1.0, -((c + 1) as f64) * 0.2)
+        });
+        let mut dx = Mat::zeros(n, cols);
+        fac.mul_diagonal(rhs.as_ref(), dx.as_mut());
+        fac.diagonal(dx.as_mut());
+        let omega = solve_backward_error(n, UC64);
+        assert!(distance(&dx, &rhs) <= omega * frobenius(&rhs));
+
+        for &scale in &[1e150_f64, 1e-150_f64] {
+            let mut s = Mat::<f64>::zeros(4, 4);
+            s[(0, 1)] = scale;
+            s[(1, 0)] = scale;
+            s[(2, 2)] = 2.0 * scale;
+            s[(3, 3)] = -3.0 * scale;
+            let fac_s = Ldlt::factor(s, 0.0).expect("scaled factor");
+            assert!(fac_s.two_by_two.iter().any(|&t| t));
+            let b = Mat::from_fn(4, 4, |i, c| ((i + 1) as f64) - 0.5 * (c as f64));
+            let mut y = Mat::zeros(4, 4);
+            fac_s.mul_diagonal(b.as_ref(), y.as_mut());
+            fac_s.diagonal(y.as_mut());
+            assert!(
+                distance(&y, &b) <= solve_backward_error(4, U64) * frobenius(&b),
+                "scale={scale:.1e} mismatch"
+            );
+        }
+
+        let mut extreme = Mat::<f64>::zeros(2, 2);
+        extreme[(0, 0)] = 1e308;
+        extreme[(1, 1)] = -1e308;
+        let fac_e = Ldlt::factor(extreme, 0.0).expect("extreme 1x1 factor");
+        let mut x_e = Mat::from_fn(2, 3, |i, c| ((i + c + 1) as f64) * 1e307);
+        let expected_e = Mat::from_fn(2, 3, |i, c| {
+            let sign = if i == 0 { 1.0 } else { -1.0 };
+            sign * ((i + c + 1) as f64) * 0.1
+        });
+        fac_e.diagonal(x_e.as_mut());
+        assert!(
+            distance(&x_e, &expected_e) <= solve_backward_error(2, U64) * frobenius(&expected_e)
+        );
     }
 }

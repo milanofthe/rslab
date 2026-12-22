@@ -1097,13 +1097,13 @@ pub(super) fn apply_precond_block<T: Scalar>(
 }
 
 pub(super) fn apply_precond_block_in<T: Scalar>(
-    order: &[usize],
+    (order, position): (&[usize], &[usize]),
     r: &[T],
     z: &mut [T],
     s: usize,
     n: usize,
     scratch: &Scratch<Vec<T>>,
-    solved: impl FnOnce(MatMut<'_, T>) -> Result<(), RslabError>,
+    apply: impl FnOnce(MatMut<'_, T>) -> Result<(), RslabError>,
 ) -> Result<(), RslabError> {
     if n != order.len() {
         return Err(RslabError::DimensionMismatch {
@@ -1111,19 +1111,21 @@ pub(super) fn apply_precond_block_in<T: Scalar>(
             got: n,
         });
     }
+    debug_assert_eq!(position.len(), n);
     for (got, expected) in [(r.len(), n * s), (z.len(), n * s)] {
         if got != expected {
             return Err(RslabError::DimensionMismatch { expected, got });
         }
     }
     scratch.with(|buf| {
-        if buf.len() < n * s {
-            buf.resize(n * s, T::zero());
+        let len = n * s;
+        if buf.len() < len {
+            buf.resize(len, T::zero());
         }
-        let cols = &mut buf[..n * s];
+        let cols = &mut buf[..len];
         gather_columns_into(r, order, cols, |_, entry| entry);
-        solved(MatMut::from_col_major(cols, n, s))?;
-        scatter_columns_into(cols, order, z);
+        apply(MatMut::from_col_major(cols, n, s))?;
+        gather_columns_into(cols, position, z, |_, entry| entry);
         Ok(())
     })
 }
@@ -1185,15 +1187,7 @@ impl<T: Scalar> HMatrix<T> {
                 MatRef::from_col_major(cols, n, s),
                 MatMut::from_col_major(prod, m, s),
             );
-            let position = &self.position;
-            chunks_mut(y, m.max(1), moved(m * s), |first, part| {
-                for (c, dst_col) in (first..).zip(part.chunks_exact_mut(m)) {
-                    let src_col = &prod[c * m..(c + 1) * m];
-                    for (dst, &pos) in dst_col.iter_mut().zip(position) {
-                        *dst = src_col[pos];
-                    }
-                }
-            });
+            gather_columns_into(prod, &self.position, y, |_, entry| entry);
         });
         Ok(())
     }
