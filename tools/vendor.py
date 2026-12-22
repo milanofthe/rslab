@@ -38,6 +38,7 @@ which resolves every module whatever its cfg, finds it in the consumer.
 
 import argparse
 import io
+import json
 import os
 import pathlib
 import re
@@ -273,10 +274,26 @@ pruned to the library; the consumer's own `Cargo.lock` is updated by cargo.
 def lock(dest, rev):
     """`<dest>/Cargo.lock`: upstream's lock at `rev`, pruned by cargo to the
     trimmed manifest (the dev-dependencies, benches and binaries are gone).
-    Pruning resolves nothing new, so the versions stay upstream's."""
+    Pruning resolves nothing new, so the versions stay upstream's. Also verifies
+    that the library-only graph enables `std` and `x86-v4` on `gemm` and
+    `gemm-common` so runtime SIMD dispatch stays active without dev-deps."""
     (dest / "Cargo.lock").write_bytes(git("show", f"{rev}:Cargo.lock"))
-    subprocess.run(["cargo", "metadata", "--format-version", "1", "--offline"],
-                   cwd=dest, check=True, stdout=subprocess.DEVNULL)
+    out = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--offline"],
+        cwd=dest,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    meta = json.loads(out)
+    names = {p["id"]: p["name"] for p in meta["packages"]}
+    resolved = {names[n["id"]]: set(n["features"]) for n in meta["resolve"]["nodes"]}
+    for crate in ("gemm", "gemm-common"):
+        missing = {"std", "x86-v4"} - resolved.get(crate, set())
+        if missing:
+            raise SystemExit(
+                f"vendor: library-only graph is missing features {sorted(missing)} on {crate}"
+            )
 
 
 def main():
