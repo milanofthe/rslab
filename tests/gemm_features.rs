@@ -9,6 +9,8 @@ fn library_normal_deps_enable_gemm_runtime_simd() {
     let out = Command::new(env!("CARGO"))
         .args([
             "tree",
+            "--color",
+            "never",
             "--offline",
             "--manifest-path",
             manifest,
