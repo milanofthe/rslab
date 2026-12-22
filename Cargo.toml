@@ -58,11 +58,12 @@ rspool = { git = "https://github.com/milanofthe/rspool", rev = "685ab4c", versio
 # Scopes, measures and events of the solver phases; the revision rspool pins.
 # Records only in a binary that enables `rsprobe/on`.
 rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "e8fd252", version = "0.1.0" }
-# Real and complex SIMD GEMM of the dense kernels (runtime AVX2/AVX-512
-# dispatch; the AVX-512 kernels exist only with `x86-v4`). Parallelism runs
-# through `rspool` rather than `rayon`, and the `f16` kernels of the default
-# have no use.
-gemm = { version = "0.19", default-features = false, features = ["x86-v4"] }
+# Real and complex SIMD GEMM of the dense kernels (`std` enables runtime
+# AVX2/AVX-512/NEON detection, cache sizing and the thread-local packing cache;
+# the AVX-512 kernels exist only with `x86-v4`). Parallelism runs through
+# `rspool` rather than `rayon`, and the `f16` kernels of the default have no
+# use.
+gemm = { version = "0.19", default-features = false, features = ["std", "x86-v4"] }
 # Portable SIMD with runtime dispatch for the complex column kernels of the
 # Schur form; the one `gemm` builds on.
 pulp = "0.22"
