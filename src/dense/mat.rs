@@ -20,7 +20,7 @@
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 
-use crate::constants::{PAR_GEMM_MIN_FLOPS, TRSM_ROWS};
+use crate::constants::{FORK_MIN_FLOPS, TRSM_ROWS};
 use crate::dense::gemm_backend::{gemm as gemm_raw, gemm_work};
 use crate::scalar::Scalar;
 
@@ -630,13 +630,20 @@ pub(crate) fn product_tiled_rows<T: Scalar>(
     (b, conj_b): (MatRef<'_, T>, bool),
     beta: T,
 ) {
+    product_tiled_rows_gated(dst, keep, (a, conj_a), (b, conj_b), beta, FORK_MIN_FLOPS);
+}
+
+fn product_tiled_rows_gated<T: Scalar>(
+    dst: MatMut<'_, T>,
+    keep: bool,
+    (a, conj_a): (MatRef<'_, T>, bool),
+    (b, conj_b): (MatRef<'_, T>, bool),
+    beta: T,
+    min_flops: usize,
+) {
     assert_product_dims(a, b, &dst);
     let (m, n, k) = (dst.rows, dst.cols, a.cols);
-    if m < 2 * TRSM_ROWS
-        || n == 0
-        || k == 0
-        || m.saturating_mul(n).saturating_mul(k) < PAR_GEMM_MIN_FLOPS
-    {
+    if m < 2 * TRSM_ROWS || n == 0 || k == 0 || m.saturating_mul(n).saturating_mul(k) < min_flops {
         product(dst, keep, (a, conj_a), (b, conj_b), beta);
         return;
     }
@@ -713,12 +720,13 @@ mod tests {
                 let pool = Arc::new(FreeTestPool::new(threads));
                 let mut out = before.clone();
                 rspool::install(pool.clone(), || {
-                    product_tiled_rows(
+                    product_tiled_rows_gated(
                         out.as_mut(),
                         keep,
                         (a.as_ref(), false),
                         (bt.as_ref().t(), conj_b),
                         beta,
+                        0,
                     );
                 });
                 (out, pool.widest())
@@ -743,12 +751,13 @@ mod tests {
                 let pool = Arc::new(FreeTestPool::new(threads));
                 let mut buf = to_row_major(&before);
                 rspool::install(pool, || {
-                    product_tiled_rows(
+                    product_tiled_rows_gated(
                         MatMut::from_row_major(&mut buf, m, n),
                         keep,
                         (a.as_ref(), false),
                         (bt.as_ref().t(), conj_b),
                         beta,
+                        0,
                     );
                 });
                 buf

@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_SCALARS};
+use crate::constants::{FORK_MIN_FLOPS, SWEEP_GROUP_SCALARS};
 use crate::dense::ldlt::Ldlt;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
@@ -297,7 +297,7 @@ fn mul_diagonal_sweep<T: Scalar>(
             let r = nodes[first].rows;
             let (x0, x1) = x.split_rows(r);
             let (y0, y1) = y.split_rows(r);
-            if scalars >= COUPLING_SCHEDULE_MIN_SCALARS {
+            if scalars >= FORK_MIN_FLOPS {
                 let (r0, r1) = join(
                     Work::of(scalars as f64, COPY_RATE.of::<T>()),
                     || mul_diagonal_sweep(nodes, pivots, first, x0, y0),

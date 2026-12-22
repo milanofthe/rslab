@@ -33,6 +33,7 @@
 //! side, and the list in its order is one valid sequence.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
+use crate::constants::REDUCTION_LEAF_PRODUCTS;
 use crate::error::RslabError;
 use crate::parallel::Graph;
 
@@ -317,7 +318,7 @@ fn build_reduction_tree(
     targets: &mut Vec<u32>,
     combines: &mut Vec<(u32, u32)>,
 ) {
-    if count <= 2 {
+    if count <= REDUCTION_LEAF_PRODUCTS {
         for _ in 0..count {
             targets.push(dst);
         }
@@ -382,7 +383,8 @@ impl<'a> Plan<'a> {
                 last_prod[into] = idx as u32;
             }
         }
-        if !counts.iter().any(|&c| c / 2 >= 2) {
+        let min_fan_in = 2 * REDUCTION_LEAF_PRODUCTS;
+        if !counts.iter().any(|&c| c >= min_fan_in) {
             return;
         }
 
@@ -393,9 +395,9 @@ impl<'a> Plan<'a> {
         let mut trees: Vec<Option<ReductionTree>> = (0..n_spots).map(|_| None).collect();
         let mut extra_ops = 0usize;
         for (into, &count) in counts.iter().enumerate() {
-            if count / 2 >= 2 {
+            if count >= min_fan_in {
                 let mut targets = Vec::with_capacity(count);
-                let mut combines = Vec::with_capacity(count / 2);
+                let mut combines = Vec::with_capacity(count / REDUCTION_LEAF_PRODUCTS);
                 build_reduction_tree(
                     &mut self.spots,
                     into as u32,
