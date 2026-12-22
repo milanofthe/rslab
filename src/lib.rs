@@ -217,8 +217,6 @@ pub use nullspace::{null_space, Bounded, NullSpace};
 pub use numeric::auto::{AutoBackend, AutoSolver, AutoSymbolic};
 pub use numeric::direct::SolveWork;
 pub use numeric::klu::{KluSolver, KluSymbolic};
-#[doc(hidden)]
-pub use numeric::krylov::KrylovTuning;
 pub use numeric::krylov::{
     cocg, cocr, gmres, gmres_block, gmres_recycled, BasisSwitch, BlockArnoldi, BlockBasis,
     BlockGmres, BlockKrylovResult, BlockProgress, Factorization, FnOperator, FnPreconditioner,
@@ -226,6 +224,8 @@ pub use numeric::krylov::{
     MixedPrecision, NoPreconditioner, Preconditioner, Recycle, RecycleScalar, StepProgress,
     StopReason,
 };
+#[doc(hidden)]
+pub use numeric::krylov::{ApplyMode, KrylovTuning};
 pub use numeric::ldlt::{LdltSolver, LdltSymbolic};
 pub use numeric::lu::{LuSolver, LuSymbolic};
 #[doc(hidden)]

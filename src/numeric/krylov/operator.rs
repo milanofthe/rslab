@@ -178,6 +178,21 @@ impl<T: Scalar> LinearOperator<T> for GeneralCsc<T> {
     }
 }
 
+/// Scaling and accumulation mode for fused preconditioner block applies.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ApplyMode<'a> {
+    pub scale: Option<&'a [f64]>,
+    pub add: bool,
+}
+
+impl ApplyMode<'_> {
+    pub const PLAIN: Self = Self {
+        scale: None,
+        add: false,
+    };
+}
+
 /// A preconditioner `M ~ A`: applies `z = M^-1 r`. Implemented by the direct
 /// solvers (see [`Factorization`]), the low-precision factors and
 /// [`NoPreconditioner`] (the unpreconditioned baseline).
@@ -194,16 +209,29 @@ pub trait Preconditioner<T: Scalar> {
         }
         Ok(())
     }
+    /// Apply the preconditioner with optional symmetric diagonal scaling
+    /// (`D M^-1 D`) and optional accumulation into `z`, fusing both with any
+    /// internal permutation when supported.
+    #[doc(hidden)]
+    fn apply_block_scaled(
+        &self,
+        _vecs: (&[T], &mut [T]),
+        _dims: (usize, usize),
+        _mode: ApplyMode<'_>,
+    ) -> Option<Result<(), RslabError>> {
+        None
+    }
+
     /// Apply the preconditioner directly from and to a wider scalar slice,
-    /// fusing precision conversion with any internal permutation when the
-    /// preconditioner supports it.
+    /// fusing precision conversion, optional symmetric diagonal scaling in the
+    /// wider precision, and optional accumulation with any internal permutation
+    /// when the preconditioner supports it.
     #[doc(hidden)]
     fn apply_block_converted<H: Scalar<Low = T>>(
         &self,
-        _r: &[H],
-        _z: &mut [H],
-        _s: usize,
-        _n: usize,
+        _vecs: (&[H], &mut [H]),
+        _dims: (usize, usize),
+        _mode: ApplyMode<'_>,
     ) -> Option<Result<(), RslabError>>
     where
         Self: Sized,
@@ -335,8 +363,17 @@ impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<
     fn apply(&self, r: &[H], z: &mut [H]) -> Result<(), RslabError> {
         self.apply_block(r, z, 1, r.len())
     }
+    fn apply_block_scaled(
+        &self,
+        vecs: (&[H], &mut [H]),
+        dims: (usize, usize),
+        mode: ApplyMode<'_>,
+    ) -> Option<Result<(), RslabError>> {
+        self.factor.apply_block_converted(vecs, dims, mode)
+    }
+
     fn apply_block(&self, r: &[H], z: &mut [H], s: usize, n: usize) -> Result<(), RslabError> {
-        if let Some(res) = self.factor.apply_block_converted(r, z, s, n) {
+        if let Some(res) = self.apply_block_scaled((r, z), (s, n), ApplyMode::PLAIN) {
             return res;
         }
         static COPY_RATE: crate::parallel::ScalarRates =
@@ -549,14 +586,25 @@ mod tests {
 
         fn apply_block_converted<H: Scalar<Low = f32>>(
             &self,
-            r: &[H],
-            z: &mut [H],
-            s: usize,
-            n: usize,
+            (r, z): (&[H], &mut [H]),
+            (s, n): (usize, usize),
+            mode: ApplyMode<'_>,
         ) -> Option<Result<(), RslabError>> {
-            let len = n * s;
-            for (dst, &src) in z[..len].iter_mut().zip(&r[..len]) {
-                *dst = H::promote(src.demote() * self.0);
+            let (scale, add) = (mode.scale, mode.add);
+            for c in 0..s {
+                for row in 0..n {
+                    let idx = c * n + row;
+                    let src = match scale {
+                        Some(d) => r[idx] * H::from_real(d[row]),
+                        None => r[idx],
+                    };
+                    let val = H::promote(src.demote() * self.0);
+                    let scaled = match scale {
+                        Some(d) => val * H::from_real(d[row]),
+                        None => val,
+                    };
+                    z[idx] = if add { z[idx] + scaled } else { scaled };
+                }
             }
             Some(Ok(()))
         }

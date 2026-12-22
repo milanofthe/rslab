@@ -33,7 +33,7 @@ use crate::dense::lu::Lu;
 use crate::dense::mat::{DisjointMat, Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
-use crate::numeric::krylov::Preconditioner;
+use crate::numeric::krylov::{ApplyMode, Preconditioner};
 use crate::ordering::inverse;
 use crate::parallel::{ErrorSlot, Ordered, Scratch};
 use crate::scalar::Scalar;
@@ -53,7 +53,7 @@ pub(super) fn lock<X>(held: &Mutex<X>) -> MutexGuard<'_, X> {
 }
 
 #[derive(Clone, Copy)]
-enum Sweep {
+pub(super) enum Sweep {
     Forward,
     Backward,
     BackwardTransposed,
@@ -237,6 +237,11 @@ pub(super) trait LeafSweep<T: Scalar, Pass> {
     fn sweep_leaf(&self, pass: Pass, x: MatMut<'_, T>);
 }
 
+pub(super) trait FactorPasses<T: Scalar>: Send + Sync + Sized {
+    type Pass: SweepRule + 'static;
+    const PASSES: &'static [Self::Pass];
+}
+
 pub(super) struct SplitPlan {
     pub(super) split_rows: usize,
     pub(super) reverse: bool,
@@ -258,6 +263,11 @@ impl<T: Scalar> LeafSweep<T, Sweep> for Lu<T> {
             Sweep::BackwardTransposed => self.backward_transposed(x),
         }
     }
+}
+
+impl<T: Scalar> FactorPasses<T> for Lu<T> {
+    type Pass = Sweep;
+    const PASSES: &'static [Sweep] = &[Sweep::Forward, Sweep::Backward];
 }
 
 impl SweepRule for Sweep {
@@ -532,48 +542,52 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
         errors.finish()
     }
 
-    pub(super) fn apply_passes<Pass: SweepRule>(
+    pub(super) fn apply_block_same(
         &self,
         r: &[T],
         z: &mut [T],
         s: usize,
         n: usize,
-        passes: &[Pass],
+        scale: Option<&[f64]>,
+        add: bool,
     ) -> Result<(), RslabError>
     where
-        P: LeafSweep<T, Pass>,
+        P: FactorPasses<T> + LeafSweep<T, P::Pass>,
     {
-        self.apply_passes_converted((r, z), (s, n), passes, (|_, e| e, |_, e| e))
+        self.apply_passes_converted((r, z), (s, n), (scale, add), (|e| e, |e| e))
     }
 
-    pub(super) fn apply_passes_wide<H: Scalar<Low = T>, Pass: SweepRule>(
+    pub(super) fn apply_block_wide<H: Scalar<Low = T>>(
         &self,
         rhs: (&[H], &mut [H]),
         dims: (usize, usize),
-        passes: &[Pass],
+        mode: (Option<&[f64]>, bool),
     ) -> Result<(), RslabError>
     where
-        P: LeafSweep<T, Pass>,
+        P: FactorPasses<T> + LeafSweep<T, P::Pass>,
     {
-        self.apply_passes_converted(
-            rhs,
-            dims,
-            passes,
-            (|_, e: H| e.demote(), |_, e| H::promote(e)),
-        )
+        self.apply_passes_converted(rhs, dims, mode, (|e: H| e.demote(), H::promote))
     }
 
-    fn apply_passes_converted<S: Scalar, Pass: SweepRule>(
+    fn apply_passes_converted<S: Scalar>(
         &self,
         (r, z): (&[S], &mut [S]),
         (s, n): (usize, usize),
-        passes: &[Pass],
-        (demote, promote): (impl Fn(usize, S) -> T + Sync, impl Fn(usize, T) -> S + Sync),
+        (scale, add): (Option<&[f64]>, bool),
+        (demote, promote): (impl Fn(S) -> T + Sync, impl Fn(T) -> S + Sync),
     ) -> Result<(), RslabError>
     where
-        P: LeafSweep<T, Pass>,
+        P: FactorPasses<T> + LeafSweep<T, P::Pass>,
     {
-        Pass::scoped(|| {
+        if let Some(d) = scale {
+            if d.len() != n {
+                return Err(RslabError::DimensionMismatch {
+                    expected: n,
+                    got: d.len(),
+                });
+            }
+        }
+        P::Pass::scoped(|| {
             let factors = Factors {
                 blocks: Blocks {
                     nodes: &self.nodes,
@@ -593,9 +607,19 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
                 (r, z),
                 (s, n),
                 &self.scratch,
-                (demote, promote),
+                add,
+                (
+                    |row, entry| match scale {
+                        Some(d) => demote(entry * S::from_real(d[row])),
+                        None => demote(entry),
+                    },
+                    |row, entry| match scale {
+                        Some(d) => promote(entry) * S::from_real(d[row]),
+                        None => promote(entry),
+                    },
+                ),
                 |mut x| {
-                    for &pass in passes {
+                    for &pass in P::PASSES {
                         let diag_flat = self.diag_leaves.len() > 1
                             && !matches!(self.nodes[0].kind, Kind::Leaf(_))
                             && pass
@@ -1686,24 +1710,60 @@ impl<T: Scalar> HLu<T> {
     }
 }
 
-const LU_PASSES: [Sweep; 2] = [Sweep::Forward, Sweep::Backward];
-
-impl<T: Scalar> Preconditioner<T> for HLu<T> {
+impl<T: Scalar, P: FactorPasses<T> + LeafSweep<T, P::Pass>> Preconditioner<T>
+    for FactorBlocks<T, P>
+{
     fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
-        self.apply_block(r, z, 1, self.inner.order.len())
+        self.apply_block_same(r, z, 1, self.order.len(), None, false)
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        self.inner.apply_passes(r, z, s, n, &LU_PASSES)
+        self.apply_block_same(r, z, s, n, None, false)
+    }
+
+    fn apply_block_scaled(
+        &self,
+        (r, z): (&[T], &mut [T]),
+        (s, n): (usize, usize),
+        mode: ApplyMode<'_>,
+    ) -> Option<Result<(), RslabError>> {
+        Some(self.apply_block_same(r, z, s, n, mode.scale, mode.add))
     }
 
     fn apply_block_converted<H: Scalar<Low = T>>(
         &self,
-        r: &[H],
-        z: &mut [H],
-        s: usize,
-        n: usize,
+        vecs: (&[H], &mut [H]),
+        dims: (usize, usize),
+        mode: ApplyMode<'_>,
     ) -> Option<Result<(), RslabError>> {
-        Some(self.inner.apply_passes_wide((r, z), (s, n), &LU_PASSES))
+        Some(self.apply_block_wide(vecs, dims, (mode.scale, mode.add)))
+    }
+}
+
+impl<T: Scalar> Preconditioner<T> for HLu<T> {
+    fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
+        self.inner.apply(r, z)
+    }
+
+    fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
+        self.inner.apply_block(r, z, s, n)
+    }
+
+    fn apply_block_scaled(
+        &self,
+        vecs: (&[T], &mut [T]),
+        dims: (usize, usize),
+        mode: ApplyMode<'_>,
+    ) -> Option<Result<(), RslabError>> {
+        self.inner.apply_block_scaled(vecs, dims, mode)
+    }
+
+    fn apply_block_converted<H: Scalar<Low = T>>(
+        &self,
+        vecs: (&[H], &mut [H]),
+        dims: (usize, usize),
+        mode: ApplyMode<'_>,
+    ) -> Option<Result<(), RslabError>> {
+        self.inner.apply_block_converted(vecs, dims, mode)
     }
 }

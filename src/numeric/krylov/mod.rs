@@ -49,6 +49,8 @@ pub use block::{gmres_block, BlockGmres};
 pub use cg::{cocg, cocr};
 pub use closures::{FnOperator, FnPreconditioner};
 pub use gmres::gmres;
+#[doc(hidden)]
+pub use operator::ApplyMode;
 pub use operator::{
     Factorization, LinearOperator, LowPrecisionLu, LowPrecisionPreconditioner, MixedPrecision,
     NoPreconditioner, Preconditioner,

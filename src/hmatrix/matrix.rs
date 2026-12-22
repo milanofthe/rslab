@@ -7,7 +7,10 @@ use crate::constants::{FORK_MIN_FLOPS, GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SING
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
-use crate::parallel::{gather_columns_into, scatter_columns_into, Ordered, ScalarRates, Scratch};
+use crate::parallel::{
+    gather_columns_indexed, gather_columns_into, scatter_columns_into, Ordered, ScalarRates,
+    Scratch,
+};
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, join, map, map_owned, Work};
 
@@ -1169,6 +1172,7 @@ pub(super) fn apply_precond_block_converted<S: Scalar, T: Scalar>(
     (r, z): (&[S], &mut [S]),
     (s, n): (usize, usize),
     scratch: &Scratch<Vec<T>>,
+    add: bool,
     (demote, promote): (impl Fn(usize, S) -> T + Sync, impl Fn(usize, T) -> S + Sync),
     apply: impl FnOnce(MatMut<'_, T>) -> Result<(), RslabError>,
 ) -> Result<(), RslabError> {
@@ -1192,7 +1196,7 @@ pub(super) fn apply_precond_block_converted<S: Scalar, T: Scalar>(
         let cols = &mut buf[..len];
         gather_columns_into(r, order, cols, demote);
         apply(MatMut::from_col_major(cols, n, s))?;
-        gather_columns_into(cols, position, z, promote);
+        gather_columns_indexed(cols, position, z, add, |u, _, entry| promote(u, entry));
         Ok(())
     })
 }

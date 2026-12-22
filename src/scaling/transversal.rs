@@ -212,17 +212,49 @@ impl<F> SymmetricScaled<F> {
     pub fn factors(&self) -> &F {
         &self.factors
     }
-}
 
-impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for SymmetricScaled<F> {
-    fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
-        self.apply_block(r, z, 1, self.scale.len())
+    /// Accumulate `z <- z + D B^-1 (D r)` for `s` column-major right-hand
+    /// sides of length `n`.
+    ///
+    /// When the wrapped factors support fused scaling and permutation (such as
+    /// [`HLdlt`](crate::hmatrix::HLdlt), [`HLu`](crate::hmatrix::HLu), or a
+    /// [`MixedPrecision`](crate::MixedPrecision) wrapper around them), the
+    /// scaling, precision conversion, permutation, and accumulation run without
+    /// allocating an intermediate full-precision buffer.
+    pub fn apply_block_add<T: Scalar>(
+        &self,
+        r: &[T],
+        z: &mut [T],
+        s: usize,
+        n: usize,
+    ) -> Result<(), RslabError>
+    where
+        F: Preconditioner<T>,
+    {
+        self.apply_block_mode(r, z, s, n, true)
     }
 
-    fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
+    fn apply_block_mode<T: Scalar>(
+        &self,
+        r: &[T],
+        z: &mut [T],
+        s: usize,
+        n: usize,
+        add: bool,
+    ) -> Result<(), RslabError>
+    where
+        F: Preconditioner<T>,
+    {
         check_block_dims(n, s, r.len(), z.len(), self.scale.len())?;
         if n == 0 || s == 0 {
             return Ok(());
+        }
+        let mode = crate::ApplyMode {
+            scale: Some(&self.scale),
+            add,
+        };
+        if let Some(res) = self.factors.apply_block_scaled((r, z), (s, n), mode) {
+            return res;
         }
         self.scratch.with(|slot| {
             let mut vec = slot
@@ -231,13 +263,14 @@ impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for SymmetricScaled<F> {
                 .map(|b| *b)
                 .unwrap_or_default();
             let len = n * s;
-            if vec.len() < len {
-                vec.resize(len, T::zero());
+            let need = if add { 2 * len } else { len };
+            if vec.len() < need {
+                vec.resize(need, T::zero());
             }
-            let scaled = &mut vec[..len];
             let scale = &self.scale;
             static RATE: ScalarRates = ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
             let work = rspool::Work::of(len as f64, RATE.of::<T>());
+            let (scaled, rest) = vec[..need].split_at_mut(len);
             rspool::chunks_mut(scaled, n, work, |first, part| {
                 for (c, column) in (first..).zip(part.chunks_exact_mut(n)) {
                     let src = &r[c * n..(c + 1) * n];
@@ -246,12 +279,40 @@ impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for SymmetricScaled<F> {
                     }
                 }
             });
-            let res = self.factors.apply_block(scaled, z, s, n);
+            let res = if add {
+                let r_solve = self.factors.apply_block(scaled, rest, s, n);
+                if r_solve.is_ok() {
+                    let out_ref: &[T] = rest;
+                    rspool::chunks_mut(&mut z[..len], n, work, |first, part| {
+                        for (c, column) in (first..).zip(part.chunks_exact_mut(n)) {
+                            let src = &out_ref[c * n..(c + 1) * n];
+                            for ((dst, &val), &sc) in column.iter_mut().zip(src).zip(scale) {
+                                *dst = *dst + val * T::from_real(sc);
+                            }
+                        }
+                    });
+                }
+                r_solve
+            } else {
+                let r_solve = self.factors.apply_block(scaled, z, s, n);
+                if r_solve.is_ok() {
+                    scale_columns(z, n, &self.scale);
+                }
+                r_solve
+            };
             *slot = Some(Box::new(vec));
-            res?;
-            scale_columns(z, n, &self.scale);
-            Ok(())
+            res
         })
+    }
+}
+
+impl<T: Scalar, F: Preconditioner<T>> Preconditioner<T> for SymmetricScaled<F> {
+    fn apply(&self, r: &[T], z: &mut [T]) -> Result<(), RslabError> {
+        self.apply_block(r, z, 1, self.scale.len())
+    }
+
+    fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
+        self.apply_block_mode(r, z, s, n, false)
     }
 }
 
@@ -387,6 +448,101 @@ mod tests {
                 let want = r[col * 4 + i] * s[i] * s[i];
                 assert!((z[col * 4 + i] - want).abs() <= tol * want.abs().max(1.0));
             }
+        }
+    }
+
+    #[test]
+    fn symmetric_scaled_fuses_hldlt_overwrite_and_add_without_scratch() {
+        use crate::hmatrix::{
+            cross, BlockSource, Bound, Bounds, ClusterTree, Entries, HMatrix, Halving, LowRank,
+        };
+        use crate::MixedPrecision;
+        use num_complex::Complex;
+        type C64 = Complex<f64>;
+        type C32 = Complex<f32>;
+
+        struct K {
+            pts: Vec<[f64; 3]>,
+            boxes: Vec<Bounds>,
+        }
+        impl Entries<C64> for K {
+            fn entry(&self, i: usize, j: usize) -> C64 {
+                if i == j {
+                    return C64::new(6.0, 0.5);
+                }
+                let d = Bounds::point(self.pts[i]).gap(&Bounds::point(self.pts[j]));
+                C64::from_polar(1.0 / (d + 0.1), -1.5 * d)
+            }
+        }
+        impl BlockSource<C64> for K {
+            fn admissible(&self, r: usize, c: usize) -> bool {
+                r != c && self.boxes[r].apart(&self.boxes[c], 1.5)
+            }
+            fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C64>> {
+                cross(self, rows, cols, Bound::Relative(1e-6))
+            }
+        }
+
+        let mut pts = Vec::new();
+        for iy in 0..8 {
+            for ix in 0..8 {
+                pts.push([ix as f64 * 0.1, iy as f64 * 0.1, 0.0]);
+            }
+        }
+        let n = pts.len();
+        let supports: Vec<_> = pts.iter().map(|&p| Bounds::point(p)).collect();
+        let tree = ClusterTree::bisected(&supports, 16, Halving::Median).unwrap();
+        let boxes = tree.bounds(|u| supports[u]);
+        let h = HMatrix::<C64>::build_symmetric(&tree, &K { pts, boxes }).unwrap();
+        let f64_ldlt = h.ldlt(1e-6, 1e-12).unwrap();
+        let f32_ldlt = h.demoted().into_ldlt(1e-6, 1e-12).unwrap();
+
+        let scale: Vec<f64> = (0..n).map(|i| 0.25 + 0.03 * (i % 7) as f64).collect();
+        let s = 5usize;
+        let r: Vec<C64> = (0..n * s)
+            .map(|k| C64::new((k as f64 * 0.3).sin(), (k as f64 * 0.17).cos()))
+            .collect();
+        let init: Vec<C64> = (0..n * s)
+            .map(|k| C64::new((k as f64 * 0.2).cos(), -(k as f64 * 0.13).sin()))
+            .collect();
+
+        let low_in: Vec<C32> = (0..n * s).map(|k| (r[k] * scale[k % n]).demote()).collect();
+        let mut low_out = vec![C32::zero(); n * s];
+        f32_ldlt.apply_block(&low_in, &mut low_out, s, n).unwrap();
+        let ref_over: Vec<C64> = (0..n * s)
+            .map(|k| C64::promote(low_out[k]) * scale[k % n])
+            .collect();
+        let ref_add: Vec<C64> = init.iter().zip(&ref_over).map(|(&a, &b)| a + b).collect();
+
+        let fused_mp = SymmetricScaled::new(scale.clone(), MixedPrecision::new(f32_ldlt));
+        let mut z_over = vec![C64::new(99.0, -99.0); n * s];
+        fused_mp.apply_block(&r, &mut z_over, s, n).unwrap();
+        assert_eq!(z_over, ref_over);
+
+        let mut z_add = init.clone();
+        fused_mp.apply_block_add(&r, &mut z_add, s, n).unwrap();
+        assert_eq!(z_add, ref_add);
+        assert!(fused_mp.scratch.with(|slot| slot.is_none()));
+
+        let fused_f64 = SymmetricScaled::new(scale.clone(), f64_ldlt);
+        let mut z64_over = vec![C64::zero(); n * s];
+        fused_f64.apply_block(&r, &mut z64_over, s, n).unwrap();
+        let mut z64_add = init.clone();
+        fused_f64.apply_block_add(&r, &mut z64_add, s, n).unwrap();
+        for ((&a, &b), &c) in init.iter().zip(&z64_over).zip(&z64_add) {
+            assert_eq!(a + b, c);
+        }
+        assert!(fused_f64.scratch.with(|slot| slot.is_none()));
+
+        let fallback = SymmetricScaled::new(scale, crate::NoPreconditioner);
+        let mut z_fb = init.clone();
+        fallback.apply_block_add(&r, &mut z_fb, s, n).unwrap();
+        for k in 0..n * s {
+            let d = fallback.scale()[k % n];
+            let want = init[k] + r[k] * d * d;
+            assert!(
+                (z_fb[k] - want).norm() <= 64.0 * crate::test_constants::U64 * want.norm().max(1.0)
+            );
         }
     }
 
