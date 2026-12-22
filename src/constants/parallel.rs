@@ -95,6 +95,20 @@ pub const SOLVE_LEAF_COL_GROUP: usize = 16;
 /// Contract: timing (the split threshold does not depend on the thread count).
 pub const SOLVE_LEAF_COL_MIN: usize = 32;
 
+/// Maximum incoming `Op::Product` operations accumulated sequentially into one
+/// leaf spot of the static binary reduction tree before splitting across two
+/// parallel sub-spots combined by `Op::Combine` (1).
+/// Used by: `hmatrix::plan`.
+/// Why: grouping up to four products per reduction leaf keeps low-fan-in spots
+/// untouched in L1 cache and cuts temporary `Sum` spots and `Graph::run`
+/// spawns on high-fan-in spots while still shortening `K`-deep chains
+/// (`K = 16..150`) to `4 + ceil(log2(K / 4))` depth.
+/// Machine: measured on a 64-core AMD Ryzen Threadripper 9980X (`64x8`,
+/// `128x4`, `128x8`, `PA180b` and `PA180s`).
+/// Contract: rounding (static binary reduction tree shape, independent of the
+/// thread count).
+pub const REDUCTION_LEAF_PRODUCTS: usize = 4;
+
 /// Minimum row slabs targeted for a coupling schedule of a hierarchical
 /// triangular solve (1).
 /// Used by: `hmatrix::product`.

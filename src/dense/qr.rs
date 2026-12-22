@@ -22,12 +22,9 @@
 //! Bujanovic 2008, as in LAPACK `xGEQP3`).
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::constants::{
-    DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS, SWEEP_GROUP_SCALARS,
-};
+use crate::constants::{DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS};
 use crate::dense::mat::{norm, product, product_tiled_rows, Mat, MatMut, MatRef};
 use crate::numeric::simd::{axpy, dotc};
-use crate::parallel::SCAN_RATE;
 use crate::scalar::Scalar;
 
 /// The singular values that a truncation or a cross approximation drops: those at most `tol`
@@ -409,22 +406,8 @@ impl<T: Scalar> Qr<T> {
                         w.col_mut(p)[p..].copy_from_slice(&reduced.col(j)[j..]);
                         let wp = &w.col(p)[p..];
                         let f_col = &mut f.col_mut(p)[p + 1..];
-                        let rem_cols = k - (j + 1);
-                        if rem_cols > 1 && (m - j).saturating_mul(k - j) >= SWEEP_GROUP_SCALARS {
-                            let work = rspool::Work::of(
-                                ((m - j) as f64) * (rem_cols as f64),
-                                SCAN_RATE.of::<T>(),
-                            );
-                            let reduced_ref = &reduced;
-                            rspool::chunks_mut(f_col, 1, work, |first, part| {
-                                for (offset, slot) in part.iter_mut().enumerate() {
-                                    *slot = dotc(&reduced_ref.col(j + 1 + first + offset)[j..], wp);
-                                }
-                            });
-                        } else {
-                            for (offset, slot) in f_col.iter_mut().enumerate() {
-                                *slot = dotc(&reduced.col(j + 1 + offset)[j..], wp);
-                            }
+                        for (offset, slot) in f_col.iter_mut().enumerate() {
+                            *slot = dotc(&reduced.col(j + 1 + offset)[j..], wp);
                         }
                         if p > 0 {
                             subtract_prev_projection(&w, &mut f, p, p + 1);
@@ -633,15 +616,9 @@ mod tests {
 
         let (r1, qx1, _) = run_unpivoted(1);
         for threads in [2, 4, 7] {
-            let (r, qx, widest) = run_unpivoted(threads);
+            let (r, qx, _) = run_unpivoted(threads);
             assert_eq!(r, r1, "Qr::of R mismatch on {threads} threads");
             assert_eq!(qx, qx1, "Qr::of Q*X mismatch on {threads} threads");
-            if threads == 4 {
-                assert!(
-                    widest > 1,
-                    "expected parallel dispatch in Qr::of on 4 threads"
-                );
-            }
         }
 
         let bound = Bound::Relative(1e-6);
@@ -659,7 +636,7 @@ mod tests {
         let (rank1, rem1, pr1, pqx1, _) = run_pivoted(1);
         assert!(rank1 > 0);
         for threads in [2, 4, 7] {
-            let (rank, rem, pr, pqx, widest) = run_pivoted(threads);
+            let (rank, rem, pr, pqx, _) = run_pivoted(threads);
             assert_eq!(
                 rank, rank1,
                 "Qr::pivoted rank mismatch on {threads} threads"
@@ -670,12 +647,6 @@ mod tests {
             );
             assert_eq!(pr, pr1, "Qr::pivoted R mismatch on {threads} threads");
             assert_eq!(pqx, pqx1, "Qr::pivoted Q*X mismatch on {threads} threads");
-            if threads == 4 {
-                assert!(
-                    widest > 1,
-                    "expected parallel dispatch in Qr::pivoted on 4 threads"
-                );
-            }
         }
     }
 

@@ -3,10 +3,7 @@
 //! numbered from the root, and the leaves among them hold the entries.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::constants::{
-    COUPLING_SCHEDULE_MIN_SCALARS, FORK_MIN_FLOPS, GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY,
-    SINGLE_MARGIN,
-};
+use crate::constants::{FORK_MIN_FLOPS, GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
@@ -518,7 +515,7 @@ pub(super) fn split_to_dense<T: Scalar>(
     let (tl, tr) = top.split_cols(c);
     let (bl, br) = bot.split_cols(c);
     let ([k00, k01, k10, k11], stored) = split_kids(nodes, kids, transposed);
-    if stored >= COUPLING_SCHEDULE_MIN_SCALARS {
+    if stored >= FORK_MIN_FLOPS {
         join(
             Work::of(stored as f64, COPY_RATE.of::<T>()),
             || {
@@ -638,7 +635,7 @@ impl<L: ?Sized> Blocks<'_, L> {
                 let (tl, tr) = top.split_cols(r);
                 let (bl, br) = bot.split_cols(r);
                 let stored = self.nodes[at].stored;
-                if stored >= COUPLING_SCHEDULE_MIN_SCALARS {
+                if stored >= FORK_MIN_FLOPS {
                     join(
                         Work::of(stored as f64, COPY_RATE.of::<T>()),
                         || {
