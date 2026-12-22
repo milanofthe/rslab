@@ -35,9 +35,9 @@
 //! read without a lock, and written by the one task that holds no other
 //! use of the item beside it.
 
-use rspool::{chunks_mut, map_owned, ranges, scope, threads, Rate, Spawn, Work};
+use rspool::{chunks_mut, map_owned, ranges, scope, threads, Disjoint, Rate, Spawn, Work};
 
-use crate::constants::{COMPLEX_OPS, WAY_TIME_RISE};
+use crate::constants::{COMPLEX_OPS, SOLVE_RHS_TILE, TRSM_ROWS, WAY_TIME_RISE};
 
 #[derive(Debug)]
 pub(crate) struct PerScalar<X> {
@@ -103,15 +103,84 @@ pub(crate) fn par_columns_into<T: crate::scalar::Scalar>(
     });
 }
 
+#[inline]
+fn gather_strip<T: crate::scalar::Scalar, const W: usize>(
+    x: &[T],
+    order: &[usize],
+    out: &Disjoint<'_, T>,
+    n: usize,
+    c0: usize,
+    rows: std::ops::Range<usize>,
+    transform: &(impl Fn(usize, T) -> T + Sync),
+) {
+    let ord = &order[rows.clone()];
+    let x_cols: [&[T]; W] = std::array::from_fn(|k| &x[(c0 + k) * n..(c0 + k + 1) * n]);
+    // SAFETY: columns `c0..c0 + W` and `rows` are disjoint across all
+    // strips, row tiles, and lanes `k` in `0..W`.
+    let mut dst_cols: [&mut [T]; W] = std::array::from_fn(|k| unsafe {
+        let base = (c0 + k) * n;
+        out.range(base + rows.start..base + rows.end)
+    });
+    for dst in &dst_cols {
+        assert_eq!(dst.len(), ord.len());
+    }
+    for (i, &row) in ord.iter().enumerate() {
+        for (dst, src) in dst_cols.iter_mut().zip(&x_cols) {
+            dst[i] = transform(row, src[row]);
+        }
+    }
+}
+
 pub(crate) fn gather_columns_into<T: crate::scalar::Scalar>(
     x: &[T],
     order: &[usize],
     out: &mut [T],
     transform: impl Fn(usize, T) -> T + Sync,
 ) {
-    par_columns_into(x, out, order.len(), |src, dst| {
-        for (slot, &row) in dst.iter_mut().zip(order) {
-            *slot = transform(row, src[row]);
+    debug_assert_eq!(x.len(), out.len());
+    let n = order.len();
+    if n == 0 || out.is_empty() {
+        return;
+    }
+    debug_assert!(out.len().is_multiple_of(n));
+    let cols = out.len() / n;
+    if cols == 0 {
+        return;
+    }
+    let col_strips = cols.div_ceil(SOLVE_RHS_TILE);
+    let row_tiles = n.div_ceil(TRSM_ROWS);
+    let total_tiles = col_strips * row_tiles;
+    let work = Work::of(out.len() as f64, SCAN_RATE.of::<T>());
+    let out = Disjoint::new(out);
+    ranges(total_tiles, work, |r| {
+        let mut tile = r.start;
+        while tile < r.end {
+            let strip = tile / row_tiles;
+            let rt_start = tile % row_tiles;
+            let strip_end = (strip + 1) * row_tiles;
+            let rt_end_tile = r.end.min(strip_end);
+            let rt_end = rt_end_tile - strip * row_tiles;
+
+            let c0 = strip * SOLVE_RHS_TILE;
+            let c1 = (c0 + SOLVE_RHS_TILE).min(cols);
+            let r0 = rt_start * TRSM_ROWS;
+            let r1 = (rt_end * TRSM_ROWS).min(n);
+            let rows = r0..r1;
+
+            match c1 - c0 {
+                SOLVE_RHS_TILE => {
+                    gather_strip::<T, SOLVE_RHS_TILE>(x, order, &out, n, c0, rows, &transform);
+                }
+                1 => gather_strip::<T, 1>(x, order, &out, n, c0, rows, &transform),
+                2 => gather_strip::<T, 2>(x, order, &out, n, c0, rows, &transform),
+                3 => gather_strip::<T, 3>(x, order, &out, n, c0, rows, &transform),
+                _ => {
+                    for c in c0..c1 {
+                        gather_strip::<T, 1>(x, order, &out, n, c, rows.clone(), &transform);
+                    }
+                }
+            }
+            tile = rt_end_tile;
         }
     });
 }
@@ -376,6 +445,77 @@ impl Fastest {
     }
 }
 
+pub(crate) type Cont<'s> = Box<dyn FnOnce(&dyn Spawn<'s>) + Send + 's>;
+
+pub(crate) fn cont<'s>(f: impl FnOnce(&dyn Spawn<'s>) + Send + 's) -> Cont<'s> {
+    Box::new(f)
+}
+
+pub(crate) fn spawn<'s>(sc: &dyn Spawn<'s>, f: impl FnOnce(&dyn Spawn<'s>) + Send + 's) {
+    sc.spawn(Box::new(f));
+}
+
+pub(crate) struct JoinLatch<'s> {
+    remaining: std::sync::atomic::AtomicUsize,
+    then: std::sync::Mutex<Option<Cont<'s>>>,
+}
+
+impl<'s> JoinLatch<'s> {
+    pub(crate) fn new(count: usize, then: Cont<'s>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(JoinLatch {
+            remaining: std::sync::atomic::AtomicUsize::new(count),
+            then: std::sync::Mutex::new(Some(then)),
+        })
+    }
+
+    pub(crate) fn arrive(&self, sc: &dyn Spawn<'s>) {
+        if self
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            let then = self.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(then) = then {
+                then(sc);
+            }
+        }
+    }
+}
+
+pub(crate) struct ErrorSlot<E> {
+    failed: std::sync::atomic::AtomicBool,
+    error: std::sync::Mutex<Option<E>>,
+}
+
+impl<E> ErrorSlot<E> {
+    pub(crate) fn new() -> Self {
+        ErrorSlot {
+            failed: std::sync::atomic::AtomicBool::new(false),
+            error: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn record(&self, err: E) {
+        self.failed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(err);
+    }
+
+    pub(crate) fn finish(self) -> Result<(), E> {
+        self.error
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(Ok(()), Err)
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct FreeTestPool {
     threads: usize,
@@ -480,5 +620,41 @@ mod tests {
             .expect("the way that stays slower is replaced");
         assert!(runs > 1, "replaced after {runs} slow runs");
         assert_eq!(f.next(2), 0, "another number of threads measures anew");
+    }
+
+    #[test]
+    fn gather_columns_into_parallelizes_sub_column_and_is_bit_identical() {
+        for &(n, cols) in &[
+            (1, 1),
+            (17, 3),
+            (256, 4),
+            (257, 5),
+            (600, 1),
+            (600, 7),
+            (1024, 13),
+        ] {
+            let order: Vec<usize> = (0..n).map(|i| (i * 7 + 3) % n).collect();
+            let x: Vec<f64> = (0..n * cols).map(|k| (k as f64) * 0.25 - 1.5).collect();
+            let mut expected = vec![0.0f64; n * cols];
+            for c in 0..cols {
+                for (i, &row) in order.iter().enumerate() {
+                    expected[c * n + i] = x[c * n + row] * ((row + 1) as f64);
+                }
+            }
+            for threads in [1, 4] {
+                let pool = std::sync::Arc::new(FreeTestPool::new(threads));
+                let mut out = vec![0.0f64; n * cols];
+                rspool::install(pool.clone(), || {
+                    gather_columns_into(&x, &order, &mut out, |row, v| v * ((row + 1) as f64));
+                });
+                assert_eq!(out, expected, "n={n}, cols={cols}, threads={threads}");
+                if threads == 4 && n >= 2 * TRSM_ROWS && cols == 1 {
+                    assert!(
+                        pool.widest() > 1,
+                        "expected sub-column parallelism for n={n}, cols={cols}"
+                    );
+                }
+            }
+        }
     }
 }

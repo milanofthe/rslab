@@ -12,23 +12,23 @@
 //! DAG order so the factors are independent of the thread count.
 //! <https://github.com/milanofthe/rslab/issues/452>
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
+use crate::constants::INVERT_Y_FACTOR;
 use crate::dense::ldlt::Ldlt;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::Ordered;
+use crate::parallel::{cont, spawn, Cont, ErrorSlot, JoinLatch, Ordered};
 use crate::scalar::Scalar;
 use rspool::{map, scope, Spawn, Work};
 
 use super::low_rank::LowRank;
 use super::lu::{
-    execute_plan, leaf_pivot, lock, run_h1_elimination, sweep_store, BlockKind, ElimKernel,
-    ElimWork, FactorBlocks, FactorInput, FactorStore, H1Store, LeafSweep, SplitPlan, SumTable,
-    SweepRule, SweepState,
+    execute_plan, leaf_pivot, run_h1_elimination, sweep_store, BlockKind, ElimKernel, ElimWork,
+    FactorBlocks, FactorInput, FactorStore, H1Store, LeafSweep, SplitPlan, SumTable, SweepRule,
+    SweepState,
 };
 use super::matrix::{Blocks, HMatrix, Kind, Leaf, Leaves, Node, APPLY_RATE};
 use super::plan::{for_each_quad, Op, Plan, Side, NONE};
@@ -533,43 +533,9 @@ impl<T: Scalar> HLdlt<T> {
         });
         let squares: f64 = init_x.iter().map(|(_, sq)| *sq).sum();
         let x_bound = Bound::Absolute(tol * (squares / n.max(1) as f64).sqrt());
-        let y_bound = Bound::Relative(tol).halved();
-
-        let u_overrides: Vec<Option<Leaf<T>>> = if tol > 0.0 {
-            let trunc_ops: f64 = self
-                .inner
-                .leaves
-                .iter()
-                .map(|l| match l {
-                    Leaf::LowRank(lr) => l.stored() as f64 * lr.rank().max(1) as f64,
-                    Leaf::Dense(_) => 0.0,
-                })
-                .sum();
-            let work_trunc = Work::of(trunc_ops, APPLY_RATE.of::<T>());
-            let results = map(self.inner.leaves.len(), work_trunc, |leaf| {
-                if let Leaf::LowRank(lr) = &self.inner.leaves[leaf] {
-                    if lr.rank() > 0 {
-                        let truncated = lr.truncated_copy(y_bound)?;
-                        if truncated.rank() < lr.rank() {
-                            return Ok::<_, RslabError>(Some(Leaf::LowRank(truncated)));
-                        }
-                    }
-                }
-                Ok(None)
-            });
-            let mut overrides = Vec::with_capacity(results.len());
-            for item in results {
-                overrides.push(item?);
-            }
-            overrides
-        } else {
-            Vec::new()
-        };
-        let u_leaves = TruncatedLeaves {
-            base: &self.inner.leaves,
-            overrides: u_overrides,
-        };
-        let node_work = compute_node_work(&self.inner.nodes, &u_leaves, &self.inner.pivots);
+        let y_bound = Bound::Absolute(tol * INVERT_Y_FACTOR);
+        let node_work =
+            compute_node_work(&self.inner.nodes, &self.inner.leaves, &self.inner.pivots);
 
         let node_dims: Vec<(usize, usize)> = self
             .inner
@@ -587,7 +553,7 @@ impl<T: Scalar> HLdlt<T> {
             let ctx = InvertCtx {
                 nodes: &self.inner.nodes,
                 node_work: &node_work,
-                u_leaves: &u_leaves,
+                u_leaves: &self.inner.leaves,
                 pivots: &self.inner.pivots,
                 x_leaves: &x_leaves,
                 y_leaves: &y_leaves,
@@ -595,8 +561,7 @@ impl<T: Scalar> HLdlt<T> {
                 y_sums: SumTable::new(node_dims),
                 x_bound,
                 y_bound,
-                failed: AtomicBool::new(false),
-                error: Mutex::new(None),
+                errors: ErrorSlot::new(),
             };
             let root_ops = node_work.first().copied().unwrap_or(0.0) * (n as f64).log2().max(1.0);
             let root_work = Work::of(root_ops, APPLY_RATE.of::<T>());
@@ -606,7 +571,6 @@ impl<T: Scalar> HLdlt<T> {
             ctx.finish()?;
         }
         drop(y_leaves);
-        drop(u_leaves);
         let mut x_final = x_leaves.into_inner();
         let half = T::from_real(0.5);
         for (leaf, place) in x_final.iter_mut().zip(&self.inner.places) {
@@ -633,24 +597,10 @@ impl<T: Scalar> HLdlt<T> {
     }
 }
 
-struct TruncatedLeaves<'a, T> {
-    base: &'a [Leaf<T>],
-    overrides: Vec<Option<Leaf<T>>>,
-}
-
-impl<T: Scalar> Leaves<T> for TruncatedLeaves<'_, T> {
-    fn get(&self, leaf: usize) -> &Leaf<T> {
-        self.overrides
-            .get(leaf)
-            .and_then(|o| o.as_ref())
-            .unwrap_or(&self.base[leaf])
-    }
-}
-
 struct InvertCtx<'a, T> {
     nodes: &'a [Node],
     node_work: &'a [f64],
-    u_leaves: &'a TruncatedLeaves<'a, T>,
+    u_leaves: &'a [Leaf<T>],
     pivots: &'a [OnceLock<Ldlt<T>>],
     x_leaves: &'a Ordered<Leaf<T>>,
     y_leaves: &'a Ordered<Leaf<T>>,
@@ -658,13 +608,12 @@ struct InvertCtx<'a, T> {
     y_sums: SumTable<T>,
     x_bound: Bound,
     y_bound: Bound,
-    failed: AtomicBool,
-    error: Mutex<Option<RslabError>>,
+    errors: ErrorSlot<RslabError>,
 }
 
-fn compute_node_work<T: Scalar, L: Leaves<T> + ?Sized>(
+fn compute_node_work<T: Scalar>(
     nodes: &[Node],
-    leaves: &L,
+    leaves: &[Leaf<T>],
     pivots: &[OnceLock<Ldlt<T>>],
 ) -> Vec<f64> {
     let mut work = vec![0.0_f64; nodes.len()];
@@ -675,7 +624,7 @@ fn compute_node_work<T: Scalar, L: Leaves<T> + ?Sized>(
                     let n = nodes[at].rows as f64;
                     n * n * n
                 } else {
-                    match leaves.get(leaf) {
+                    match &leaves[leaf] {
                         Leaf::Dense(m) => {
                             let (r, c) = (m.rows() as f64, m.cols() as f64);
                             r * c * r.min(c)
@@ -715,38 +664,6 @@ fn clear_subtree_leaves<T: Scalar>(nodes: &[Node], leaves: &Ordered<Leaf<T>>, at
 
 fn worth_fork<T: Scalar>(ops: f64) -> bool {
     Work::of(ops, APPLY_RATE.of::<T>()).width(2) >= 2
-}
-
-type Cont<'s> = Box<dyn FnOnce(&dyn Spawn<'s>) + Send + 's>;
-
-fn cont<'s>(f: impl FnOnce(&dyn Spawn<'s>) + Send + 's) -> Cont<'s> {
-    Box::new(f)
-}
-
-fn spawn<'s>(sc: &dyn Spawn<'s>, f: impl FnOnce(&dyn Spawn<'s>) + Send + 's) {
-    sc.spawn(Box::new(f));
-}
-
-struct JoinLatch<'s> {
-    remaining: AtomicUsize,
-    then: Mutex<Option<Cont<'s>>>,
-}
-
-impl<'s> JoinLatch<'s> {
-    fn new(count: usize, then: Cont<'s>) -> Arc<Self> {
-        Arc::new(JoinLatch {
-            remaining: AtomicUsize::new(count),
-            then: Mutex::new(Some(then)),
-        })
-    }
-
-    fn arrive(&self, sc: &dyn Spawn<'s>) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(then) = lock(&self.then).take() {
-                then(sc);
-            }
-        }
-    }
 }
 
 fn node_children(nodes: &[Node], at: usize, transposed: bool) -> Option<[(usize, bool); 4]> {
@@ -959,8 +876,7 @@ struct AccumParams<'a, T, LL: ?Sized, RL: ?Sized> {
     alpha: T,
     sums: &'a SumTable<T>,
     bound: Bound,
-    failed: &'a AtomicBool,
-    error: &'a Mutex<Option<RslabError>>,
+    errors: &'a ErrorSlot<RslabError>,
 }
 
 impl<T: Copy, LL: ?Sized, RL: ?Sized> Clone for AccumParams<'_, T, LL, RL> {
@@ -977,12 +893,11 @@ where
     RL: Leaves<T> + ?Sized,
 {
     fn is_failed(self) -> bool {
-        self.failed.load(Ordering::Relaxed)
+        self.errors.is_failed()
     }
 
     fn record_err(self, err: RslabError) {
-        self.failed.store(true, Ordering::Relaxed);
-        lock(self.error).get_or_insert(err);
+        self.errors.record(err);
     }
 
     fn add_leaf_product(
@@ -1176,19 +1091,15 @@ fn flush_sums_serial<T: Scalar>(
 
 impl<T: Scalar> InvertCtx<'_, T> {
     fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::Relaxed)
+        self.errors.is_failed()
     }
 
     fn record_err(&self, err: RslabError) {
-        self.failed.store(true, Ordering::Relaxed);
-        lock(&self.error).get_or_insert(err);
+        self.errors.record(err);
     }
 
     fn finish(self) -> Result<(), RslabError> {
-        match self.error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.errors.finish()
     }
 
     fn accum_params<'a, LL: ?Sized, RL: ?Sized>(
@@ -1206,12 +1117,11 @@ impl<T: Scalar> InvertCtx<'_, T> {
             alpha: -T::one(),
             sums,
             bound,
-            failed: &self.failed,
-            error: &self.error,
+            errors: &self.errors,
         }
     }
 
-    fn y_params(&self) -> AccumParams<'_, T, TruncatedLeaves<'_, T>, Ordered<Leaf<T>>> {
+    fn y_params(&self) -> AccumParams<'_, T, [Leaf<T>], Ordered<Leaf<T>>> {
         self.accum_params(self.u_leaves, self.y_leaves, &self.y_sums, self.y_bound)
     }
 
@@ -1296,7 +1206,7 @@ impl<T: Scalar> InvertCtx<'_, T> {
             (_, Kind::Leaf(leaf)) => {
                 // SAFETY: exclusive ownership of y_leaves[leaf] during solve_lt(block).
                 let held = unsafe { self.y_leaves.write(leaf) };
-                *held = self.u_leaves.get(leaf).clone();
+                *held = self.u_leaves[leaf].clone();
                 if let Some(sum) = self.y_sums.take(block) {
                     sum.add_to(held, self.y_bound)?;
                 }

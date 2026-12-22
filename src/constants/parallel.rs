@@ -75,6 +75,58 @@ pub const SWEEP_GROUP_SCALARS: usize = 128_000;
 /// the thread count.
 pub const SWEEP_GROUP_COLS: usize = 2;
 
+/// Minimum row slabs targeted for a coupling schedule of a hierarchical
+/// triangular solve (1).
+/// Used by: `hmatrix::product`.
+/// Why: 64 is a power of two that divides 1, 2, 4, 8, 16, 32 and 64 threads
+/// evenly without leaving 16 of 64 cores idle on large coupling blocks, while
+/// leaving [`PRODUCT_SLABS_MIN`] unchanged for standalone `HMatrix` products.
+/// Machine: measured on a 64-core AMD Ryzen Threadripper 9980X (`128x8`
+/// complex `f32` `HLdlt`, 64 and 96 right-hand sides).
+/// Contract: rounding (slab cut boundaries for coupling schedules), not on
+/// the thread count.
+pub const COUPLING_SLABS_MIN: usize = 64;
+
+/// Minimum right-hand-side columns per panel when splitting a coupling
+/// schedule with fewer than [`COUPLING_SLABS_MIN`] row slabs across columns
+/// (columns).
+/// Used by: `hmatrix::product`.
+/// Why: coupling blocks with fewer than 64 row slabs are L2/L3-resident
+/// (under 2 MiB) and otherwise leave 32 to 56 of 64 cores idle; splitting
+/// across column panels of at least 4 columns saturates all 64 cores in one
+/// parallel section while keeping SIMD GEMM width efficient.
+/// Machine: measured on a 64-core AMD Ryzen Threadripper 9980X (`128x4` and
+/// `128x8` complex `f32` `HLdlt`, 16, 64 and 96 right-hand sides).
+/// Contract: timing (each column is independent of the panel split and of
+/// the thread count).
+pub const COUPLING_PANEL_MIN_COLS: usize = 4;
+
+/// Ratio between the dimensionless absolute truncation bound of the
+/// intermediate triangular-solve factor `Y = L^{-T} U` and the caller's
+/// inverse tolerance `tol` in `HLdlt::invert` (1).
+/// Used by: `hmatrix::ldlt`.
+/// Why: `Y` is dimensionless (`diag(L^{-T}) = I`), so an absolute Frobenius
+/// bound `tol * INVERT_Y_FACTOR` is invariant to the matrix scale while
+/// keeping intermediate `Y` errors well below `tol` across deep H-trees and
+/// truncating negligible far-field `Y` blocks.
+/// Machine: measured on a 64-core AMD Ryzen Threadripper 9980X (`64x8`,
+/// `128x4` and `PA180s` complex `f32` `HLdlt::invert`).
+/// Contract: rounding (intermediate truncation accuracy in `HLdlt::invert`),
+/// not on the thread count.
+pub const INVERT_Y_FACTOR: f64 = 0.01;
+
+/// Minimum number of right-hand-side columns to parallelize the diagonal
+/// pass of `FactorBlocks::apply_passes` across columns instead of diagonal
+/// leaves (columns).
+/// Used by: `hmatrix::lu`.
+/// Why: at 32 or more right-hand sides, column-parallel execution gives
+/// contiguous L1/L2 streaming with zero cross-core false sharing across
+/// unaligned leaf row counts, whereas fewer right-hand sides keep full
+/// thread width by splitting across diagonal leaves.
+/// Machine: measured on a 64-core AMD Ryzen Threadripper 9980X.
+/// Contract: timing (does not depend on the thread count).
+pub const DIAG_COL_PARALLEL_MIN_COLS: usize = 32;
+
 /// Minimum scalar-column work (`stored * cols`) for which an off-diagonal
 /// coupling block of an H-LU solve dispatches through its prebuilt slab
 /// schedule instead of direct serial block recursion (scalars).

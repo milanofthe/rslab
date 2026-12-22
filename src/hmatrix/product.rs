@@ -11,8 +11,12 @@
 //! part as it is applied.
 //! <https://github.com/milanofthe/rslab/issues/341>
 
-use crate::constants::{DENSE_LU_BLOCK, PRODUCT_SLABS_MIN, PRODUCT_SLAB_SCALARS};
+use crate::constants::{
+    COUPLING_PANEL_MIN_COLS, COUPLING_SLABS_MIN, DENSE_LU_BLOCK, PRODUCT_SLABS_MIN,
+    PRODUCT_SLAB_SCALARS,
+};
 use crate::dense::mat::{gemm, MatMut, MatRef};
+use crate::parallel::Scratch;
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, Work};
 
@@ -46,6 +50,7 @@ pub(super) struct Schedule {
     ahead_at: Vec<usize>,
     work: f64,
     work_ahead: f64,
+    col_split: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -232,6 +237,7 @@ impl<L> Blocks<'_, L> {
     {
         let (rank, columns) = (self.leaves[apply.leaf].rank(), x.cols());
         if rank == 0 {
+            inner.fill(T::zero());
             return;
         }
         if let Some(right) = self.leaves[apply.leaf].lent(apply.transposed, Part::Right, wide) {
@@ -244,6 +250,8 @@ impl<L> Blocks<'_, L> {
                 x.sub(start, len, 0, columns),
                 T::one(),
             );
+        } else {
+            inner.fill(T::zero());
         }
     }
 
@@ -278,10 +286,12 @@ impl<L> Blocks<'_, L> {
         let held = match projection {
             Some(held) => held,
             None => {
-                inner.clear();
-                inner.resize(rank * x.cols(), T::zero());
-                self.project(apply, x, wide, inner);
-                MatRef::from_col_major(inner, rank, x.cols())
+                let need = rank * x.cols();
+                if inner.len() < need {
+                    inner.resize(need, T::zero());
+                }
+                self.project(apply, x, wide, &mut inner[..need]);
+                MatRef::from_col_major(&inner[..need], rank, x.cols())
             }
         };
         if let Some(left) =
@@ -292,7 +302,11 @@ impl<L> Blocks<'_, L> {
     }
 }
 
-fn cuts(rows: usize, spans: impl Iterator<Item = (usize, usize, f64)>) -> Vec<usize> {
+fn cuts(
+    rows: usize,
+    spans: impl Iterator<Item = (usize, usize, f64)>,
+    slabs_min: usize,
+) -> Vec<usize> {
     let (mut slope, mut starts, mut total) = (vec![0.0; rows + 1], vec![false; rows], 0.0);
     for (start, len, work) in spans.filter(|&(_, len, _)| len > 0) {
         slope[start] += work / len as f64;
@@ -303,9 +317,9 @@ fn cuts(rows: usize, spans: impl Iterator<Item = (usize, usize, f64)>) -> Vec<us
     if total == 0.0 {
         return vec![0, rows];
     }
-    let of_a_slab = (total / PRODUCT_SLABS_MIN as f64).min(PRODUCT_SLAB_SCALARS as f64);
+    let of_a_slab = (total / slabs_min as f64).min(PRODUCT_SLAB_SCALARS as f64);
     let share = |slab: usize| slab as f64 * of_a_slab;
-    let fine = starts.iter().filter(|&&s| s).count() < PRODUCT_SLABS_MIN;
+    let fine = starts.iter().filter(|&&s| s).count() < slabs_min;
     let (mut cuts, mut done, mut rate, mut next) = (vec![0], 0.0, 0.0, 1);
     for row in 0..rows {
         let can_cut = if fine {
@@ -344,7 +358,15 @@ impl Schedule {
             leaf,
             transposed: true,
         });
-        Self::build(rows, (0, 0), places, leaves, direct.chain(mirror))
+        Self::build(
+            rows,
+            (0, 0),
+            places,
+            leaves,
+            direct.chain(mirror),
+            PRODUCT_SLABS_MIN,
+            false,
+        )
     }
 
     pub(super) fn for_leaves<T: Scalar, L: Entry<T>>(
@@ -356,7 +378,15 @@ impl Schedule {
         transposed: bool,
     ) -> Self {
         let applies = subset.iter().map(|&leaf| Apply { leaf, transposed });
-        Self::build(rows, origin, places, leaves, applies)
+        Self::build(
+            rows,
+            origin,
+            places,
+            leaves,
+            applies,
+            COUPLING_SLABS_MIN,
+            true,
+        )
     }
 
     fn build<T: Scalar, L: Entry<T>>(
@@ -365,6 +395,8 @@ impl Schedule {
         places: &[Place],
         leaves: &[L],
         applies: impl Iterator<Item = Apply>,
+        slabs_min: usize,
+        col_split: bool,
     ) -> Self {
         let blocks = Blocks {
             row_origin,
@@ -380,21 +412,24 @@ impl Schedule {
             let (start, len) = blocks.onto::<T>(*apply);
             (start, len, stored(apply))
         };
-        let cuts = cuts(rows, applies.iter().map(span));
+        let cuts = cuts(rows, applies.iter().map(span), slabs_min);
         let slab = |ends: &[usize]| Slab {
             start: ends[0],
             len: ends[1] - ends[0],
             applies: Vec::new(),
         };
         let mut slabs: Vec<Slab> = cuts.windows(2).map(slab).collect();
-        let (mut ahead, mut work, mut work_ahead) = (Vec::new(), 0.0, 0.0);
+        let (mut ahead, mut ahead_work, mut work, mut work_ahead) =
+            (Vec::new(), Vec::new(), 0.0, 0.0);
         for apply in applies {
             let (start, len) = blocks.onto::<T>(apply);
             let first = cuts.partition_point(|&cut| cut <= start) - 1;
             let last = cuts.partition_point(|&cut| cut < start + len) - 1;
             let projected = (first < last && leaves[apply.leaf].factored()).then(|| {
-                work_ahead += (leaves[apply.leaf].rank() * blocks.from::<T>(apply).1) as f64;
+                let w = leaves[apply.leaf].rank() * blocks.from::<T>(apply).1;
+                work_ahead += w as f64;
                 ahead.push(apply);
+                ahead_work.push(w);
                 ahead.len() - 1
             });
             work += stored(&apply);
@@ -402,6 +437,23 @@ impl Schedule {
                 slab.applies.push((apply, projected));
             }
         }
+        if ahead.len() > 1 {
+            let mut order: Vec<usize> = (0..ahead.len()).collect();
+            order.sort_by(|&a, &b| ahead_work[b].cmp(&ahead_work[a]));
+            let mut remap = vec![0; ahead.len()];
+            for (new_idx, &old_idx) in order.iter().enumerate() {
+                remap[old_idx] = new_idx;
+            }
+            ahead = order.into_iter().map(|idx| ahead[idx]).collect();
+            for slab in &mut slabs {
+                for (_, cut) in &mut slab.applies {
+                    if let Some(old) = cut {
+                        *old = remap[*old];
+                    }
+                }
+            }
+        }
+        let work = (work - work_ahead).max(0.0);
         let ranks = ahead.iter().map(|apply: &Apply| leaves[apply.leaf].rank());
         let ahead_at = std::iter::once(0)
             .chain(ranks.scan(0, |before, rank| {
@@ -417,6 +469,7 @@ impl Schedule {
             ahead_at,
             work,
             work_ahead,
+            col_split,
         }
     }
 
@@ -436,6 +489,30 @@ impl Schedule {
         x: MatRef<'_, T>,
         y: MatMut<'_, T>,
     ) {
+        self.apply_add_core(places, leaves, alpha, x, y, None);
+    }
+
+    pub(super) fn apply_add_in<T: Scalar, L: Entry<T>>(
+        &self,
+        places: &[Place],
+        leaves: &[L],
+        alpha: T,
+        x: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+        ahead_scratch: &Scratch<Vec<T>>,
+    ) {
+        self.apply_add_core(places, leaves, alpha, x, y, Some(ahead_scratch));
+    }
+
+    fn apply_add_core<T: Scalar, L: Entry<T>>(
+        &self,
+        places: &[Place],
+        leaves: &[L],
+        alpha: T,
+        x: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+        ahead_scratch: Option<&Scratch<Vec<T>>>,
+    ) {
         let blocks = Blocks {
             row_origin: self.row_origin,
             col_origin: self.col_origin,
@@ -443,60 +520,163 @@ impl Schedule {
             leaves,
         };
         let columns = x.cols();
-        let rate = APPLY_RATE.of::<T>();
-        let held = if self.ahead.is_empty() {
-            Vec::new()
-        } else {
-            let mut held = vec![T::zero(); self.ahead() * columns];
+        if self.ahead.is_empty() {
+            self.apply_slabs(&blocks, alpha, x, y, &[]);
+            return;
+        }
+        let need = self.ahead() * columns;
+        let run_ahead = |held: &mut [T]| {
             let mut parts: Vec<&mut [T]> = Vec::with_capacity(self.ahead.len());
-            let mut rest = &mut held[..];
+            let mut rest = held;
             for ends in self.ahead_at.windows(2) {
                 let (part, after) = rest.split_at_mut((ends[1] - ends[0]) * columns);
                 parts.push(part);
                 rest = after;
             }
             let flops = self.work_ahead * columns as f64;
-            chunks_mut(&mut parts, 1, Work::of(flops, rate), |first, chunk| {
-                let mut wide = Vec::new();
-                for (inner, &apply) in chunk.iter_mut().zip(&self.ahead[first..]) {
-                    blocks.project(apply, x, &mut wide, inner);
+            chunks_mut(
+                &mut parts,
+                1,
+                Work::of(flops, APPLY_RATE.of::<T>()),
+                |first, chunk| {
+                    let mut wide = Vec::new();
+                    for (inner, &apply) in chunk.iter_mut().zip(&self.ahead[first..]) {
+                        blocks.project(apply, x, &mut wide, inner);
+                    }
+                },
+            );
+        };
+        if let Some(scratch) = ahead_scratch {
+            scratch.with(|buf| {
+                if buf.len() < need {
+                    buf.resize(need, T::zero());
+                }
+                let held = &mut buf[..need];
+                run_ahead(held);
+                self.apply_slabs(&blocks, alpha, x, y, held);
+            });
+        } else {
+            let mut held = vec![T::zero(); need];
+            run_ahead(&mut held);
+            self.apply_slabs(&blocks, alpha, x, y, &held);
+        }
+    }
+
+    fn apply_slabs<T: Scalar, L: Entry<T>>(
+        &self,
+        blocks: &Blocks<'_, L>,
+        alpha: T,
+        x: MatRef<'_, T>,
+        y: MatMut<'_, T>,
+        held: &[T],
+    ) {
+        let columns = x.cols();
+        let rate = APPLY_RATE.of::<T>();
+        let flops = self.work * columns as f64;
+        let n_slabs = self.slabs.len();
+        let n_panels =
+            if self.col_split && n_slabs > 0 && n_slabs < COUPLING_SLABS_MIN && columns > 1 {
+                COUPLING_SLABS_MIN
+                    .div_ceil(n_slabs)
+                    .min(columns.div_ceil(COUPLING_PANEL_MIN_COLS))
+                    .max(1)
+            } else {
+                1
+            };
+        if n_panels > 1 {
+            let mut tasks: Vec<(usize, usize, usize, MatMut<'_, T>)> =
+                Vec::with_capacity(n_slabs * n_panels);
+            let mut rest = y;
+            for (slab_idx, slab) in self.slabs.iter().enumerate() {
+                let (mut band, below) = rest.split_rows(slab.len);
+                rest = below;
+                let mut col_start = 0;
+                let mut rem = columns;
+                for p in 0..n_panels {
+                    let nc = rem.div_ceil(n_panels - p);
+                    let (panel, tail) = if p + 1 < n_panels {
+                        band.split_cols(nc)
+                    } else {
+                        (band, MatMut::from_col_major(&mut [], 0, 0))
+                    };
+                    tasks.push((slab_idx, col_start, nc, panel));
+                    band = tail;
+                    col_start += nc;
+                    rem -= nc;
+                }
+            }
+            chunks_mut(&mut tasks, 1, Work::of(flops, rate), |_, chunk| {
+                let mut scratch = (Vec::new(), Vec::new());
+                for (slab_idx, col_start, col_len, output) in chunk {
+                    let slab = &self.slabs[*slab_idx];
+                    let x_sub = x.sub(0, x.rows(), *col_start, *col_len);
+                    self.apply_slab(
+                        (blocks, slab),
+                        alpha,
+                        x_sub,
+                        output.rb_mut(),
+                        (held, columns, *col_start, *col_len),
+                        &mut scratch,
+                    );
                 }
             });
-            held
-        };
-        let projection = |at: usize| {
-            let (from, rank) = (self.ahead_at[at], self.ahead_at[at + 1] - self.ahead_at[at]);
-            MatRef::from_col_major(&held[from * columns..][..rank * columns], rank, columns)
-        };
-        let mut outputs = Vec::with_capacity(self.slabs.len());
+            return;
+        }
+        let mut outputs = Vec::with_capacity(n_slabs);
         let mut rest = y;
         for slab in &self.slabs {
             let (output, below) = rest.split_rows(slab.len);
             outputs.push(output);
             rest = below;
         }
-        let flops = self.work * columns as f64;
         chunks_mut(&mut outputs, 1, Work::of(flops, rate), |first, part| {
             let mut scratch = (Vec::new(), Vec::new());
             for (output, slab) in part.iter_mut().zip(&self.slabs[first..]) {
-                for &(apply, cut) in &slab.applies {
-                    let (start, len) = blocks.onto::<T>(apply);
-                    let (lo, hi) = (
-                        start.max(slab.start),
-                        (start + len).min(slab.start + slab.len),
-                    );
-                    let onto = output.rb_mut().sub(lo - slab.start, hi - lo, 0, columns);
-                    let held = cut.map(projection);
-                    blocks.apply_add(
-                        (apply, alpha),
-                        (lo - start, hi - lo),
-                        held,
-                        x,
-                        onto,
-                        &mut scratch,
-                    );
-                }
+                self.apply_slab(
+                    (blocks, slab),
+                    alpha,
+                    x,
+                    output.rb_mut(),
+                    (held, columns, 0, columns),
+                    &mut scratch,
+                );
             }
         });
+    }
+
+    fn apply_slab<T: Scalar, L: Entry<T>>(
+        &self,
+        (blocks, slab): (&Blocks<'_, L>, &Slab),
+        alpha: T,
+        x: MatRef<'_, T>,
+        mut output: MatMut<'_, T>,
+        (held, total_columns, col_start, col_len): (&[T], usize, usize, usize),
+        scratch: &mut (Vec<T>, Vec<T>),
+    ) {
+        for &(apply, cut) in &slab.applies {
+            let (start, len) = blocks.onto::<T>(apply);
+            let (lo, hi) = (
+                start.max(slab.start),
+                (start + len).min(slab.start + slab.len),
+            );
+            let onto = output.rb_mut().sub(lo - slab.start, hi - lo, 0, col_len);
+            let proj = cut.map(|at| {
+                let (from, rank) = (self.ahead_at[at], self.ahead_at[at + 1] - self.ahead_at[at]);
+                MatRef::from_col_major(
+                    &held[from * total_columns..][..rank * total_columns],
+                    rank,
+                    total_columns,
+                )
+                .sub(0, rank, col_start, col_len)
+            });
+            blocks.apply_add(
+                (apply, alpha),
+                (lo - start, hi - lo),
+                proj,
+                x,
+                onto,
+                scratch,
+            );
+        }
     }
 }

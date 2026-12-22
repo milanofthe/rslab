@@ -24,13 +24,17 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::constants::{COUPLING_SCHEDULE_MIN_SCALARS, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS};
+use crate::constants::{
+    COUPLING_SCHEDULE_MIN_SCALARS, DIAG_COL_PARALLEL_MIN_COLS, SWEEP_GROUP_COLS,
+    SWEEP_GROUP_SCALARS,
+};
 use crate::dense::lu::Lu;
 use crate::dense::mat::{Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
-use crate::parallel::{Ordered, Scratch};
+use crate::ordering::inverse;
+use crate::parallel::{ErrorSlot, Ordered, Scratch};
 use crate::scalar::Scalar;
 use rspool::{chunks_mut, join, map, map_owned, threads, Work};
 
@@ -57,6 +61,7 @@ pub(super) struct Scheduled<'a, T> {
     pub(super) places: &'a [Place],
     pub(super) leaves: &'a [Leaf<T>],
     pub(super) schedules: &'a [[Option<Box<Schedule>>; 2]],
+    pub(super) ahead_scratch: &'a Scratch<Vec<T>>,
 }
 
 impl<T> Clone for Scheduled<'_, T> {
@@ -73,7 +78,7 @@ pub(super) fn leaf_pivot<P>(pivots: &[OnceLock<P>], leaf: usize) -> Result<&P, R
 }
 
 pub(super) fn sweep_side_by_side<T: Scalar>(
-    flops: f64,
+    work: Work<'_>,
     mut x: MatMut<'_, T>,
     group: usize,
     run: impl Fn(MatMut<'_, T>) -> Result<(), RslabError> + Sync,
@@ -87,28 +92,18 @@ pub(super) fn sweep_side_by_side<T: Scalar>(
         x = right;
     }
     groups.push(x);
-    let failed = AtomicBool::new(false);
-    let error: Mutex<Option<RslabError>> = Mutex::new(None);
-    chunks_mut(
-        &mut groups,
-        1,
-        Work::of(flops, APPLY_RATE.of::<T>()),
-        |_, chunk| {
-            for part in chunk {
-                if failed.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Err(e) = run(part.rb_mut()) {
-                    failed.store(true, Ordering::Relaxed);
-                    lock(&error).get_or_insert(e);
-                }
+    let errors = ErrorSlot::new();
+    chunks_mut(&mut groups, 1, work, |_, chunk| {
+        for part in chunk {
+            if errors.is_failed() {
+                return;
             }
-        },
-    );
-    match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+            if let Err(e) = run(part.rb_mut()) {
+                errors.record(e);
+            }
+        }
+    });
+    errors.finish()
 }
 
 pub(super) fn apply_scheduled_coupling<T: Scalar, L: Leaves<T> + ?Sized>(
@@ -124,7 +119,14 @@ pub(super) fn apply_scheduled_coupling<T: Scalar, L: Leaves<T> + ?Sized>(
             >= COUPLING_SCHEDULE_MIN_SCALARS;
         if enough_work {
             if let Some(schedule) = sched.schedules[coupling][usize::from(transposed)].as_deref() {
-                schedule.apply_add(sched.places, sched.leaves, -T::one(), solved, open);
+                schedule.apply_add_in(
+                    sched.places,
+                    sched.leaves,
+                    -T::one(),
+                    solved,
+                    open,
+                    sched.ahead_scratch,
+                );
                 return;
             }
         }
@@ -332,8 +334,8 @@ pub(super) fn sweep_grouped<T: Scalar>(
 ) -> Result<(), RslabError> {
     let small = nodes[at].stored <= SWEEP_GROUP_SCALARS;
     if grouped && small && x.cols() > SWEEP_GROUP_COLS {
-        let flops = (nodes[at].stored * x.cols()) as f64;
-        sweep_side_by_side(flops, x, SWEEP_GROUP_COLS, alone)
+        let work = Work::of((nodes[at].stored * x.cols()) as f64, APPLY_RATE.of::<T>());
+        sweep_side_by_side(work, x, SWEEP_GROUP_COLS, alone)
     } else {
         single(x)
     }
@@ -358,6 +360,7 @@ pub(super) fn factor_dense_leaf<T: Scalar, P>(
 
 pub(super) struct FactorBlocks<T, P> {
     pub(super) order: Vec<usize>,
+    pub(super) position: Vec<usize>,
     pub(super) nodes: Vec<Node>,
     pub(super) leaves: Vec<Leaf<T>>,
     pub(super) places: Vec<Place>,
@@ -366,6 +369,7 @@ pub(super) struct FactorBlocks<T, P> {
     pub(super) pivots: Vec<OnceLock<P>>,
     pub(super) raised: usize,
     pub(super) scratch: Scratch<Vec<T>>,
+    pub(super) ahead_scratch: Scratch<Vec<T>>,
 }
 
 fn collect_diag_leaves(nodes: &[Node]) -> Vec<(usize, usize, usize)> {
@@ -404,8 +408,10 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
         update_node_stored(&mut nodes, &leaves, &pivots, pivot_stored);
         let schedules = build_coupling_schedules(&nodes, &places, &leaves);
         let diag_leaves = collect_diag_leaves(&nodes);
+        let position = inverse(&order);
         let blocks = FactorBlocks {
             order,
+            position,
             nodes,
             leaves,
             places,
@@ -414,6 +420,7 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
             pivots,
             raised,
             scratch: Scratch::default(),
+            ahead_scratch: Scratch::default(),
         };
         rsprobe::max!(DEBUG, "max_rank", blocks.max_rank());
         blocks
@@ -438,6 +445,18 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
         P: LeafSweep<T, Pass>,
     {
         let (n, cols) = (x.rows(), x.cols());
+        let work = Work::of((n * cols) as f64, COPY_RATE.of::<T>());
+        if cols >= DIAG_COL_PARALLEL_MIN_COLS {
+            return sweep_side_by_side(work, x, 1, |mut col| {
+                for &(leaf, _, rows) in &self.diag_leaves {
+                    let (head, tail) = col.split_rows(rows);
+                    leaf_pivot(&self.pivots, leaf)?.sweep_leaf(pass, head);
+                    col = tail;
+                }
+                debug_assert_eq!(col.rows(), 0);
+                Ok(())
+            });
+        }
         let mut slices = Vec::with_capacity(self.diag_leaves.len());
         let mut rest = x;
         for &(_, _row_start, rows) in &self.diag_leaves {
@@ -447,31 +466,19 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
             rest = tail;
         }
         debug_assert_eq!(rest.rows(), 0);
-        let failed = AtomicBool::new(false);
-        let error: Mutex<Option<RslabError>> = Mutex::new(None);
-        chunks_mut(
-            &mut slices,
-            1,
-            Work::of((n * cols) as f64, COPY_RATE.of::<T>()),
-            |first, chunk| {
-                for (slice, &(leaf, _, _)) in chunk.iter_mut().zip(&self.diag_leaves[first..]) {
-                    if failed.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match leaf_pivot(&self.pivots, leaf) {
-                        Ok(pivot) => pivot.sweep_leaf(pass, slice.rb_mut()),
-                        Err(e) => {
-                            failed.store(true, Ordering::Relaxed);
-                            lock(&error).get_or_insert(e);
-                        }
-                    }
+        let errors = ErrorSlot::new();
+        chunks_mut(&mut slices, 1, work, |first, chunk| {
+            for (slice, &(leaf, _, _)) in chunk.iter_mut().zip(&self.diag_leaves[first..]) {
+                if errors.is_failed() {
+                    return;
                 }
-            },
-        );
-        match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+                match leaf_pivot(&self.pivots, leaf) {
+                    Ok(pivot) => pivot.sweep_leaf(pass, slice.rb_mut()),
+                    Err(e) => errors.record(e),
+                }
+            }
+        });
+        errors.finish()
     }
 
     pub(super) fn apply_passes<Pass: SweepRule>(
@@ -495,25 +502,34 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
                 places: &self.places[..],
                 leaves: &self.leaves[..],
                 schedules: &self.schedules[..],
+                ahead_scratch: &self.ahead_scratch,
             }),
             grouped: true,
         };
-        apply_precond_block_in(&self.order, r, z, s, n, &self.scratch, |mut x| {
-            for &pass in passes {
-                let diag_flat = self.diag_leaves.len() > 1
-                    && !matches!(self.nodes[0].kind, Kind::Leaf(_))
-                    && pass
-                        .plan_split(&self.nodes, self.nodes[0].kind)?
-                        .coupling
-                        .is_none();
-                if diag_flat {
-                    self.apply_diag_pass(pass, x.rb_mut())?;
-                } else {
-                    factors.sweep(0, pass, x.rb_mut())?;
+        apply_precond_block_in(
+            (&self.order, &self.position),
+            r,
+            z,
+            s,
+            n,
+            &self.scratch,
+            |mut x| {
+                for &pass in passes {
+                    let diag_flat = self.diag_leaves.len() > 1
+                        && !matches!(self.nodes[0].kind, Kind::Leaf(_))
+                        && pass
+                            .plan_split(&self.nodes, self.nodes[0].kind)?
+                            .coupling
+                            .is_none();
+                    if diag_flat {
+                        self.apply_diag_pass(pass, x.rb_mut())?;
+                    } else {
+                        factors.sweep(0, pass, x.rb_mut())?;
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
     }
 }
 
