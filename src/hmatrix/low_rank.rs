@@ -1,7 +1,8 @@
 //! A block of low rank in factored form, with its truncation.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::dense::mat::{gemm, gemm_conj, Mat, MatMut, MatRef};
+use crate::constants::JACOBI_SWEEPS;
+use crate::dense::mat::{gemm, gemm_conj, product_tiled_rows, Mat, MatMut, MatRef};
 use crate::dense::qr::{Bound, Qr};
 use crate::dense::svd::dense_svd;
 use crate::error::RslabError;
@@ -34,10 +35,28 @@ enum Norm {
     Frobenius,
 }
 
-struct Reduced<T> {
-    u: Mat<T>,
-    right: Qr<T>,
+type FactorPair<T> = (Mat<T>, Mat<T>);
+
+fn reduce_from_v<T: Scalar>(
+    u: MatRef<'_, T>,
     v: Mat<T>,
+    bound: Bound,
+    norm: Norm,
+) -> (Qr<T>, Mat<T>, Result<FactorPair<T>, RslabError>) {
+    let _s = rsprobe::scope!(TRACE, "truncate");
+    rsprobe::add!(DEBUG, "columns", u.cols());
+    let right = Qr::of(v);
+    let triangle = right.r();
+    let mut scaled = Mat::zeros(u.rows(), triangle.rows());
+    product_tiled_rows(
+        scaled.as_mut(),
+        false,
+        (u, false),
+        (triangle.as_ref().t(), false),
+        T::one(),
+    );
+    let reduced = cut(&Qr::pivoted(scaled, bound.halved()), bound, norm);
+    (right, triangle, reduced)
 }
 
 fn cut<T: Scalar>(left: &Qr<T>, bound: Bound, norm: Norm) -> Result<(Mat<T>, Mat<T>), RslabError> {
@@ -279,8 +298,7 @@ impl<T: Scalar> LowRank<T> {
     /// triangle by a QR, a QR with column pivoting of the other factor
     /// times that triangle ends once half of the bound is met, and the SVD
     /// of its triangle orders what is left by its singular values, of which
-    /// the block keeps those the rest of the bound calls for. A block that
-    /// keeps every column is left as it is.
+    /// the block keeps those the rest of the bound calls for.
     ///
     /// Fails with [`RslabError::NotConverged`] where the SVD does not
     /// converge, which entries that are not finite cause; the block is then
@@ -294,46 +312,55 @@ impl<T: Scalar> LowRank<T> {
     }
 
     pub(crate) fn truncated_copy(&self, bound: Bound) -> Result<Self, RslabError> {
-        match self.reduce_parts(bound, Norm::Spectral)? {
-            Some(Reduced { u, right, v }) => Ok(LowRank {
-                u,
-                v: right.q_times(v.as_ref()),
-            }),
-            None => Ok(self.clone()),
+        if self.rank() == 0 {
+            return Ok(self.clone());
         }
+        if !self.is_finite() {
+            return Err(RslabError::NotConverged {
+                iterations: JACOBI_SWEEPS,
+            });
+        }
+        let (right, _, reduced) =
+            reduce_from_v(self.u.as_ref(), self.v.clone(), bound, Norm::Spectral);
+        let (u, v) = reduced?;
+        Ok(LowRank {
+            u,
+            v: right.q_times(v.as_ref()),
+        })
     }
 
     pub(crate) fn truncate_frobenius(&mut self, bound: Bound) -> Result<(), RslabError> {
         self.truncate_in(bound, Norm::Frobenius)
     }
 
-    fn reduce_parts(&self, bound: Bound, norm: Norm) -> Result<Option<Reduced<T>>, RslabError> {
-        if self.rank() == 0 {
-            return Ok(None);
-        }
-        let _s = rsprobe::scope!(TRACE, "truncate");
-        rsprobe::add!(DEBUG, "columns", self.rank());
-        let right = Qr::of(self.v.clone());
-        let triangle = right.r();
-        let mut scaled = Mat::zeros(self.rows(), triangle.rows());
-        gemm(
-            scaled.as_mut(),
-            false,
-            self.u.as_ref(),
-            triangle.as_ref().t(),
-            T::one(),
-        );
-        let (u, v) = cut(&Qr::pivoted(scaled, bound.halved()), bound, norm)?;
-        Ok((u.cols() < self.rank()).then_some(Reduced { u, right, v }))
+    fn is_finite(&self) -> bool {
+        self.u.col_major().iter().all(|x| x.is_finite())
+            && self.v.col_major().iter().all(|x| x.is_finite())
     }
 
     fn truncate_in(&mut self, bound: Bound, norm: Norm) -> Result<(), RslabError> {
-        if let Some(Reduced { u, right, v }) = self.reduce_parts(bound, norm)? {
-            self.u = u;
-            self.v = Mat::zeros(0, 0);
-            self.v = right.q_times(v.as_ref());
+        if self.rank() == 0 {
+            return Ok(());
         }
-        Ok(())
+        if !self.is_finite() {
+            return Err(RslabError::NotConverged {
+                iterations: JACOBI_SWEEPS,
+            });
+        }
+        let v_owned = std::mem::replace(&mut self.v, Mat::zeros(0, 0));
+        let (right, triangle, reduced) = reduce_from_v(self.u.as_ref(), v_owned, bound, norm);
+        match reduced {
+            Ok((u, v)) => {
+                drop(triangle);
+                self.u = u;
+                self.v = right.q_times(v.as_ref());
+                Ok(())
+            }
+            Err(err) => {
+                self.v = right.q_times(triangle.as_ref());
+                Err(err)
+            }
+        }
     }
 }
 

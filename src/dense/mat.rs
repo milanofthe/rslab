@@ -20,7 +20,8 @@
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 
-use crate::dense::gemm_backend::gemm as gemm_raw;
+use crate::constants::{PAR_GEMM_MIN_FLOPS, TRSM_ROWS};
+use crate::dense::gemm_backend::{gemm as gemm_raw, gemm_work};
 use crate::scalar::Scalar;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -330,6 +331,11 @@ impl<'a, T: Scalar> MatRef<'a, T> {
     pub(crate) fn to_mat(self) -> Mat<T> {
         Mat::from_fn(self.rows, self.cols, |i, j| self.get(i, j))
     }
+
+    #[inline]
+    fn raw(self) -> (*const T, isize, isize) {
+        (self.ptr, self.cs, self.rs)
+    }
 }
 
 impl<'a, T: Scalar> MatMut<'a, T> {
@@ -545,13 +551,7 @@ pub fn gemm_conj<T: Scalar>(
     product(dst, keep, (a, true), (b, false), beta)
 }
 
-pub(crate) fn product<T: Scalar>(
-    mut dst: MatMut<'_, T>,
-    keep: bool,
-    (a, conj_a): (MatRef<'_, T>, bool),
-    (b, conj_b): (MatRef<'_, T>, bool),
-    beta: T,
-) {
+fn assert_product_dims<T>(a: MatRef<'_, T>, b: MatRef<'_, T>, dst: &MatMut<'_, T>) {
     assert!(
         a.rows == dst.rows && b.cols == dst.cols && a.cols == b.rows,
         "a product of {} x {} and {} x {} into {} x {}",
@@ -562,6 +562,16 @@ pub(crate) fn product<T: Scalar>(
         dst.rows,
         dst.cols
     );
+}
+
+pub(crate) fn product<T: Scalar>(
+    mut dst: MatMut<'_, T>,
+    keep: bool,
+    (a, conj_a): (MatRef<'_, T>, bool),
+    (b, conj_b): (MatRef<'_, T>, bool),
+    beta: T,
+) {
+    assert_product_dims(a, b, &dst);
     if dst.rows == 0 || dst.cols == 0 {
         return;
     }
@@ -595,5 +605,163 @@ pub(crate) fn product<T: Scalar>(
             conj_b,
             false,
         )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MutPtr<T>(*mut T);
+
+// SAFETY: `product_tiled_rows` partitions `dst` into disjoint row tiles so no
+// two workers access the same entry.
+unsafe impl<T: Send> Send for MutPtr<T> {}
+unsafe impl<T: Sync> Sync for MutPtr<T> {}
+
+impl<T> MutPtr<T> {
+    #[inline]
+    fn get(self) -> *mut T {
+        self.0
+    }
+}
+
+pub(crate) fn product_tiled_rows<T: Scalar>(
+    dst: MatMut<'_, T>,
+    keep: bool,
+    (a, conj_a): (MatRef<'_, T>, bool),
+    (b, conj_b): (MatRef<'_, T>, bool),
+    beta: T,
+) {
+    assert_product_dims(a, b, &dst);
+    let (m, n, k) = (dst.rows, dst.cols, a.cols);
+    if m < 2 * TRSM_ROWS
+        || n == 0
+        || k == 0
+        || m.saturating_mul(n).saturating_mul(k) < PAR_GEMM_MIN_FLOPS
+    {
+        product(dst, keep, (a, conj_a), (b, conj_b), beta);
+        return;
+    }
+    let n_tiles = m.div_ceil(TRSM_ROWS);
+    let work = gemm_work::<T>((m as f64) * (n as f64) * (k as f64));
+    let dst_ptr = MutPtr(dst.ptr);
+    let (dst_rs, dst_cs) = (dst.rs, dst.cs);
+    rspool::ranges(n_tiles, work, |r| {
+        for tile in r {
+            let r0 = tile * TRSM_ROWS;
+            let rm = (m - r0).min(TRSM_ROWS);
+            let (a_ptr, a_cs, a_rs) = a.sub(r0, rm, 0, k).raw();
+            let (b_ptr, b_cs, b_rs) = b.raw();
+            // SAFETY: each fixed tile owns rows `r0..r0 + rm` of `dst`, which
+            // are disjoint across tiles; `a` and `b` are read-only and do not
+            // overlap `dst`.
+            unsafe {
+                gemm_raw(
+                    rm,
+                    n,
+                    k,
+                    dst_ptr.get().wrapping_offset(r0 as isize * dst_rs),
+                    dst_cs,
+                    dst_rs,
+                    keep,
+                    a_ptr,
+                    a_cs,
+                    a_rs,
+                    b_ptr,
+                    b_cs,
+                    b_rs,
+                    T::one(),
+                    beta,
+                    false,
+                    conj_a,
+                    conj_b,
+                    false,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::dense::tests::{distance, frobenius, random, Sample};
+    use crate::parallel::FreeTestPool;
+    use crate::rng::Rng;
+    use crate::test_constants::LAPACK_THRESHOLD;
+    use num_complex::Complex;
+
+    fn check_product_tiled_rows<T: Sample>() {
+        let mut rng = Rng::new(19);
+        let (m, n, k) = (600, 48, 48);
+        let a: Mat<T> = random(m, k, &mut rng);
+        let bt: Mat<T> = random(n, k, &mut rng);
+        let before: Mat<T> = random(m, n, &mut rng);
+        let beta = T::sample(&mut rng);
+
+        for &(keep, conj_b) in &[(false, false), (true, true)] {
+            let mut reference = before.clone();
+            product(
+                reference.as_mut(),
+                keep,
+                (a.as_ref(), false),
+                (bt.as_ref().t(), conj_b),
+                beta,
+            );
+
+            let run = |threads: usize| -> (Mat<T>, usize) {
+                let pool = Arc::new(FreeTestPool::new(threads));
+                let mut out = before.clone();
+                rspool::install(pool.clone(), || {
+                    product_tiled_rows(
+                        out.as_mut(),
+                        keep,
+                        (a.as_ref(), false),
+                        (bt.as_ref().t(), conj_b),
+                        beta,
+                    );
+                });
+                (out, pool.widest())
+            };
+
+            let (one, _) = run(1);
+            let bound = LAPACK_THRESHOLD
+                * (k as f64)
+                * T::UNIT_ROUNDOFF
+                * (frobenius(&a) * frobenius(&bt) * beta.magnitude().max(1.0) + frobenius(&before));
+            assert!(distance(&one, &reference) <= bound);
+
+            for threads in [2, 4, 7] {
+                let (got, widest) = run(threads);
+                assert_eq!(got, one, "threads={threads}, keep={keep}, conj_b={conj_b}");
+                if threads == 4 {
+                    assert!(widest > 1, "expected parallel tile dispatch on 4 threads");
+                }
+            }
+
+            let run_row_major = |threads: usize| -> Vec<T> {
+                let pool = Arc::new(FreeTestPool::new(threads));
+                let mut buf = to_row_major(&before);
+                rspool::install(pool, || {
+                    product_tiled_rows(
+                        MatMut::from_row_major(&mut buf, m, n),
+                        keep,
+                        (a.as_ref(), false),
+                        (bt.as_ref().t(), conj_b),
+                        beta,
+                    );
+                });
+                buf
+            };
+            let rm1 = run_row_major(1);
+            assert_eq!(run_row_major(4), rm1);
+            assert!(distance(&from_row_major(&rm1, m, n), &reference) <= bound);
+        }
+    }
+
+    #[test]
+    fn product_tiled_rows_is_bit_identical_across_threads() {
+        check_product_tiled_rows::<f64>();
+        check_product_tiled_rows::<Complex<f64>>();
     }
 }

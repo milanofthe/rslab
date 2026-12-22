@@ -22,9 +22,12 @@
 //! Bujanovic 2008, as in LAPACK `xGEQP3`).
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::constants::{DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS};
-use crate::dense::mat::{norm, product, Mat, MatMut, MatRef};
+use crate::constants::{
+    DENSE_LU_BLOCK, DENSE_LU_UNBLOCKED_MAX, DENSE_TRI_DIRECT_COLS, SWEEP_GROUP_SCALARS,
+};
+use crate::dense::mat::{norm, product, product_tiled_rows, Mat, MatMut, MatRef};
 use crate::numeric::simd::{axpy, dotc};
+use crate::parallel::SCAN_RATE;
 use crate::scalar::Scalar;
 
 /// The singular values that a truncation or a cross approximation drops: those at most `tol`
@@ -187,7 +190,7 @@ pub(crate) fn apply_wy<T: Scalar>(
     let mut y = Mat::<T>::zeros(nb, nc);
     let t_op = if conj_t { (t.t(), true) } else { (t, false) };
     product(y.as_mut(), false, t_op, (z.as_ref(), false), T::one());
-    product(b.rb_mut(), true, (w, false), (y.as_ref(), false), -T::one());
+    product_tiled_rows(b.rb_mut(), true, (w, false), (y.as_ref(), false), -T::one());
 }
 
 pub(crate) fn subtract_prev_projection<T: Scalar>(
@@ -405,8 +408,23 @@ impl<T: Scalar> Qr<T> {
                     if active {
                         w.col_mut(p)[p..].copy_from_slice(&reduced.col(j)[j..]);
                         let wp = &w.col(p)[p..];
-                        for c in j + 1..k {
-                            f[(c - j0, p)] = dotc(&reduced.col(c)[j..], wp);
+                        let f_col = &mut f.col_mut(p)[p + 1..];
+                        let rem_cols = k - (j + 1);
+                        if rem_cols > 1 && (m - j).saturating_mul(k - j) >= SWEEP_GROUP_SCALARS {
+                            let work = rspool::Work::of(
+                                ((m - j) as f64) * (rem_cols as f64),
+                                SCAN_RATE.of::<T>(),
+                            );
+                            let reduced_ref = &reduced;
+                            rspool::chunks_mut(f_col, 1, work, |first, part| {
+                                for (offset, slot) in part.iter_mut().enumerate() {
+                                    *slot = dotc(&reduced_ref.col(j + 1 + first + offset)[j..], wp);
+                                }
+                            });
+                        } else {
+                            for (offset, slot) in f_col.iter_mut().enumerate() {
+                                *slot = dotc(&reduced.col(j + 1 + offset)[j..], wp);
+                            }
                         }
                         if p > 0 {
                             subtract_prev_projection(&w, &mut f, p, p + 1);
@@ -436,7 +454,7 @@ impl<T: Scalar> Qr<T> {
                         reduced
                             .as_mut()
                             .sub(j0 + actual, mr - actual, j0 + actual, nc - actual);
-                    product(
+                    product_tiled_rows(
                         trail,
                         true,
                         (w_below, false),
@@ -583,5 +601,87 @@ impl<T: Scalar> Qr<T> {
         });
         self.apply_reflectors(&mut product_mat, false);
         product_mat
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::dense::tests::{random, Sample};
+    use crate::parallel::FreeTestPool;
+    use crate::rng::Rng;
+    use num_complex::Complex;
+
+    fn check_qr_thread_determinism<T: Sample>() {
+        let mut rng = Rng::new(29);
+        let (m, k) = (1600, 96);
+        let a: Mat<T> = random(m, k, &mut rng);
+        let rhs: Mat<T> = random(k, 8, &mut rng);
+
+        let run_unpivoted = |threads: usize| -> (Mat<T>, Mat<T>, usize) {
+            let pool = Arc::new(FreeTestPool::new(threads));
+            let (r, qx) = rspool::install(pool.clone(), || {
+                let qr = Qr::of(a.clone());
+                let r = qr.r();
+                let qx = qr.q_times(rhs.as_ref());
+                (r, qx)
+            });
+            (r, qx, pool.widest())
+        };
+
+        let (r1, qx1, _) = run_unpivoted(1);
+        for threads in [2, 4, 7] {
+            let (r, qx, widest) = run_unpivoted(threads);
+            assert_eq!(r, r1, "Qr::of R mismatch on {threads} threads");
+            assert_eq!(qx, qx1, "Qr::of Q*X mismatch on {threads} threads");
+            if threads == 4 {
+                assert!(
+                    widest > 1,
+                    "expected parallel dispatch in Qr::of on 4 threads"
+                );
+            }
+        }
+
+        let bound = Bound::Relative(1e-6);
+        let run_pivoted = |threads: usize| -> (usize, u64, Mat<T>, Mat<T>, usize) {
+            let pool = Arc::new(FreeTestPool::new(threads));
+            let (rank, rem, r, qx) = rspool::install(pool.clone(), || {
+                let qr = Qr::pivoted(a.clone(), bound);
+                let r = qr.r();
+                let qx = qr.q_times(rhs.as_ref().sub(0, qr.rank(), 0, rhs.cols()));
+                (qr.rank(), qr.remainder().to_bits(), r, qx)
+            });
+            (rank, rem, r, qx, pool.widest())
+        };
+
+        let (rank1, rem1, pr1, pqx1, _) = run_pivoted(1);
+        assert!(rank1 > 0);
+        for threads in [2, 4, 7] {
+            let (rank, rem, pr, pqx, widest) = run_pivoted(threads);
+            assert_eq!(
+                rank, rank1,
+                "Qr::pivoted rank mismatch on {threads} threads"
+            );
+            assert_eq!(
+                rem, rem1,
+                "Qr::pivoted remainder mismatch on {threads} threads"
+            );
+            assert_eq!(pr, pr1, "Qr::pivoted R mismatch on {threads} threads");
+            assert_eq!(pqx, pqx1, "Qr::pivoted Q*X mismatch on {threads} threads");
+            if threads == 4 {
+                assert!(
+                    widest > 1,
+                    "expected parallel dispatch in Qr::pivoted on 4 threads"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qr_of_and_pivoted_are_bit_identical_across_threads() {
+        check_qr_thread_determinism::<f64>();
+        check_qr_thread_determinism::<Complex<f64>>();
     }
 }

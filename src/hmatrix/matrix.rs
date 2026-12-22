@@ -3,13 +3,16 @@
 //! numbered from the root, and the leaves among them hold the entries.
 //! <https://github.com/milanofthe/rslab/issues/311>
 
-use crate::constants::{GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY, SINGLE_MARGIN};
+use crate::constants::{
+    COUPLING_SCHEDULE_MIN_SCALARS, FORK_MIN_FLOPS, GEMM_NS_PER_FLOP, SCAN_NS_PER_ENTRY,
+    SINGLE_MARGIN,
+};
 use crate::dense::mat::{gemm, norm, Mat, MatMut, MatRef};
 use crate::error::RslabError;
 use crate::numeric::krylov::LinearOperator;
 use crate::parallel::{gather_columns_into, scatter_columns_into, Ordered, ScalarRates, Scratch};
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, map, map_owned, Work};
+use rspool::{chunks_mut, join, map, map_owned, Work};
 
 use super::access::{validate_dense_block, validate_unknowns, Index, Part};
 use super::low_rank::LowRank;
@@ -450,6 +453,15 @@ impl<T: Scalar> Leaf<T> {
     }
 }
 
+fn split_kids(nodes: &[Node], kids: [usize; 4], transposed: bool) -> ([usize; 4], usize) {
+    let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
+    let ordered = [kid(0, 0), kid(0, 1), kid(1, 0), kid(1, 1)];
+    let stored = kids
+        .iter()
+        .fold(0usize, |acc, &c| acc.saturating_add(nodes[c].stored));
+    (ordered, stored)
+}
+
 pub(super) fn split_apply_add<T: Scalar>(
     nodes: &[Node],
     kids: [usize; 4],
@@ -457,7 +469,7 @@ pub(super) fn split_apply_add<T: Scalar>(
     alpha: T,
     x: MatRef<'_, T>,
     y: MatMut<'_, T>,
-    f: &impl Fn(usize, bool, T, MatRef<'_, T>, MatMut<'_, T>),
+    f: &(impl Fn(usize, bool, T, MatRef<'_, T>, MatMut<'_, T>) + Sync),
 ) {
     let first = nodes[kids[0]];
     let (from, onto) = if transposed {
@@ -467,11 +479,26 @@ pub(super) fn split_apply_add<T: Scalar>(
     };
     let (x0, x1) = x.split_rows(from);
     let (mut y0, mut y1) = y.split_rows(onto);
-    let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
-    f(kid(0, 0), transposed, alpha, x0, y0.rb_mut());
-    f(kid(0, 1), transposed, alpha, x1, y0);
-    f(kid(1, 0), transposed, alpha, x0, y1.rb_mut());
-    f(kid(1, 1), transposed, alpha, x1, y1);
+    let ([k00, k01, k10, k11], stored) = split_kids(nodes, kids, transposed);
+    let work_scalars = stored.saturating_mul(x.cols());
+    if work_scalars >= FORK_MIN_FLOPS {
+        join(
+            Work::of(work_scalars as f64, APPLY_RATE.of::<T>()),
+            || {
+                f(k00, transposed, alpha, x0, y0.rb_mut());
+                f(k01, transposed, alpha, x1, y0);
+            },
+            || {
+                f(k10, transposed, alpha, x0, y1.rb_mut());
+                f(k11, transposed, alpha, x1, y1);
+            },
+        );
+    } else {
+        f(k00, transposed, alpha, x0, y0.rb_mut());
+        f(k01, transposed, alpha, x1, y0);
+        f(k10, transposed, alpha, x0, y1.rb_mut());
+        f(k11, transposed, alpha, x1, y1);
+    }
 }
 
 pub(super) fn split_to_dense<T: Scalar>(
@@ -479,7 +506,7 @@ pub(super) fn split_to_dense<T: Scalar>(
     kids: [usize; 4],
     transposed: bool,
     out: MatMut<'_, T>,
-    f: &impl Fn(usize, bool, MatMut<'_, T>),
+    f: &(impl Fn(usize, bool, MatMut<'_, T>) + Sync),
 ) {
     let first = nodes[kids[0]];
     let (r, c) = if transposed {
@@ -490,11 +517,25 @@ pub(super) fn split_to_dense<T: Scalar>(
     let (top, bot) = out.split_rows(r);
     let (tl, tr) = top.split_cols(c);
     let (bl, br) = bot.split_cols(c);
-    let kid = |i: usize, j: usize| kids[if transposed { 2 * j + i } else { 2 * i + j }];
-    f(kid(0, 0), transposed, tl);
-    f(kid(0, 1), transposed, tr);
-    f(kid(1, 0), transposed, bl);
-    f(kid(1, 1), transposed, br);
+    let ([k00, k01, k10, k11], stored) = split_kids(nodes, kids, transposed);
+    if stored >= COUPLING_SCHEDULE_MIN_SCALARS {
+        join(
+            Work::of(stored as f64, COPY_RATE.of::<T>()),
+            || {
+                f(k00, transposed, tl);
+                f(k01, transposed, tr);
+            },
+            || {
+                f(k10, transposed, bl);
+                f(k11, transposed, br);
+            },
+        );
+    } else {
+        f(k00, transposed, tl);
+        f(k01, transposed, tr);
+        f(k10, transposed, bl);
+        f(k11, transposed, br);
+    }
 }
 
 impl<L: ?Sized> Blocks<'_, L> {
@@ -557,10 +598,25 @@ impl<L: ?Sized> Blocks<'_, L> {
                 let r = self.nodes[first].rows;
                 let (x0, x1) = x.split_rows(r);
                 let (mut y0, mut y1) = y.split_rows(r);
-                self.apply_add(first, false, alpha, x0, y0.rb_mut());
-                self.apply_add(upper, false, alpha, x1, y0);
-                self.apply_add(upper, true, alpha, x0, y1.rb_mut());
-                self.apply_add(second, false, alpha, x1, y1);
+                let work_scalars = self.nodes[at].stored.saturating_mul(x.cols());
+                if work_scalars >= FORK_MIN_FLOPS {
+                    join(
+                        Work::of(work_scalars as f64, APPLY_RATE.of::<T>()),
+                        || {
+                            self.apply_add(first, false, alpha, x0, y0.rb_mut());
+                            self.apply_add(upper, false, alpha, x1, y0);
+                        },
+                        || {
+                            self.apply_add(upper, true, alpha, x0, y1.rb_mut());
+                            self.apply_add(second, false, alpha, x1, y1);
+                        },
+                    );
+                } else {
+                    self.apply_add(first, false, alpha, x0, y0.rb_mut());
+                    self.apply_add(upper, false, alpha, x1, y0);
+                    self.apply_add(upper, true, alpha, x0, y1.rb_mut());
+                    self.apply_add(second, false, alpha, x1, y1);
+                }
             }
         }
     }
@@ -581,10 +637,25 @@ impl<L: ?Sized> Blocks<'_, L> {
                 let (top, bot) = out.split_rows(r);
                 let (tl, tr) = top.split_cols(r);
                 let (bl, br) = bot.split_cols(r);
-                self.to_dense(first, false, tl);
-                self.to_dense(upper, false, tr);
-                self.to_dense(upper, true, bl);
-                self.to_dense(second, false, br);
+                let stored = self.nodes[at].stored;
+                if stored >= COUPLING_SCHEDULE_MIN_SCALARS {
+                    join(
+                        Work::of(stored as f64, COPY_RATE.of::<T>()),
+                        || {
+                            self.to_dense(first, false, tl);
+                            self.to_dense(upper, false, tr);
+                        },
+                        || {
+                            self.to_dense(upper, true, bl);
+                            self.to_dense(second, false, br);
+                        },
+                    );
+                } else {
+                    self.to_dense(first, false, tl);
+                    self.to_dense(upper, false, tr);
+                    self.to_dense(upper, true, bl);
+                    self.to_dense(second, false, br);
+                }
             }
         }
     }

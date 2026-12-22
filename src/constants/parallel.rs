@@ -75,6 +75,26 @@ pub const SWEEP_GROUP_SCALARS: usize = 128_000;
 /// the thread count.
 pub const SWEEP_GROUP_COLS: usize = 2;
 
+/// Columns per fixed-width group when splitting a wide leaf triangular solve
+/// across workers during hierarchical elimination (columns).
+/// Used by: `hmatrix::lu`, `hmatrix::ldlt`.
+/// Why: a group of 16 columns keeps GEMM and triangular-solve kernels at full
+/// SIMD width while exposing column-level parallelism across large pivot
+/// subtrees during `Op::Solve`. The group width is fixed and does not depend
+/// on the thread count, so every thread count produces identical bits.
+/// Contract: timing (the column groups do not depend on the thread count).
+pub const SOLVE_LEAF_COL_GROUP: usize = 16;
+
+/// Minimum target column count required to split a leaf triangular solve into
+/// [`SOLVE_LEAF_COL_GROUP`]-column groups during hierarchical elimination
+/// (columns).
+/// Used by: `hmatrix::lu`, `hmatrix::ldlt`.
+/// Why: targets with at least 32 columns form at least two groups of
+/// [`SOLVE_LEAF_COL_GROUP`] columns, so splitting amortizes pool dispatch cost
+/// on large pivot subtrees without fragmenting narrow low-rank blocks.
+/// Contract: timing (the split threshold does not depend on the thread count).
+pub const SOLVE_LEAF_COL_MIN: usize = 32;
+
 /// Minimum row slabs targeted for a coupling schedule of a hierarchical
 /// triangular solve (1).
 /// Used by: `hmatrix::product`.
@@ -100,20 +120,6 @@ pub const COUPLING_SLABS_MIN: usize = 64;
 /// Contract: timing (each column is independent of the panel split and of
 /// the thread count).
 pub const COUPLING_PANEL_MIN_COLS: usize = 4;
-
-/// Ratio between the dimensionless absolute truncation bound of the
-/// intermediate triangular-solve factor `Y = L^{-T} U` and the caller's
-/// inverse tolerance `tol` in `HLdlt::invert` (1).
-/// Used by: `hmatrix::ldlt`.
-/// Why: `Y` is dimensionless (`diag(L^{-T}) = I`), so an absolute Frobenius
-/// bound `tol * INVERT_Y_FACTOR` is invariant to the matrix scale while
-/// keeping intermediate `Y` errors well below `tol` across deep H-trees and
-/// truncating negligible far-field `Y` blocks.
-/// Machine: measured on a 64-core AMD Ryzen Threadripper 9980X (`64x8`,
-/// `128x4` and `PA180s` complex `f32` `HLdlt::invert`).
-/// Contract: rounding (intermediate truncation accuracy in `HLdlt::invert`),
-/// not on the thread count.
-pub const INVERT_Y_FACTOR: f64 = 0.01;
 
 /// Minimum number of right-hand-side columns to parallelize the diagonal
 /// pass of `FactorBlocks::apply_passes` across columns instead of diagonal

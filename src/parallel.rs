@@ -302,7 +302,14 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
+    #[cfg(test)]
     pub(crate) fn new(tasks: usize, edges: &[(u32, u32)]) -> Self {
+        let weights = vec![1u64; tasks];
+        Self::new_weighted(tasks, edges, &weights)
+    }
+
+    pub(crate) fn new_weighted(tasks: usize, edges: &[(u32, u32)], weights: &[u64]) -> Self {
+        assert_eq!(weights.len(), tasks, "one weight per task");
         let mut before = vec![0u32; tasks];
         let mut starts = vec![0usize; tasks + 1];
         for &(first, then) in edges {
@@ -319,15 +326,17 @@ impl Graph {
             after[free[first as usize]] = then;
             free[first as usize] += 1;
         }
-        let mut depth_to_sink = vec![0u32; tasks];
+        let mut depth_to_sink = vec![0u64; tasks];
         for at in (0..tasks).rev() {
-            let mut depth = 0u32;
+            let mut max_child = 0u64;
             for &next in &after[starts[at]..starts[at + 1]] {
-                depth = depth.max(depth_to_sink[next as usize] + 1);
+                max_child = max_child.max(depth_to_sink[next as usize]);
             }
-            depth_to_sink[at] = depth;
+            depth_to_sink[at] = weights[at].max(1).saturating_add(max_child);
             after[starts[at]..starts[at + 1]].sort_unstable_by(|&a, &b| {
-                depth_to_sink[b as usize].cmp(&depth_to_sink[a as usize])
+                depth_to_sink[b as usize]
+                    .cmp(&depth_to_sink[a as usize])
+                    .then_with(|| a.cmp(&b))
             });
         }
         Graph {
@@ -588,6 +597,41 @@ mod tests {
         let cost = [5, 1, 1, 7, 2, 1, 20];
         assert_eq!(graph.longest(&cost), [1, 6]);
         assert_eq!(graph.longest(&[5, 1, 1, 7, 2, 1, 1]), [0, 2, 3, 5]);
+    }
+
+    #[test]
+    fn weighted_graph_runs_in_topological_order_and_prioritizes_heavier_branch() {
+        let edges = [(0, 1), (0, 2), (2, 3), (3, 4), (1, 5), (4, 5)];
+        let unit = Graph::new(6, &edges);
+        let weighted = Graph::new_weighted(6, &edges, &[0, 1000, 1, 1, 1, 0]);
+
+        assert_eq!(&unit.after[unit.starts[0]..unit.starts[1]], &[2, 1]);
+        assert_eq!(
+            &weighted.after[weighted.starts[0]..weighted.starts[1]],
+            &[1, 2]
+        );
+
+        for threads in [1, 4] {
+            let pool = std::sync::Arc::new(FreeTestPool::new(threads));
+            let ran = std::sync::Mutex::new(Vec::new());
+            rspool::install(pool, || {
+                weighted.run(&|task| ran.lock().unwrap().push(task as u32));
+            });
+            let ran = ran.into_inner().unwrap();
+            let at = |task: u32| ran.iter().position(|&t| t == task).unwrap();
+            let mut sorted = ran.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..6).collect::<Vec<u32>>(), "{threads} threads");
+            for (first, then) in edges {
+                assert!(at(first) < at(then), "{threads} threads: {ran:?}");
+            }
+        }
+
+        let extreme = Graph::new_weighted(3, &[(0, 1), (0, 2)], &[1, u64::MAX, 10]);
+        assert_eq!(
+            &extreme.after[extreme.starts[0]..extreme.starts[1]],
+            &[1, 2]
+        );
     }
 
     #[test]
