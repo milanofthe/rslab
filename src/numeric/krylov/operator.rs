@@ -194,6 +194,22 @@ pub trait Preconditioner<T: Scalar> {
         }
         Ok(())
     }
+    /// Apply the preconditioner directly from and to a wider scalar slice,
+    /// fusing precision conversion with any internal permutation when the
+    /// preconditioner supports it.
+    #[doc(hidden)]
+    fn apply_block_converted<H: Scalar<Low = T>>(
+        &self,
+        _r: &[H],
+        _z: &mut [H],
+        _s: usize,
+        _n: usize,
+    ) -> Option<Result<(), RslabError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// The identity preconditioner `M = I` (`z = r`): unpreconditioned iteration,
@@ -320,6 +336,9 @@ impl<H: Scalar, F: Preconditioner<H::Low>> Preconditioner<H> for MixedPrecision<
         self.apply_block(r, z, 1, r.len())
     }
     fn apply_block(&self, r: &[H], z: &mut [H], s: usize, n: usize) -> Result<(), RslabError> {
+        if let Some(res) = self.factor.apply_block_converted(r, z, s, n) {
+            return res;
+        }
         static COPY_RATE: crate::parallel::ScalarRates =
             crate::parallel::ScalarRates::new(crate::constants::SCAN_NS_PER_ENTRY);
         let len = n * s;
@@ -512,4 +531,54 @@ pub trait Factorization<T: Scalar>: Preconditioner<T> {
     fn inverse(&self) -> Result<Vec<T>, RslabError>;
     /// Everything the factorization reports about itself.
     fn diagnostics(&self) -> crate::diagnostics::Diagnostics;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FusedScale(f32);
+
+    impl Preconditioner<f32> for FusedScale {
+        fn apply(&self, r: &[f32], z: &mut [f32]) -> Result<(), RslabError> {
+            for (dst, &src) in z.iter_mut().zip(r) {
+                *dst = src * self.0;
+            }
+            Ok(())
+        }
+
+        fn apply_block_converted<H: Scalar<Low = f32>>(
+            &self,
+            r: &[H],
+            z: &mut [H],
+            s: usize,
+            n: usize,
+        ) -> Option<Result<(), RslabError>> {
+            let len = n * s;
+            for (dst, &src) in z[..len].iter_mut().zip(&r[..len]) {
+                *dst = H::promote(src.demote() * self.0);
+            }
+            Some(Ok(()))
+        }
+    }
+
+    #[test]
+    fn preconditioner_remains_dyn_compatible_and_mixed_precision_uses_fused_hook() {
+        let dyn_pc: &dyn Preconditioner<f64> = &NoPreconditioner;
+        let mut out = [0.0f64; 2];
+        dyn_pc.apply(&[1.0, 2.0], &mut out).unwrap();
+        assert_eq!(out, [1.0, 2.0]);
+
+        let fused = MixedPrecision::new(FusedScale(2.5));
+        let input = [1.0f64, -3.0, 4.0, 0.5];
+        let mut z = [0.0f64; 4];
+        fused.apply_block(&input, &mut z, 2, 2).unwrap();
+        assert_eq!(z, [2.5, -7.5, 10.0, 1.25]);
+        assert_eq!(fused.scratch_ptrs::<f32>(), None);
+
+        let fallback = MixedPrecision::new(NoPreconditioner);
+        fallback.apply_block(&input, &mut z, 2, 2).unwrap();
+        assert_eq!(z, input);
+        assert!(fallback.scratch_ptrs::<f32>().is_some());
+    }
 }

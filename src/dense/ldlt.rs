@@ -18,6 +18,7 @@ pub(crate) struct Ldlt<T> {
     d_diag: Vec<T>,
     d_sub: Vec<T>,
     two_by_two: Vec<bool>,
+    diag_inv: DiagInv<T>,
     swaps: Vec<(usize, usize)>,
 }
 
@@ -109,12 +110,67 @@ fn raise_scalar<T: Scalar>(v: T, floor: f64) -> T {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum DiagOp<T> {
     OneMul { k: usize, inv: T },
     OneDiv { k: usize },
     TwoMul { k: usize, i11: T, i21: T, i22: T },
     TwoDiv { k: usize },
+}
+
+#[derive(Clone, Debug)]
+enum DiagInv<T> {
+    AllOne(Vec<T>),
+    General(Vec<DiagOp<T>>),
+}
+
+fn visit_pivot_slices<T: Scalar>(
+    d_diag: &[T],
+    d_sub: &[T],
+    two_by_two: &[bool],
+    mut step: impl FnMut(usize, T, Option<(T, T)>),
+) {
+    let n = d_diag.len();
+    let mut k = 0;
+    while k < n {
+        if two_by_two[k] {
+            step(k, d_diag[k], Some((d_sub[k], d_diag[k + 1])));
+            k += 2;
+        } else {
+            step(k, d_diag[k], None);
+            k += 1;
+        }
+    }
+}
+
+fn build_diag_inv<T: Scalar>(d_diag: &[T], d_sub: &[T], two_by_two: &[bool]) -> DiagInv<T> {
+    if !two_by_two.iter().any(|&t| t) {
+        let mut inv = vec![T::zero(); d_diag.len()];
+        if fill_inv_diag(d_diag, &mut inv) {
+            return DiagInv::AllOne(inv);
+        }
+    }
+    let mut ops = vec![DiagOp::OneDiv { k: 0 }; d_diag.len()];
+    let mut len = 0;
+    visit_pivot_slices(d_diag, d_sub, two_by_two, |k, d11, pair| {
+        ops[len] = match pair {
+            Some((d21, d22)) => match invert_two_by_two(d11, d21, d22) {
+                Some((i11, i21, i22)) => DiagOp::TwoMul { k, i11, i21, i22 },
+                None => DiagOp::TwoDiv { k },
+            },
+            None => {
+                let inv = d11.recip();
+                if inv.is_finite() && inv.magnitude() >= T::SAFE_MIN {
+                    DiagOp::OneMul { k, inv }
+                } else {
+                    DiagOp::OneDiv { k }
+                }
+            }
+        };
+        len += 1;
+    });
+    ops.truncate(len);
+    DiagInv::General(ops)
 }
 
 fn fill_inv_diag<T: Scalar>(d_diag: &[T], out: &mut [T]) -> bool {
@@ -319,12 +375,14 @@ impl<T: Scalar> Ldlt<T> {
             }
         }
 
+        let diag_inv = build_diag_inv(&d_diag, &d_sub, &two_by_two);
         Some((
             Ldlt {
                 l: a,
                 d_diag,
                 d_sub,
                 two_by_two,
+                diag_inv,
                 swaps,
             },
             raised,
@@ -356,7 +414,7 @@ impl<T: Scalar> Ldlt<T> {
             return;
         }
         apply_swaps(&mut x, &self.swaps, false);
-        if n > DENSE_LU_BLOCK && cols > DENSE_TRI_DIRECT_COLS {
+        if n > DENSE_LU_UNBLOCKED_MAX || (n > DENSE_LU_BLOCK && cols > DENSE_TRI_DIRECT_COLS) {
             lower_tri(self.l.as_ref(), true, x);
             return;
         }
@@ -381,40 +439,8 @@ impl<T: Scalar> Ldlt<T> {
         }
     }
 
-    fn visit_pivots(&self, mut step: impl FnMut(usize, T, Option<(T, T)>)) {
-        let n = self.n();
-        let mut k = 0;
-        while k < n {
-            if self.two_by_two[k] {
-                step(k, self.d_diag[k], Some((self.d_sub[k], self.d_diag[k + 1])));
-                k += 2;
-            } else {
-                step(k, self.d_diag[k], None);
-                k += 1;
-            }
-        }
-    }
-
-    fn fill_diag_ops(&self, buf: &mut [DiagOp<T>]) -> usize {
-        let mut len = 0;
-        self.visit_pivots(|k, d11, pair| {
-            buf[len] = match pair {
-                Some((d21, d22)) => match invert_two_by_two(d11, d21, d22) {
-                    Some((i11, i21, i22)) => DiagOp::TwoMul { k, i11, i21, i22 },
-                    None => DiagOp::TwoDiv { k },
-                },
-                None => {
-                    let inv = d11.recip();
-                    if inv.is_finite() && inv.magnitude() >= T::SAFE_MIN {
-                        DiagOp::OneMul { k, inv }
-                    } else {
-                        DiagOp::OneDiv { k }
-                    }
-                }
-            };
-            len += 1;
-        });
-        len
+    fn visit_pivots(&self, step: impl FnMut(usize, T, Option<(T, T)>)) {
+        visit_pivot_slices(&self.d_diag, &self.d_sub, &self.two_by_two, step);
     }
 
     fn apply_diag_ops(&self, ops: &[DiagOp<T>], mut x: MatMut<'_, T>) {
@@ -474,66 +500,13 @@ impl<T: Scalar> Ldlt<T> {
         }
     }
 
-    pub(crate) fn diagonal(&self, mut x: MatMut<'_, T>) {
-        let n = self.n();
-        let cols = x.cols();
-        if n == 0 || cols == 0 {
+    pub(crate) fn diagonal(&self, x: MatMut<'_, T>) {
+        if self.n() == 0 || x.cols() == 0 {
             return;
         }
-        if cols == 1 {
-            if let Some(col) = x.col_mut(0) {
-                self.visit_pivots(|k, d11, pair| match pair {
-                    Some((d21, d22)) => {
-                        let det = d11 * d22 - d21 * d21;
-                        let x1 = col[k];
-                        let x2 = col[k + 1];
-                        col[k] = (d22 * x1 - d21 * x2) / det;
-                        col[k + 1] = (d11 * x2 - d21 * x1) / det;
-                    }
-                    None => {
-                        col[k] = col[k] / d11;
-                    }
-                });
-            } else {
-                self.visit_pivots(|k, d11, pair| match pair {
-                    Some((d21, d22)) => {
-                        let det = d11 * d22 - d21 * d21;
-                        let x1 = x.get(k, 0);
-                        let x2 = x.get(k + 1, 0);
-                        x.set(k, 0, (d22 * x1 - d21 * x2) / det);
-                        x.set(k + 1, 0, (d11 * x2 - d21 * x1) / det);
-                    }
-                    None => {
-                        let v = x.get(k, 0);
-                        x.set(k, 0, v / d11);
-                    }
-                });
-            }
-            return;
-        }
-        if !self.two_by_two.iter().any(|&t| t) {
-            if n <= DENSE_LU_UNBLOCKED_MAX {
-                let mut inv = [T::zero(); DENSE_LU_UNBLOCKED_MAX];
-                if fill_inv_diag(&self.d_diag, &mut inv[..n]) {
-                    apply_inv_diag(&inv[..n], x);
-                    return;
-                }
-            } else {
-                let mut inv = vec![T::zero(); n];
-                if fill_inv_diag(&self.d_diag, &mut inv) {
-                    apply_inv_diag(&inv, x);
-                    return;
-                }
-            }
-        }
-        if n <= DENSE_LU_UNBLOCKED_MAX {
-            let mut ops = [DiagOp::OneDiv { k: 0 }; DENSE_LU_UNBLOCKED_MAX];
-            let len = self.fill_diag_ops(&mut ops);
-            self.apply_diag_ops(&ops[..len], x);
-        } else {
-            let mut ops = vec![DiagOp::OneDiv { k: 0 }; n];
-            let len = self.fill_diag_ops(&mut ops);
-            self.apply_diag_ops(&ops[..len], x);
+        match &self.diag_inv {
+            DiagInv::AllOne(inv) => apply_inv_diag(inv, x),
+            DiagInv::General(ops) => self.apply_diag_ops(ops, x),
         }
     }
 
@@ -604,7 +577,7 @@ impl<T: Scalar> Ldlt<T> {
         if n == 0 || cols == 0 {
             return;
         }
-        if n > DENSE_LU_BLOCK && cols > DENSE_TRI_DIRECT_COLS {
+        if n > DENSE_LU_UNBLOCKED_MAX || (n > DENSE_LU_BLOCK && cols > DENSE_TRI_DIRECT_COLS) {
             upper_tri(self.l.as_ref().t(), true, x.rb_mut());
         } else {
             for c in 0..cols {

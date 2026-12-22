@@ -25,22 +25,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::constants::{
-    COUPLING_SCHEDULE_MIN_SCALARS, DIAG_COL_PARALLEL_MIN_COLS, FORK_MIN_FLOPS,
-    SOLVE_LEAF_COL_GROUP, SOLVE_LEAF_COL_MIN, SWEEP_GROUP_COLS, SWEEP_GROUP_SCALARS,
+    COUPLING_PANEL_MIN_COLS, COUPLING_SCHEDULE_MIN_SCALARS, DIAG_COL_PARALLEL_MIN_COLS,
+    FORK_MIN_FLOPS, SOLVE_LEAF_COL_GROUP, SOLVE_LEAF_COL_MIN, SWEEP_GROUP_COLS,
+    SWEEP_GROUP_SCALARS,
 };
 use crate::dense::lu::Lu;
-use crate::dense::mat::{Mat, MatMut, MatRef};
+use crate::dense::mat::{DisjointMat, Mat, MatMut, MatRef};
 use crate::dense::qr::Bound;
 use crate::error::RslabError;
 use crate::numeric::krylov::Preconditioner;
 use crate::ordering::inverse;
 use crate::parallel::{ErrorSlot, Ordered, Scratch};
 use crate::scalar::Scalar;
-use rspool::{chunks_mut, join, map, map_owned, threads, Work};
+use rspool::{join, map, map_owned, ranges, threads, Work};
 
 use super::low_rank::LowRank;
 use super::matrix::{
-    apply_precond_block_in, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE, COPY_RATE,
+    apply_precond_block_converted, Blocks, HMatrix, Held, Kind, Leaf, Leaves, Node, APPLY_RATE,
+    COPY_RATE,
 };
 use super::plan::{Op, Plan, Side};
 use super::product::{Place, Schedule};
@@ -79,26 +81,25 @@ pub(super) fn leaf_pivot<P>(pivots: &[OnceLock<P>], leaf: usize) -> Result<&P, R
 
 pub(super) fn sweep_side_by_side<T: Scalar>(
     work: Work<'_>,
-    mut x: MatMut<'_, T>,
+    x: MatMut<'_, T>,
     group: usize,
     run: impl Fn(MatMut<'_, T>) -> Result<(), RslabError> + Sync,
 ) -> Result<(), RslabError> {
+    let rows = x.rows();
     let cols = x.cols();
     let n_groups = cols.div_ceil(group);
-    let mut groups = Vec::with_capacity(n_groups);
-    for _ in 0..n_groups - 1 {
-        let (left, right) = x.split_cols(group);
-        groups.push(left);
-        x = right;
-    }
-    groups.push(x);
+    let x = DisjointMat::new(x);
     let errors = ErrorSlot::new();
-    chunks_mut(&mut groups, 1, work, |_, chunk| {
-        for part in chunk {
+    ranges(n_groups, work, |range| {
+        for g in range {
             if errors.is_failed() {
                 return;
             }
-            if let Err(e) = run(part.rb_mut()) {
+            let c0 = g * group;
+            let nc = (cols - c0).min(group);
+            // SAFETY: each group index `g` owns the disjoint column slice `c0..c0 + nc`.
+            let part = unsafe { x.sub_mut(0, rows, c0, nc) };
+            if let Err(e) = run(part) {
                 errors.record(e);
             }
         }
@@ -130,9 +131,8 @@ pub(super) fn apply_scheduled_coupling<T: Scalar, L: Leaves<T> + ?Sized>(
     open: MatMut<'_, T>,
 ) {
     if let Some(sched) = apply {
-        let enough_work = blocks.nodes[coupling].stored.saturating_mul(solved.cols())
-            >= COUPLING_SCHEDULE_MIN_SCALARS;
-        if enough_work {
+        let work_scalars = blocks.nodes[coupling].stored.saturating_mul(solved.cols());
+        if work_scalars >= COUPLING_SCHEDULE_MIN_SCALARS {
             if let Some(schedule) = sched.schedules[coupling][usize::from(transposed)].as_deref() {
                 schedule.apply_add_in(
                     sched.places,
@@ -142,6 +142,29 @@ pub(super) fn apply_scheduled_coupling<T: Scalar, L: Leaves<T> + ?Sized>(
                     open,
                     sched.ahead_scratch,
                 );
+                return;
+            }
+            let cols = solved.cols();
+            if cols >= 2 * COUPLING_PANEL_MIN_COLS {
+                let rows = open.rows();
+                let n_groups = cols.div_ceil(COUPLING_PANEL_MIN_COLS);
+                let open = DisjointMat::new(open);
+                let work = Work::of(work_scalars as f64, APPLY_RATE.of::<T>());
+                ranges(n_groups, work, |range| {
+                    for g in range {
+                        let c0 = g * COUPLING_PANEL_MIN_COLS;
+                        let nc = (cols - c0).min(COUPLING_PANEL_MIN_COLS);
+                        // SAFETY: each group index `g` writes to the disjoint columns `c0..c0 + nc`.
+                        let dst = unsafe { open.sub_mut(0, rows, c0, nc) };
+                        blocks.apply_add(
+                            coupling,
+                            transposed,
+                            -T::one(),
+                            solved.sub(0, solved.rows(), c0, nc),
+                            dst,
+                        );
+                    }
+                });
                 return;
             }
         }
@@ -223,6 +246,7 @@ pub(super) struct SplitPlan {
 }
 
 pub(super) trait SweepRule: Copy + Sync {
+    fn scoped<R>(f: impl FnOnce() -> R) -> R;
     fn plan_split(self, nodes: &[Node], kind: Kind) -> Result<SplitPlan, RslabError>;
 }
 
@@ -237,6 +261,11 @@ impl<T: Scalar> LeafSweep<T, Sweep> for Lu<T> {
 }
 
 impl SweepRule for Sweep {
+    fn scoped<R>(f: impl FnOnce() -> R) -> R {
+        let _s = rsprobe::scope!("hlu_apply");
+        f()
+    }
+
     fn plan_split(self, nodes: &[Node], kind: Kind) -> Result<SplitPlan, RslabError> {
         let Kind::Split(kids) = kind else {
             return Err(RslabError::InvalidInput(
@@ -462,33 +491,40 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
         let (n, cols) = (x.rows(), x.cols());
         let work = Work::of((n * cols) as f64, COPY_RATE.of::<T>());
         if cols >= DIAG_COL_PARALLEL_MIN_COLS {
-            return sweep_side_by_side(work, x, 1, |mut col| {
-                for &(leaf, _, rows) in &self.diag_leaves {
-                    let (head, tail) = col.split_rows(rows);
-                    leaf_pivot(&self.pivots, leaf)?.sweep_leaf(pass, head);
-                    col = tail;
+            let x = DisjointMat::new(x);
+            let errors = ErrorSlot::new();
+            ranges(cols, work, |range| {
+                if errors.is_failed() || range.is_empty() {
+                    return;
                 }
-                debug_assert_eq!(col.rows(), 0);
-                Ok(())
+                // SAFETY: `ranges` partitions columns `0..cols` disjointly across workers.
+                let mut strip = unsafe { x.sub_mut(0, n, range.start, range.len()) };
+                for &(leaf, _, rows) in &self.diag_leaves {
+                    let (head, tail) = strip.split_rows(rows);
+                    match leaf_pivot(&self.pivots, leaf) {
+                        Ok(pivot) => pivot.sweep_leaf(pass, head),
+                        Err(e) => {
+                            errors.record(e);
+                            return;
+                        }
+                    }
+                    strip = tail;
+                }
+                debug_assert_eq!(strip.rows(), 0);
             });
+            return errors.finish();
         }
-        let mut slices = Vec::with_capacity(self.diag_leaves.len());
-        let mut rest = x;
-        for &(_, _row_start, rows) in &self.diag_leaves {
-            debug_assert_eq!(n - rest.rows(), _row_start);
-            let (head, tail) = rest.split_rows(rows);
-            slices.push(head);
-            rest = tail;
-        }
-        debug_assert_eq!(rest.rows(), 0);
+        let x = DisjointMat::new(x);
         let errors = ErrorSlot::new();
-        chunks_mut(&mut slices, 1, work, |first, chunk| {
-            for (slice, &(leaf, _, _)) in chunk.iter_mut().zip(&self.diag_leaves[first..]) {
+        ranges(self.diag_leaves.len(), work, |range| {
+            for &(leaf, row_start, rows) in &self.diag_leaves[range] {
                 if errors.is_failed() {
                     return;
                 }
+                // SAFETY: `self.diag_leaves` partition rows `0..n` disjointly.
+                let slice = unsafe { x.sub_mut(row_start, rows, 0, cols) };
                 match leaf_pivot(&self.pivots, leaf) {
-                    Ok(pivot) => pivot.sweep_leaf(pass, slice.rb_mut()),
+                    Ok(pivot) => pivot.sweep_leaf(pass, slice),
                     Err(e) => errors.record(e),
                 }
             }
@@ -507,44 +543,75 @@ impl<T: Scalar, P: Send + Sync> FactorBlocks<T, P> {
     where
         P: LeafSweep<T, Pass>,
     {
-        let factors = Factors {
-            blocks: Blocks {
-                nodes: &self.nodes,
-                leaves: &self.leaves[..],
-            },
-            pivots: &self.pivots[..],
-            apply: Some(Scheduled {
-                places: &self.places[..],
-                leaves: &self.leaves[..],
-                schedules: &self.schedules[..],
-                ahead_scratch: &self.ahead_scratch,
-            }),
-            grouped: true,
-        };
-        apply_precond_block_in(
-            (&self.order, &self.position),
-            r,
-            z,
-            s,
-            n,
-            &self.scratch,
-            |mut x| {
-                for &pass in passes {
-                    let diag_flat = self.diag_leaves.len() > 1
-                        && !matches!(self.nodes[0].kind, Kind::Leaf(_))
-                        && pass
-                            .plan_split(&self.nodes, self.nodes[0].kind)?
-                            .coupling
-                            .is_none();
-                    if diag_flat {
-                        self.apply_diag_pass(pass, x.rb_mut())?;
-                    } else {
-                        factors.sweep(0, pass, x.rb_mut())?;
-                    }
-                }
-                Ok(())
-            },
+        self.apply_passes_converted((r, z), (s, n), passes, (|_, e| e, |_, e| e))
+    }
+
+    pub(super) fn apply_passes_wide<H: Scalar<Low = T>, Pass: SweepRule>(
+        &self,
+        rhs: (&[H], &mut [H]),
+        dims: (usize, usize),
+        passes: &[Pass],
+    ) -> Result<(), RslabError>
+    where
+        P: LeafSweep<T, Pass>,
+    {
+        self.apply_passes_converted(
+            rhs,
+            dims,
+            passes,
+            (|_, e: H| e.demote(), |_, e| H::promote(e)),
         )
+    }
+
+    fn apply_passes_converted<S: Scalar, Pass: SweepRule>(
+        &self,
+        (r, z): (&[S], &mut [S]),
+        (s, n): (usize, usize),
+        passes: &[Pass],
+        (demote, promote): (impl Fn(usize, S) -> T + Sync, impl Fn(usize, T) -> S + Sync),
+    ) -> Result<(), RslabError>
+    where
+        P: LeafSweep<T, Pass>,
+    {
+        Pass::scoped(|| {
+            let factors = Factors {
+                blocks: Blocks {
+                    nodes: &self.nodes,
+                    leaves: &self.leaves[..],
+                },
+                pivots: &self.pivots[..],
+                apply: Some(Scheduled {
+                    places: &self.places[..],
+                    leaves: &self.leaves[..],
+                    schedules: &self.schedules[..],
+                    ahead_scratch: &self.ahead_scratch,
+                }),
+                grouped: true,
+            };
+            apply_precond_block_converted(
+                (&self.order, &self.position),
+                (r, z),
+                (s, n),
+                &self.scratch,
+                (demote, promote),
+                |mut x| {
+                    for &pass in passes {
+                        let diag_flat = self.diag_leaves.len() > 1
+                            && !matches!(self.nodes[0].kind, Kind::Leaf(_))
+                            && pass
+                                .plan_split(&self.nodes, self.nodes[0].kind)?
+                                .coupling
+                                .is_none();
+                        if diag_flat {
+                            self.apply_diag_pass(pass, x.rb_mut())?;
+                        } else {
+                            factors.sweep(0, pass, x.rb_mut())?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })
     }
 }
 
@@ -1482,22 +1549,23 @@ pub(super) fn collect_leaves(nodes: &[Node], at: usize, out: &mut Vec<usize>) {
 
 pub(super) fn for_each_off_diag_coupling(
     nodes: &[Node],
-    mut f: impl FnMut(usize, (usize, usize), bool),
+    mut f: impl FnMut(usize, usize, (usize, usize), bool),
 ) {
     let mut stack = vec![(0usize, 0usize, 0usize)];
     while let Some((at, row0, col0)) = stack.pop() {
+        let parent_stored = nodes[at].stored;
         match nodes[at].kind {
             Kind::Split(kids) => {
                 let r0 = nodes[kids[0]].rows;
                 let c0 = nodes[kids[0]].cols;
-                f(kids[2], (row0 + r0, col0), false);
-                f(kids[1], (row0, col0 + c0), true);
+                f(kids[2], parent_stored, (row0 + r0, col0), false);
+                f(kids[1], parent_stored, (row0, col0 + c0), true);
                 stack.push((kids[0], row0, col0));
                 stack.push((kids[3], row0 + r0, col0 + c0));
             }
             Kind::SymSplit([first, upper, second]) => {
                 let r0 = nodes[first].rows;
-                f(upper, (row0, col0 + r0), true);
+                f(upper, parent_stored, (row0, col0 + r0), true);
                 stack.push((first, row0, col0));
                 stack.push((second, row0 + r0, col0 + r0));
             }
@@ -1514,8 +1582,11 @@ pub(super) fn build_coupling_schedules<T: Scalar>(
     let mut schedules: Vec<[Option<Box<Schedule>>; 2]> =
         (0..nodes.len()).map(|_| [None, None]).collect();
     let mut subset = Vec::new();
-    for_each_off_diag_coupling(nodes, |coupling, origin, need_transposed| {
-        if matches!(nodes[coupling].kind, Kind::Split(_)) && nodes[coupling].stored > 0 {
+    for_each_off_diag_coupling(nodes, |coupling, parent_stored, origin, need_transposed| {
+        let stored = nodes[coupling].stored;
+        let unreachable = parent_stored <= SWEEP_GROUP_SCALARS
+            && stored.saturating_mul(SWEEP_GROUP_COLS) < COUPLING_SCHEDULE_MIN_SCALARS;
+        if !unreachable && matches!(nodes[coupling].kind, Kind::Split(_)) && stored > 0 {
             subset.clear();
             collect_leaves(nodes, coupling, &mut subset);
             let normal =
@@ -1623,7 +1694,16 @@ impl<T: Scalar> Preconditioner<T> for HLu<T> {
     }
 
     fn apply_block(&self, r: &[T], z: &mut [T], s: usize, n: usize) -> Result<(), RslabError> {
-        let _s = rsprobe::scope!("hlu_apply");
         self.inner.apply_passes(r, z, s, n, &LU_PASSES)
+    }
+
+    fn apply_block_converted<H: Scalar<Low = T>>(
+        &self,
+        r: &[H],
+        z: &mut [H],
+        s: usize,
+        n: usize,
+    ) -> Option<Result<(), RslabError>> {
+        Some(self.inner.apply_passes_wide((r, z), (s, n), &LU_PASSES))
     }
 }
