@@ -12,12 +12,17 @@ use crate::stored::{Rows, Stored};
 use rspool::Disjoint;
 
 pub(super) fn start<T: Scalar>(n: usize, b: &[T], x0: Option<&[T]>) -> Result<Vec<T>, RslabError> {
+    check_start(n, b, x0)?;
+    Ok(x0.map_or_else(|| vec![T::zero(); n], <[T]>::to_vec))
+}
+
+pub(super) fn check_start<T>(n: usize, b: &[T], x0: Option<&[T]>) -> Result<(), RslabError> {
     for got in std::iter::once(b.len()).chain(x0.map(<[T]>::len)) {
         if got != n {
             return Err(RslabError::DimensionMismatch { expected: n, got });
         }
     }
-    Ok(x0.map_or_else(|| vec![T::zero(); n], <[T]>::to_vec))
+    Ok(())
 }
 
 pub(super) fn packed_offset(j: usize) -> usize {

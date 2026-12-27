@@ -157,6 +157,106 @@ impl<T: Scalar> Column<T> {
     }
 }
 
+/// Reusable storage for successive, independent single-RHS GMRES solves.
+///
+/// Each call starts at the supplied guess or zero, even when the operator,
+/// right-hand side or preconditioner changes. For an existing Krylov space
+/// continued to tighter tolerances, use [`BlockGmres`].
+///
+/// ```
+/// use rslab::{FnOperator, GmresWork, KrylovSettings, NoPreconditioner};
+/// let op = FnOperator::new(2, |x: &[f64], y: &mut [f64], _| y.copy_from_slice(x));
+/// let mut work = GmresWork::new();
+/// let mut x = [0.0; 2];
+/// for b in [[1.0, 0.0], [0.0, 2.0]] {
+///     let info = work.solve_into(&op, &b, &NoPreconditioner,
+///         &KrylovSettings::default(), None, &mut x).unwrap();
+///     assert!(info.converged);
+///     assert_eq!(x, b);
+/// }
+/// ```
+pub struct GmresWork<T: Scalar> {
+    state: Option<State<T>>,
+}
+
+impl<T: Scalar> Default for GmresWork<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Scalar> GmresWork<T> {
+    /// Empty workspace. Storage is allocated on first use.
+    pub fn new() -> Self {
+        Self { state: None }
+    }
+
+    /// Solve `A x = b` as [`gmres`] does, writing the solution into `out`.
+    /// The output also receives the iterate when the iteration budget runs out.
+    /// On error it is untouched. The initial guess is independent of `out`.
+    ///
+    /// The panels, QR factors and basis buffers are reused for the same
+    /// dimension, restart length, reduction chunk and basis representation.
+    /// A memory limit can release the bases between solves.
+    pub fn solve_into<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
+        &mut self,
+        op: &A,
+        b: &[T],
+        precond: &M,
+        settings: &KrylovSettings,
+        x0: Option<&[T]>,
+        out: &mut [T],
+    ) -> Result<GmresInfo, RslabError> {
+        let _s = rsprobe::scope!("gmres");
+        let n = op.n();
+        check_start(n, b, x0)?;
+        if out.len() != n {
+            return Err(RslabError::DimensionMismatch {
+                expected: n,
+                got: out.len(),
+            });
+        }
+        if self.state.as_ref().is_some_and(|s| {
+            s.n != n
+                || s.m != settings.block_restart::<T>(n, 1)
+                || s.chunk != settings.tuning.ortho_chunk.max(1)
+                || s.basis != settings.basis()
+        }) {
+            self.state = None;
+        }
+        let state = self.state.get_or_insert_with(|| State::new(n, 1, settings));
+        state.begin(b, x0, settings);
+        let system = System {
+            op,
+            b,
+            precond,
+            probe: None,
+        };
+        let stop = state.run(&system, settings.tol, None, None)?;
+        rsprobe::add!("iterations", state.iters);
+        out.copy_from_slice(&state.out);
+        Ok(GmresInfo {
+            iters: state.iters,
+            final_res: state.res[0].unwrap_or(f64::INFINITY),
+            converged: stop == StopReason::Converged,
+            stop,
+        })
+    }
+}
+
+/// Outcome of [`GmresWork::solve_into`]. The caller owns the solution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GmresInfo {
+    /// Number of GMRES iterations in this solve.
+    pub iters: usize,
+    /// Whether the final relative residual met the requested tolerance.
+    pub converged: bool,
+    /// True relative residual `||b - A x|| / ||b||`, zero for a zero right-hand side.
+    pub final_res: f64,
+    /// Reason for termination.
+    pub stop: StopReason,
+}
+
 /// A right-preconditioned block GMRES solve of `A X = B` that can be continued:
 /// [`solve`](Self::solve) runs every right-hand side to a tolerance and hands out
 /// the solutions, a later call with a tighter tolerance carries on in the same
@@ -196,9 +296,18 @@ impl<T: Scalar> Column<T> {
 /// its cycle and restarts from its true residual, as does a column whose cycle
 /// reached the restart.
 pub struct BlockGmres<'a, T: Scalar, A: ?Sized, M: ?Sized> {
+    system: System<'a, T, A, M>,
+    state: State<T>,
+}
+
+struct System<'a, T: Scalar, A: ?Sized, M: ?Sized> {
     op: &'a A,
     precond: &'a M,
     b: &'a [T],
+    probe: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
+}
+
+struct State<T: Scalar> {
     n: usize,
     s: usize,
     m: usize,
@@ -232,7 +341,6 @@ pub struct BlockGmres<'a, T: Scalar, A: ?Sized, M: ?Sized> {
     layer: u64,
     room: Option<u64>,
     closed: usize,
-    probe: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     side: u64,
 }
 
@@ -262,30 +370,141 @@ where
                 got: b.len(),
             });
         }
-        let mut x = start(n * s, b, x0)?;
-        let m = settings.block_restart::<T>(n, s);
-        let chunk = settings.tuning.ortho_chunk.max(1);
-        let bnorm: Vec<f64> = (0..s).map(|c| norm2(&b[c * n..c * n + n])).collect();
-        let mut res = vec![None; s];
-        for c in 0..s {
-            if bnorm[c] == 0.0 {
-                x[c * n..c * n + n].fill(T::zero());
-                res[c] = Some(0.0);
+        check_start(n * s, b, x0)?;
+        let mut state = State::new(n, s, settings);
+        state.begin(b, x0, settings);
+        Ok(Self {
+            system: System {
+                op,
+                b,
+                precond,
+                probe: None,
+            },
+            state,
+        })
+    }
+
+    /// This solve within the memory `probe` says the process may still take
+    /// (bytes, `None`: not known), asked before every step and after it: the
+    /// bases grow only into it, less the most a step took beside them (what the
+    /// operator and the preconditioner kept, as measured), as within
+    /// [`KrylovSettings::room_bytes`]. Before the first [`solve`](Self::solve).
+    pub fn within(mut self, probe: &'a (dyn Fn() -> Option<u64> + Sync)) -> Self {
+        self.system.probe = Some(probe);
+        self
+    }
+
+    /// Heap bytes the solve holds now: every column's basis as far as it is
+    /// written in the precision it is stored in (the restart's reservation is
+    /// address space only), the
+    /// Hessenberg matrices, the panels and the reduction scratch.
+    /// [`KrylovSettings::block_bytes`] predicts it for a given depth.
+    pub fn resident_bytes(&self) -> u64 {
+        self.state.resident_bytes()
+    }
+
+    /// The operator the solve runs on, for the caller's own products between
+    /// [`solve`](Self::solve) calls (a diagnosis of an unconverged rung).
+    pub fn operator(&self) -> &'a A {
+        self.system.op
+    }
+
+    /// Block iterations over all [`solve`](Self::solve) calls so far.
+    pub fn iterations(&self) -> usize {
+        self.state.iters
+    }
+
+    /// The deepest basis a column has held so far, in vectors of length `n`
+    /// (the open cycle's steps plus its starting vector): with
+    /// [`KrylovSettings::block_bytes`] what the solve's memory came to.
+    pub fn deepest(&self) -> usize {
+        self.state.deepest
+    }
+
+    /// Run every right-hand side to the relative residual `tol` (or the
+    /// iteration budget, or a cancel from `mon`) and hand out the solutions. A
+    /// further call continues: columns whose cycle is open carry on in their
+    /// Krylov space, so a tighter `tol` costs only the steps past the last one.
+    ///
+    /// **Budget:** every column takes at most `max_iter` steps a call.
+    ///
+    /// **Monitor:** after every check of true residuals (the start, every
+    /// restart, a cycle closed for room, the hand-out) `mon` receives the
+    /// [`BlockProgress`] and returns whether to go on; `false` ends the call
+    /// with `StopReason::Stalled` and the solutions so far.
+    pub fn solve(
+        &mut self,
+        tol: f64,
+        mon: Option<&mut dyn FnMut(&BlockProgress<'_>) -> bool>,
+    ) -> Result<BlockKrylovResult<T>, RslabError> {
+        self.solve_watched(tol, mon, None)
+    }
+
+    /// [`solve`](Self::solve) with a step monitor as well: after every block
+    /// step `step` receives the [`StepProgress`] (the open cycles' estimates,
+    /// no true residual formed) and returns whether to go on; `false` ends the
+    /// call as `mon` does (`StopReason::Stalled`, the solutions formed). A
+    /// further call continues the open cycles; a caller that changes the
+    /// preconditioner in between [`restart`](Self::restart)s first.
+    pub fn solve_watched(
+        &mut self,
+        tol: f64,
+        mon: Option<&mut dyn FnMut(&BlockProgress<'_>) -> bool>,
+        step: Option<&mut dyn FnMut(&StepProgress<'_>) -> bool>,
+    ) -> Result<BlockKrylovResult<T>, RslabError> {
+        let state = &mut self.state;
+        let start = state.iters;
+        let stop = state.run(&self.system, tol, mon, step)?;
+        Ok(BlockKrylovResult {
+            x: state.out.clone(),
+            iters: state.iters - start,
+            converged: stop == StopReason::Converged,
+            final_res: state
+                .res
+                .iter()
+                .map(|r| r.unwrap_or(f64::INFINITY))
+                .collect(),
+            stop,
+            closed: state.closed,
+            basis: state.basis,
+            lowered: state.lowered.clone(),
+        })
+    }
+
+    /// The representation of the bases now.
+    pub fn basis(&self) -> BlockBasis {
+        self.state.basis
+    }
+
+    /// Close every open cycle on the solution handed out by the last call: the next call
+    /// starts a new one from its true residual, the Krylov space so far released. A caller
+    /// that changes the preconditioner between calls restarts so: a cycle is formed under one
+    /// preconditioner (`x0 + M^-1 (V y)` needs it, and the flexible bases built on the one it
+    /// dropped carried no gain on the measured systems).
+    pub fn restart(&mut self) {
+        for c in 0..self.state.s {
+            if self.state.cols[c].steps.is_some() && self.state.res[c].is_some() {
+                self.state.close(c);
+                self.state.res[c] = None;
             }
         }
-        let mut gm = BlockGmres {
-            op,
-            precond,
-            b,
+    }
+}
+
+impl<T: Scalar> State<T> {
+    fn new(n: usize, s: usize, settings: &KrylovSettings) -> Self {
+        let m = settings.block_restart::<T>(n, s);
+        let chunk = settings.tuning.ortho_chunk.max(1);
+        Self {
             n,
             s,
             m,
             max_iter: settings.max_iter,
             chunk,
-            bnorm,
-            out: x.clone(),
-            x,
-            res,
+            bnorm: vec![0.0; s],
+            out: vec![T::zero(); n * s],
+            x: vec![T::zero(); n * s],
+            res: vec![None; s],
             cols: (0..s).map(|_| Column::new(m)).collect(),
             basis: settings.basis(),
             downgrade: settings.downgrade,
@@ -294,7 +513,6 @@ where
             layer: settings.basis().layer_bytes::<T>(n),
             room: None,
             closed: 0,
-            probe: None,
             side: 0,
             iters: 0,
             deepest: 0,
@@ -312,30 +530,48 @@ where
             act: Vec::with_capacity(s),
             chk: Vec::with_capacity(s),
             closing: Vec::with_capacity(s),
-        };
-        debug_assert_eq!(gm.basis_bytes(), 0);
-        gm.room = settings
+        }
+    }
+
+    fn begin(&mut self, b: &[T], x0: Option<&[T]>, settings: &KrylovSettings) {
+        self.iters = 0;
+        self.deepest = 0;
+        self.closed = 0;
+        self.side = 0;
+        self.max_iter = settings.max_iter;
+        self.downgrade = settings.downgrade;
+        self.lowered.clear();
+        self.delayed.clear();
+        if let Some(x) = x0 {
+            self.x.copy_from_slice(x);
+        } else {
+            self.x.fill(T::zero());
+        }
+        let n = self.n;
+        for (c, col) in self.cols.iter_mut().enumerate() {
+            col.steps = None;
+            col.waits = false;
+            col.evict = false;
+            if settings.room_bytes.is_some() {
+                col.release();
+            }
+            let range = c * n..(c + 1) * n;
+            let norm = norm2(&b[range.clone()]);
+            self.bnorm[c] = norm;
+            self.res[c] = if norm == 0.0 {
+                self.x[range].fill(T::zero());
+                Some(0.0)
+            } else {
+                None
+            };
+        }
+        self.out.copy_from_slice(&self.x);
+        self.room = settings
             .room_bytes
-            .map(|r| r.saturating_sub(gm.resident_bytes()));
-        Ok(gm)
+            .map(|r| r.saturating_sub(self.resident_bytes()));
     }
 
-    /// This solve within the memory `probe` says the process may still take
-    /// (bytes, `None`: not known), asked before every step and after it: the
-    /// bases grow only into it, less the most a step took beside them (what the
-    /// operator and the preconditioner kept, as measured), as within
-    /// [`KrylovSettings::room_bytes`]. Before the first [`solve`](Self::solve).
-    pub fn within(mut self, probe: &'a (dyn Fn() -> Option<u64> + Sync)) -> Self {
-        self.probe = Some(probe);
-        self
-    }
-
-    /// Heap bytes the solve holds now: every column's basis as far as it is
-    /// written in the precision it is stored in (the restart's reservation is
-    /// address space only), the
-    /// Hessenberg matrices, the panels and the reduction scratch.
-    /// [`KrylovSettings::block_bytes`] predicts it for a given depth.
-    pub fn resident_bytes(&self) -> u64 {
+    fn resident_bytes(&self) -> u64 {
         use crate::memory::vec_bytes;
         let cols: u64 = self.cols.iter().map(Column::total_bytes).sum();
         let scalars: u64 = [
@@ -367,55 +603,13 @@ where
             + vec_bytes(&self.act)
     }
 
-    /// The operator the solve runs on, for the caller's own products between
-    /// [`solve`](Self::solve) calls (a diagnosis of an unconverged rung).
-    pub fn operator(&self) -> &'a A {
-        self.op
-    }
-
-    /// Block iterations over all [`solve`](Self::solve) calls so far.
-    pub fn iterations(&self) -> usize {
-        self.iters
-    }
-
-    /// The deepest basis a column has held so far, in vectors of length `n`
-    /// (the open cycle's steps plus its starting vector): with
-    /// [`KrylovSettings::block_bytes`] what the solve's memory came to.
-    pub fn deepest(&self) -> usize {
-        self.deepest
-    }
-
-    /// Run every right-hand side to the relative residual `tol` (or the
-    /// iteration budget, or a cancel from `mon`) and hand out the solutions. A
-    /// further call continues: columns whose cycle is open carry on in their
-    /// Krylov space, so a tighter `tol` costs only the steps past the last one.
-    ///
-    /// **Budget:** every column takes at most `max_iter` steps a call.
-    ///
-    /// **Monitor:** after every check of true residuals (the start, every
-    /// restart, a cycle closed for room, the hand-out) `mon` receives the
-    /// [`BlockProgress`] and returns whether to go on; `false` ends the call
-    /// with `StopReason::Stalled` and the solutions so far.
-    pub fn solve(
+    fn run<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
         &mut self,
-        tol: f64,
-        mon: Option<&mut dyn FnMut(&BlockProgress<'_>) -> bool>,
-    ) -> Result<BlockKrylovResult<T>, RslabError> {
-        self.solve_watched(tol, mon, None)
-    }
-
-    /// [`solve`](Self::solve) with a step monitor as well: after every block
-    /// step `step` receives the [`StepProgress`] (the open cycles' estimates,
-    /// no true residual formed) and returns whether to go on; `false` ends the
-    /// call as `mon` does (`StopReason::Stalled`, the solutions formed). A
-    /// further call continues the open cycles; a caller that changes the
-    /// preconditioner in between [`restart`](Self::restart)s first.
-    pub fn solve_watched(
-        &mut self,
+        sys: &System<'_, T, A, M>,
         tol: f64,
         mut mon: Option<&mut dyn FnMut(&BlockProgress<'_>) -> bool>,
         mut step: Option<&mut dyn FnMut(&StepProgress<'_>) -> bool>,
-    ) -> Result<BlockKrylovResult<T>, RslabError> {
+    ) -> Result<StopReason, RslabError> {
         let _s = rsprobe::scope!("block_gmres");
         let start = self.iters;
         let mut stalled = false;
@@ -445,9 +639,9 @@ where
             if self.act.is_empty() {
                 self.admit();
             }
-            self.evict(tol);
+            self.evict(tol, sys.probe.and_then(|p| p()));
             let stepping = !self.act.is_empty();
-            let checked = self.check(!stepping)?;
+            let checked = self.check(sys, !stepping)?;
             if checked {
                 if let Some(mo) = mon.as_mut() {
                     let worst = self.worst_residual(|c| {
@@ -480,11 +674,11 @@ where
             if !stepping {
                 break;
             }
-            let before = self.probe.and_then(|p| p());
+            let before = sys.probe.and_then(|p| p());
             let held = self.basis_bytes();
-            self.step()?;
+            self.step(sys)?;
             rsprobe::progress!(DEBUG, self.iters - start, self.max_iter; "active {}", self.act.len());
-            if let (Some(b), Some(a)) = (before, self.probe.and_then(|p| p())) {
+            if let (Some(b), Some(a)) = (before, sys.probe.and_then(|p| p())) {
                 let grown = self.basis_bytes() - held;
                 self.side = self.side.max(b.saturating_sub(a).saturating_sub(grown));
             }
@@ -511,50 +705,17 @@ where
                 }
             }
         }
-        self.check(true)?;
-        let final_res: Vec<f64> = self
-            .res
-            .iter()
-            .map(|r| r.unwrap_or(f64::INFINITY))
-            .collect();
-        let converged = final_res.iter().all(|&r| r <= tol);
-        let iters = self.iters - start;
-        rsprobe::add!("iterations", iters);
-        Ok(BlockKrylovResult {
-            x: self.out.clone(),
-            iters,
-            converged,
-            final_res,
-            stop: if converged {
+        self.check(sys, true)?;
+        rsprobe::add!("iterations", self.iters - start);
+        Ok(
+            if self.res.iter().all(|r| r.unwrap_or(f64::INFINITY) <= tol) {
                 StopReason::Converged
             } else if stalled {
                 StopReason::Stalled
             } else {
                 StopReason::MaxIter
             },
-            closed: self.closed,
-            basis: self.basis,
-            lowered: self.lowered.clone(),
-        })
-    }
-
-    /// The representation of the bases now.
-    pub fn basis(&self) -> BlockBasis {
-        self.basis
-    }
-
-    /// Close every open cycle on the solution handed out by the last call: the next call
-    /// starts a new one from its true residual, the Krylov space so far released. A caller
-    /// that changes the preconditioner between calls restarts so: a cycle is formed under one
-    /// preconditioner (`x0 + M^-1 (V y)` needs it, and the flexible bases built on the one it
-    /// dropped carried no gain on the measured systems).
-    pub fn restart(&mut self) {
-        for c in 0..self.s {
-            if self.cols[c].steps.is_some() && self.res[c].is_some() {
-                self.close(c);
-                self.res[c] = None;
-            }
-        }
+        )
     }
 
     fn worst_residual(&self, value: impl Fn(usize) -> f64) -> f64 {
@@ -592,12 +753,9 @@ where
         }
     }
 
-    fn free(&self) -> Option<u64> {
+    fn free(&self, live: Option<u64>) -> Option<u64> {
         let room = self.room.map(|r| r.saturating_sub(self.basis_bytes()));
-        let live = self
-            .probe
-            .and_then(|p| p())
-            .map(|r| r.saturating_sub(self.side));
+        let live = live.map(|r| r.saturating_sub(self.side));
         match (room, live) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -616,8 +774,8 @@ where
     }
 
     // https://github.com/milanofthe/rslab/issues/287
-    fn evict(&mut self, tol: f64) {
-        let Some(mut free) = self.free() else {
+    fn evict(&mut self, tol: f64, live: Option<u64>) {
+        let Some(mut free) = self.free(live) else {
             return;
         };
         while free < self.step_growth() {
@@ -710,7 +868,11 @@ where
         self.cols[c].release();
     }
 
-    fn check(&mut self, all: bool) -> Result<bool, RslabError> {
+    fn check<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
+        &mut self,
+        sys: &System<'_, T, A, M>,
+        all: bool,
+    ) -> Result<bool, RslabError> {
         let m = self.m;
         self.chk.clear();
         for c in 0..self.s {
@@ -728,13 +890,16 @@ where
         if self.iters == 0 && self.x.iter().all(|&x| x == T::zero()) {
             self.w[..k * self.n].fill(T::zero());
         } else {
-            self.check_product()?;
+            self.check_product(sys)?;
         }
-        self.check_residuals();
+        self.check_residuals(sys.b);
         Ok(true)
     }
 
-    fn check_product(&mut self) -> Result<(), RslabError> {
+    fn check_product<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
+        &mut self,
+        sys: &System<'_, T, A, M>,
+    ) -> Result<(), RslabError> {
         let (n, m, k, chunk, flexible) = (
             self.n,
             self.m,
@@ -787,7 +952,7 @@ where
                 p.fill(T::zero());
                 combine(a, r0, p);
             });
-            self.precond
+            sys.precond
                 .apply_block(&self.panel[..k * n], &mut self.z[..k * n], k, n)?;
             let z = &self.z;
             write_out_panel(
@@ -803,17 +968,17 @@ where
                 },
             );
         }
-        self.op
+        sys.op
             .apply_block(&self.panel[..k * n], &mut self.w[..k * n], k);
         rsprobe::add!("matvecs", k);
         Ok(())
     }
 
-    fn check_residuals(&mut self) {
+    fn check_residuals(&mut self, b: &[T]) {
         let (n, k, chunk) = (self.n, self.chk.len(), self.chunk);
         let chk = &self.chk;
         let nchunks = n.div_ceil(chunk);
-        let (b, wp) = (self.b, Disjoint::new(&mut self.w));
+        let wp = Disjoint::new(&mut self.w);
         let sp = Disjoint::new(&mut self.norm_scratch[..k * nchunks]);
         column_chunks::<T>(k, n, chunk, 2 * k * n, |a, r0, r1| {
             let cb = chk[a] * n;
@@ -861,7 +1026,10 @@ where
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn step(&mut self) -> Result<(), RslabError> {
+    fn step<A: LinearOperator<T> + ?Sized, M: Preconditioner<T> + ?Sized>(
+        &mut self,
+        sys: &System<'_, T, A, M>,
+    ) -> Result<(), RslabError> {
         let (n, sa, chunk) = (self.n, self.act.len(), self.chunk);
         {
             let (cols, act) = (&self.cols, &self.act);
@@ -877,9 +1045,9 @@ where
         for a in 0..sa {
             self.off[a + 1] = self.off[a] + 2 * self.act[a].1 + 2;
         }
-        self.precond
+        sys.precond
             .apply_block(&self.panel[..sa * n], &mut self.z[..sa * n], sa, n)?;
-        self.op
+        sys.op
             .apply_block(&self.z[..sa * n], &mut self.w[..sa * n], sa);
         rsprobe::add!("matvecs", sa);
         let Self {
@@ -961,10 +1129,10 @@ where
     M: Preconditioner<T> + ?Sized,
 {
     pub(super) fn orthogonality_loss(&self, k: usize) -> f64 {
-        let n = self.n;
+        let n = self.state.n;
         let (mut p, mut q) = (vec![T::zero(); n], vec![T::zero(); n]);
         let mut worst = 0.0_f64;
-        for col in &self.cols {
+        for col in &self.state.cols {
             let Some(j) = col.steps else { continue };
             let mut f = 0.0;
             for i in 0..j.min(k) {
@@ -981,7 +1149,7 @@ where
     }
 
     pub(super) fn estimate(&self, c: usize) -> f64 {
-        self.cols[c].estimate(self.bnorm[c])
+        self.state.cols[c].estimate(self.state.bnorm[c])
     }
 }
 
