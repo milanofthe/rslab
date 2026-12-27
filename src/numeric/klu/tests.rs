@@ -785,10 +785,16 @@ fn exported_factors_reproduce_real_and_complex_matrices() {
 }
 
 #[test]
-fn klu_wide_panel_parallel_solve_and_btf_levels() {
+fn klu_wide_panel_parallel_solve() {
+    use crate::constants::{DENSE_LU_BLOCK, GEMM_PIECE_MIN_COLS};
+    check_wide_panel(48);
+    // The first trailing update leaves a single column beyond two GEMM pieces.
+    check_wide_panel(DENSE_LU_BLOCK + 2 * GEMM_PIECE_MIN_COLS + 1);
+}
+
+fn check_wide_panel(n: usize) {
     use rspool::install;
 
-    let n = 48;
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for j in 0..n {
         for i in 0..n {
@@ -834,7 +840,13 @@ fn klu_wide_panel_parallel_solve_and_btf_levels() {
         par.refactor(&sing),
         Err(RslabError::SingularBasis { .. })
     ));
+}
 
+#[test]
+fn klu_parallel_solve_btf_levels() {
+    use rspool::install;
+
+    let pool = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
     let parts = [grid_cd(10).0, grid_cd(10).0, grid_cd(10).0, grid_cd(10).0];
     let (mut br, mut bc, mut bv) = (Vec::new(), Vec::new(), Vec::new());
     let mut off = 0;

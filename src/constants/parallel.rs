@@ -26,10 +26,11 @@ pub const WAY_TIME_RISE: u64 = 16;
 /// Contract: bits per thread count, and timing.
 pub const UPDATE_UNITS_PER_WORKER: usize = 4;
 
-/// Fewest columns per block of a GEMM split on the lent pool (columns).
+/// Fewest rows or columns per piece of a GEMM split on the lent pool.
 /// Used by: `dense::gemm_backend::gemm`.
 /// Why: narrower blocks lose the GEMM kernel's rate.
-/// Contract: timing (the per-entry sums do not depend on the blocking).
+/// Contract: keep pieces wider than one to avoid a switch to GEMV and
+/// its different rounding. Larger minima affect timing.
 pub const GEMM_PIECE_MIN_COLS: usize = 16;
 
 /// What a complex multiply-add costs against a real one, the factor
