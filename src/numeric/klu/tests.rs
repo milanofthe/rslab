@@ -605,6 +605,39 @@ impl rspool::Pool for Costed {
 }
 
 #[test]
+fn klu_times_the_first_way_only_after_a_successful_warmup() {
+    let c = Complex::new;
+    let a = grid2d_general(
+        10,
+        c(5.0, 0.25),
+        c(-1.0, 0.0),
+        c(-1.0, 0.0),
+        c(-1.0, 0.0),
+        c(-1.0, 0.0),
+    );
+    let b = vec![c(1.0, -0.5); a.n];
+    let mut solver = KluSolver::factor(&a, &Settings::default()).unwrap();
+    let zeros = vec![c(0.0, 0.0); a.nnz()];
+    for width in [4, 2] {
+        let pool = std::sync::Arc::new(crate::parallel::FreeTestPool::new(width));
+        rspool::install(pool, || {
+            assert!(matches!(
+                solver.refactor_values(&zeros),
+                Err(RslabError::SingularBasis { .. })
+            ));
+            solver.refactor(&a).unwrap();
+            let first = solver.factors.tuned.current.unwrap();
+            assert!(resid(&a, &solver.solve(&b).unwrap(), &b) <= solve_backward_error(a.n, UC64));
+
+            solver.refactor_values(&a.values).unwrap();
+            assert_eq!(solver.factors.tuned.current, Some(first));
+            solver.refactor(&a).unwrap();
+            assert_ne!(solver.factors.tuned.current, Some(first));
+        });
+    }
+}
+
+#[test]
 fn klu_parallel_replays_blocks_and_pool_costs() {
     use rspool::{install, Dispatch};
 
@@ -785,10 +818,15 @@ fn exported_factors_reproduce_real_and_complex_matrices() {
 }
 
 #[test]
-fn klu_wide_panel_parallel_solve_and_btf_levels() {
+fn klu_wide_panel_parallel_solve() {
+    use crate::constants::{DENSE_LU_BLOCK, GEMM_PIECE_MIN_COLS};
+    check_wide_panel(48);
+    check_wide_panel(DENSE_LU_BLOCK + 2 * GEMM_PIECE_MIN_COLS + 1);
+}
+
+fn check_wide_panel(n: usize) {
     use rspool::install;
 
-    let n = 48;
     let (mut r, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for j in 0..n {
         for i in 0..n {
@@ -834,7 +872,13 @@ fn klu_wide_panel_parallel_solve_and_btf_levels() {
         par.refactor(&sing),
         Err(RslabError::SingularBasis { .. })
     ));
+}
 
+#[test]
+fn klu_parallel_solve_btf_levels() {
+    use rspool::install;
+
+    let pool = std::sync::Arc::new(crate::parallel::FreeTestPool::new(4));
     let parts = [grid_cd(10).0, grid_cd(10).0, grid_cd(10).0, grid_cd(10).0];
     let (mut br, mut bc, mut bv) = (Vec::new(), Vec::new(), Vec::new());
     let mut off = 0;

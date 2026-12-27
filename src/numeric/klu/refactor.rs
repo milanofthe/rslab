@@ -738,10 +738,10 @@ impl<T: Scalar> KluSolver<T> {
     ///
     /// The blocks replay on the workers the caller lends ([`rspool`]) in one
     /// of several ways: sequentially, level by level, pipelined, or blocks
-    /// side by side. Each viable way is timed on the lent worker count, and
-    /// from then on the fastest runs. A way is left out where its time at the
-    /// work rate and the pool's measured section cost is not below the
-    /// sequential time. A refactor on one worker enters no pool.
+    /// side by side. The first successful replay on a new worker count warms
+    /// up the kernels. Subsequent calls time each viable way and use the
+    /// fastest. The work rate and measured pool costs rule out ways that
+    /// cannot beat sequential replay. A refactor on one worker enters no pool.
     pub fn refactor(&mut self, a: &GeneralCsc<T>) -> Result<(), RslabError> {
         let _s = rsprobe::scope!("refactor");
         self.factored = false;
@@ -899,7 +899,6 @@ impl<T: Scalar> KluSolver<T> {
             }
             return res;
         }
-        let started = rsprobe::Instant::now();
         if f.tuned.threads != threads {
             f.tuned.threads = threads;
             let scale = if T::COMPLEX { COMPLEX_OPS as f64 } else { 1.0 };
@@ -907,17 +906,12 @@ impl<T: Scalar> KluSolver<T> {
             f.tuned.ways = Decide::new(threads, f.tuned.ns_per_work).ways(plan, &f.block_ptr);
             f.tuned.current = None;
         }
+        let started = f.tuned.current.map(|_| rsprobe::Instant::now());
         let at = f.tuned.fastest.next(threads);
-        if at == 0 && !f.tuned.ways.is_empty() {
+        if started.is_none() {
             f.tuned.fastest.offer(f.tuned.ways.len());
         }
-        let way = if f.tuned.ways.is_empty() {
-            Way::Serial
-        } else if at < f.tuned.ways.len() {
-            f.tuned.ways[at]
-        } else {
-            Way::Serial
-        };
+        let way = f.tuned.ways.get(at).copied().unwrap_or(Way::Serial);
         let decide = Decide::new(threads, f.tuned.ns_per_work);
         let mut modes = std::mem::take(&mut f.modes);
         if f.tuned.current != Some(way) || modes.len() != plan.blocks.len() {
@@ -926,11 +920,9 @@ impl<T: Scalar> KluSolver<T> {
                 let bn = f.block_ptr[bp.block + 1] - f.block_ptr[bp.block];
                 modes.push(decide.mode(bp, bn, way));
             }
-            f.tuned.current = Some(way);
         }
         if let Some(m) = forced_mode {
             modes.iter_mut().for_each(|x| *x = m);
-            f.tuned.current = None;
         }
         let width_blocks = match way {
             Way::Blocks(w) => w,
@@ -1292,17 +1284,16 @@ impl<T: Scalar> KluSolver<T> {
             }
             err
         };
-        if res.is_ok() {
+        f.tuned.current = (res.is_ok() && forced_mode.is_none()).then_some(way);
+        if let (Some(way), Some(started)) = (f.tuned.current, started) {
             let ns = started.elapsed().as_nanos() as u64;
             f.tuned.fastest.record(at, ns);
             if matches!(way, Way::Serial) && plan.total > 0 {
                 f.tuned.ns_per_work = ns as f64 / plan.total as f64;
             }
-            if f.scaled {
-                f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
-            } else {
-                f.rs_next = rs_inv;
-            }
+        }
+        if res.is_ok() && f.scaled {
+            f.rs_next = std::mem::replace(&mut f.rs_inv, rs_inv);
         } else {
             f.rs_next = rs_inv;
         }

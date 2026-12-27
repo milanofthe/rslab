@@ -55,44 +55,35 @@ pub(crate) unsafe fn gemm<T: Scalar>(
                 alpha, beta, conj_dst, conj_lhs, conj_rhs, one,
             )
         };
-        if n >= m && n >= 2 {
-            let blocks = n.div_ceil(per);
-            if work.width(blocks) > 1 {
-                rspool::ranges(blocks, work, |r| {
-                    let (j0, j1) = (r.start * per, (r.end * per).min(n));
-                    // SAFETY: the blocks write disjoint columns of `dst`, within
-                    // the caller's bounds.
-                    unsafe {
+        let extent = m.max(n);
+        let blocks = extent / per;
+        if blocks > 1 && work.width(blocks) > 1 {
+            rspool::ranges(blocks, work, |r| {
+                let lo = r.start * per;
+                let hi = if r.end == blocks { extent } else { r.end * per };
+                // SAFETY: the ranges partition the longer dimension of dst.
+                // Each worker reads the corresponding rows of lhs or columns of rhs.
+                unsafe {
+                    if n >= m {
                         run(
                             m,
-                            j1 - j0,
-                            dst.get().offset(j0 as isize * dst_cs),
+                            hi - lo,
+                            dst.get().offset(lo as isize * dst_cs),
                             lhs.get(),
-                            rhs.get().offset(j0 as isize * rhs_cs),
+                            rhs.get().offset(lo as isize * rhs_cs),
                         )
-                    }
-                });
-                return;
-            }
-        } else if m >= 2 {
-            let blocks = m.div_ceil(per);
-            if work.width(blocks) > 1 {
-                rspool::ranges(blocks, work, |r| {
-                    let (i0, i1) = (r.start * per, (r.end * per).min(m));
-                    // SAFETY: the blocks write disjoint rows of `dst`, within
-                    // the caller's bounds.
-                    unsafe {
+                    } else {
                         run(
-                            i1 - i0,
+                            hi - lo,
                             n,
-                            dst.get().offset(i0 as isize * dst_rs),
-                            lhs.get().offset(i0 as isize * lhs_rs),
+                            dst.get().offset(lo as isize * dst_rs),
+                            lhs.get().offset(lo as isize * lhs_rs),
                             rhs.get(),
                         )
                     }
-                });
-                return;
-            }
+                }
+            });
+            return;
         }
         return run(m, n, dst.get(), lhs.get(), rhs.get());
     }
