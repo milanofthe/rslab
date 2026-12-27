@@ -844,6 +844,104 @@ fn gmres_recycled_rebuilds_only_in_the_first_cycle() {
 }
 
 #[test]
+fn gmres_work_starts_an_independent_system_each_time() {
+    let mut work = GmresWork::new();
+    let base = KrylovSettings::default().with_restart(3);
+    let mut chunks = base.clone();
+    chunks.tuning.ortho_chunk = 2;
+    for (side, settings) in [
+        (5, base.clone()),
+        (
+            5,
+            base.clone()
+                .with_room(1)
+                .with_downgrade(true)
+                .with_max_iter(5),
+        ),
+        (5, base.clone().with_max_iter(1)),
+        (5, base.clone().with_max_iter(0)),
+        (5, base.clone().with_flexible(false)),
+        (5, base.clone().with_basis_single(true)),
+        (5, chunks),
+        (5, base.clone().with_restart(7)),
+        (
+            6,
+            base.clone()
+                .with_room(1)
+                .with_downgrade(true)
+                .with_max_iter(5),
+        ),
+        (6, base),
+    ] {
+        let a = unsym_grid(side);
+        let b = ladder_rhs(a.n, 1);
+        let mut x = vec![C::zero(); a.n];
+        let zero = x.clone();
+        let other = grid(side, c(9.0, 0.5), c(-0.2, 0.1));
+        for (op, rhs, x0) in [
+            (&a as &dyn LinearOperator<C>, &b, None),
+            (&other, &zero, Some(b.as_slice())),
+            (&other, &b, Some(b.as_slice())),
+            (&a, &b, None),
+        ] {
+            let expected = gmres(op, rhs, &NoPreconditioner, &settings, x0).unwrap();
+            let info = work
+                .solve_into(op, rhs, &NoPreconditioner, &settings, x0, &mut x)
+                .unwrap();
+            assert_eq!(x, expected.x);
+            assert_eq!(info.iters, expected.iters);
+            assert_eq!(info.converged, expected.converged);
+            assert_eq!(info.stop, expected.stop);
+            assert_eq!(info.final_res, expected.final_res);
+        }
+    }
+}
+
+#[test]
+fn gmres_work_recovers_after_an_interrupted_solve() {
+    let a = unsym_grid(4);
+    let b = ladder_rhs(a.n, 1);
+    let settings = KrylovSettings::default();
+    let mut work = GmresWork::new();
+    let mut x = b.clone();
+    let short = &b[1..];
+    for (rhs, x0) in [(short, None), (b.as_slice(), Some(short))] {
+        assert!(matches!(
+            work.solve_into(&a, rhs, &NoPreconditioner, &settings, x0, &mut x),
+            Err(RslabError::DimensionMismatch { .. })
+        ));
+    }
+    assert!(matches!(
+        work.solve_into(&a, &b, &NoPreconditioner, &settings, None, &mut x[1..]),
+        Err(RslabError::DimensionMismatch { .. })
+    ));
+    let mut first = true;
+    let fail = FnPreconditioner::new(|r: &[C], z: &mut [C], _| {
+        if !first {
+            return Err(RslabError::DimensionMismatch {
+                expected: r.len(),
+                got: 0,
+            });
+        }
+        first = false;
+        z.copy_from_slice(r);
+        Ok(())
+    });
+    assert!(work
+        .solve_into(&a, &b, &fail, &settings, None, &mut x)
+        .is_err());
+    assert_eq!(x, b);
+    let info = work
+        .solve_into(&a, &b, &NoPreconditioner, &settings, None, &mut x)
+        .unwrap();
+    assert!(info.converged);
+    assert_eq!(
+        x,
+        gmres(&a, &b, &NoPreconditioner, &settings, None).unwrap().x
+    );
+}
+
+#[test]
 fn block_gmres_continued_matches_straight_and_beats_restart() {
     let a = unsym_grid(20);
     let b1 = ladder_rhs(a.n, 1);

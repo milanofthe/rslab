@@ -19,6 +19,9 @@ pub(super) type UpdateRecycleFn<T> = fn(&CycleSubspace<'_, T>) -> Option<(Vec<T>
 /// [`LuSolver`](crate::LuSolver) near-field factor). Solves `A x = b` from the
 /// optional initial guess `x0` (default `x_0 = 0`).
 ///
+/// For independent solves with reusable storage and caller-owned output,
+/// use [`GmresWork::solve_into`].
+///
 /// **Warm start:** pass `x0 = Some(prev)` to seed the iteration from a
 /// previous, related solution - on a sequence of slowly varying systems this
 /// often cuts the iteration count substantially. Convergence is still measured

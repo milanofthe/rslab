@@ -361,3 +361,25 @@ fn klu_refactor_values_failure_and_auto_dense_allocate_nothing() {
         }
     }
 }
+
+#[test]
+fn gmres_reuses_panels_and_bases_across_restarts() {
+    use rslab::{gmres, GmresWork, KrylovSettings, NoPreconditioner};
+    let (n, r, c, v) = five_point_grid(5, false);
+    let a = GeneralCsc::from_triplets(n, &r, &c, &v).unwrap();
+    let b: Vec<_> = (1..=n).map(|i| i as f64).collect();
+    let settings = KrylovSettings::default().with_restart(4);
+    let expected = gmres(&a, &b, &NoPreconditioner, &settings, None).unwrap();
+    assert!(expected.converged && expected.iters > 4);
+    let mut work = GmresWork::new();
+    let mut x = vec![0.0; n];
+    let count = allocs(Level::INFO, || {
+        let info = work
+            .solve_into(&a, &b, &NoPreconditioner, &settings, None, &mut x)
+            .unwrap();
+        assert_eq!(info.iters, expected.iters);
+        assert_eq!(info.final_res, expected.final_res);
+        assert_eq!(x, expected.x);
+    });
+    assert_eq!(count, 0);
+}
