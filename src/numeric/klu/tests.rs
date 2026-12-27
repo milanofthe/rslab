@@ -629,7 +629,6 @@ fn klu_times_the_first_way_only_after_a_successful_warmup() {
             let first = solver.factors.tuned.current.unwrap();
             assert!(resid(&a, &solver.solve(&b).unwrap(), &b) <= solve_backward_error(a.n, UC64));
 
-            // Observe the trial order without relying on elapsed time.
             solver.refactor_values(&a.values).unwrap();
             assert_eq!(solver.factors.tuned.current, Some(first));
             solver.refactor(&a).unwrap();
@@ -822,7 +821,6 @@ fn exported_factors_reproduce_real_and_complex_matrices() {
 fn klu_wide_panel_parallel_solve() {
     use crate::constants::{DENSE_LU_BLOCK, GEMM_PIECE_MIN_COLS};
     check_wide_panel(48);
-    // The first trailing update leaves a single column beyond two GEMM pieces.
     check_wide_panel(DENSE_LU_BLOCK + 2 * GEMM_PIECE_MIN_COLS + 1);
 }
 

@@ -55,8 +55,6 @@ pub(crate) unsafe fn gemm<T: Scalar>(
                 alpha, beta, conj_dst, conj_lhs, conj_rhs, one,
             )
         };
-        // A singleton tail can dispatch to GEMV, whose accumulation order
-        // differs from GEMM. Keep the remainder in the final full piece.
         let extent = m.max(n);
         let blocks = extent / per;
         if blocks > 1 && work.width(blocks) > 1 {

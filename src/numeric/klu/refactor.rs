@@ -906,8 +906,6 @@ impl<T: Scalar> KluSolver<T> {
             f.tuned.ways = Decide::new(threads, f.tuned.ns_per_work).ways(plan, &f.block_ptr);
             f.tuned.current = None;
         }
-        // The first replay can include scratch allocation and GEMM cache
-        // discovery. Leave its candidate untried until the next real matrix.
         let started = f.tuned.current.map(|_| rsprobe::Instant::now());
         let at = f.tuned.fastest.next(threads);
         if started.is_none() {
