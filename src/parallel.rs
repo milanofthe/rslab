@@ -18,12 +18,11 @@
 //!
 //! Work that repeats on the same structure (a KLU refactor, a triangular
 //! sweep of a supernodal solve) runs one of a few ways, on the calling
-//! thread or on the pool, and each way is timed. The first run on a given
-//! number of threads is on the calling thread. Its time, at the pool's
-//! section cost, bounds what each parallel way can reach, and the ways whose
-//! bound is not below it are left out. The others run once each, and from
-//! then on the one with the shortest time runs. A run that is faster than
-//! the time of its way sets it, and a slower run raises it by a small share
+//! thread or on the pool. Each caller chooses the viable ways and when to
+//! start timing them. KLU excludes the first replay on a new pool width.
+//! Once each way has a sample, the one with the shortest time runs.
+//! A faster run replaces the recorded time. A slower run raises it by
+//! a small share
 //! ([`WAY_TIME_RISE`](crate::constants::WAY_TIME_RISE)), so that a single
 //! slow run changes nothing and a way that stays slower is replaced.
 //!
