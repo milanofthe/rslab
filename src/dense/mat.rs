@@ -86,6 +86,19 @@ impl<T: Scalar> Mat<T> {
         )
     }
 
+    pub(crate) fn push_scattered(&mut self, more: MatRef<'_, T>, at: impl Iterator<Item = usize>) {
+        let filled = self.data.len();
+        self.data
+            .resize(filled + self.rows * more.cols(), T::zero());
+        for (i, row) in at.enumerate() {
+            assert!(row < self.rows);
+            for j in 0..more.cols() {
+                self.data[filled + j * self.rows + row] = more.get(i, j);
+            }
+        }
+        self.cols += more.cols();
+    }
+
     pub(crate) fn push_cols(&mut self, scale: T, above: usize, more: MatRef<'_, T>) {
         self.push_cols_inner(scale, above, more, false);
     }

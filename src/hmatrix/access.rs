@@ -16,7 +16,7 @@ use crate::ordering::inverse;
 use crate::scalar::Scalar;
 
 use super::low_rank::LowRank;
-use super::matrix::{Held, Leaf};
+use super::matrix::{Entries, HMatrix, Held, Leaf};
 use super::product::Place;
 
 #[derive(Clone, Debug)]
@@ -92,16 +92,26 @@ impl Index {
         position: &[usize],
         (i, j): (usize, usize),
     ) -> T {
-        let (mut row, mut col) = (position[i], self.col_at.as_deref().unwrap_or(position)[j]);
+        let (row, col) = (position[i], self.col_at.as_deref().unwrap_or(position)[j]);
+        self.at(places, leaves, row, col)
+    }
+
+    fn at<T: Scalar>(&self, places: &[Place], leaves: &[Held<T>], row: usize, col: usize) -> T {
+        let (leaf, flip) = self.locate(row, col);
+        let (row, col) = if flip { (col, row) } else { (row, col) };
+        let p = places[leaf];
+        held_entry(&leaves[leaf], row - p.row, col - p.col)
+    }
+
+    fn locate(&self, mut row: usize, mut col: usize) -> (usize, bool) {
         let mut across = &self.across[self.band_of[row]];
-        if col < across[0].0 {
+        let flip = col < across[0].0;
+        if flip {
             std::mem::swap(&mut row, &mut col);
             across = &self.across[self.band_of[row]];
         }
         let index = across.partition_point(|&(first, _, _)| first <= col) - 1;
-        let (first, _, leaf) = across[index];
-        let (row, col) = (row - places[leaf].row, col - first);
-        held_entry(&leaves[leaf], row, col)
+        (across[index].2, flip)
     }
 }
 
@@ -347,5 +357,149 @@ impl Index {
                 })
             })
             .collect()
+    }
+}
+
+struct Projection<'a, S: Scalar, T: Scalar, F> {
+    h: &'a HMatrix<S>,
+    index: &'a Index,
+    rows: Vec<(usize, T)>,
+    cols: Vec<(usize, T)>,
+    convert: F,
+}
+
+impl<S: Scalar, T: Scalar, F: Fn(S) -> T + Sync> Projection<'_, S, T, F> {
+    fn restricted(&self) -> Option<LowRank<T>> {
+        let (k, flip) = self
+            .index
+            .locate(self.rows.first()?.0, self.cols.first()?.0);
+        let (leaf, p) = (&self.h.leaves[k], self.h.places[k]);
+        let (m, n) = (self.rows.len(), self.cols.len());
+        if !leaf.factored() || leaf.rank() * (m + n) >= m * n {
+            return None;
+        }
+        let (rows, cols) = if flip {
+            (&self.cols, &self.rows)
+        } else {
+            (&self.rows, &self.cols)
+        };
+        if !rows
+            .iter()
+            .all(|&(i, _)| i.wrapping_sub(p.row) < leaf.rows())
+            || !cols
+                .iter()
+                .all(|&(j, _)| j.wrapping_sub(p.col) < leaf.cols())
+        {
+            return None;
+        }
+        fn gather<S: Scalar, T: Scalar>(
+            b: &LowRank<S>,
+            p: Place,
+            rows: &[(usize, T)],
+            cols: &[(usize, T)],
+            wide: impl Fn(S) -> T,
+        ) -> (Mat<T>, Mat<T>) {
+            let take = |matrix: MatRef<'_, S>, axis: &[(usize, T)], start| {
+                Mat::from_fn(axis.len(), b.rank(), |i, k| {
+                    axis[i].1 * wide(matrix.get(axis[i].0 - start, k))
+                })
+            };
+            let (u, v) = b.factors();
+            (take(u, rows, p.row), take(v, cols, p.col))
+        }
+        let (u, v) = match leaf {
+            Held::Full(Leaf::LowRank(b)) => gather(b, p, rows, cols, &self.convert),
+            Held::Low(Leaf::LowRank(b)) => {
+                gather(b, p, rows, cols, |x| (self.convert)(S::promote(x)))
+            }
+            _ => return None,
+        };
+        Some(if flip {
+            LowRank::from_mats(v, u)
+        } else {
+            LowRank::from_mats(u, v)
+        })
+    }
+
+    fn line(&self, fixed: usize, ids: &[usize], out: &mut [T], column: bool) {
+        let (axis, other) = if column {
+            (&self.cols, &self.rows)
+        } else {
+            (&self.rows, &self.cols)
+        };
+        let (a, scale) = axis[fixed];
+        let mut span = 0..0;
+        let (mut leaf, mut offset, mut flip) = (0, 0, false);
+        for (&id, dst) in ids.iter().zip(out) {
+            let (b, d) = other[id];
+            if !span.contains(&b) {
+                let (i, j) = if column { (b, a) } else { (a, b) };
+                let (k, mirrored) = self.index.locate(i, j);
+                leaf = k;
+                flip = mirrored != column;
+                let p = self.h.places[k];
+                let block = &self.h.leaves[k];
+                (offset, span) = if flip {
+                    (a - p.col, p.row..p.row + block.rows())
+                } else {
+                    (a - p.row, p.col..p.col + block.cols())
+                };
+            }
+            let at = b - span.start;
+            let (i, j) = if flip { (at, offset) } else { (offset, at) };
+            *dst = (self.convert)(held_entry(&self.h.leaves[leaf], i, j)) * (scale * d);
+        }
+    }
+}
+
+impl<S: Scalar, T: Scalar, F: Fn(S) -> T + Sync> Entries<T> for Projection<'_, S, T, F> {
+    fn entry(&self, i: usize, j: usize) -> T {
+        let ((r, a), (c, b)) = (self.rows[i], self.cols[j]);
+        (self.convert)(self.index.at(&self.h.places, &self.h.leaves, r, c)) * (a * b)
+    }
+
+    fn row(&self, i: usize, cols: &[usize], out: &mut [T]) {
+        self.line(i, cols, out, false);
+    }
+
+    fn col(&self, j: usize, rows: &[usize], out: &mut [T]) {
+        self.line(j, rows, out, true);
+    }
+}
+
+impl<S: Scalar> HMatrix<S> {
+    /// Compresses a scaled restriction in the target field. Each axis gives
+    /// source unknowns and their weights in output order. The weights on
+    /// columns act without conjugation. The conversion must preserve sums and
+    /// products. The Frobenius bound applies after scaling.
+    /// A restriction of one low-rank leaf reuses its factors. Across leaves
+    /// the cross approximation reads lines directly, without forming a sum
+    /// whose rank is the sum of all the source ranks. Returns `None` if
+    /// compression fails or requires dense storage.
+    ///
+    /// Panics for indices outside the matrix.
+    pub fn projected_block<T: Scalar>(
+        &self,
+        rows: impl Iterator<Item = (usize, T)>,
+        cols: impl Iterator<Item = (usize, T)>,
+        convert: impl Fn(S) -> T + Sync,
+        bound: Bound,
+    ) -> Option<LowRank<T>> {
+        let index = self.index();
+        let col_at = index.col_at.as_deref().unwrap_or(&self.position);
+        let block = Projection {
+            h: self,
+            index,
+            rows: rows.map(|(i, d)| (self.position[i], d)).collect(),
+            cols: cols.map(|(j, d)| (col_at[j], d)).collect(),
+            convert,
+        };
+        let (m, n) = (block.rows.len(), block.cols.len());
+        if let Some(mut factors) = block.restricted() {
+            factors.truncate_frobenius(bound).ok()?;
+            return Some(factors);
+        }
+        let ids: Vec<_> = (0..m.max(n)).collect();
+        super::cross(&block, &ids[..m], &ids[..n], bound)
     }
 }
