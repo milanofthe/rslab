@@ -230,6 +230,55 @@ impl<T: Scalar> LowRank<T> {
         });
     }
 
+    /// Compresses two disjoint diagonal blocks in arbitrary row and column
+    /// order. The absolute Frobenius budget is shared in quadrature. Returns
+    /// None if a part cannot be compressed or the factors would be as large
+    /// as the dense block. The callback receives the original unknowns.
+    pub fn direct_sum(
+        rows: &[usize],
+        cols: &[usize],
+        first: impl Fn(usize) -> bool,
+        compress: impl Fn(bool, &[usize], &[usize], Bound) -> Option<Self>,
+        tol: f64,
+    ) -> Option<Self> {
+        let (m, n) = (rows.len(), cols.len());
+        let bound = Bound::Absolute(tol * std::f64::consts::FRAC_1_SQRT_2);
+        let mut result = Self::zero(m, n);
+        for id in [true, false] {
+            let group = |ids: &[usize]| -> (Vec<usize>, Vec<usize>) {
+                ids.iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, i)| first(i) == id)
+                    .unzip()
+            };
+            let (ir, rs) = group(rows);
+            let (ic, cs) = group(cols);
+            if ir.is_empty() || ic.is_empty() {
+                continue;
+            }
+            let block = compress(id, &rs, &cs, bound)?;
+            if block.rows() != rs.len()
+                || block.cols() != cs.len()
+                || (result.rank() + block.rank()) * (m + n) >= m * n
+            {
+                return None;
+            }
+            result.scatter(&block, ir.into_iter(), ic.into_iter());
+        }
+        Some(result)
+    }
+
+    pub(super) fn scatter(
+        &mut self,
+        block: &Self,
+        rows: impl Iterator<Item = usize>,
+        cols: impl Iterator<Item = usize>,
+    ) {
+        self.u.push_scattered(block.u.as_ref(), rows);
+        self.v.push_scattered(block.v.as_ref(), cols);
+    }
+
     /// `self <- self + alpha other`, as the factors of both side by side:
     /// exact, of the sum of the ranks. [`truncate`](Self::truncate) reduces
     /// it.

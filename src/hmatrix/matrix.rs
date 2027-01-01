@@ -1002,7 +1002,7 @@ impl<T: Scalar> HMatrix<T> {
             .entry(&self.places, &self.leaves, &self.position, (i, j))
     }
 
-    fn index(&self) -> &Index {
+    pub(super) fn index(&self) -> &Index {
         self.index
             .get_or_init(|| Index::new(self.columns.as_deref(), &self.places, &self.leaves))
     }
@@ -1054,17 +1054,11 @@ impl<T: Scalar> HMatrix<T> {
                 Held::Full(leaf) => part.factors(leaf, tol, |entry| entry)?,
                 Held::Low(leaf) => part.factors(leaf, tol, T::promote)?,
             };
-            let spread = |of: &Mat<T>, at: &[(usize, usize)], len: usize| {
-                let mut full = Mat::zeros(len, of.cols());
-                for (i, &(k, _)) in at.iter().enumerate() {
-                    for c in 0..of.cols() {
-                        full[(k, c)] = of[(i, c)];
-                    }
-                }
-                full
-            };
-            let (u, v) = (spread(&u, &part.rows, m), spread(&v, &part.cols, n));
-            block.append(T::one(), (0, 0), u.as_ref(), v.as_ref());
+            block.scatter(
+                &LowRank::from_mats(u, v),
+                part.rows.iter().map(|p| p.0),
+                part.cols.iter().map(|p| p.0),
+            );
         }
         block.truncate(tol)?;
         Ok(block)

@@ -1536,3 +1536,87 @@ fn plan_lower_fan_in_and_hlu_hldlt_thread_bit_identity() {
         );
     }
 }
+
+#[test]
+fn disjoint_far_fields_keep_their_support_in_matched_order() {
+    type C = Complex<f64>;
+    let nd = 48;
+    let rows: Vec<_> = (0..nd).step_by(2).flat_map(|i| [i + nd, i]).collect();
+    let cols: Vec<_> = (1..nd).step_by(2).rev().flat_map(|j| [j, j + nd]).collect();
+    let value = |i: usize, j: usize| {
+        assert_eq!(i < nd, j < nd);
+        C::new((1 + i) as f64, 1.0) * C::new(1.0, (1 + j) as f64) / (nd * nd) as f64
+    };
+    let tol = rounding_over_the_norm::<C>(nd, nd);
+    let assemble = |r: &[usize], c: &[usize]| {
+        LowRank::direct_sum(
+            r,
+            c,
+            |i| i < nd,
+            |_, rs, cs, b| cross(&value, rs, cs, b),
+            tol,
+        )
+        .unwrap()
+    };
+    let block = assemble(&rows, &cols);
+    for (c, &j) in cols.iter().enumerate() {
+        for (r, &i) in rows.iter().enumerate() {
+            let found: C = (0..block.rank())
+                .map(|k| block.u()[k * rows.len() + r] * block.v()[k * cols.len() + c])
+                .sum();
+            if (i < nd) == (j < nd) {
+                let expected = value(i, j);
+                assert!((found - expected).norm() <= tol * expected.norm());
+            } else {
+                assert_eq!(found, C::default());
+            }
+        }
+    }
+    let empty = assemble(&[1, 2], &[nd, nd + 1]);
+    assert_eq!(empty.rank(), 0);
+}
+
+#[test]
+fn scaled_restriction_follows_mirrored_and_split_leaves() {
+    type C = Complex<f64>;
+    struct Outer;
+    impl Entries<C> for Outer {
+        fn entry(&self, i: usize, j: usize) -> C {
+            let at = |i| C::new(1.0, i as f64 / LEAF as f64);
+            at(i) * at(j)
+        }
+    }
+    impl BlockSource<C> for Outer {
+        fn admissible(&self, r: usize, c: usize) -> bool {
+            r != c
+        }
+        fn low_rank(&self, rows: &[usize], cols: &[usize]) -> Option<LowRank<C>> {
+            cross(self, rows, cols, Bound::Relative(CROSS_TOL))
+        }
+    }
+    let tree = Symmetric::scattered(CROSS_TOL).tree;
+    let h = HMatrix::build_symmetric(&tree, &Outer).unwrap();
+    let n = tree.n();
+    let rows = &tree.order()[..LEAF];
+    let cols = &tree.order()[n - LEAF..];
+    let split: Vec<_> = tree.order().iter().rev().step_by(3).copied().collect();
+    let weights = |i: usize| C::new((i % LEAF) as f64, 1.0);
+    for a in [&h, &h.clone().rounded(1.0)] {
+        for (r, c) in [(rows, cols), (cols, rows), (&split[..], tree.order())] {
+            let expected = Mat::from_fn(r.len(), c.len(), |i, j| {
+                a.entry(r[i], c[j]) * weights(r[i]) * weights(c[j])
+            });
+            let bound = CROSS_TOL * frobenius(&expected);
+            let scaled = |&i: &usize| (i, weights(i));
+            let b = a
+                .projected_block(
+                    r.iter().map(scaled),
+                    c.iter().map(scaled),
+                    |v| v,
+                    Bound::Absolute(bound),
+                )
+                .unwrap();
+            assert!(distance(&dense(&b), &expected) <= bound);
+        }
+    }
+}
