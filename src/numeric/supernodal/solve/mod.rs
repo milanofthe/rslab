@@ -55,6 +55,7 @@ use plan::Subtree;
 
 pub(crate) use plan::layout_size_for;
 pub use sparse::SparseReach;
+pub(crate) use sparse::{symbolic_port_matrix_bytes, symbolic_sparse_reach};
 
 #[derive(Clone)]
 pub(crate) struct SolvePlan<T> {

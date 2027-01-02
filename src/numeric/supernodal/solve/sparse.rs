@@ -47,9 +47,13 @@ use super::plan::supernode_of;
 use super::{SolvePlan, NONE};
 use crate::constants::SOLVE_PORT_BLOCK;
 use crate::error::RslabError;
+use crate::memory::pushed;
 use crate::numeric::ldlt::LdltPivots;
+use crate::numeric::supernodal::panel::Layout;
+use crate::numeric::supernodal::LlSchedule;
 use crate::scalar::Scalar;
 use crate::sparse::rhs::SparseRhs;
+use crate::symbolic::SymbolicFactorization;
 use rspool::Work;
 
 /// How much of the factor a sparse right-hand side reaches
@@ -113,6 +117,181 @@ struct ForwardBlock<T> {
     y: Vec<T>,
 }
 
+fn collect_reach<'a>(
+    sn_of: &[u32],
+    off_rows: impl Fn(usize) -> &'a [u32],
+    cols: impl Iterator<Item = usize>,
+    mark: &mut [u32],
+    stamp: &mut u32,
+    stack: &mut Vec<u32>,
+    out: &mut Vec<u32>,
+) {
+    if *stamp == u32::MAX {
+        mark.fill(0);
+        *stamp = 0;
+    }
+    *stamp += 1;
+    let cur = *stamp;
+    out.clear();
+    for c in cols {
+        let s0 = sn_of[c];
+        if mark[s0 as usize] == cur {
+            continue;
+        }
+        mark[s0 as usize] = cur;
+        stack.push(s0);
+        while let Some(s) = stack.pop() {
+            out.push(s);
+            let mut last = NONE;
+            for &r in off_rows(s as usize) {
+                let a = sn_of[r as usize];
+                if a != last && mark[a as usize] != cur {
+                    mark[a as usize] = cur;
+                    stack.push(a);
+                }
+                last = a;
+            }
+        }
+    }
+    out.sort_unstable();
+}
+
+fn sparse_col_order<T: Scalar>(sn_of: &[u32], elim_of: &[usize], b: &SparseRhs<T>) -> Vec<usize> {
+    let key = |c: usize| {
+        (b.column(c).0.iter())
+            .map(|&i| sn_of[elim_of[i]])
+            .min()
+            .unwrap_or(NONE)
+    };
+    let mut order: Vec<(u32, usize)> = (0..b.ncols()).map(|c| (key(c), c)).collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, c)| c).collect()
+}
+
+fn symbolic_sn_of(sym: &SymbolicFactorization) -> Vec<u32> {
+    let mut sn_of = vec![0u32; sym.n];
+    let mut col = 0usize;
+    for (s, sn) in sym.supernodes.iter().enumerate() {
+        sn_of[col..col + sn.ncol].fill(s as u32);
+        col += sn.ncol;
+    }
+    sn_of
+}
+
+pub(crate) fn symbolic_sparse_reach(
+    sym: &SymbolicFactorization,
+    sched: &LlSchedule,
+    rows: &[usize],
+) -> SparseReach {
+    let ns = sym.supernodes.len();
+    let sn_of = symbolic_sn_of(sym);
+    let mut mark = vec![0u32; ns];
+    let mut stamp = 0u32;
+    let mut stack = Vec::new();
+    let mut nodes = Vec::new();
+    let off = |s: usize| &sched.rows(s)[sym.supernodes[s].ncol..];
+    collect_reach(
+        &sn_of,
+        off,
+        rows.iter().map(|&i| sym.perm_inv[i]),
+        &mut mark,
+        &mut stamp,
+        &mut stack,
+        &mut nodes,
+    );
+    let entries = |s: usize| {
+        let w = sym.supernodes[s].ncol;
+        Layout::new(w, sched.rows(s).len() - w).len()
+    };
+    SparseReach {
+        supernodes: nodes.len(),
+        columns: nodes.iter().map(|&s| sym.supernodes[s as usize].ncol).sum(),
+        panel_entries: nodes.iter().map(|&s| entries(s as usize)).sum(),
+        total_supernodes: ns,
+        total_panel_entries: (0..ns).map(entries).sum(),
+    }
+}
+
+pub(crate) fn symbolic_port_matrix_bytes<T: Scalar>(
+    sym: &SymbolicFactorization,
+    sched: &LlSchedule,
+    b: &SparseRhs<T>,
+    threads: usize,
+    serial: bool,
+) -> u64 {
+    let (n, ns, p) = (sym.n, sym.supernodes.len(), b.ncols());
+    let (idx, word, vb) = (
+        std::mem::size_of::<u32>(),
+        std::mem::size_of::<usize>(),
+        std::mem::size_of::<T>(),
+    );
+    let maps_bytes = n * (idx + word);
+    if p == 0 {
+        return maps_bytes as u64;
+    }
+    let sn_of = symbolic_sn_of(sym);
+    let order = sparse_col_order(&sn_of, &sym.perm_inv, b);
+    let groups: Vec<&[usize]> = order.chunks(SOLVE_PORT_BLOCK).collect();
+    let n_groups = groups.len();
+    let order_bytes = p * word + n_groups * std::mem::size_of::<&[usize]>();
+    let off = |s: usize| &sched.rows(s)[sym.supernodes[s].ncol..];
+    let mut mark = vec![0u32; ns];
+    let mut stamp = 0u32;
+    let mut stack = Vec::new();
+    let mut nodes = Vec::new();
+    let (mut blocks_y, mut blocks_meta, mut max_nodes, mut max_t) =
+        (0usize, 0usize, 0usize, 0usize);
+    for grp in &groups {
+        let starts = grp
+            .iter()
+            .flat_map(|&c| b.column(c).0.iter().map(|&i| sym.perm_inv[i]));
+        collect_reach(
+            &sn_of, off, starts, &mut mark, &mut stamp, &mut stack, &mut nodes,
+        );
+        let nr = grp.len();
+        let mut rows_g = 0usize;
+        let mut max_m = 0usize;
+        for &s in &nodes {
+            let w = sym.supernodes[s as usize].ncol;
+            rows_g += w;
+            max_m = max_m.max(sched.rows(s as usize).len() - w);
+        }
+        blocks_y += rows_g * nr * vb;
+        blocks_meta += pushed(nodes.len()) * idx + nodes.len() * word + nr * word;
+        max_nodes = max_nodes.max(nodes.len());
+        max_t = max_t.max(max_m * nr);
+    }
+    let workers = if serial || n_groups <= 1 {
+        1
+    } else {
+        threads.min(n_groups).max(1)
+    };
+    let scratch_each = (ns + n + pushed(max_nodes)) * idx + 2 * max_t * vb;
+    let block_hdrs = 2 * pushed(n_groups) * std::mem::size_of::<ForwardBlock<T>>();
+    let phase1 = blocks_y + blocks_meta + block_hdrs + workers * scratch_each;
+    let n_pairs = n_groups * (n_groups + 1) / 2;
+    let mut products_vals = 0usize;
+    for (i, gi) in groups.iter().enumerate() {
+        for gj in &groups[i..] {
+            products_vals += gi.len() * gj.len();
+        }
+    }
+    products_vals *= vb;
+    let scaled_bytes = blocks_y + 2 * pushed(n_groups) * std::mem::size_of::<Vec<T>>();
+    let pairs_bytes = pushed(n_pairs) * std::mem::size_of::<(usize, usize)>();
+    let products_bytes = products_vals + 2 * pushed(n_pairs) * std::mem::size_of::<Vec<T>>();
+    let z_bytes = p * p * vb;
+    let phase2 = blocks_y
+        + blocks_meta
+        + n_groups * std::mem::size_of::<ForwardBlock<T>>()
+        + scaled_bytes
+        + pairs_bytes
+        + products_bytes
+        + z_bytes;
+    let order_build = p * (std::mem::size_of::<(u32, usize)>() + word);
+    (maps_bytes + order_build.max(order_bytes + phase1.max(phase2))) as u64
+}
+
 impl<T: Scalar> SolvePlan<T> {
     pub(crate) fn column_maps(&self, perm: &[usize]) -> ColumnMaps {
         let sn_of = supernode_of(&self.sn_col, self.n);
@@ -128,35 +307,15 @@ impl<T: Scalar> SolvePlan<T> {
         out: &mut Vec<u32>,
     ) {
         sc.fit(self.sn_col.len() - 1, self.n);
-        if sc.stamp == u32::MAX {
-            sc.mark.fill(0);
-            sc.stamp = 0;
-        }
-        sc.stamp += 1;
-        let stamp = sc.stamp;
-        out.clear();
-        for c in cols {
-            let s0 = maps.sn_of[c];
-            if sc.mark[s0 as usize] == stamp {
-                continue;
-            }
-            sc.mark[s0 as usize] = stamp;
-            sc.stack.push(s0);
-            while let Some(s) = sc.stack.pop() {
-                out.push(s);
-                let s = s as usize;
-                let mut last = NONE;
-                for &r in &self.rows[self.row_ptr[s]..self.row_ptr[s + 1]] {
-                    let a = maps.sn_of[r as usize];
-                    if a != last && sc.mark[a as usize] != stamp {
-                        sc.mark[a as usize] = stamp;
-                        sc.stack.push(a);
-                    }
-                    last = a;
-                }
-            }
-        }
-        out.sort_unstable();
+        collect_reach(
+            &maps.sn_of,
+            |s| &self.rows[self.row_ptr[s]..self.row_ptr[s + 1]],
+            cols,
+            &mut sc.mark,
+            &mut sc.stamp,
+            &mut sc.stack,
+            out,
+        );
     }
 
     pub(crate) fn sparse_reach(&self, perm: &[usize], rows: &[usize]) -> SparseReach {
@@ -277,15 +436,7 @@ impl<T: Scalar> SolvePlan<T> {
     }
 
     fn sparse_order(&self, maps: &ColumnMaps, b: &SparseRhs<T>) -> Vec<usize> {
-        let key = |c: usize| {
-            (b.column(c).0.iter())
-                .map(|&i| maps.sn_of[maps.elim_of[i]])
-                .min()
-                .unwrap_or(NONE)
-        };
-        let mut order: Vec<(u32, usize)> = (0..b.ncols()).map(|c| (key(c), c)).collect();
-        order.sort_unstable();
-        order.into_iter().map(|(_, c)| c).collect()
+        sparse_col_order(&maps.sn_of, &maps.elim_of, b)
     }
 
     pub(crate) fn port_matrix(
