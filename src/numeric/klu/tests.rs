@@ -983,3 +983,87 @@ fn klu_heap_bytes_counts_refactor_scratch_and_symbolic_fill() {
     assert!(after_par_refactor >= after_serial_refactor);
     assert!(solver.clone().heap_bytes() < after_par_refactor);
 }
+
+// Two independent dense leaves feed a common separator. The first couples
+// to every separator column, the second to overlapping, unequal subsets.
+// Both update the rows below the separator. Fix the ordering so this test
+// exercises those dependencies independently of the ordering heuristic.
+fn check_panel_updates<T: Scalar>(u_round: f64) {
+    use crate::constants::LU_PANEL_NB;
+    use crate::parallel::FreeTestPool;
+    let w = LU_PANEL_NB + 1;
+    let n = 4 * w;
+    let mut rng = Rng::new(97);
+    let mut a = GeneralCsc {
+        n,
+        col_ptr: vec![0],
+        row_idx: Vec::new(),
+        values: Vec::new(),
+    };
+    for j in 0..n {
+        for i in 0..n {
+            let present = match (i / w, j / w) {
+                (r, c) if r == c => true,
+                (0, 2) | (2, 0) | (2, 1) | (2, 3) | (3, 2) => true,
+                (1, 2) => i % w >= j % 3,
+                (3, 0 | 1) => i % 2 == 0,
+                _ => false,
+            };
+            if present {
+                a.row_idx.push(i);
+                a.values.push(if i == j {
+                    T::from_real(n as f64)
+                } else {
+                    T::from_parts(rng.range(-0.5, 0.5), rng.range(-0.5, 0.5))
+                });
+            }
+        }
+        a.col_ptr.push(a.values.len());
+    }
+    let settings = Settings::default().with_matching(false);
+    let mut sym = KluSymbolic::analyze(&a, &settings).unwrap();
+    assert_eq!(sym.n_blocks(), 1);
+    sym.second = None;
+    sym.col_perm = (0..n).collect();
+    sym.pre_row_perm = sym.col_perm.clone();
+    (sym.pat_col_ptr, sym.pat_row_idx) =
+        symbolic::stored_pattern(&a, &sym.pre_row_perm, &sym.col_perm);
+    sym.fill = Default::default();
+    let base = sym.factor(&a, &settings).unwrap();
+    assert!(base.factors.sn_last[2 * w] as usize + 1 >= 3 * w);
+    let pool = std::sync::Arc::new(FreeTestPool::new(4));
+    let b: Vec<_> = (0..n)
+        .map(|_| T::from_parts(rng.range(-1., 1.), rng.range(-1., 1.)))
+        .collect();
+    let tol = solve_backward_error(n, u_round);
+    let mut changed = a.clone();
+    for x in &mut changed.values {
+        *x = T::from_real(rng.range(0.9, 1.1)) * *x;
+    }
+    let mut singular = changed.clone();
+    let col = 2 * w + w / 2;
+    singular.values[a.col_ptr[col]..a.col_ptr[col + 1]].fill(T::zero());
+    for mode in [Mode::Serial, Mode::Levels, Mode::Pipelined(4)] {
+        let mut f = base.clone();
+        f.factors.plan.forced = Some(mode);
+        rspool::install(pool.clone(), || {
+            for (mat, fails) in [(&changed, false), (&singular, true), (&a, false)] {
+                let result = f.refactor_values(&mat.values);
+                if fails {
+                    assert!(matches!(result, Err(RslabError::SingularBasis { .. })));
+                    assert!(f.solve(&b).is_err());
+                    continue;
+                }
+                result.unwrap();
+                assert!(resid(mat, &f.solve(&b).unwrap(), &b) <= tol);
+                assert!(resid_t(mat, &f.solve_transpose(&b).unwrap(), &b) <= tol);
+            }
+        });
+    }
+}
+
+#[test]
+fn klu_panel_updates_with_ragged_external_columns() {
+    check_panel_updates::<f64>(U64);
+    check_panel_updates::<Complex<f64>>(UC64);
+}

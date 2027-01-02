@@ -1,10 +1,10 @@
 //! The supernodes of `L` and `U`, the dense kernels the refactorization and the
-//! solve apply them with, and the memory accesses of the refactorization's
-//! elimination: a run of `w` columns of a supernode over `s` shared rows
-//! costs `KLU_SN_COLUMN_ACCESSES (t + w s)` column by column and the counts
-//! of `apply` with the dense kernel, `t = w (w - 1) / 2`; a column outside
-//! a run costs the first with `w = 1`. The factorization keeps, of the two
-//! orders of a contested block, the one with fewer accesses.
+//! solve apply them with, and the access estimates used to compare orders.
+//! For a run of `w` columns over `s` shared rows the column cost is
+//! `KLU_SN_COLUMN_ACCESSES (t + w s)`, where `t = w (w - 1) / 2`.
+//! The dense estimate charges each triangular entry separately even when
+//! replay combines several updates in one pass. The factorization keeps
+//! the order with the lower estimated cost for each contested block.
 //!
 //! Columns `c` and `c + 1` of one block are in one supernode when the rows
 //! of `L(:, c)` are `c + 1` and the rows of `L(:, c + 1)`; a supernode
@@ -241,62 +241,12 @@ pub(super) fn layout<T: Scalar>(
     }
 }
 
+// The first column holds the other pivots of this run, followed by its
+// shared rows. Gather both once. Each diagonal microblock solves its own
+// pivots, then applies them to all remaining rows in one contiguous pass.
 #[inline(always)]
-unsafe fn apply_passes_1<T: Scalar>(
-    x: *const T,
-    off: usize,
-    tmp: &mut [T],
-    cols: usize,
-    col_at: impl Fn(usize) -> usize,
-    tail_at: impl Fn(usize) -> *const T,
-) {
-    let mut k = 0;
-    while k + KLU_SN_PASS <= cols {
-        let a: [T; KLU_SN_PASS] = std::array::from_fn(|p| T::zero() - *x.add(col_at(k + p) - off));
-        let l: [*const T; KLU_SN_PASS] = std::array::from_fn(|p| tail_at(k + p));
-        for (i, t) in tmp.iter_mut().enumerate() {
-            let mut v = *t;
-            for (&ak, lk) in a.iter().zip(&l) {
-                v = fmadd(ak, *lk.add(i), v);
-            }
-            *t = v;
-        }
-        k += KLU_SN_PASS;
-    }
-    while k < cols {
-        let a = T::zero() - *x.add(col_at(k) - off);
-        let l = tail_at(k);
-        for (i, t) in tmp.iter_mut().enumerate() {
-            *t = fmadd(a, *l.add(i), *t);
-        }
-        k += 1;
-    }
-}
-
-#[inline(always)]
-unsafe fn apply_l_tri_1<T: Scalar>(
-    x: *mut T,
-    off: usize,
-    l_colptr: &[usize],
-    (lv, lbase): (*const T, usize),
-    (r, e): (usize, usize),
-) {
-    for (c, &start) in (r..e).zip(&l_colptr[r..e]) {
-        let xc = T::zero() - *x.add(c - off);
-        if xc == T::zero() {
-            continue;
-        }
-        let base = start - lbase;
-        for i in 0..e - c {
-            let t = &mut *x.add(c + 1 + i - off);
-            *t = fmadd(xc, *lv.add(base + i), *t);
-        }
-    }
-}
-
-#[inline(always)]
-pub(super) unsafe fn apply_l_1<T: Scalar>(
-    x: *mut T,
+unsafe fn apply_l_1<T: Scalar>(
+    x: &mut [T],
     off: usize,
     tmp: &mut [T],
     l_colptr: &[usize],
@@ -304,31 +254,59 @@ pub(super) unsafe fn apply_l_1<T: Scalar>(
     (lv, lbase): (*const T, usize),
     (r, e): (usize, usize),
 ) {
-    apply_l_tri_1(x, off, l_colptr, (lv, lbase), (r, e));
-    let rows = &l_rowidx[l_colptr[e]..l_colptr[e + 1]];
-    let m = rows.len();
-    if m == 0 {
-        return;
+    let rows = &l_rowidx[l_colptr[r]..l_colptr[r + 1]];
+    let tmp = &mut tmp[..rows.len()];
+    let inner = e - r;
+    // The first pivot stays in x, so the existing widest-column scratch
+    // fits the entire update, including the remaining triangular rows.
+    tmp[..inner].copy_from_slice(&x[r + 1 - off..=e - off]);
+    for (t, &i) in tmp[inner..].iter_mut().zip(&rows[inner..]) {
+        *t = x[i as usize - off];
     }
-    let tmp = &mut tmp[..m];
-    for (t, &i) in tmp.iter_mut().zip(rows) {
-        *t = *x.add(i as usize - off);
+
+    // A column at offset j stores the entries strictly below j. Its
+    // first KLU_SN_PASS - 1 - j entries are inside the diagonal block.
+    // The tails start at the same row and are processed in pivot order.
+    let mut k = 0;
+    let width = inner + 1;
+    while k + KLU_SN_PASS <= width {
+        let mut a = [T::zero(); KLU_SN_PASS];
+        let l: [*const T; KLU_SN_PASS] =
+            std::array::from_fn(|p| lv.add(l_colptr[r + k + p] - lbase));
+        for j in 0..KLU_SN_PASS {
+            let mut v = if k + j == 0 {
+                x[r - off]
+            } else {
+                tmp[k + j - 1]
+            };
+            for (i, (&ai, col)) in a[..j].iter().zip(&l).enumerate() {
+                v = fmadd(ai, *col.add(j - i - 1), v);
+            }
+            x[r + k + j - off] = v;
+            a[j] = T::zero() - v;
+        }
+        k += KLU_SN_PASS;
+        for (i, t) in tmp[k - 1..].iter_mut().enumerate() {
+            let mut v = *t;
+            for (j, (&aj, col)) in a.iter().zip(&l).enumerate() {
+                v = fmadd(aj, *col.add(i + KLU_SN_PASS - 1 - j), v);
+            }
+            *t = v;
+        }
     }
-    apply_passes_1(
-        x as *const T,
-        off,
-        tmp,
-        e + 1 - r,
-        |k| r + k,
-        |k| {
-            let c = r + k;
-            lv.add(l_colptr[c] - lbase + (e - c))
-        },
-    );
-    for (t, &i) in tmp.iter_mut().zip(rows) {
-        *x.add(i as usize - off) = *t;
-        *t = T::zero();
+    while k <= inner {
+        let v = if k == 0 { x[r - off] } else { tmp[k - 1] };
+        x[r + k - off] = v;
+        let l = lv.add(l_colptr[r + k] - lbase);
+        for (i, t) in tmp[k..].iter_mut().enumerate() {
+            *t = fmadd(T::zero() - v, *l.add(i), *t);
+        }
+        k += 1;
     }
+    for (t, &i) in tmp[inner..].iter().zip(&rows[inner..]) {
+        x[i as usize - off] = *t;
+    }
+    tmp.fill(T::zero());
 }
 
 #[inline(always)]
@@ -530,15 +508,7 @@ pub(super) unsafe fn eliminate<T: Scalar>(
         wait(pr, e);
         if e > pr {
             debug_assert_eq!(u_rowidx[k + e - pr] as usize, e);
-            apply_l_1(
-                x.as_mut_ptr(),
-                bs,
-                tmp,
-                l_colptr,
-                l_rowidx,
-                (lv, lbase),
-                (pr, e),
-            );
+            apply_l_1(x, bs, tmp, l_colptr, l_rowidx, (lv, lbase), (pr, e));
         } else {
             let (lo, hi) = (l_colptr[pr], l_colptr[pr + 1]);
             let nxu = T::zero() - x[pr - bs];
