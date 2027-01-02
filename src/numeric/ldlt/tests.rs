@@ -286,3 +286,193 @@ fn ldlt_scaling_without_clone_and_early_front_release() {
         backward_error(&wide, &fw.solve(&bw).unwrap(), &bw) <= solve_backward_error(wide.n, U64)
     );
 }
+
+/// Symmetric indefinite 2D grid whose diagonals are tiny (`diag`) compared to
+/// off-diagonal couplings, with a deterministic seed perturbing off-diagonals
+/// so supernodes have weak local diagonals and stable pivots in ancestors.
+fn sym_off_diagonal_pivots(m: usize, diag: f64, seed: u64) -> CscMatrix<f64> {
+    let n = m * m;
+    let mut rng = crate::rng::Rng::new(seed);
+    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    for y in 0..m {
+        for x in 0..m {
+            let i = y * m + x;
+            rows.push(i);
+            cols.push(i);
+            vals.push(if (x + y) % 2 == 0 { diag } else { 2.0 });
+            if x + 1 < m {
+                let r = rng.unit();
+                rows.push(i + 1);
+                cols.push(i);
+                vals.push(if r < 0.5 { -0.5 - r } else { r });
+            }
+            if y + 1 < m {
+                let r = rng.unit();
+                rows.push(i + m);
+                cols.push(i);
+                vals.push(if r < 0.5 { -0.5 - r } else { r });
+            }
+        }
+    }
+    CscMatrix::from_triplets(n, &rows, &cols, &vals).unwrap()
+}
+
+#[test]
+fn delayed_pivots_stability_determinism_memory_and_fallback() {
+    use crate::scaling::ScalingStrategy;
+    use crate::sparse::rhs::SparseRhs;
+
+    let s_on = Settings::default()
+        .with_delayed_pivots(true)
+        .with_scaling(ScalingStrategy::Identity);
+    let s_off = Settings::default()
+        .with_delayed_pivots(false)
+        .with_scaling(ScalingStrategy::Identity);
+
+    // Explicit threshold with delayed pivoting produces no ignored-setting warnings.
+    let s_custom = s_on.clone().with_pivot_threshold(0.02);
+    assert!(
+        LdltSolver::factor(&sym_off_diagonal_pivots(12, 1e-8, 5), &s_custom)
+            .unwrap()
+            .diagnostics()
+            .warnings
+            .is_empty()
+    );
+
+    let a = sym_off_diagonal_pivots(24, 1e-10, 3);
+    let b: Vec<f64> = (0..a.n).map(|i| ((i * 7 % 13) as f64) - 6.0).collect();
+    let confined = LdltSolver::factor(&a, &s_off).unwrap();
+    assert_eq!(confined.diagnostics().numeric.delayed, Some(0));
+    let delayed = LdltSolver::factor(&a, &s_on).unwrap();
+    assert!(
+        delayed.diagnostics().warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        delayed.diagnostics().warnings
+    );
+    let dn = delayed.diagnostics().numeric;
+    assert!(dn.delayed.unwrap() > 0);
+    let bound = solve_backward_error(a.n, U64);
+    assert!(backward_error(&a, &delayed.solve(&b).unwrap(), &b) <= bound);
+    assert!(backward_error(&a, &confined.solve(&b).unwrap(), &b) > bound);
+
+    // Port matrix on a delayed LDL^T factor agrees with dense B^T X.
+    let port_cols: Vec<Vec<(usize, f64)>> = (0..12)
+        .map(|k| vec![(k * 17 % a.n, 1.0), ((k * 31 + 5) % a.n, -0.5)])
+        .collect();
+    let rhs = SparseRhs::from_columns(a.n, &port_cols).unwrap();
+    let z = delayed.port_matrix(&rhs).unwrap();
+    let x_dense = delayed.solve_many(&rhs.to_dense(), rhs.ncols()).unwrap();
+    let z_ref = rhs.transpose_times(&x_dense, rhs.ncols()).unwrap();
+    let z_scale = z_ref.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let z_diff = z
+        .iter()
+        .zip(&z_ref)
+        .map(|(p, q)| (p - q).abs())
+        .fold(0.0f64, f64::max);
+    assert!(z_diff <= bound * z_scale.max(1.0) * (a.n as f64));
+
+    // Zero-diagonal bipartite saddle split across supernodes fails confined,
+    // succeeds with delayed pivoting.
+    let saddle = sym_off_diagonal_pivots(12, 0.0, 7);
+    let bs: Vec<f64> = (0..saddle.n).map(|i| (i % 5) as f64 - 2.0).collect();
+    assert!(LdltSolver::factor(&saddle, &s_off).is_err());
+    let fs = LdltSolver::factor(&saddle, &s_on).unwrap();
+    assert!(fs.diagnostics().numeric.delayed.unwrap() > 0);
+    assert!(
+        backward_error(&saddle, &fs.solve(&bs).unwrap(), &bs)
+            <= solve_backward_error(saddle.n, U64)
+    );
+
+    // Allowance overflow cleanly falls back to non-delayed factorization.
+    let sym = LdltSymbolic::analyze(&a, &s_on).unwrap();
+    let pools = super::bunch_kaufman::BkPools::new();
+    let with = super::factor::factor_numeric_with_growth(
+        sym.symbolic_analysis(),
+        &a,
+        None,
+        &s_on,
+        1.0,
+        None,
+        &pools,
+    )
+    .unwrap();
+    let dropped = super::factor::factor_numeric_with_growth(
+        sym.symbolic_analysis(),
+        &a,
+        None,
+        &s_on,
+        1e-9,
+        None,
+        &pools,
+    )
+    .unwrap();
+    assert!(
+        with.delayed > 0 && !with.delays_dropped && dropped.delays_dropped && dropped.delayed == 0
+    );
+
+    // Thread determinism, memory plan, and refactor.
+    let run = |t: usize| {
+        let f = crate::test_pool::on(t, || LdltSolver::factor(&a, &s_on).unwrap());
+        (f.solve(&b).unwrap(), f.diagnostics().numeric.delayed)
+    };
+    let ((x1, d1), (x4, d4), (x4b, _)) = (run(1), run(4), run(4));
+    assert!(d1.unwrap() > 0 && d1 == d4);
+    assert!(x1.iter().zip(&x4).all(|(p, q)| p.to_bits() == q.to_bits()));
+    assert!(x4.iter().zip(&x4b).all(|(p, q)| p.to_bits() == q.to_bits()));
+
+    let plan = sym.memory_plan::<f64>(&s_on, 1);
+    let mut fr = sym.factor(&a, &s_on).unwrap();
+    assert!(plan.factor_bytes >= fr.heap_bytes());
+    sym.refactor(&a, &s_on, &mut fr).unwrap();
+    assert!(fr
+        .solve(&b)
+        .unwrap()
+        .iter()
+        .zip(&x1)
+        .all(|(p, q)| p.to_bits() == q.to_bits()));
+
+    // Complex symmetric with delayed pivoting.
+    let a16 = sym_off_diagonal_pivots(16, 1e-8, 9);
+    let z_map = |v: f64, i: usize| c64(v, 0.25 * v * ((i % 3) as f64 - 1.0));
+    let ac = CscMatrix {
+        n: a16.n,
+        col_ptr: a16.col_ptr.clone(),
+        row_idx: a16.row_idx.clone(),
+        values: a16
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| z_map(v, i))
+            .collect(),
+    };
+    let bc: Vec<_> = (0..ac.n).map(|i| z_map(1.0 + (i % 4) as f64, i)).collect();
+    let fc = LdltSolver::factor(&ac, &s_on).unwrap();
+    assert!(fc.diagnostics().numeric.delayed.unwrap() > 0);
+    assert!(backward_error(&ac, &fc.solve(&bc).unwrap(), &bc) <= solve_backward_error(ac.n, UC64));
+
+    // Single precision accuracy improvement over confined Bunch-Kaufman.
+    let a32 = CscMatrix {
+        n: a16.n,
+        col_ptr: a16.col_ptr,
+        row_idx: a16.row_idx,
+        values: a16.values.iter().map(|&v| v as f32).collect(),
+    };
+    let b32: Vec<f32> = (0..a32.n).map(|i| (i % 4) as f32 - 1.5).collect();
+    let r0 = backward_error(
+        &a32,
+        &LdltSolver::factor(&a32, &s_off)
+            .unwrap()
+            .solve(&b32)
+            .unwrap(),
+        &b32,
+    );
+    let r1 = backward_error(
+        &a32,
+        &LdltSolver::factor(&a32, &s_on)
+            .unwrap()
+            .solve(&b32)
+            .unwrap(),
+        &b32,
+    );
+    assert!(r1 < 0.1 * r0, "f32 delayed {r1:.1e} vs confined {r0:.1e}");
+}

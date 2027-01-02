@@ -148,20 +148,21 @@ pub struct Pivoting {
     /// is full partial pivoting, `0` keeps the diagonal unless it is exactly
     /// zero. `None` takes the threshold of the path that factors:
     /// [`KLU_PIVOT_THRESHOLD`](crate::constants::KLU_PIVOT_THRESHOLD) on KLU,
-    /// [`LU_PIVOT_THRESHOLD`](crate::constants::LU_PIVOT_THRESHOLD) on LU. The
-    /// LDL^T path pivots by Bunch-Kaufman and ignores it.
+    /// [`LU_PIVOT_THRESHOLD`](crate::constants::LU_PIVOT_THRESHOLD) on LU, and
+    /// [`LDLT_PIVOT_THRESHOLD`](crate::constants::LDLT_PIVOT_THRESHOLD) on
+    /// delayed LDL^T. Ignored on LDL^T when [`delayed`](Self::delayed) is
+    /// `false` (confined Bunch-Kaufman uses its fixed `alpha`).
     pub threshold: Option<f64>,
-    /// Delayed pivoting of the LU path: where no fully-summed row of a
-    /// column passes the threshold over its whole column (the stable pivot
-    /// lies in a row of an ancestor), the column and a row are passed to the
-    /// parent front, which pivots them with its own; the analysis then runs
-    /// the row matching on every column (MC64, the pairing that keeps the
-    /// delays few), whatever [`matching`](Settings::matching) says. The
-    /// memory plan reserves the growth the delays may cause; a factorization
-    /// whose delays would need more is redone without them, with a warning.
-    /// Default `false`: every pivot stays in its front, and one that fails
-    /// the threshold over its column counts as
-    /// [`forced`](crate::NumericReport::forced). Read by the LU path alone.
+    /// Delayed pivoting of the supernodal LU and LDL^T paths: where no
+    /// fully-summed pivot passes the threshold over its whole column(s) (the
+    /// stable pivot lies in a row of an ancestor), the column (and row) is
+    /// passed to the parent front, which pivots it with its own. On LU, the
+    /// analysis also runs row matching on every column (MC64), whatever
+    /// [`matching`](Settings::matching) says. The memory plan reserves the
+    /// growth the delays may cause; a factorization whose delays would need
+    /// more is redone without them, with a warning. Default `false`: every
+    /// pivot stays in its front, and one that fails the threshold over its
+    /// column counts as [`forced`](crate::NumericReport::forced).
     pub delayed: bool,
     /// What a pivot that is still too small does on the supernodal paths.
     /// Default [`Fail`](ZeroPivotAction::Fail).
@@ -368,8 +369,8 @@ impl Settings {
         self
     }
 
-    /// Turn the LU path's delayed pivoting on or off (see
-    /// [`Pivoting::delayed`]).
+    /// Turn delayed pivoting on or off for the supernodal LU and LDL^T paths
+    /// (see [`Pivoting::delayed`]).
     pub fn with_delayed_pivots(mut self, on: bool) -> Self {
         self.pivoting.delayed = on;
         self
@@ -447,7 +448,8 @@ impl Settings {
     pub(crate) fn threshold(&self, path: FactorPath) -> f64 {
         let default = match path {
             FactorPath::Klu => KLU_PIVOT_THRESHOLD,
-            FactorPath::Ldlt | FactorPath::Lu => LU_PIVOT_THRESHOLD,
+            FactorPath::Ldlt => LDLT_PIVOT_THRESHOLD,
+            FactorPath::Lu => LU_PIVOT_THRESHOLD,
         };
         self.pivoting.threshold.unwrap_or(default).clamp(0.0, 1.0)
     }
@@ -503,19 +505,16 @@ impl Settings {
         match path {
             FactorPath::Ldlt => {
                 if let Some(u) = self.pivoting.threshold {
-                    ignored(
-                        format!("pivoting.threshold = {u}"),
-                        "the LDL^T path (Bunch-Kaufman pivots the fully-summed block)",
-                    );
+                    if !self.pivoting.delayed {
+                        ignored(
+                            format!("pivoting.threshold = {u}"),
+                            "the LDL^T path without delayed pivoting (confined Bunch-Kaufman \
+                             uses its fixed alpha)",
+                        );
+                    }
                 }
                 if !self.matching {
                     ignored("matching = false".to_string(), "the LDL^T path");
-                }
-                if self.pivoting.delayed {
-                    ignored(
-                        "pivoting.delayed".to_string(),
-                        "the LDL^T path (Bunch-Kaufman pivots within the fully-summed block)",
-                    );
                 }
             }
             FactorPath::Klu => {

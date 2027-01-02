@@ -3,18 +3,19 @@
 //! fully-summed block, the row-parallel replay of each panel's transform on
 //! the deep rows, and the deferred trailing update with panel lookahead.
 
+use super::delay::LdltNodePivots;
 use super::factor::LlEmitLdlt;
 use super::node::times_d;
 use crate::constants::{GROWTH_EPS, PANEL_BLOCK, TRAILING_BLOCK};
 use crate::numeric::gemm_tuning::panel_width;
-use crate::numeric::supernodal::{accept_pivot, gather_panel_cols, run_part_chunks, schur_tiles};
+use crate::numeric::supernodal::panel::{relayout, Layout};
+use crate::numeric::supernodal::{
+    accept_pivot, gather_panel_cols, run_part_chunks, schur_tiles, Cells, Li, LlSchedule,
+    PanelPtr as LdltPanelPtr, ScratchPool,
+};
 
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::KernelTuning;
-use crate::numeric::supernodal::panel::Layout;
-use crate::numeric::supernodal::LlSchedule;
-use crate::numeric::supernodal::PanelPtr as LdltPanelPtr;
-use crate::numeric::supernodal::ScratchPool;
 use crate::scalar::Scalar;
 use crate::symbolic::SymbolicFactorization;
 use std::sync::atomic::Ordering;
@@ -115,6 +116,7 @@ pub(super) struct BkPools<T> {
     pub(super) w: ScratchPool<Vec<T>>,
     pub(super) cmod: ScratchPool<CmodBufs<T>>,
     pub(super) finish: ScratchPool<crate::numeric::supernodal::panel::PanelScratch<T>>,
+    pub(super) pivots: std::sync::Mutex<Cells<LdltNodePivots<T>>>,
 }
 
 /// A copy of a factor starts with scratch of its own, grown by its first
@@ -132,6 +134,7 @@ impl<T> BkPools<T> {
             w: ScratchPool::new(),
             cmod: ScratchPool::new(),
             finish: ScratchPool::new(),
+            pivots: Default::default(),
         }
     }
 }
@@ -714,7 +717,7 @@ pub(super) fn ll_cdiv_emit<T: Scalar>(
     let eoff = emit.e_offset[s];
     if !floors.is_empty() {
         let mut all = emit.floors.lock().unwrap_or_else(|e| e.into_inner());
-        all.extend(floors.into_iter().map(|(k, delta)| (eoff + k, delta)));
+        all.extend(floors.into_iter().map(|(k, delta)| (s, k, delta)));
     }
     let (mut ipos, mut ineg, mut izero) = (0usize, 0usize, 0usize);
     let mut pp = 0;
@@ -835,4 +838,551 @@ pub(crate) unsafe fn swap_sym_lower_bounded<T: Scalar>(
     for j in 0..p {
         std::ptr::swap(a(p, j), a(q, j));
     }
+}
+
+unsafe fn swap_sym_lower_full<T: Scalar>(
+    base: *mut T,
+    lay: Layout,
+    p: usize,
+    q: usize,
+    nrow: usize,
+) {
+    debug_assert!(p < q && q < lay.w && nrow == lay.w + lay.m);
+    let a = |i: usize, j: usize| base.add(lay.at(i, j));
+    for i in (q + 1)..nrow {
+        std::ptr::swap(a(i, p), a(i, q));
+    }
+    for i in (p + 1)..q {
+        std::ptr::swap(a(i, p), a(q, i));
+    }
+    std::ptr::swap(a(p, p), a(q, q));
+    for j in 0..p {
+        std::ptr::swap(a(p, j), a(q, j));
+    }
+}
+
+/// Copies column `c` (`k <= c < lay.w`) over rows `k..nrow` from the symmetric
+/// lower-triangular panel and subtracts the rank-`(k - kb)` update from the
+/// current panel's already-eliminated columns `kb..k`.
+unsafe fn update_delayed_col<T: Scalar>(
+    base: *const T,
+    lay: Layout,
+    nrow: usize,
+    (kb, k, c): (usize, usize, usize),
+    (d, d_subdiag, two_by_two): (&[T], &[T], &[bool]),
+    out: &mut [T],
+) {
+    let a = |i: usize, j: usize| *base.add(lay.at(i, j));
+    for (i, slot) in out.iter_mut().enumerate().take(c).skip(k) {
+        *slot = a(c, i);
+    }
+    for (i, slot) in out.iter_mut().enumerate().take(nrow).skip(c) {
+        *slot = a(i, c);
+    }
+    let mut j = kb;
+    while j < k {
+        if two_by_two[j] {
+            let l1 = a(c, j);
+            let l2 = a(c, j + 1);
+            let u1 = d[j] * l1 + d_subdiag[j] * l2;
+            let u2 = d_subdiag[j] * l1 + d[j + 1] * l2;
+            if u1 != T::zero() || u2 != T::zero() {
+                for (i, slot) in out.iter_mut().enumerate().take(nrow).skip(k) {
+                    *slot = *slot - a(i, j) * u1 - a(i, j + 1) * u2;
+                }
+            }
+            j += 2;
+        } else {
+            let u1 = d[j] * a(c, j);
+            if u1 != T::zero() {
+                for (i, slot) in out.iter_mut().enumerate().take(nrow).skip(k) {
+                    *slot = *slot - a(i, j) * u1;
+                }
+            }
+            j += 1;
+        }
+    }
+}
+
+fn accept_2x2_block<T: Scalar>(
+    k: usize,
+    (mut d11, d21, mut d22): (T, T, T),
+    perturb_floor: Option<f64>,
+    floors: &mut Vec<(usize, T)>,
+) -> Result<(T, T, T, T), RslabError> {
+    let mut det = d11 * d22 - d21 * d21;
+    let scale = d11.magnitude().max(d22.magnitude()).max(d21.magnitude());
+    let growth_floor = GROWTH_EPS * scale * scale;
+    match perturb_floor {
+        Some(floor) => {
+            let fl = (floor * floor).max(growth_floor);
+            if det.magnitude() < fl {
+                let step = floor.max(scale * GROWTH_EPS.sqrt());
+                let mut lift = step;
+                while ((d11 + T::from_real(lift)) * (d22 + T::from_real(lift)) - d21 * d21)
+                    .magnitude()
+                    < fl
+                {
+                    lift += step;
+                }
+                d11 = d11 + T::from_real(lift);
+                d22 = d22 + T::from_real(lift);
+                det = d11 * d22 - d21 * d21;
+                floors.push((k, T::from_real(lift)));
+                floors.push((k + 1, T::from_real(lift)));
+            }
+        }
+        None if det.magnitude() <= growth_floor => {
+            return Err(RslabError::NumericallyRankDeficient);
+        }
+        _ => {}
+    }
+    Ok((d11, d21, d22, det))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_1x1_col<T: Scalar>(
+    base: *mut T,
+    lay: Layout,
+    nrow: usize,
+    k: usize,
+    col: &[T],
+    perturb_floor: Option<f64>,
+    d: &mut [T],
+    floors: &mut Vec<(usize, T)>,
+) -> Result<(), RslabError> {
+    let dk = accept_pivot(col[k], k, perturb_floor, floors)?;
+    *base.add(lay.at(k, k)) = dk;
+    d[k] = dk;
+    let dinv = dk.recip();
+    for (i, &v) in col.iter().enumerate().take(nrow).skip(k + 1) {
+        *base.add(lay.at(i, k)) = v * dinv;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_2x2_cols<T: Scalar>(
+    base: *mut T,
+    lay: Layout,
+    nrow: usize,
+    k: usize,
+    (w1, w2): (&[T], &[T]),
+    perturb_floor: Option<f64>,
+    (d, d_subdiag, two_by_two): (&mut [T], &mut [T], &mut [bool]),
+    floors: &mut Vec<(usize, T)>,
+) -> Result<(), RslabError> {
+    let (d11, d21, d22, det) =
+        accept_2x2_block(k, (w1[k], w1[k + 1], w2[k + 1]), perturb_floor, floors)?;
+    let detinv = det.recip();
+    *base.add(lay.at(k, k)) = d11;
+    *base.add(lay.at(k + 1, k)) = d21;
+    *base.add(lay.at(k + 1, k + 1)) = d22;
+    d[k] = d11;
+    d_subdiag[k] = d21;
+    d[k + 1] = d22;
+    two_by_two[k] = true;
+    for i in (k + 2)..nrow {
+        let wik = w1[i];
+        let wik1 = w2[i];
+        *base.add(lay.at(i, k)) = (d22 * wik - d21 * wik1) * detinv;
+        *base.add(lay.at(i, k + 1)) = (d11 * wik1 - d21 * wik) * detinv;
+    }
+    Ok(())
+}
+
+fn passes_2x2_threshold<T: Scalar>(
+    u: f64,
+    (d11, d21, d22): (T, T, T),
+    (w1, w2): (&[T], &[T]),
+    (k, imax, nrow): (usize, usize, usize),
+) -> bool {
+    let det_mag = (d11 * d22 - d21 * d21).magnitude();
+    let scale = d11.magnitude().max(d22.magnitude()).max(d21.magnitude());
+    if det_mag <= GROWTH_EPS * scale * scale {
+        return false;
+    }
+    let (mut ck_sq, mut cr_sq) = (0.0f64, 0.0f64);
+    for i in k..nrow {
+        if i == k || i == imax {
+            continue;
+        }
+        ck_sq = ck_sq.max(w1[i].magnitude_sq());
+        cr_sq = cr_sq.max(w2[i].magnitude_sq());
+    }
+    let (ck, cr) = (ck_sq.sqrt(), cr_sq.sqrt());
+    let (m11, m21, m22) = (d11.magnitude(), d21.magnitude(), d22.magnitude());
+    u * (m22 * ck + m21 * cr) <= det_mag && u * (m11 * cr + m21 * ck) <= det_mag
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ll_cdiv_delayed_emit<T: Scalar>(
+    s: usize,
+    rows: &mut [Li],
+    nfs: usize,
+    may_delay: bool,
+    pools: &BkPools<T>,
+    emit: &LlEmitLdlt<T>,
+    perturb_floor: Option<f64>,
+    kt: KernelTuning,
+    panel: &mut [T],
+) -> Result<(), RslabError> {
+    let nrow = rows.len();
+    let cn = nrow - nfs;
+    let nb = panel_width(kt.k.panel_nb, nfs).min(nfs.max(1));
+    let allow_par =
+        kt.workers > 1 && kt.k.par_cdiv != usize::MAX && kt.k.fork_min_flops != usize::MAX;
+    let u = kt.pivot_threshold;
+    let alpha = bk_alpha();
+    let lay = Layout::new(nfs, cn);
+    debug_assert!(panel.len() >= lay.len());
+    let base = LdltPanelPtr(panel.as_mut_ptr());
+    let mut lent = pools.node.take();
+    let BkScratch {
+        d,
+        d_subdiag,
+        two_by_two,
+        l21buf,
+        gbuf,
+        panels: [panel_a, ..],
+        ..
+    } = &mut *lent;
+    reset(d, nfs, T::zero());
+    reset(d_subdiag, nfs, T::zero());
+    reset(two_by_two, nfs, false);
+    reset(&mut panel_a.l1, nrow, T::zero());
+    reset(&mut panel_a.l2, nrow, T::zero());
+    l21buf.clear();
+    gbuf.clear();
+    let mut floors: Vec<(usize, T)> = Vec::new();
+    let mut forced = 0usize;
+    let (mut npiv, mut live) = (0usize, nfs);
+    while npiv < live {
+        kt.interrupted()?;
+        let kb = npiv;
+        while npiv < live && npiv - kb < nb {
+            let k = npiv;
+            // SAFETY: this task owns `panel`; columns `kb..k` are finished `L`.
+            unsafe {
+                update_delayed_col(
+                    base.get(),
+                    lay,
+                    nrow,
+                    (kb, k, k),
+                    (d, d_subdiag, two_by_two),
+                    &mut panel_a.l1,
+                );
+            }
+            let a_kk = panel_a.l1[k].magnitude();
+            let (mut fs_max_sq, mut imax) = (0.0f64, k);
+            for (i, v) in panel_a.l1.iter().enumerate().take(live).skip(k + 1) {
+                let m = v.magnitude_sq();
+                if m > fs_max_sq {
+                    fs_max_sq = m;
+                    imax = i;
+                }
+            }
+            let mut ext_max_sq = 0.0f64;
+            for v in panel_a.l1.iter().take(nrow).skip(live) {
+                ext_max_sq = ext_max_sq.max(v.magnitude_sq());
+            }
+            let col_fs_max = fs_max_sq.sqrt();
+            let col_all_max = fs_max_sq.max(ext_max_sq).sqrt();
+
+            if a_kk == 0.0 && col_all_max == 0.0 {
+                if perturb_floor.is_none() {
+                    return Err(RslabError::NumericallyRankDeficient);
+                }
+                // SAFETY: column `k` of `panel` is exclusively owned by this task.
+                unsafe {
+                    write_1x1_col(
+                        base.get(),
+                        lay,
+                        nrow,
+                        k,
+                        &panel_a.l1,
+                        perturb_floor,
+                        d,
+                        &mut floors,
+                    )?;
+                }
+                npiv += 1;
+                continue;
+            }
+            if a_kk > 0.0 && a_kk >= u * col_all_max {
+                // SAFETY: column `k` of `panel` is exclusively owned by this task.
+                unsafe {
+                    write_1x1_col(
+                        base.get(),
+                        lay,
+                        nrow,
+                        k,
+                        &panel_a.l1,
+                        perturb_floor,
+                        d,
+                        &mut floors,
+                    )?;
+                }
+                npiv += 1;
+                continue;
+            }
+            let mut have_w2 = false;
+            if col_fs_max > 0.0 {
+                // SAFETY: `imax in (k + 1)..live`; `panel` is exclusively owned.
+                unsafe {
+                    update_delayed_col(
+                        base.get(),
+                        lay,
+                        nrow,
+                        (kb, k, imax),
+                        (d, d_subdiag, two_by_two),
+                        &mut panel_a.l2,
+                    );
+                }
+                have_w2 = true;
+                let a_rr = panel_a.l2[imax].magnitude();
+                let mut row_all_sq = 0.0f64;
+                for (i, v) in panel_a.l2.iter().enumerate().take(nrow).skip(k) {
+                    if i != imax {
+                        row_all_sq = row_all_sq.max(v.magnitude_sq());
+                    }
+                }
+                let row_all_max = row_all_sq.sqrt();
+                if a_rr > 0.0 && a_rr >= u * row_all_max {
+                    // SAFETY: `k < imax < lay.w`, full front swap preserves symmetry.
+                    unsafe {
+                        swap_sym_lower_full(base.get(), lay, k, imax, nrow);
+                        rows.swap(k, imax);
+                        panel_a.l2.swap(k, imax);
+                        write_1x1_col(
+                            base.get(),
+                            lay,
+                            nrow,
+                            k,
+                            &panel_a.l2,
+                            perturb_floor,
+                            d,
+                            &mut floors,
+                        )?;
+                    }
+                    npiv += 1;
+                    continue;
+                }
+                let (d11, d21, d22) = (panel_a.l1[k], panel_a.l1[imax], panel_a.l2[imax]);
+                if passes_2x2_threshold(
+                    u,
+                    (d11, d21, d22),
+                    (&panel_a.l1, &panel_a.l2),
+                    (k, imax, nrow),
+                ) {
+                    // SAFETY: `k + 1 <= imax < lay.w`; swap aligns `(k, k + 1)`.
+                    unsafe {
+                        if imax != k + 1 {
+                            swap_sym_lower_full(base.get(), lay, k + 1, imax, nrow);
+                            rows.swap(k + 1, imax);
+                            panel_a.l1.swap(k + 1, imax);
+                            panel_a.l2.swap(k + 1, imax);
+                        }
+                        write_2x2_cols(
+                            base.get(),
+                            lay,
+                            nrow,
+                            k,
+                            (&panel_a.l1, &panel_a.l2),
+                            perturb_floor,
+                            (d, d_subdiag, two_by_two),
+                            &mut floors,
+                        )?;
+                    }
+                    npiv += 2;
+                    continue;
+                }
+            }
+            if may_delay {
+                live -= 1;
+                if k != live {
+                    // SAFETY: `k < live < lay.w`, moving delayed column to `live`.
+                    unsafe {
+                        swap_sym_lower_full(base.get(), lay, k, live, nrow);
+                    }
+                    rows.swap(k, live);
+                }
+                continue;
+            }
+            // Root supernode: cannot delay further; fall back to Bunch-Kaufman.
+            forced += 1;
+            if !have_w2 || a_kk >= alpha * col_fs_max {
+                // SAFETY: exclusive ownership of `panel`.
+                unsafe {
+                    write_1x1_col(
+                        base.get(),
+                        lay,
+                        nrow,
+                        k,
+                        &panel_a.l1,
+                        perturb_floor,
+                        d,
+                        &mut floors,
+                    )?;
+                }
+                npiv += 1;
+            } else {
+                let mut row_fs_sq = 0.0f64;
+                for (i, v) in panel_a.l2.iter().enumerate().take(live).skip(k) {
+                    if i != imax {
+                        row_fs_sq = row_fs_sq.max(v.magnitude_sq());
+                    }
+                }
+                let row_fs_max = row_fs_sq.sqrt();
+                if a_kk >= alpha * col_fs_max * (col_fs_max / row_fs_max) {
+                    // SAFETY: exclusive ownership of `panel`.
+                    unsafe {
+                        write_1x1_col(
+                            base.get(),
+                            lay,
+                            nrow,
+                            k,
+                            &panel_a.l1,
+                            perturb_floor,
+                            d,
+                            &mut floors,
+                        )?;
+                    }
+                    npiv += 1;
+                } else if panel_a.l2[imax].magnitude() >= alpha * row_fs_max {
+                    // SAFETY: `k < imax < lay.w`.
+                    unsafe {
+                        swap_sym_lower_full(base.get(), lay, k, imax, nrow);
+                        rows.swap(k, imax);
+                        panel_a.l2.swap(k, imax);
+                        write_1x1_col(
+                            base.get(),
+                            lay,
+                            nrow,
+                            k,
+                            &panel_a.l2,
+                            perturb_floor,
+                            d,
+                            &mut floors,
+                        )?;
+                    }
+                    npiv += 1;
+                } else {
+                    // SAFETY: `k + 1 <= imax < lay.w`.
+                    unsafe {
+                        if imax != k + 1 {
+                            swap_sym_lower_full(base.get(), lay, k + 1, imax, nrow);
+                            rows.swap(k + 1, imax);
+                            panel_a.l1.swap(k + 1, imax);
+                            panel_a.l2.swap(k + 1, imax);
+                        }
+                        write_2x2_cols(
+                            base.get(),
+                            lay,
+                            nrow,
+                            k,
+                            (&panel_a.l1, &panel_a.l2),
+                            perturb_floor,
+                            (d, d_subdiag, two_by_two),
+                            &mut floors,
+                        )?;
+                    }
+                    npiv += 2;
+                }
+            }
+        }
+        let ke = npiv;
+        let pw = ke - kb;
+        let cw = nfs - ke;
+        let mt = nrow - ke;
+        if pw > 0 && cw > 0 && mt > 0 {
+            gather_panel_cols(l21buf, panel, lay, kb, ke, mt);
+            crate::memory::grow(gbuf, mt * pw);
+            times_d(
+                &mut gbuf[..mt * pw],
+                l21buf,
+                0,
+                mt,
+                mt,
+                (&d[kb..ke], &d_subdiag[kb..ke], &two_by_two[kb..ke]),
+            );
+            // SAFETY: updates trailing columns `ke..nfs` (both active and delayed)
+            // over rows `ke..nrow` of this front's exclusively owned panel.
+            unsafe {
+                schur_tiles(
+                    base.get(),
+                    lay,
+                    ke,
+                    mt,
+                    pw,
+                    &gbuf[..],
+                    (&l21buf[..], mt),
+                    (0, cw),
+                    allow_par,
+                    &pools.w,
+                );
+            }
+        }
+    }
+    if !floors.is_empty() {
+        let mut all = emit.floors.lock().unwrap_or_else(|e| e.into_inner());
+        all.extend(floors.into_iter().map(|(k, delta)| (s, k, delta)));
+    }
+    let (mut ipos, mut ineg, mut izero) = (0usize, 0usize, 0usize);
+    let mut pp = 0;
+    while pp < npiv {
+        if two_by_two[pp] {
+            let (p, n, z) = classify_2x2_inertia(d[pp], d_subdiag[pp], d[pp + 1]);
+            ipos += p;
+            ineg += n;
+            izero += z;
+            pp += 2;
+        } else {
+            let r = d[pp].real();
+            if r > 0.0 {
+                ipos += 1;
+            } else if r < 0.0 {
+                ineg += 1;
+            } else {
+                izero += 1;
+            }
+            pp += 1;
+        }
+    }
+    emit.inertia_pos.fetch_add(ipos, Ordering::Relaxed);
+    emit.inertia_neg.fetch_add(ineg, Ordering::Relaxed);
+    emit.inertia_zero.fetch_add(izero, Ordering::Relaxed);
+
+    // SAFETY: each supernode's pivot record is written once by its own task
+    // before any ancestor reads it.
+    let pv = unsafe { emit.pivots.get_mut(s) };
+    pv.npiv = npiv;
+    pv.rows.clear();
+    pv.rows.extend_from_slice(&rows[..nfs]);
+    pv.off.clear();
+    if npiv < nfs {
+        pv.off.extend_from_slice(&rows[npiv..]);
+    }
+    pv.d_diag.clear();
+    pv.d_diag.extend_from_slice(&d[..npiv]);
+    pv.d_subdiag.clear();
+    pv.d_subdiag.extend_from_slice(&d_subdiag[..npiv]);
+    pv.two_by_two.clear();
+    pv.two_by_two.extend_from_slice(&two_by_two[..npiv]);
+    pv.forced = forced;
+    pv.passed_vals.clear();
+    if npiv < nfs {
+        for j in npiv..nfs {
+            for i in j..nrow {
+                pv.passed_vals.push(panel[lay.at(i, j)]);
+            }
+        }
+        if npiv > 0 {
+            let mut tmp = pools.w.take();
+            tmp.clear();
+            tmp.extend_from_slice(panel);
+            relayout(&tmp, lay, panel, Layout::new(npiv, nrow - npiv));
+        }
+    }
+    Ok(())
 }

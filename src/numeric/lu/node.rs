@@ -11,7 +11,7 @@ use crate::constants::{LU_PANEL_NB, PANEL_BLOCK, SCHUR_TILE, TRSM_ROWS};
 use crate::dense::gemm_backend::gemm_work;
 use crate::error::RslabError;
 use crate::numeric::gemm_tuning::panel_width;
-use crate::numeric::supernodal::panel::{Layout, PanelScratch};
+use crate::numeric::supernodal::panel::{relayout, Layout, PanelScratch};
 use crate::numeric::supernodal::{
     accept_pivot, accumulate_row_weights, gather_panel_cols, gemm_outer, run_part_chunks,
     schur_tiles, Cells, CmodPlan, FactorCtx, Gloc, Li, LlSchedule, PanelPtr, ScratchPool, Span,
@@ -1496,16 +1496,6 @@ unsafe fn scatter<T: Scalar>(
                 up.add(front.ub[r] + c)
             };
             *d = *d - v;
-        }
-    }
-}
-
-fn relayout<T: Copy>(src: &[T], from: Layout, dst: &mut [T], to: Layout) {
-    debug_assert!(to.w <= from.w && to.w + to.m == from.w + from.m);
-    for j in 0..to.w {
-        let jb = j / crate::constants::PANEL_BLOCK * crate::constants::PANEL_BLOCK;
-        for i in jb..to.w + to.m {
-            dst[to.at(i, j)] = src[from.at(i, j)];
         }
     }
 }

@@ -592,6 +592,19 @@ pub(crate) fn slot_sizes(w: usize, m: usize) -> (usize, usize) {
     }
 }
 
+/// Pack the first `to.w` columns of a panel laid out as `from` into `to`
+/// (`to.w <= from.w`, `to.w + to.m == from.w + from.m`), used after delayed
+/// pivoting shrinks a front's pivoted column count.
+pub(crate) fn relayout<T: Copy>(src: &[T], from: Layout, dst: &mut [T], to: Layout) {
+    debug_assert!(to.w <= from.w && to.w + to.m == from.w + from.m);
+    for j in 0..to.w {
+        let jb = j / PANEL_BLOCK * PANEL_BLOCK;
+        for i in jb..to.w + to.m {
+            dst[to.at(i, j)] = src[from.at(i, j)];
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PanelOut {
     pub m: usize,
