@@ -412,7 +412,9 @@ impl LdltSymbolic {
     /// ([`MemoryPlan::fits_in`](crate::MemoryPlan::fits_in)) and for
     /// scheduling factorizations side by side. The kernels' scratch grows
     /// with the worker count, so plan with the threads the factorization
-    /// will run on.
+    /// will run on. For sparse [`LdltSolver::port_matrix`] solves, use
+    /// [`LdltSymbolic::port_matrix_memory_plan`] to avoid counting dense
+    /// `n x nrhs` buffers.
     pub fn memory_plan<T: Scalar>(&self, opts: &Settings, nrhs: usize) -> crate::MemoryPlan {
         self.symbolic.memory_plan::<T>(
             opts,

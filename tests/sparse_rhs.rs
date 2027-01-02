@@ -372,12 +372,21 @@ fn single_precision_fields() {
 #[test]
 fn reach_is_bounded_by_the_factor() {
     let a = helmholtz(50, C::new(0.4, 0.01));
-    let f = LdltSolver::factor(&a, &settings()).unwrap();
+    let sym = rslab::LdltSymbolic::analyze(&a, &settings()).unwrap();
+    let f = sym.factor(&a, &settings()).unwrap();
     let r = f.sparse_reach(&[0]).unwrap();
+    assert_eq!(sym.sparse_reach(&[0]).unwrap(), r);
     assert!(r.supernodes >= 1 && r.supernodes <= r.total_supernodes);
     assert!(r.panel_entries <= r.total_panel_entries);
+    let few = [0usize, 17, 1234, 2499];
+    assert_eq!(
+        sym.sparse_reach(&few).unwrap(),
+        f.sparse_reach(&few).unwrap()
+    );
+    assert_eq!(sym.sparse_reach(&[]).unwrap(), f.sparse_reach(&[]).unwrap());
     let all: Vec<usize> = (0..2500).collect();
     let full = f.sparse_reach(&all).unwrap();
+    assert_eq!(sym.sparse_reach(&all).unwrap(), full);
     assert_eq!(full.supernodes, full.total_supernodes);
     assert_eq!(full.columns, 2500);
     assert_eq!(full.panel_entries, full.total_panel_entries);
@@ -386,6 +395,31 @@ fn reach_is_bounded_by_the_factor() {
         "a corner node reaches the whole factor"
     );
     assert!(f.sparse_reach(&[2500]).is_err());
+    assert!(sym.sparse_reach(&[2500]).is_err());
+}
+
+#[test]
+fn port_matrix_memory_plan_beats_dense_plan_on_sparse_ports() {
+    let a = helmholtz(50, C::new(0.4, 0.01));
+    let b = ports::<C>(2500, 120, 2, 7);
+    let opts = settings();
+    let sym = rslab::LdltSymbolic::analyze(&a, &opts).unwrap();
+    let dense = sym.memory_plan::<C>(&opts, b.ncols());
+    let sparse = sym.port_matrix_memory_plan(&opts, &b).unwrap();
+    assert_eq!(sparse.nrhs, b.ncols());
+    assert_eq!(sparse.factor_bytes, dense.factor_bytes);
+    assert_eq!(sparse.factor_peak_bytes, dense.factor_peak_bytes);
+    assert!(
+        sparse.solve_bytes < dense.solve_bytes,
+        "sparse {} not smaller than dense {}",
+        sparse.solve_bytes,
+        dense.solve_bytes
+    );
+    let empty = SparseRhs::<C>::from_columns(2500, &[]).unwrap();
+    let p_empty = sym.port_matrix_memory_plan(&opts, &empty).unwrap();
+    assert_eq!(p_empty.nrhs, 0);
+    let wrong = SparseRhs::<C>::from_columns(2499, &[vec![(0, C::new(1.0, 0.0))]]).unwrap();
+    assert!(sym.port_matrix_memory_plan(&opts, &wrong).is_err());
 }
 
 #[test]

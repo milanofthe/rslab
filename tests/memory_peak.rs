@@ -1,14 +1,15 @@
 //! The memory plan bounds the heap peak of the first factorization of the
 //! KLU path, on matrices with contested blocks.
 
+use num_complex::Complex64;
 use rslab::hmatrix::{H2Matrix, H2Options};
-use rslab::{KluSymbolic, Settings};
+use rslab::{KluSymbolic, LdltSymbolic, Scalar, Settings, SparseRhs};
 use rsprobe::Context;
 use std::alloc::System;
 use std::sync::Mutex;
 
 pub mod common;
-use common::grid::grid2d_general;
+use common::grid::{grid2d_general, grid2d_lower};
 use common::hmatrix::GridKernel;
 
 #[global_allocator]
@@ -83,4 +84,53 @@ fn klu_plan_bounds_the_first_factorization() {
             assert!(plan.factor_bytes >= f.heap_bytes(), "grid {m}: factor");
         }
     });
+}
+
+fn check_port_matrix_peak<T: Scalar>() {
+    let opts = Settings::default();
+    let a = grid2d_lower::<T>(50, T::from_real(4.5), T::from_real(-1.0));
+    let n = a.n;
+    let cols: Vec<Vec<(usize, T)>> = (0..96)
+        .map(|k| {
+            vec![
+                ((k * 23) % n, T::one()),
+                ((k * 47 + 7) % n, T::from_real(-1.0)),
+            ]
+        })
+        .collect();
+    let b = SparseRhs::from_columns(n, &cols).unwrap();
+    let sym = LdltSymbolic::analyze(&a, &opts).unwrap();
+    for threads in [1usize, 4] {
+        common::on(threads, || {
+            let plan = sym.port_matrix_memory_plan(&opts, &b).unwrap();
+            let dense = sym.memory_plan::<T>(&opts, b.ncols());
+            assert!(
+                plan.solve_bytes < dense.solve_bytes,
+                "threads={threads}: sparse {} not below dense {}",
+                plan.solve_bytes,
+                dense.solve_bytes
+            );
+            let f = sym.factor(&a, &opts).unwrap();
+            for _ in 0..4 {
+                drop(f.port_matrix(&b).unwrap());
+            }
+            let base = ALLOC.live();
+            ALLOC.reset_peak();
+            let z = f.port_matrix(&b).unwrap();
+            let peak = ALLOC.peak().saturating_sub(base) as u64;
+            drop(z);
+            assert!(
+                peak <= plan.solve_bytes,
+                "threads={threads}: port_matrix peak {peak} above plan {}",
+                plan.solve_bytes
+            );
+        });
+    }
+}
+
+#[test]
+fn ldlt_port_matrix_plan_bounds_solve_peak() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_port_matrix_peak::<f64>();
+    check_port_matrix_peak::<Complex64>();
 }

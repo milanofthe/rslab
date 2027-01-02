@@ -3,15 +3,71 @@
 //! to it (see
 //! `numeric::supernodal::solve::sparse` for the method).
 
-use super::LdltSolver;
+use super::{LdltSolver, LdltSymbolic};
 use crate::error::RslabError;
 #[cfg(all(test, feature = "matgen"))]
 use crate::numeric::ldlt::LdltPivots;
+use crate::numeric::settings::Settings;
 #[cfg(all(test, feature = "matgen"))]
 use crate::numeric::supernodal::solve::SolvePlan;
-use crate::numeric::supernodal::solve::SparseReach;
+use crate::numeric::supernodal::solve::{
+    symbolic_port_matrix_bytes, symbolic_sparse_reach, SparseReach,
+};
 use crate::scalar::Scalar;
 use crate::sparse::rhs::SparseRhs;
+
+impl LdltSymbolic {
+    /// How much of the factor the forward sweep of a right-hand side with
+    /// nonzeros in `rows` reaches, predicted from the symbolic structure
+    /// before any numeric factorization. Matches
+    /// [`LdltSolver::sparse_reach`] for the same `rows`.
+    pub fn sparse_reach(&self, rows: &[usize]) -> Result<SparseReach, RslabError> {
+        let n = self.symbolic.n;
+        if let Some(&r) = rows.iter().find(|&&r| r >= n) {
+            return Err(RslabError::InvalidInput(format!(
+                "row {r} out of range for n = {n}"
+            )));
+        }
+        let (Some((sym, _)), Some(sched)) =
+            (self.symbolic.sym_and_levels(), self.symbolic.ll_schedule())
+        else {
+            return Ok(SparseReach {
+                supernodes: 0,
+                columns: 0,
+                panel_entries: 0,
+                total_supernodes: 0,
+                total_panel_entries: 0,
+            });
+        };
+        Ok(symbolic_sparse_reach(sym, sched, rows))
+    }
+
+    /// Like [`LdltSymbolic::memory_plan`], with [`MemoryPlan::solve_bytes`](crate::MemoryPlan::solve_bytes)
+    /// sized for [`LdltSolver::port_matrix`] on `b` (blocked forward sweeps
+    /// restricted to each group's sparse reach) instead of dense `n x nrhs`
+    /// right-hand-side and solution buffers.
+    pub fn port_matrix_memory_plan<T: Scalar>(
+        &self,
+        opts: &Settings,
+        b: &SparseRhs<T>,
+    ) -> Result<crate::MemoryPlan, RslabError> {
+        let n = self.symbolic.n;
+        if b.n() != n {
+            return Err(RslabError::DimensionMismatch {
+                expected: n,
+                got: b.n(),
+            });
+        }
+        let mut plan = self.memory_plan::<T>(opts, 0);
+        plan.nrhs = b.ncols();
+        if let (Some((sym, _)), Some(sched)) =
+            (self.symbolic.sym_and_levels(), self.symbolic.ll_schedule())
+        {
+            plan.solve_bytes = symbolic_port_matrix_bytes(sym, sched, b, plan.threads, opts.serial);
+        }
+        Ok(plan)
+    }
+}
 
 impl<T: Scalar> LdltSolver<T> {
     fn check_sparse(&self, n: usize) -> Result<(), RslabError> {
