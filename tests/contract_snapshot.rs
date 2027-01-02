@@ -68,7 +68,9 @@ fn rslab_contract_constants() {
     assert_eq!(c::MC21_STEPS_PER_ENTRY, 128);
     assert_eq!(c::MC21_MAX_STEPS, 50_000_000);
     assert_eq!(c::LU_PIVOT_THRESHOLD.to_bits(), 0x3fb999999999999a);
+    assert_eq!(c::LDLT_PIVOT_THRESHOLD.to_bits(), 0x3f847ae147ae147b);
     assert_eq!(c::LU_DELAY_ALLOWANCE.to_bits(), 0x3fd0000000000000);
+    assert_eq!(c::LDLT_DELAY_ALLOWANCE.to_bits(), 0x3fd0000000000000);
     assert_eq!(
         c::MATCHING_NEGLIGIBLE_DIAGONAL.to_bits(),
         0x3ddb7cdfd9d7bdbb

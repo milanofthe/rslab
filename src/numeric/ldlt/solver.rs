@@ -427,11 +427,16 @@ impl LdltSymbolic {
                 let (n, ns) = (sym.n, sym.supernodes.len());
                 let w = |s: usize| sym.supernodes[s].ncol;
                 let r = |s: usize| sched.rows(s).len();
-                let off: Vec<usize> = (0..ns).map(|s| r(s) - w(s)).collect();
-                let panels: usize = (0..ns)
-                    .map(|s| crate::numeric::supernodal::panel::Layout::new(w(s), off[s]).len())
-                    .sum();
-                let rows: usize = off.iter().sum();
+                let delay_growth = super::factor::delay_growth(opts);
+                let slots_v = super::factor::ldlt_slots(sym, sched);
+                let allowance = super::factor::delay_allowance(&slots_v, delay_growth);
+                let panels: usize = slots_v.iter().map(|&(v, _)| v).sum::<usize>() + allowance;
+                let rows: usize = slots_v.iter().map(|&(_, m)| m).sum();
+                let passing: usize = if delay_growth > 0.0 {
+                    (0..ns).map(r).sum()
+                } else {
+                    0
+                };
                 let layout = crate::numeric::supernodal::solve::layout_size_for(
                     sym,
                     &|s| &sched.rows(s)[w(s)..],
@@ -449,7 +454,7 @@ impl LdltSymbolic {
                         + std::mem::size_of::<usize>()
                         + std::mem::size_of::<f64>())
                     + word * ns;
-                let cells = super::factor::LlEmitLdlt::<T>::planned_bytes(n, ns);
+                let cells = super::factor::LlEmitLdlt::<T>::planned_bytes(n, ns, passing);
                 let slots: usize = (0..ns)
                     .map(|s| {
                         w(s) * (std::mem::size_of::<[T; 2]>() + std::mem::size_of::<bool>())
@@ -560,6 +565,11 @@ impl LdltSymbolic {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn symbolic_analysis(&self) -> &SupernodalAnalysis {
+        &self.symbolic
+    }
+
     #[allow(clippy::type_complexity)]
     fn numeric<T: Scalar>(
         &self,
@@ -579,7 +589,7 @@ impl LdltSymbolic {
     > {
         a.validate()?;
         let estimate = self.estimate_memory::<T>();
-        let warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Ldlt);
+        let mut warnings = opts.ignored_on(crate::numeric::settings::FactorPath::Ldlt);
         let scale = {
             let _s = rsprobe::scope!("scale");
             equilibration(
@@ -595,8 +605,18 @@ impl LdltSymbolic {
             factor,
             pivots: factors,
             growth,
+            delayed,
+            forced,
+            delays_dropped,
             ..
         } = numeric;
+        if delays_dropped {
+            warnings.push(format!(
+                "delayed pivots exceed their allowance (LDLT_DELAY_ALLOWANCE = {}); \
+                 factored without delays",
+                crate::constants::LDLT_DELAY_ALLOWANCE
+            ));
+        }
         let diagnostics = self.symbolic.finish_diagnostics(
             self.requested_ordering,
             format!("{:?}", opts.scaling),
@@ -615,6 +635,8 @@ impl LdltSymbolic {
                         factors.inertia.zero,
                     )),
                     growth: (a.n > 0).then_some(growth),
+                    delayed: Some(delayed),
+                    forced: Some(forced),
                     ..Default::default()
                 },
                 warnings,

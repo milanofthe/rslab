@@ -12,6 +12,15 @@
 /// Contract: results.
 pub const LU_PIVOT_THRESHOLD: f64 = 0.1;
 
+/// Threshold pivoting of the delayed LDL^T path, `u` (1): a 1x1 or 2x2 pivot
+/// is accepted when its multipliers over the whole front stay within `1 / u`.
+/// Used by: `Pivoting::threshold` on delayed LDL^T.
+/// Why: the customary sparse symmetric indefinite compromise between stability
+/// and fill (Duff and Reid 1983, MA57, MUMPS `SYM=2`, and SPRAL-SSIDS use
+/// 0.01).
+/// Contract: results.
+pub const LDLT_PIVOT_THRESHOLD: f64 = 0.01;
+
 /// Delayed pivoting of the LU path: the growth of the factor's panels the
 /// delayed pivots may cause, a fraction of the panels the analysis
 /// predicts (1). The memory plan reserves it; a factorization that would
@@ -24,6 +33,16 @@ pub const LU_PIVOT_THRESHOLD: f64 = 0.1;
 /// largest.
 /// Contract: results (whether the delays are kept).
 pub const LU_DELAY_ALLOWANCE: f64 = 0.25;
+
+/// Delayed pivoting of the LDL^T path: the growth of the factor's panels the
+/// delayed pivots may cause, a fraction of the panels the analysis predicts
+/// (1). The memory plan reserves it; a factorization that would need more is
+/// redone without delays.
+/// Used by: `numeric::ldlt::factor` (with `Pivoting::delayed`).
+/// Why: matches [`LU_DELAY_ALLOWANCE`] so symmetric and general delayed paths
+/// share the same growth budget.
+/// Contract: results (whether the delays are kept).
+pub const LDLT_DELAY_ALLOWANCE: f64 = 0.25;
 
 /// A diagonal entry counts as missing below this fraction of its column's
 /// largest magnitude; the LU row matching runs when any is missing (1).

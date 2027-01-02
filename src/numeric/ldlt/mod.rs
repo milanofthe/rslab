@@ -5,15 +5,17 @@
 //!
 //! ## Pivoting scope
 //!
-//! * Pivoting is restricted to the **fully-summed block** of each supernode:
-//!   dense Bunch-Kaufman with 1x1 and 2x2 pivots, so an indefinite block (a KKT
-//!   saddle, a circuit's zero-diagonal source row next to its node) factors
-//!   whenever the pair sits in one supernode, which the amalgamation makes the
-//!   common case (a 45k-node power grid: 1690 2x2 pivots, no failure). There
-//!   is no delayed pivoting: a fully-summed block that is singular in exact
-//!   mode surfaces as [`RslabError::NumericallyRankDeficient`], and the
-//!   static-pivot mode ([`ZeroPivotAction`], the `preconditioner` settings)
-//!   lifts the pivot to the floor instead and reports it in
+//! * By default (`pivoting.delayed == false`), pivoting is restricted to the
+//!   **fully-summed block** of each supernode: dense Bunch-Kaufman with 1x1 and
+//!   2x2 pivots, so an indefinite block (a KKT saddle, a circuit's
+//!   zero-diagonal source row next to its node) factors whenever the pair sits
+//!   in one supernode, which the amalgamation makes the common case.
+//! * With `pivoting.delayed == true` (and `pivoting.threshold`), a column whose
+//!   candidate 1x1 and 2x2 pivots fail the threshold over the full front
+//!   (off-block rows included) is deferred to the parent supernode (`delay`).
+//!   A fully-summed block that is still singular at a root surfaces as
+//!   [`RslabError::NumericallyRankDeficient`] in exact mode, or lifts to the
+//!   floor in static-pivot mode ([`ZeroPivotAction`]) and reports it in
 //!   [`perturbations`](crate::LdltSolver::perturbations).
 //! * The global factor `L` is kept in supernodal panel form
 //!   (`PanelFactor`): each supernode's dense panel, once its last consumer
@@ -23,6 +25,7 @@
 //!   a-priori [`MemoryEstimate`](crate::diagnostics::MemoryEstimate)).
 
 mod bunch_kaufman;
+mod delay;
 mod factor;
 mod gemm;
 mod node;
